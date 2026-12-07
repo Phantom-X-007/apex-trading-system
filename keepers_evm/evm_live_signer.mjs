@@ -2452,6 +2452,59 @@ export function parsePegKeeperPools(raw, { code = "CONFIG_INVALID", source = "KE
   });
 }
 
+/**
+ * W69 (Sky targets): the ONE validator for Sky clipper rows (KEEPER_SKY_CLIPPERS_JSON, or the committed
+ * keepers_evm/targets/sky_clippers.json inlined into it by keeper_runner.resolveKeeperTargetFiles), shared by the scan
+ * config (discovery's clipper set and ilks) and the live call policy (buildEvmCallPolicy: Clipper.redo on chain 1 only),
+ * so scanner and signer always read the same rows. Every failure throws `code`; nothing is skipped. A row is a plain
+ * object with exactly these keys:
+ *   ilk          required, the ASCII ilk name (e.g. "ETH-A"; [A-Z0-9-], 1..31 characters, so it fits a bytes32), unique
+ *   clipper      required; EIP-55 checksummed or one-case hex, non-zero, unique
+ *   chainlogKey  required, the Sky ChainLog key that names this clipper: "MCD_CLIP_" + ilk with "-" -> "_", or
+ *                "LOCKSTAKE_CLIP" (the Lockstake engine's clipper)
+ * At most SKY_CLIPPER_MAX_ROWS (16 = sky_bark_redo SKY_DISCOVERY_MAX_CLIPPERS, so discovery lists every allowed
+ * clipper). An armed start re-proves every row on chain before anything is signed (keeper_runner.verifySkyClippers).
+ * Returns the rows with a lowercase clipper.
+ */
+export const SKY_CLIPPER_ROW_KEYS = Object.freeze(["ilk", "clipper", "chainlogKey"]);
+export const SKY_CLIPPER_MAX_ROWS = 16;
+const SKY_ILK_RE = /^[A-Z0-9][A-Z0-9-]{0,30}$/;
+export const SKY_LOCKSTAKE_CLIP_KEY = "LOCKSTAKE_CLIP";
+export const skyClipperChainlogKey = (ilk) => `MCD_CLIP_${String(ilk).replace(/-/g, "_")}`;
+export function parseSkyClippers(raw, { code = "CONFIG_INVALID", source = "KEEPER_SKY_CLIPPERS_JSON" } = {}) {
+  const bad = (why) => new LiveSignerError(code, `${source}: ${why}`);
+  let rows = raw;
+  if (!Array.isArray(raw)) {
+    const str = String(raw ?? "").trim();
+    if (!str) return [];
+    try {
+      rows = JSON.parse(str);
+    } catch {
+      throw bad("is not valid JSON");
+    }
+  }
+  if (!Array.isArray(rows)) throw bad("must be a JSON array of clipper rows");
+  if (rows.length > SKY_CLIPPER_MAX_ROWS) throw bad(`has ${rows.length} rows (max ${SKY_CLIPPER_MAX_ROWS}: the clippers discovery can list)`);
+  const ilks = new Set();
+  const clippers = new Set();
+  return rows.map((r, i) => {
+    const at = (why) => bad(`row ${i}: ${why}`);
+    if (!r || typeof r !== "object" || Array.isArray(r) || Object.getPrototypeOf(r) !== Object.prototype) throw at("must be a plain object");
+    const keys = Object.keys(r);
+    const extra = keys.filter((k) => !SKY_CLIPPER_ROW_KEYS.includes(k));
+    if (extra.length) throw at(`unsupported key(s) ${extra.slice(0, 3).map((k) => JSON.stringify(String(k).slice(0, 40))).join(", ")} (allowed: ${SKY_CLIPPER_ROW_KEYS.join(", ")})`);
+    if (typeof r.ilk !== "string" || !SKY_ILK_RE.test(r.ilk)) throw at(`ilk must match ${SKY_ILK_RE}`);
+    if (!isValidAddress(r.clipper)) throw at("clipper must be a non-zero hex address (EIP-55 checksummed or one case)");
+    if (r.chainlogKey !== skyClipperChainlogKey(r.ilk) && r.chainlogKey !== SKY_LOCKSTAKE_CLIP_KEY) throw at(`chainlogKey must be ${skyClipperChainlogKey(r.ilk)} or ${SKY_LOCKSTAKE_CLIP_KEY}`);
+    const clipper = lc(r.clipper);
+    if (ilks.has(r.ilk)) throw at("duplicate ilk");
+    if (clippers.has(clipper)) throw at("duplicate clipper");
+    ilks.add(r.ilk);
+    clippers.add(clipper);
+    return { ilk: r.ilk, clipper, chainlogKey: r.chainlogKey };
+  });
+}
+
 function jsonRows(raw) {
   try {
     const v = JSON.parse(String(raw ?? "").trim() || "[]");
@@ -2531,6 +2584,11 @@ export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
       const benRaw = String(env.KEEPER_BENEFICIARY_ADDRESS ?? "").trim();
       everywhere(dogRaw, POLICY_SELECTORS.dogBark);
       jsonRows(env.KEEPER_SKY_AUCTIONS_JSON).forEach((a) => everywhere(a?.clipper, POLICY_SELECTORS.clipperRedo));
+      // W69: each Sky clipper row grants exactly Clipper.redo(uint256,address), value 0, on chain 1 (Sky exists there
+      // only), never `everywhere`. A malformed row throws CALL_POLICY_INVALID (the session never opens). No row grants
+      // Clipper.take (KEEPER_SKY_TAKES_JSON + KEEPER_SKY_TAKE_CALLEES, unchanged) or Dog.bark (KEEPER_SKY_DOG_ADDRESS).
+      const clipRows = parseSkyClippers(env.KEEPER_SKY_CLIPPERS_JSON, { code: "CALL_POLICY_INVALID" });
+      if (chainIds.includes(1)) clipRows.forEach((r) => add(1, r.clipper, POLICY_SELECTORS.clipperRedo));
       skyPokeBark = {
         spotter: isValidAddress(spotterRaw) ? lc(spotterRaw) : null,
         dog: isValidAddress(dogRaw) ? lc(dogRaw) : null,

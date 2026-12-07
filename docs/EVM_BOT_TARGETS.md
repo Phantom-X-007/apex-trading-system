@@ -160,19 +160,9 @@ Live evidence (2026-12-07):
 
 ## Plan for items 3 (Sky) and 4 (Morpho): next PRs
 
-**3. Sky / Maker (`KEEPER_SKY_*`).**
-- Generate `keepers_evm/targets/sky_targets.json` from the same on-chain ChainLog: `MCD_DOG`, `MCD_VAT`, `MCD_SPOT`,
-  and every `MCD_CLIP_<ILK>`. Verify each clipper with `Dog.ilks(ilk).clip == clipper`, `Clipper.ilk() == ilk`,
-  `Clipper.dog() == Dog` and `Clipper.vat() == Vat`, plus code at the pinned block.
-- The Dog, Vat and Spotter addresses map 1:1 onto `KEEPER_SKY_{DOG,VAT,SPOTTER}_ADDRESS` (env.example values plus
-  provenance).
-- Clippers need a design decision first. Discovery (`skyConfiguredClippers`) deliberately lists only the clippers the
-  signer may call `redo` on (`KEEPER_ALLOWED_CALLS_JSON` redo rows plus `KEEPER_SKY_AUCTIONS_JSON`, #632 parity). A
-  clipper file would therefore widen the signer's call policy, which is the owner's call. The proposal: a
-  `KEEPER_SKY_CLIPPERS_FILE` read by both discovery and the policy (like the PegKeeper file), or a generated
-  `KEEPER_ALLOWED_CALLS_JSON` redo-row proposal the owner pastes.
-- `KEEPER_SKY_VAULTS_JSON` (urns) and `KEEPER_SKY_AUCTIONS_JSON` (live auction ids) are live state, not static targets.
-  They should come from discovery (`Clipper.list()` is already read per cycle), not from a committed file.
+**3. Sky / Maker (`KEEPER_SKY_*`).** Done (W69): see `docs/EVM_BOT_TARGETS_SKY.md`. `KEEPER_SKY_CLIPPERS_FILE`
+(`keepers_evm/targets/sky_clippers.json`) is read by both discovery and the call policy (chain-1 `Clipper.redo` only), and
+an armed start proves every row from the on-chain ChainLog. Urns (`KEEPER_SKY_VAULTS_JSON`) and auction ids stay live state.
 
 **4. Morpho Blue (`MORPHO_BLUE`, `MORPHO_TARGETS_FILE`).** Done (W69): see `docs/EVM_BOT_TARGETS_MORPHO.md`. The loader
 takes market-only rows (no borrower; the bot's discovery / index finds them), `MORPHO_BLUE` is verified on 7 chains, and

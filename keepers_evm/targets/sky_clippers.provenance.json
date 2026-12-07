@@ -1,0 +1,549 @@
+{
+  "schema": "apex.evm_bot_targets.v1",
+  "bot": "keepers_evm",
+  "envVar": "KEEPER_SKY_CLIPPERS_FILE (or the same array in KEEPER_SKY_CLIPPERS_JSON); KEEPER_SKY_DOG_ADDRESS / KEEPER_SKY_VAT_ADDRESS / KEEPER_SKY_SPOTTER_ADDRESS",
+  "file": "sky_clippers.json",
+  "regenerate": "node keepers_evm/targets/generate_sky_targets.mjs",
+  "envValues": {
+    "KEEPER_SKY_DOG_ADDRESS": "0x135954d155898d42c90d2a57824c690e0c7bef1b",
+    "KEEPER_SKY_VAT_ADDRESS": "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b",
+    "KEEPER_SKY_SPOTTER_ADDRESS": "0x65c79fcb50ca1594b025960e539ed7a9a6d434a3"
+  },
+  "counts": {
+    "rows": 7,
+    "addresses": 11,
+    "excluded": 36
+  },
+  "chains": {
+    "1": {
+      "chainName": "ethereum",
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "chainlogVersion": "1.20.23",
+      "clipperKeys": 43
+    }
+  },
+  "addresses": [
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0xda0ab1e0017debcd72be8599041a2aa3ba7e740f",
+      "role": "sky-chainlog",
+      "source": "Sky ChainLog (https://chainlog.sky.money/api/mainnet/active.json CHANGELOG)",
+      "checks": [
+        "code",
+        "getAddress(\"CHANGELOG\")=self",
+        "version()=1.20.23",
+        "list() = 506 keys"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x135954d155898d42c90d2a57824c690e0c7bef1b",
+      "role": "sky-dog",
+      "envVar": "KEEPER_SKY_DOG_ADDRESS",
+      "source": "Sky ChainLog getAddress(\"MCD_DOG\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f",
+      "checks": [
+        "code",
+        "= chainlog.sky.money MCD_DOG",
+        "vat()=MCD_VAT",
+        "Hole()=150000000000000000000000000000000000000000000000000000",
+        "Dirt()=0"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b",
+      "role": "sky-vat",
+      "envVar": "KEEPER_SKY_VAT_ADDRESS",
+      "source": "Sky ChainLog getAddress(\"MCD_VAT\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f",
+      "checks": [
+        "code",
+        "= chainlog.sky.money MCD_VAT"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x65c79fcb50ca1594b025960e539ed7a9a6d434a3",
+      "role": "sky-spotter",
+      "envVar": "KEEPER_SKY_SPOTTER_ADDRESS",
+      "source": "Sky ChainLog getAddress(\"MCD_SPOT\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f",
+      "checks": [
+        "code",
+        "= chainlog.sky.money MCD_SPOT",
+        "vat()=MCD_VAT"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0xc2b12567523e3f3cbd9931492b91fe65b240bc47",
+      "role": "sky-clipper",
+      "usedBy": [
+        "ETH-C"
+      ],
+      "source": "Sky ChainLog getAddress(\"MCD_CLIP_ETH_C\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f (= chainlog.sky.money)",
+      "grants": "armed, chain 1 only: Clipper.redo(uint256,address) with value 0 (no take, no bark)",
+      "checks": [
+        "code",
+        "ilk()=ETH-C",
+        "Dog.ilks(ETH-C).clip=self (chop 1130000000000000000, hole 35000000000000000000000000000000000000000000000000000, dirt 0)",
+        "dog()=MCD_DOG",
+        "vat()=MCD_VAT",
+        "spotter()=MCD_SPOT",
+        "stopped()=0",
+        "tip()=250000000000000000000000000000000000000000000000",
+        "chip()=1000000000000000",
+        "chost()=3955000000000000000000000000000000000000000000000",
+        "tail()=7200",
+        "cusp()=450000000000000000000000000",
+        "count()=0 active auction(s), list() = 0 id(s)",
+        "sales(0) = 6 words",
+        "Vat.ilks(ETH-C) debt=177927608 DAI"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0xc67963a226eddd77b91ad8c421630a1b0adff270",
+      "role": "sky-clipper",
+      "usedBy": [
+        "ETH-A"
+      ],
+      "source": "Sky ChainLog getAddress(\"MCD_CLIP_ETH_A\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f (= chainlog.sky.money)",
+      "grants": "armed, chain 1 only: Clipper.redo(uint256,address) with value 0 (no take, no bark)",
+      "checks": [
+        "code",
+        "ilk()=ETH-A",
+        "Dog.ilks(ETH-A).clip=self (chop 1130000000000000000, hole 40000000000000000000000000000000000000000000000000000, dirt 0)",
+        "dog()=MCD_DOG",
+        "vat()=MCD_VAT",
+        "spotter()=MCD_SPOT",
+        "stopped()=0",
+        "tip()=250000000000000000000000000000000000000000000000",
+        "chip()=1000000000000000",
+        "chost()=8475000000000000000000000000000000000000000000000",
+        "tail()=7200",
+        "cusp()=450000000000000000000000000",
+        "count()=0 active auction(s), list() = 0 id(s)",
+        "sales(0) = 6 words",
+        "Vat.ilks(ETH-A) debt=151613467 DAI"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x49a33a28c4c7d9576ab28898f4c9ac7e52ea457a",
+      "role": "sky-clipper",
+      "usedBy": [
+        "WSTETH-A"
+      ],
+      "source": "Sky ChainLog getAddress(\"MCD_CLIP_WSTETH_A\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f (= chainlog.sky.money)",
+      "grants": "armed, chain 1 only: Clipper.redo(uint256,address) with value 0 (no take, no bark)",
+      "checks": [
+        "code",
+        "ilk()=WSTETH-A",
+        "Dog.ilks(WSTETH-A).clip=self (chop 1130000000000000000, hole 30000000000000000000000000000000000000000000000000000, dirt 0)",
+        "dog()=MCD_DOG",
+        "vat()=MCD_VAT",
+        "spotter()=MCD_SPOT",
+        "stopped()=0",
+        "tip()=250000000000000000000000000000000000000000000000",
+        "chip()=1000000000000000",
+        "chost()=8475000000000000000000000000000000000000000000000",
+        "tail()=7200",
+        "cusp()=450000000000000000000000000",
+        "count()=0 active auction(s), list() = 0 id(s)",
+        "sales(0) = 6 words",
+        "Vat.ilks(WSTETH-A) debt=4190090 DAI"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x3ea60191b7d5990a3544b6ef79983fd67e85494a",
+      "role": "sky-clipper",
+      "usedBy": [
+        "WSTETH-B"
+      ],
+      "source": "Sky ChainLog getAddress(\"MCD_CLIP_WSTETH_B\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f (= chainlog.sky.money)",
+      "grants": "armed, chain 1 only: Clipper.redo(uint256,address) with value 0 (no take, no bark)",
+      "checks": [
+        "code",
+        "ilk()=WSTETH-B",
+        "Dog.ilks(WSTETH-B).clip=self (chop 1130000000000000000, hole 20000000000000000000000000000000000000000000000000000, dirt 0)",
+        "dog()=MCD_DOG",
+        "vat()=MCD_VAT",
+        "spotter()=MCD_SPOT",
+        "stopped()=0",
+        "tip()=250000000000000000000000000000000000000000000000",
+        "chip()=1000000000000000",
+        "chost()=3955000000000000000000000000000000000000000000000",
+        "tail()=7200",
+        "cusp()=450000000000000000000000000",
+        "count()=0 active auction(s), list() = 0 id(s)",
+        "sales(0) = 6 words",
+        "Vat.ilks(WSTETH-B) debt=2063487 DAI"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x71eb894330e8a4b96b8d6056962e7f116f50e06f",
+      "role": "sky-clipper",
+      "usedBy": [
+        "ETH-B"
+      ],
+      "source": "Sky ChainLog getAddress(\"MCD_CLIP_ETH_B\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f (= chainlog.sky.money)",
+      "grants": "armed, chain 1 only: Clipper.redo(uint256,address) with value 0 (no take, no bark)",
+      "checks": [
+        "code",
+        "ilk()=ETH-B",
+        "Dog.ilks(ETH-B).clip=self (chop 1130000000000000000, hole 15000000000000000000000000000000000000000000000000000, dirt 0)",
+        "dog()=MCD_DOG",
+        "vat()=MCD_VAT",
+        "spotter()=MCD_SPOT",
+        "stopped()=0",
+        "tip()=250000000000000000000000000000000000000000000000",
+        "chip()=1000000000000000",
+        "chost()=28250000000000000000000000000000000000000000000000",
+        "tail()=4800",
+        "cusp()=450000000000000000000000000",
+        "count()=0 active auction(s), list() = 0 id(s)",
+        "sales(0) = 6 words",
+        "Vat.ilks(ETH-B) debt=1212443 DAI"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x39f29773dcb94a32529d0612c6706c49622161d1",
+      "role": "sky-clipper",
+      "usedBy": [
+        "WBTC-C"
+      ],
+      "source": "Sky ChainLog getAddress(\"MCD_CLIP_WBTC_C\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f (= chainlog.sky.money)",
+      "grants": "armed, chain 1 only: Clipper.redo(uint256,address) with value 0 (no take, no bark)",
+      "checks": [
+        "code",
+        "ilk()=WBTC-C",
+        "Dog.ilks(WBTC-C).clip=self (chop 1000000000000000000, hole 10000000000000000000000000000000000000000000000000000, dirt 0)",
+        "dog()=MCD_DOG",
+        "vat()=MCD_VAT",
+        "spotter()=MCD_SPOT",
+        "stopped()=0",
+        "tip()=250000000000000000000000000000000000000000000000",
+        "chip()=1000000000000000",
+        "chost()=3500000000000000000000000000000000000000000000000",
+        "tail()=7200",
+        "cusp()=450000000000000000000000000",
+        "count()=0 active auction(s), list() = 0 id(s)",
+        "sales(0) = 6 words",
+        "Vat.ilks(WBTC-C) debt=950565 DAI"
+      ]
+    },
+    {
+      "chainId": 1,
+      "blockNumber": 26577085,
+      "verifiedOn": "2026-12-07",
+      "address": "0x0227b54adbfaeec5f1ed1dfa11f54dcff9076e2c",
+      "role": "sky-clipper",
+      "usedBy": [
+        "WBTC-A"
+      ],
+      "source": "Sky ChainLog getAddress(\"MCD_CLIP_WBTC_A\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f (= chainlog.sky.money)",
+      "grants": "armed, chain 1 only: Clipper.redo(uint256,address) with value 0 (no take, no bark)",
+      "checks": [
+        "code",
+        "ilk()=WBTC-A",
+        "Dog.ilks(WBTC-A).clip=self (chop 1000000000000000000, hole 10000000000000000000000000000000000000000000000000000, dirt 0)",
+        "dog()=MCD_DOG",
+        "vat()=MCD_VAT",
+        "spotter()=MCD_SPOT",
+        "stopped()=0",
+        "tip()=250000000000000000000000000000000000000000000000",
+        "chip()=1000000000000000",
+        "chost()=7500000000000000000000000000000000000000000000000",
+        "tail()=7200",
+        "cusp()=450000000000000000000000000",
+        "count()=0 active auction(s), list() = 0 id(s)",
+        "sales(0) = 6 words",
+        "Vat.ilks(WBTC-A) debt=579025 DAI"
+      ]
+    }
+  ],
+  "excluded": [
+    {
+      "chainId": 1,
+      "chainlogKey": "LOCKSTAKE_CLIP",
+      "address": "0x836f56750517b1528b5078cba4ac4b94fbe4a399",
+      "reason": "stopped()=3: redo (and new kicks) are disabled",
+      "ilk": "LSEV2-SKY-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_AAVE_A",
+      "address": "0x8723b74f598de2ea49747de5896f9034cc09349e",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "AAVE-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_BAL_A",
+      "address": "0x6aac067bb903e633a422de7be9355e62b3ce0378",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "BAL-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_BAT_A",
+      "address": "0x3d22e6f643e2f4c563fd9db22b229cbb0cd570fb",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "BAT-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_COMP_A",
+      "address": "0x2bb690931407dca7ece84753ea931ffd304f0f38",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "COMP-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_CRVV1ETHSTETH_A",
+      "address": "0x1926862f899410bfc19fefb8a3c69c7aed22463a",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "CRVV1ETHSTETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_GNO_A",
+      "address": "0xd9e758bd239e5d568f44d0a748633f6a8d52cbbb",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "GNO-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_GUNIV3DAIUSDC1_A",
+      "address": "0x5048c5cd3102026472f8914557a1fd35c8dc6c9e",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "GUNIV3DAIUSDC1-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_GUNIV3DAIUSDC2_A",
+      "address": "0xb55da3d3100c4ebf9de755b6ddc24bf209f6cc06",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "GUNIV3DAIUSDC2-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_GUSD_A",
+      "address": "0xa47d68b9db0a0361284fa04ba40623fcbd1a263e",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "GUSD-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_KNC_A",
+      "address": "0x006aa3eb5e666d8e006aa647d4afab212555ddea",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "KNC-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_LINK_A",
+      "address": "0x832dd5f17b30078a5e46fdb8130a68cbc4a74dc0",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "LINK-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_LRC_A",
+      "address": "0x81c5cdf4817dbf75c7f08b8a1cdab05c9b3f70f7",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "LRC-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_MANA_A",
+      "address": "0xf5c8176e1eb0915359e46ded16e52c071bb435c0",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "MANA-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_MATIC_A",
+      "address": "0x29342f530ed6120bdb219d602dafd584676293d1",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "MATIC-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_PAXUSD_A",
+      "address": "0xbcb396cd139d1116bd89562b49b9d1d6c25378b0",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "PAXUSD-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_RENBTC_A",
+      "address": "0x834719bea8da68c46484e001143bdde29370a6a3",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "RENBTC-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_RETH_A",
+      "address": "0x27ca5e525ea473ed52ea9423cd08ccc081d96a98",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "RETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_TUSD_A",
+      "address": "0x0f6f88f8a4b918584e3539182793a0c276097f44",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "TUSD-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2AAVEETH_A",
+      "address": "0x854b252ba15eafa4d1609d3b98e00cc10084ec55",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2AAVEETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2DAIETH_A",
+      "address": "0x9f6981ba5c77211a34b76c6385c0f6fa10414035",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2DAIETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2DAIUSDC_A",
+      "address": "0x9b3310708af333f6f379fa42a5d09cbaa10ab309",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2DAIUSDC-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2DAIUSDT_A",
+      "address": "0xe4b82be84391b9e7c56a1fc821f47569b364dd4a",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2DAIUSDT-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2ETHUSDT_A",
+      "address": "0x2ac4c9b49051275acb4c43ec973082388d015d48",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2ETHUSDT-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2LINKETH_A",
+      "address": "0x6aa0520354d1b84e1c6abfe64a708939529b619e",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2LINKETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2UNIETH_A",
+      "address": "0xb0ece6f5542a4577e2f1be491a937ccbbec8479e",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2UNIETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2USDCETH_A",
+      "address": "0x93ae03815baf1f19d7f18d9116e4b637cc32a131",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2USDCETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2WBTCDAI_A",
+      "address": "0x4fc53a57262b87abda61d6d0db2be7e9be68f6b8",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2WBTCDAI-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNIV2WBTCETH_A",
+      "address": "0xb15afab996904170f87a64fe42db0b64a6f75d24",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNIV2WBTCETH-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_UNI_A",
+      "address": "0x3713f83ee6d138ce191294c131148176015bc29a",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "UNI-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_USDC_A",
+      "address": "0x046b1a5718da6a226d912cfd306ba19980772908",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "USDC-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_USDC_B",
+      "address": "0x5590f23358fe17361d7e4e4f91219145d8ccfcb3",
+      "reason": "stopped()=3: redo (and new kicks) are disabled",
+      "ilk": "USDC-B"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_USDT_A",
+      "address": "0xfc9d6dd08bee324a5a8b557d2854b9c36c2aec5d",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "USDT-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_WBTC_B",
+      "address": "0xe30663c6f83a06edee6273d72274ae24f1084a22",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "WBTC-B"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_YFI_A",
+      "address": "0x9dacc11dcd0aa13386d295eaeebbd38130897e6f",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "YFI-A"
+    },
+    {
+      "chainId": 1,
+      "chainlogKey": "MCD_CLIP_ZRX_A",
+      "address": "0xdc90d461e148552387f3ab3ebee0bdc58aa16375",
+      "reason": "ilk debt 0 DAI is below the 100000 DAI floor",
+      "ilk": "ZRX-A"
+    }
+  ],
+  "ownerAsks": [
+    "Trade vs watch: the row schema has no watch-only flag. Disarmed, every row's auctions are discovered (Clipper.list()) and simulated only. Armed, the signer may call Clipper.redo(id, kpr) on every row's clipper (chain 1, value 0), gated as before by the scanner's SIMULATED_READY, KEEPER_SKY_MIN_PROFIT_USD, the gas caps and the breaker; remove a row to stop.",
+    "Dog.bark targets (KEEPER_SKY_VAULTS_JSON) stay [] in env.example: urns are live state, and the keeper has no urn indexer yet. Listing urns to watch is the owner's call (or a follow-up indexer PR).",
+    "Clipper.take (KEEPER_SKY_TAKES_JSON + KEEPER_SKY_TAKE_CALLEES) stays empty: a take needs an owner exchange callee contract with an on-chain minProfit; nothing here grants take.",
+    "KEEPER_SKY_AUCTIONS_JSON stays []: auction ids are discovered every cycle on the rows' clippers.",
+    "Debt floor 100,000 DAI per ilk and the 16-clipper cap (discovery's limit): --min-debt-dai changes the floor."
+  ]
+}

@@ -1,0 +1,37 @@
+[
+  {
+    "ilk": "ETH-A",
+    "clipper": "0xc67963a226eddd77b91ad8c421630a1b0adff270",
+    "chainlogKey": "MCD_CLIP_ETH_A"
+  },
+  {
+    "ilk": "ETH-B",
+    "clipper": "0x71eb894330e8a4b96b8d6056962e7f116f50e06f",
+    "chainlogKey": "MCD_CLIP_ETH_B"
+  },
+  {
+    "ilk": "ETH-C",
+    "clipper": "0xc2b12567523e3f3cbd9931492b91fe65b240bc47",
+    "chainlogKey": "MCD_CLIP_ETH_C"
+  },
+  {
+    "ilk": "WBTC-A",
+    "clipper": "0x0227b54adbfaeec5f1ed1dfa11f54dcff9076e2c",
+    "chainlogKey": "MCD_CLIP_WBTC_A"
+  },
+  {
+    "ilk": "WBTC-C",
+    "clipper": "0x39f29773dcb94a32529d0612c6706c49622161d1",
+    "chainlogKey": "MCD_CLIP_WBTC_C"
+  },
+  {
+    "ilk": "WSTETH-A",
+    "clipper": "0x49a33a28c4c7d9576ab28898f4c9ac7e52ea457a",
+    "chainlogKey": "MCD_CLIP_WSTETH_A"
+  },
+  {
+    "ilk": "WSTETH-B",
+    "clipper": "0x3ea60191b7d5990a3544b6ef79983fd67e85494a",
+    "chainlogKey": "MCD_CLIP_WSTETH_B"
+  }
+]
