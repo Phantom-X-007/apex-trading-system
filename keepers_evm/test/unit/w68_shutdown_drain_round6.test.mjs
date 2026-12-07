@@ -21,6 +21,7 @@ import { MULTICALL3_ADDRESS, encodeDynamicBytes, makeEvmRpc, padBool, padUint256
 import * as PT from "../../push_trigger.mjs";
 import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm, tempDir, word, writeKeyFile } from "./live_harness.mjs";
 import { attestingFetch } from "./attested_multicall_fixture.mjs";
+import { pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
 const WAD = 10n ** 18n;
 const POOL = "0x9999999999999999999999999999999999999991";
@@ -168,7 +169,8 @@ test("keeper_runner armed SIGTERM mid-cycle: the lock is held until the cycle fi
   const stateDir = path.join(dir, "state", "keepers_evm");
   const lockDir = path.join(dir, "locks");
   const keyFile = writeKeyFile(dir);
-  const pools = JSON.stringify([{ id: "crvusd-usdc", address: POOL }]);
+  // #776: a PegKeeper row needs its LP token and must be listed in the crvUSD monetary policy (mock-answered)
+  const pools = JSON.stringify([pegKeeperRow(POOL, { id: "crvusd-usdc" })]);
   // PR #731 review r5: an armed chain reads its signer head from two providers on distinct hosts (main()'s preflight)
   const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: pools, KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
   const lines = [];
@@ -262,7 +264,7 @@ test("EVM pre-sign gate: a session closed while its pass awaits eth_estimateGas 
   const mock = createMockEvm({ onCall: ({ to }) => (to === POOL ? { result: `0x${word(50n * WAD)}` } : null) });
   const hold = holdFirstEstimate(mock);
   const keyFile = writeKeyFile(dir);
-  const pools = JSON.stringify([{ address: POOL }]);
+  const pools = JSON.stringify([pegKeeperRow(POOL)]); // #776: lpTokenAddress is required
   const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_PEGKEEPER_POOLS_JSON: pools } });
   const arming = S.resolveLiveArming(env, keeperLiveSpec({}));
   const stateDir = path.join(dir, "state");
