@@ -14,20 +14,37 @@
  * and an event: none, a cold-start fork (consistent number, or numbered +1,000,000), a mid-run one-cycle fork, a stale
  * (stuck) endpoint at cold start or mid-run, a lagging endpoint, every endpoint lagging alike, a low-numbered fork with
  * current timestamps (mid-run, or right after an honest cold start), a far-future bogus head.
+ *
+ * Adversarial `Date` dimension (review r2 of fdffe8d8, `ADV_GRID`): a SECONDARY (H) or an extra BACKUP (M, a third
+ * provider) is hostile: it serves the honest head, a regressed head, a low-numbered fork or a stale copy, and sends a
+ * slow / forged-old / forged-new / `ts - 15` / `ts` / this-PC's-wall-clock `Date` on every response.
+ * `runScenario` takes the evm_rpc module under test (`R`) so the same scenario replays against a reference head.
  */
 import crypto from "node:crypto";
 
-import * as R from "../../evm_rpc.mjs";
+import * as R0 from "../../evm_rpc.mjs";
 import * as F from "./attested_multicall_fixture.mjs";
 
 const wire = (n) => `0x${BigInt(n).toString(16)}`;
 const hashOf = (label) => `0x${crypto.createHash("sha256").update(String(label)).digest("hex")}`;
-const MC = R.MULTICALL3_ADDRESS.toLowerCase();
+const MC = R0.MULTICALL3_ADDRESS.toLowerCase();
 const T0 = 1_800_000_000;
 const N0 = 22_000_000;
 
 export const A = "https://rpc.ankr.com/eth/K1";
 export const H = "https://mainnet.infura.io/v3/K2";
+/** the extra backup of the adversarial grid (a third provider) */
+export const M = "https://eth-mainnet.g.alchemy.com/v2/K3";
+
+/** The hostile endpoint's `Date` (seconds; `utc` real time, `wall` this PC's clock, `head` what it serves). */
+const ADV_DATES = Object.freeze({
+  slow: ({ utc }) => Math.floor(utc) - 20,
+  forgedOld: ({ utc }) => Math.floor(utc) - 35,
+  forgedNew: ({ utc }) => Math.floor(utc) + 14,
+  tsMinus15: ({ head }) => head.timestamp - 15,
+  ts: ({ head }) => head.timestamp,
+  wall: ({ wall }) => Math.floor(wall),
+});
 
 export const CHAINS = Object.freeze({
   eth: Object.freeze({ chainId: 1, blockTimeS: 12, pollS: 3 }),
@@ -56,13 +73,17 @@ function honestChain({ blockTimeS, gapSlots, gapAfterSlot }) {
 /**
  * One scenario. `event`: { kind, ... } (see GRID.events). Returns { safety, liveness, detail }.
  */
-export async function runScenario({ chain = "eth", skewS = 0, gapSlots = 1, topology = "2-nodate", event = { kind: "none" }, maxHeadAgeS = 30, cycles = null, startPhaseS = 0, trace = null } = {}) {
+export async function runScenario({ chain = "eth", skewS = 0, gapSlots = 1, topology = "2-nodate", event = { kind: "none" }, adv = null, maxHeadAgeS = 30, cycles = null, startPhaseS = 0, trace = null, R = R0 } = {}) {
   const c = CHAINS[chain];
   const bt = c.blockTimeS;
   const pollS = c.pollS;
   const n = cycles ?? Math.max(60, Math.ceil(180 / pollS));
   const urls = topology.startsWith("1") ? [A] : [A, H];
   const dated = new Set(topology === "1-date" ? [A] : topology === "2-hdate" ? [H] : topology === "2-date" ? [A, H] : []);
+  // adv: { at: "H" | "M", date: key of ADV_DATES, serve: "honest" | "regressed" | "lowFork" | "stuck" }
+  const advUrl = adv ? (adv.at === "M" ? M : H) : null;
+  if (adv?.at === "M") urls.push(M);
+  if (adv?.at === "H" && !urls.includes(H)) throw new RangeError("adv.at H needs a two-endpoint topology");
   // the gap starts a little after the cold start (warm anchor), 1/3 into the run
   const gapAfterSlot = Math.floor((600 + startPhaseS + (n * pollS) / 3) / bt);
   const honest = honestChain({ blockTimeS: bt, gapSlots, gapAfterSlot });
@@ -73,6 +94,13 @@ export async function runScenario({ chain = "eth", skewS = 0, gapSlots = 1, topo
   const serve = (url) => {
     const h = honest(w.utc);
     const e = event;
+    if (url === advUrl) {
+      // regressed: the honest chain 4 blocks (at least 8 s) behind; stuck: the head of the cold start, forever
+      if (adv.serve === "regressed") return honest(w.utc, Math.max(4 * bt, 8));
+      if (adv.serve === "lowFork") return { number: h.number - 300, timestamp: Math.floor(w.utc) - 25, tag: `adv-low-${w.cycle}`, kind: "fork" };
+      if (adv.serve === "stuck") return honest(T0 + 600 + startPhaseS);
+      return h;
+    }
     if (url === A) {
       if (e.kind === "coldFork" && w.cycle === 0) return fork(h, e.leadS, e.jump);
       if (e.kind === "glitch" && w.cycle === midCycle) return fork(h, e.leadS, e.jump);
@@ -110,7 +138,9 @@ export async function runScenario({ chain = "eth", skewS = 0, gapSlots = 1, topo
         servedByHash.set(b.hash, { head, b });
         // honest servers send their real Date; a fork sends one only when it is a low-numbered fork (a real node of
         // another network); a cold / glitch / bogus fork sends none (the worst case for the clocks)
-        const dateS = dated.has(url) && (head.kind === "honest" || event.kind === "lowFork") ? Math.floor(w.utc) : null;
+        const dateS = url === advUrl
+          ? ADV_DATES[adv.date]({ utc: w.utc, wall: w.utc + skewS, head })
+          : dated.has(url) && (head.kind === "honest" || event.kind === "lowFork") ? Math.floor(w.utc) : null;
         return { result: b, httpDateS: dateS };
       }
       if (method === "eth_call") {
@@ -178,6 +208,36 @@ export async function runScenario({ chain = "eth", skewS = 0, gapSlots = 1, topo
   return out;
 }
 
+/**
+ * The adversarial `Date` grid: the hostile endpoint (`at`: the secondary H of a two-endpoint topology, or an extra
+ * backup M) x what it serves x its `Date`, against a subset of the events on A. `placements`: [at, topology].
+ */
+export const ADV_GRID = Object.freeze({
+  chains: ["eth", "base", "fast"],
+  skews: [-16, -8, 0, 8],
+  gaps: [1, 3],
+  placements: [["H", "2-nodate"], ["H", "2-date"], ["M", "1-nodate"], ["M", "1-date"], ["M", "2-date"]],
+  serves: ["honest", "regressed", "lowFork", "stuck"],
+  dates: Object.keys(ADV_DATES),
+  events: [
+    { kind: "none" },
+    { kind: "coldFork", leadS: 20, jump: true },
+    { kind: "coldFork", leadS: 30, jump: false },
+    { kind: "glitch", leadS: 20, jump: false },
+    { kind: "stuck", lagS: 45, cycles: 4 },
+    { kind: "stuckMid" },
+    { kind: "lagging", lagS: 40 },
+    { kind: "lowFork", from: "mid" },
+  ],
+});
+
+/** Every adversarial grid scenario (deterministic order). */
+export function* advGridScenarios(grid = ADV_GRID) {
+  for (const chain of grid.chains) for (const skewS of grid.skews) for (const gapSlots of grid.gaps) for (const [at, topology] of grid.placements) for (const serve of grid.serves) for (const date of grid.dates) for (const event of grid.events) {
+    yield { chain, skewS, gapSlots, topology, event, adv: { at, serve, date } };
+  }
+}
+
 export const GRID = Object.freeze({
   chains: ["eth", "base", "fast"],
   skews: Array.from({ length: 31 }, (_, i) => -30 + 2 * i),
@@ -214,7 +274,7 @@ export function* gridScenarios(grid = GRID) {
  * Run the grid: { total, liveness_only, safety_failures, poisoned, liveness_any, livenessCases, safetyCases, signatures,
  * lagSignatures } (signatures: per scenario in grid order, the cycles a bad / lagging head was admitted at).
  */
-export async function runGrid(grid = GRID, { keep = 50 } = {}) {
+export async function runGrid(grid = GRID, { keep = 50, scenarios = gridScenarios, R = R0 } = {}) {
   // livenessAny: scenarios with an honest fresh head refused anchor-only, whether or not a bad head was also admitted
   let total = 0, liveness = 0, safety = 0, poisoned = 0, livenessAny = 0;
   const livenessCases = [];
@@ -222,9 +282,9 @@ export async function runGrid(grid = GRID, { keep = 50 } = {}) {
   // per scenario (grid order): the cycles a bad head was admitted at, for a before/after subset check
   const signatures = [];
   const lagSignatures = [];
-  for (const sc of gridScenarios(grid)) {
+  for (const sc of scenarios(grid)) {
     total++;
-    const r = await runScenario(sc);
+    const r = await runScenario({ ...sc, R });
     signatures.push(r.badCycles.join(","));
     lagSignatures.push(r.lagCycles.join(","));
     if (r.poisoned) poisoned++;

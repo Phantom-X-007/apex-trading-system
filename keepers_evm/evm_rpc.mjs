@@ -1204,8 +1204,12 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   // Review r6 P1-2: the anchor's own verdict stands only when nothing contradicts it: a head its own current `Date` or
   // a second host corroborates is not "future" by the anchor (`anchorFutureOverride`), and a head its own current
   // `Date` vouches for is not "stale" by it (`anchorStaleOverride`); the client then resets the anchor to that head.
-  // (or more than FUTURE_SKEW_S ahead of a distinct provider's own current Date: `witnessDateFuture`)
-  const httpDateFuture = (httpDateAgeS !== null && httpDateAgeS < -FUTURE_SKEW_S) || ev?.witnessDateFuture === true;
+  const httpDateFuture = httpDateAgeS !== null && httpDateAgeS < -FUTURE_SKEW_S;
+  // W68 review r2: more than FUTURE_SKEW_S ahead of a distinct provider's own sound Date (`witnessDateFuture`, see
+  // makeFailoverEvmRpc). It only adds a refusal (FUTURE_HEAD_HTTP_DATE) and never moves the evidence: a head every other
+  // check admits is still attested (provisional evidence) exactly where e45980b2 recorded it, so a hostile witness that
+  // refuses honest heads cannot freeze the floor and anchor and let a later fork or stale head through.
+  const witnessFuture = ev?.witnessDateFuture === true;
   const anchorFutureRaw = anchorLeadS !== null && anchorLeadS > anchorFutureLeadS(maxAge);
   const anchorStaleRaw = anchorAgeS !== null && anchorAgeS > maxAge;
   const anchorFuture = anchorFutureRaw && !ev?.anchorFutureOverride;
@@ -1217,6 +1221,9 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   else if (httpDateAgeS !== null && httpDateAgeS > maxAge) staleReason = "STALE_HEAD_HTTP_DATE";
   else if (httpDateFuture) staleReason = "FUTURE_HEAD_HTTP_DATE";
   else staleReason = clockReason;
+  // the verdict without the witness Date: what the evidence follows
+  const evidenceReason = staleReason;
+  if (staleReason === null && witnessFuture) staleReason = "FUTURE_HEAD_HTTP_DATE";
   // Evidence comes only from a head this scan admits, or one only the wall clock refused as future (below). A refused
   // head read by a caller that does not check `staleReason` (e.g. Sky auction discovery) never moves the evidence: a
   // stale head would set the anchor low (fresh heads would then look "future"), a future one would set floor and
@@ -1228,15 +1235,16 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   // relaxed only by a CORROBORATED skew above FUTURE_SKEW_S (a null skew is not a licence: review r9c P1)
   const anchorWallValid = Boolean(ev && !(Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS > FUTURE_SKEW_S));
   const wallAndAnchorFuture =
-    staleReason === "FUTURE_BLOCK_TIMESTAMP" &&
+    evidenceReason === "FUTURE_BLOCK_TIMESTAMP" &&
     (anchorFutureRaw || (anchorLeadS !== null && (anchorLeadS > FUTURE_SKEW_S || (anchorWallValid && anchorLeadS > 0))) ||
       // review r9d: a wall clock already measured within FUTURE_SKEW_S of an attested head (and not stepped backward since)
       // is not a slow clock, and a cold-start wall-future head disputed by a distinct wall-agreeing provider is two clocks too
       (ev !== null && ((Number.isFinite(ev.anchorWallSkewS) && ev.anchorWallSkewS <= FUTURE_SKEW_S) || ev.coldWallDisputed === true)));
-  if (httpDateFuture || anchorFuture || wallAndAnchorFuture || (staleReason !== null && staleReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
+  if (httpDateFuture || anchorFuture || wallAndAnchorFuture || (evidenceReason !== null && evidenceReason !== "FUTURE_BLOCK_TIMESTAMP")) scan.withholdEvidence?.();
   // only the WALL clock says "future" (Date and anchor do not): this PC's clock may be slow, so the head may still
-  // become evidence through one attestation-only batch
-  if (staleReason === "FUTURE_BLOCK_TIMESTAMP" && !wallAndAnchorFuture && typeof scan.attestHead === "function" && !scan.attested) {
+  // become evidence through one attestation-only batch; so does a head only the witness Date refuses (above)
+  const attestOnly = (evidenceReason === "FUTURE_BLOCK_TIMESTAMP" && !wallAndAnchorFuture) || (evidenceReason === null && witnessFuture);
+  if (attestOnly && typeof scan.attestHead === "function" && !scan.attested) {
     // one batch, on a scan that is refused anyway: its failure only feeds routing (onReadError)
     await scan.attestHead().catch(() => {});
   }
@@ -1244,7 +1252,7 @@ export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS 
   // Refused by the anchor ALONE (neither the endpoint's `Date` nor the wall clock refuses this head): kept per chain,
   // with since when, so a caller can surface it (keeper_runner: headEvidence.anchorBlocked, unhealthy status) and an
   // anchor wedge is never silent.
-  const httpDateReason = (httpDateAgeS !== null && (httpDateAgeS > maxAge || httpDateFuture)) || ev?.witnessDateFuture === true;
+  const httpDateReason = (httpDateAgeS !== null && (httpDateAgeS > maxAge || httpDateFuture)) || witnessFuture;
   // Review r7 P1-2b: HEAD_REGRESSED with every clock agreeing the head is current is the same kind of wedge (a floor
   // poisoned by a future head refuses every honest head for the life of the process): surfaced the same way, so the
   // status goes unhealthy, heartbeat_ms freezes and the supervisor's deadman restart clears the in-memory evidence.
@@ -1359,7 +1367,8 @@ export const MONOTONIC_DRIFT_PER_S = 0.001;
  * Shortest interval between two blocks of an honest chain, per chain id (seconds). A lower bound used only to judge
  * whether two heads can be blocks of ONE chain (`headsOnOneChain`). Ethereum and its testnets: 12 s slots (a missed
  * slot only widens the gap). OP-stack Base / Optimism and their testnets: 2 s. On a chain not listed the plausibility
- * checks are off: its head evidence behaves exactly as without them. The client option `minBlockTimeS` sets a bound.
+ * checks are off: its head evidence behaves exactly as without them. The client option `minBlockTimeS` sets a bound
+ * (on a listed chain only a SMALLER one: a larger bound would make honest heads of one chain look like two chains).
  */
 export const CHAIN_MIN_BLOCK_TIME_S = Object.freeze(new Map([
   [1n, 12], [11155111n, 12], [17000n, 12], [560048n, 12],
@@ -1372,8 +1381,9 @@ export const HEAD_CHAIN_TS_SLACK_S = 2;
 /**
  * Can heads `a` and `b` ({ number, timestamp }) both be blocks of one honest chain whose blocks are at least
  * `minBlockTimeS` apart? Their numbers must not advance faster than their timestamps allow (one block time plus
- * HEAD_CHAIN_TS_SLACK_S of slack), timestamps never run backwards as the number grows, and one number carries one time
- * (within HEAD_CHAIN_TS_SLACK_S: a reorg sibling of a slot / sequencer chain keeps its slot's time). Pure: the chain's own clock only, never this PC's (a monotonic clock stops
+ * HEAD_CHAIN_TS_SLACK_S of slack), timestamps never run backwards as the number grows (consensus: a child's timestamp is
+ * never below its parent's), and one number carries one time (within HEAD_CHAIN_TS_SLACK_S: a reorg sibling of a slot /
+ * sequencer chain keeps its slot's time). Pure: the chain's own clock only, never this PC's (a monotonic clock stops
  * during suspend). A missing or non-positive bound answers true (nothing is judged).
  */
 export function headsOnOneChain(a, b, minBlockTimeS) {
@@ -1386,28 +1396,33 @@ export function headsOnOneChain(a, b, minBlockTimeS) {
   const dts = Number(hi.timestamp) - Number(lo.timestamp);
   if (!Number.isFinite(dts)) return false;
   if (dn === 0) return Math.abs(dts) <= HEAD_CHAIN_TS_SLACK_S;
-  return dts >= -HEAD_CHAIN_TS_SLACK_S && dn * m <= dts + m + HEAD_CHAIN_TS_SLACK_S;
+  return dts >= 0 && dn * m <= dts + m + HEAD_CHAIN_TS_SLACK_S;
 }
 
-/** The plausibility bound of chain `chainId`: the client's `minBlockTimeS` when given, else the table; null if none. */
+/**
+ * The plausibility bound of chain `chainId`: the table's, or the client's `minBlockTimeS` when given (on a listed chain
+ * never above the table's: a too-large bound would call two honest heads of one chain two chains); null if none.
+ */
 function minBlockTimeOf(chainId, override) {
-  if (override != null) return override;
-  return CHAIN_MIN_BLOCK_TIME_S.get(BigInt(chainId)) ?? null;
+  const table = CHAIN_MIN_BLOCK_TIME_S.get(BigInt(chainId)) ?? null;
+  if (override == null) return table;
+  return table === null ? override : Math.min(override, table);
 }
 
 /**
  * Per-chain head evidence (in `FAILOVER_HEALTH` under `headEvidenceKey(chainId)`, shared by every client of that chain
  * whatever its URL list): the highest attested block number and the monotonic anchor. Raised only by heads that passed
- * an in-batch attestation; never lowered while the process lives, except provisional evidence a supported head disputes.
+ * an in-batch attestation; never lowered while the process lives (except by an anchor reset, as before).
  *
  * Two layers (W68 head plausibility, docs/pending/keepers_head_plausibility.md):
  *   - `base`: evidence from heads a scan admitted ({ maxNumber, anchorOffsetS, anchorMonoS });
- *   - `prov.heads`: up to PROVISIONAL_HEADS_KEPT heads only the wall clock refused (openScan's slow-clock attestation)
- *     on a chain with a plausibility bound, each { number, timestamp, offsetS, monoS, floor, anchor } (`floor` /
- *     `anchor`: whether it still counts as one).
+ *   - `prov.heads`: up to PROVISIONAL_HEADS_KEPT heads only the wall clock (or a witness `Date`) refused (openScan's
+ *     attestation-only batch) on a chain with a plausibility bound, each { number, timestamp, offsetS, monoS, floor,
+ *     anchor } (`floor` / `anchor`: whether it counts as one; an anchor reset voids provisional anchors).
  * `maxNumber` / `anchorOffsetS` / `anchorMonoS` are always both layers combined, and every check reads them: it refuses
  * exactly what one layer would. A confirmed head folds every provisional head on its chain (`headsOnOneChain`) into
- * `base`. An admitted head drops, once attested, the provisional heads its open disputed (see makeFailoverEvmRpc).
+ * `base`. A provisional head is never removed: one scan whose own corroboration shows it cannot be a block of the
+ * scanned chain, or is ahead of real time, leaves it out of THAT scan's verdicts only (see makeFailoverEvmRpc).
  */
 export function headEvidenceKey(chainId) {
   return `head-evidence:chain:${BigInt(chainId).toString()}`;
@@ -1479,49 +1494,28 @@ function anchorUpAt(ev, monoS) {
   return ev.anchorOffsetS + MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - ev.anchorMonoS);
 }
 
-/** Keep the provisional head with the highest number and the highest anchors, at most PROVISIONAL_HEADS_KEPT. */
-function pruneProvisional(heads) {
+/**
+ * Keep the provisional head with the highest number, the one that set the wall skew (`keep`: its skew stays disputable
+ * with it) and the highest anchors, at most PROVISIONAL_HEADS_KEPT.
+ */
+function pruneProvisional(heads, keep = null) {
   if (heads.length <= PROVISIONAL_HEADS_KEPT) return heads;
   const floors = heads.filter((p) => p.floor);
   const top = floors.length ? floors.reduce((a, b) => (b.number > a.number ? b : a)) : null;
-  const byAnchor = heads.filter((p) => p !== top && p.anchor).sort((a, b) => anchorKey(b) - anchorKey(a));
-  return [...(top ? [top] : []), ...byAnchor.slice(0, PROVISIONAL_HEADS_KEPT - (top ? 1 : 0))];
+  const pinned = [...new Set([top, heads.includes(keep) ? keep : null].filter(Boolean))];
+  const byAnchor = heads.filter((p) => !pinned.includes(p) && p.anchor).sort((a, b) => anchorKey(b) - anchorKey(a));
+  return [...pinned, ...byAnchor.slice(0, PROVISIONAL_HEADS_KEPT - pinned.length)];
 }
 
 /**
- * Record an attested head. `provisional`: only the wall clock refused it (openScan's slow-clock batch); on a chain with a
- * plausibility bound (`minBlockTimeS`) it goes to `prov`, else to `base` as before. `disputed`: what the open that
- * admitted this head disputes ({ head, full }: `full` drops the provisional head, else only its floor), applied first;
- * `dateS`: the HTTP Date that supported a full drop, which re-anchors the base at real time (a head of age 0 at that
- * Date), so the anchor is never learned only from a head that may be old (a missed slot while this PC's clock is slow).
- * `unconfirmed`: provisional heads this head does not confirm (their time runs ahead of that Date).
+ * Record an attested head. `provisional`: only the wall clock (or a witness `Date`) refused it (openScan's
+ * attestation-only batch); on a chain with a plausibility bound (`minBlockTimeS`) it goes to `prov`, else to `base` as
+ * before. Nothing is ever removed from the evidence (review r2 of fdffe8d8: a provisional head dropped for good stopped
+ * masking e45980b2's weaker single-`Date` paths, which then admitted stale heads). `unconfirmed`: provisional heads this
+ * head does not confirm (their time runs ahead of corroborated real time; see makeFailoverEvmRpc).
  */
-function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null, skewCorroborated = false, provisional = false, minBlockTimeS = null, disputed = null, dateS = null, unconfirmed = null } = {}) {
+function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null, skewCorroborated = false, provisional = false, minBlockTimeS = null, unconfirmed = null } = {}) {
   const { base, prov } = ev;
-  if (Array.isArray(disputed) && disputed.length) {
-    for (const { head: p, full } of disputed) {
-      if (!prov.heads.includes(p)) continue;
-      p.floor = false;
-      if (full) {
-        p.anchor = false;
-        // a skew the dropped head set is unknown again (this head records its own below)
-        if (ev.skewFrom === p) {
-          ev.anchorWallSkewS = null;
-          ev.anchorWallMonoS = null;
-        }
-      }
-    }
-    prov.heads = prov.heads.filter((p) => p.floor || p.anchor);
-    if (Number.isFinite(dateS) && disputed.some((d) => d.full)) {
-      const dateOffset = dateS - monoS;
-      const baseAnchor = anchorAt({ anchorOffsetS: base.anchorOffsetS, anchorMonoS: base.anchorMonoS }, monoS);
-      if (baseAnchor === null || dateOffset > baseAnchor) {
-        base.anchorOffsetS = dateOffset;
-        base.anchorMonoS = monoS;
-      }
-    }
-    syncMergedEvidence(ev);
-  }
   // (a reset never reaches a provisional head: every override needs the wall clock to agree with the head)
   const layered = provisional && !reset && Number(minBlockTimeS) > 0;
   const offset = Number(block.timestamp) - monoS;
@@ -1566,10 +1560,10 @@ function recordAttestedHead(ev, block, monoS, { reset = false, wallS = null, ske
     if (ev.anchorWallSkewS === null && recordableSkew) setSkew();
   }
   if (layered) {
-    prov.heads = pruneProvisional([...prov.heads, head]);
+    prov.heads = pruneProvisional([...prov.heads, head], ev.skewFrom);
   } else if (Number(minBlockTimeS) > 0 && prov.heads.length) {
     // a confirmed head that reached a provisional head's number on its chain confirms it (the slow-PC-clock case:
-    // nothing changes; until then a Date may still dispute it - a fork ahead in time and number stays disputable)
+    // nothing changes; until then a later scan may still be exempt from it - a fork ahead in time and number stays so)
     const confirmed = prov.heads.filter((p) => head.number >= p.number && headsOnOneChain(p, head, minBlockTimeS) && !(Array.isArray(unconfirmed) && unconfirmed.includes(p)));
     for (const p of confirmed) {
       if (p.floor && (base.maxNumber === null || p.number > base.maxNumber)) base.maxNumber = p.number;
@@ -1672,6 +1666,12 @@ export function makeFailoverEvmRpc(
     throw new RangeError("makeFailoverEvmRpc minBlockTimeS must be a positive number of seconds");
   }
   const minBlockTimeOverride = minBlockTimeS == null ? null : Number(minBlockTimeS);
+  // review r2 (fdffe8d8): a bound above the table's for a listed chain is refused outright (open() also clamps it, for
+  // a client bound to no chain at construction)
+  const tableBound = expectedChainId == null ? null : CHAIN_MIN_BLOCK_TIME_S.get(BigInt(expectedChainId)) ?? null;
+  if (minBlockTimeOverride !== null && tableBound !== null && minBlockTimeOverride > tableBound) {
+    throw new RangeError(`makeFailoverEvmRpc minBlockTimeS ${minBlockTimeOverride} exceeds chain ${BigInt(expectedChainId)}'s ${tableBound} s bound`);
+  }
   const full = list.map((u) => clientFactory(u, opts));
   const multi = list.length > 1;
   // one witness per provider (registrable domain: rpcProviderKey; an unparseable URL is its own witness)
@@ -1816,7 +1816,7 @@ export function makeFailoverEvmRpc(
     const provStales = (p, v) => p.anchor && p.offsetS - MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - p.monoS) - (Number(v.block.timestamp) - monoS) > maxAge;
     const provRefuses = (p, v) => (p.floor && v.block.number + HEAD_REORG_TOLERANCE_BLOCKS < p.number) || provStales(p, v);
     // provisional evidence would refuse this head: a warm scan asks the other endpoints too (only then: nothing is
-    // added while no provisional head is pending or none refuses), so a witness can dispute it in this same open
+    // added while no provisional head is pending or none refuses), so this open can see whether its head is exempt
     const provBlocks = (v) => minBt !== null && provHeads.some((p) => provRefuses(p, v));
     // How far a head leads the anchor, drifted toward admitting newer heads (a future verdict needs the anchor to be
     // sure too); null before any head of this chain was attested.
@@ -1909,12 +1909,7 @@ export function makeFailoverEvmRpc(
       // review r9f: the host-witness branch also needs the ANCHOR to put v ahead - the slow wall clock alone must not
       // demote the freshest head in favour of a backup the anchor only vouches for within its own lag
       verified.some((w) => w.idx !== v.idx && (dateVouches(w) || (hostOf[w.idx] !== hostOf[v.idx] && !dateFuture(w) && wallAgrees(w) && anchorCurrent(w) && (leadOf(v) ?? -Infinity) > FUTURE_SKEW_S)));
-    // W68 head plausibility: a head more than FUTURE_SKEW_S ahead of a DISTINCT provider's own current Date (that
-    // provider's head dated current by it, this PC's wall clock agreeing) is ahead of real time by a clock this PC does
-    // not own (a wall clock a few seconds fast must not let a +20 s fork win a cold start next to an honest host)
-    const witnessDateFuture = (v) =>
-      verified.some((w) => hostOf[w.idx] !== hostOf[v.idx] && dateVouches(w) && tsOf(v) - w.httpDateS > FUTURE_SKEW_S);
-    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v) || witnessDateFuture(v);
+    const futureDated = (v) => dateFuture(v) || anchorFutureOf(v) || wallFutureVouched(v);
     const dated = verified.filter((v) => !futureDated(v));
     const eligible = dated.length ? dated : verified;
     let freshest = eligible[0].block.number;
@@ -1942,51 +1937,81 @@ export function makeFailoverEvmRpc(
 
     const scanEpoch = state.epoch;
     const idx = chosen.idx;
-    // Support for a head beyond this PC's wall clock (which must agree with it too): a verified head's own current
-    // Date dates it current (its own, or another verified head's on the same chain within FUTURE_SKEW_S of it: a Date
-    // is an independent clock), or a distinct provider serves a head on the same chain within FUTURE_SKEW_S of it.
+    // Review r2 (fdffe8d8): an HTTP `Date` is untrusted input from a possibly hostile endpoint. Everything below may only
+    // REFUSE more than e45980b2 did, or help an honest head when its own endpoint AND an independent provider agree.
+    //
+    // A `Date` is SOUND for its own head when that head is current by it, this PC's wall clock agreeing (`dateVouches`),
+    // and it is not behind that head's own timestamp beyond the chain slack (a server clock behind the block it serves
+    // is slow or forged: `Date = ts - 15` dates any 15 s older head "current").
+    const dateSound = (v) => dateVouches(v) && v.httpDateS >= tsOf(v) - HEAD_CHAIN_TS_SLACK_S;
+    // how many blocks a witness may trail the head it dates (the reorg tolerance; a sub-second chain's whole-second
+    // timestamps put HEAD_CHAIN_TS_SLACK_S / minBt blocks in its slack)
+    const witnessLagBlocks = minBt !== null && minBt > 0 ? BigInt(Math.max(Number(HEAD_REORG_TOLERANCE_BLOCKS), Math.ceil(HEAD_CHAIN_TS_SLACK_S / minBt))) : HEAD_REORG_TOLERANCE_BLOCKS;
+    // a witness the evidence does not already call regressed (a regressed endpoint's `Date` says nothing about the head)
+    const notRegressed = (w) => chainEv.maxNumber === null || w.block.number + HEAD_REORG_TOLERANCE_BLOCKS >= chainEv.maxNumber;
+    // A head more than FUTURE_SKEW_S ahead of a DISTINCT provider's own sound `Date` (that `Date` within FUTURE_SKEW_S of
+    // this PC's wall clock, that provider not regressed) is ahead of real time by a clock this PC does not own - a wall
+    // clock a few seconds fast must not let a +20 s fork pass a cold start next to an honest host. REFUSAL ONLY: it never
+    // changes which head is chosen (review r2 1A-1D: a hostile backup's slow `Date` demoted every honest head and won
+    // the cold start with its own fork). It never fires on a head that is not ahead of the wall clock, one its own sound
+    // `Date` dates current within FUTURE_SKEW_S of the wall clock, or one a distinct provider serves next to it.
     const nearOnChain = (w, q) => Math.abs(tsOf(w) - tsOf(q)) <= FUTURE_SKEW_S && headsOnOneChain(w.block, q.block, minBt);
-    // (the Date that supports it, in seconds, or null)
-    const dateSupportS = (q) => {
-      if (dateVouches(q)) return q.httpDateS;
-      if (!wallAgrees(q) || dateFuture(q)) return null;
-      const w = verified.find((x) => x.idx !== q.idx && dateVouches(x) && nearOnChain(x, q) && x.httpDateS - tsOf(q) <= maxAge && tsOf(q) - x.httpDateS <= FUTURE_SKEW_S);
-      return w ? w.httpDateS : null;
-    };
+    const dateNearWall = (v) => dateSound(v) && Math.abs(v.httpDateS - wallS) <= FUTURE_SKEW_S;
     const hostSupport = (q) => wallAgrees(q) && !dateFuture(q) && verified.some((w) => hostOf[w.idx] !== hostOf[q.idx] && !dateFuture(w) && wallAgrees(w) && nearOnChain(w, q));
-    // Provisional evidence the chosen head disputes (a wall-refused head is never supported: both supports need the wall
-    // clock to agree with it, so it never drops anything):
-    //   - a provisional head that cannot be a block of the chosen head's chain, when a distinct provider serves the
-    //     chosen head's chain next to it: its FLOOR (it is not on this chain, so its number says nothing about it);
-    //     its anchor too only when a current Date also dates the chosen head current. A Date alone is never enough
-    //     here: it tells the time, not the chain (a low-numbered fork serves a current Date); and without a Date the
-    //     anchor would be relearned from a head that may be old (a missed slot while this PC's clock is slow);
-    //   - a provisional head on the chosen head's chain whose ANCHOR alone calls it stale, or whose time runs more than
-    //     FUTURE_SKEW_S ahead of that Date, when a current Date dates the chosen head current: all of it (two hosts
-    //     alone never outvote it: two hosts can lag alike). Its floor alone never yields to a Date: a Date bounds a
-    //     head's age, not whether a newer block exists (an endpoint a few blocks behind is still refused).
-    // A full drop re-anchors at that Date (see recordAttestedHead).
+    const witnessDateFuture = (v) =>
+      Number.isFinite(wallS) &&
+      tsOf(v) > wallS &&
+      !dateNearWall(v) &&
+      !hostSupport(v) &&
+      verified.some((w) => hostOf[w.idx] !== hostOf[v.idx] && dateNearWall(w) && notRegressed(w) && tsOf(v) - w.httpDateS > FUTURE_SKEW_S);
+    // Corroborated real time for head `q` (seconds, or null): q's OWN sound `Date` and at least one DISTINCT provider's
+    // sound `Date`, that provider serving q's chain, not trailing q beyond `witnessLagBlocks` nor regressed, both Dates
+    // dating q current and agreeing within FUTURE_SKEW_S. The LARGER Date is returned: one slow or forged-old `Date`
+    // never lowers it below the other (an honest server's clock), and a forged-new one only makes later heads look
+    // older (refused, never admitted). A lone endpoint's `Date`, or a `Date` of another endpoint than q's, never counts.
+    const dateSupportS = (q) => {
+      if (minBt === null) return null;
+      if (!dateSound(q)) return null;
+      let best = null;
+      for (const x of verified) {
+        if (hostOf[x.idx] === hostOf[q.idx] || !dateSound(x) || !notRegressed(x)) continue;
+        if (!headsOnOneChain(x.block, q.block, minBt) || x.block.number + witnessLagBlocks < q.block.number) continue;
+        if (x.httpDateS - tsOf(q) > maxAge || tsOf(q) - x.httpDateS > FUTURE_SKEW_S || Math.abs(x.httpDateS - q.httpDateS) > FUTURE_SKEW_S) continue;
+        best = Math.max(best ?? q.httpDateS, x.httpDateS, q.httpDateS);
+      }
+      return best;
+    };
+    // Provisional evidence the chosen head Q is EXEMPT from in this scan only (left out of Q's verdicts; never removed
+    // from the evidence: the next scan judges its head against it again, so an exemption has to be re-earned by that
+    // scan's own corroboration). A wall-refused head is never exempt (both supports need the wall clock to agree with it):
+    //   - a provisional head P that cannot be a block of Q's chain, when a distinct provider serves Q's chain next to Q
+    //     (`hostSupport`, no `Date` involved): P's FLOOR (it is not on this chain, so its number says nothing here);
+    //   - with corroborated real time D (`dateSupportS`: Q's own and a distinct provider's sound Dates): a P whose time
+    //     runs more than FUTURE_SKEW_S ahead of D (ahead of real time while either of those two clocks is honest: never
+    //     an honest block): all of it; a P whose ANCHOR alone calls Q stale (Q is current by both Dates): its anchor.
+    //     P's floor never yields to a `Date` otherwise (a `Date` bounds a head's age, not whether a newer block exists).
     const supportDateS = minBt === null || !provHeads.length ? null : dateSupportS(chosen);
     // how far a provisional head's time (its timestamp carried forward on the monotonic clock) runs ahead of that Date
     const provAheadOfDate = (p) => p.offsetS - MONOTONIC_DRIFT_PER_S * Math.max(0, monoS - p.monoS) + monoS - supportDateS;
-    const disputed = [];
+    const exempt = [];
     if (minBt !== null) {
       for (const p of provHeads) {
-        if (!headsOnOneChain(p, chosen.block, minBt)) {
-          if (hostSupport(chosen)) disputed.push({ head: p, full: supportDateS !== null });
-        } else if (supportDateS !== null && (provStales(p, chosen) || provAheadOfDate(p) > FUTURE_SKEW_S)) {
-          disputed.push({ head: p, full: true });
-        }
+        const ahead = supportDateS !== null && provAheadOfDate(p) > FUTURE_SKEW_S;
+        const floor = p.floor && (ahead || (!headsOnOneChain(p, chosen.block, minBt) && hostSupport(chosen)));
+        const anchor = p.anchor && (ahead || (supportDateS !== null && provStales(p, chosen)));
+        if (floor || anchor) exempt.push({ head: p, floor, anchor });
       }
     }
-    // a provisional head whose time runs ahead of that Date at all is not confirmed by this head (it stays disputable)
+    // a provisional head whose time runs ahead of that Date at all is not confirmed by this head (it stays provisional)
     const unconfirmed = supportDateS === null ? [] : provHeads.filter((p) => provAheadOfDate(p) > HEAD_CHAIN_TS_SLACK_S);
-    // the chosen head's verdicts read the evidence without what it disputes (dropped once it is attested)
+    // the chosen head's verdicts read the evidence without what it is exempt from
     const kept = (p) => {
-      const d = disputed.find((x) => x.head === p);
-      return !d ? p : d.full ? null : { ...p, floor: false };
+      const d = exempt.find((x) => x.head === p);
+      if (!d) return p;
+      const left = { ...p, floor: p.floor && !d.floor, anchor: p.anchor && !d.anchor };
+      return left.floor || left.anchor ? left : null;
     };
-    const verdictEv = disputed.length ? combineLayers(chainEv.base, provHeads.map(kept).filter(Boolean)) : chainEv;
+    const verdictEv = exempt.length ? combineLayers(chainEv.base, provHeads.map(kept).filter(Boolean)) : chainEv;
     const floorNumber = verdictEv.maxNumber;
     const verdictAnchor = anchorAt(verdictEv, monoS);
     const verdictAnchorUp = anchorUpAt(verdictEv, monoS);
@@ -1999,7 +2024,9 @@ export function makeFailoverEvmRpc(
     const anchorStaleOverride = anchorAgeS !== null && anchorAgeS > maxAge && dateVouches(chosen) ? "HTTP_DATE" : null;
     // an overridden anchor is RESET to this head once it is attested (not merely raised or decayed): its own history
     // is not trusted over the evidence that contradicted it
-    const resetAnchor = anchorFutureOverride !== null || anchorStaleOverride !== null;
+    // (never for a head admitted on an exemption: e45980b2 refused it on that provisional evidence, so it must not erase
+    // it either)
+    const resetAnchor = (anchorFutureOverride !== null || anchorStaleOverride !== null) && !exempt.length;
     const skewCorroborated = verified.some((w) => hostOf[w.idx] !== hostOf[chosen.idx] && Math.abs(tsOf(w) - tsOf(chosen)) <= FUTURE_SKEW_S);
     const coldWallDisputed =
       Number.isFinite(wallS) &&
@@ -2018,10 +2045,12 @@ export function makeFailoverEvmRpc(
       anchorStaleOverride,
       anchorWallSkewS: effectiveWallSkew(),
       coldWallDisputed,
-      // ahead of a distinct provider's own current Date (openScan refuses it as FUTURE_HEAD_HTTP_DATE, never evidence)
+      // ahead of a distinct provider's own sound Date (openScan refuses it as FUTURE_HEAD_HTTP_DATE; its evidence still
+      // follows every other verdict: a head they admit is attested as provisional evidence)
       witnessDateFuture: witnessDateFuture(chosen),
-      // provisional evidence (heads only the wall clock refused) this head disputes: left out of its verdicts above
-      provisionalDisputed: disputed.length,
+      // provisional evidence (heads only the wall clock refused) this head is exempt from in this scan (left out of its
+      // verdicts above; kept as evidence)
+      provisionalExempt: exempt.length,
       httpDateS: chosen.httpDateS,
     });
     return makeScan(readers[idx], {
@@ -2037,8 +2066,6 @@ export function makeFailoverEvmRpc(
           skewCorroborated,
           provisional,
           minBlockTimeS: minBt,
-          disputed,
-          dateS: supportDateS,
           unconfirmed,
         }),
       // openScan's verdict on whether the anchor ALONE refused this head: kept per chain (since when) until a scan of
