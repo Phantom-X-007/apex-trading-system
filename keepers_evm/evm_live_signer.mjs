@@ -2582,8 +2582,12 @@ export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
       const dogRaw = String(env.KEEPER_SKY_DOG_ADDRESS ?? "").trim();
       const spotterRaw = String(env.KEEPER_SKY_SPOTTER_ADDRESS ?? "").trim();
       const benRaw = String(env.KEEPER_BENEFICIARY_ADDRESS ?? "").trim();
-      everywhere(dogRaw, POLICY_SELECTORS.dogBark);
-      jsonRows(env.KEEPER_SKY_AUCTIONS_JSON).forEach((a) => everywhere(a?.clipper, POLICY_SELECTORS.clipperRedo));
+      // W69 follow-up: Sky's Dog / Clipper exist on Ethereum mainnet only, so Dog.bark and the legacy
+      // KEEPER_SKY_AUCTIONS_JSON Clipper.redo rows grant chain 1 rules only, never `everywhere`.
+      if (chainIds.includes(1)) {
+        add(1, dogRaw, POLICY_SELECTORS.dogBark);
+        jsonRows(env.KEEPER_SKY_AUCTIONS_JSON).forEach((a) => add(1, a?.clipper, POLICY_SELECTORS.clipperRedo));
+      }
       // W69: each Sky clipper row grants exactly Clipper.redo(uint256,address), value 0, on chain 1 (Sky exists there
       // only), never `everywhere`. A malformed row throws CALL_POLICY_INVALID (the session never opens). No row grants
       // Clipper.take (KEEPER_SKY_TAKES_JSON + KEEPER_SKY_TAKE_CALLEES, unchanged) or Dog.bark (KEEPER_SKY_DOG_ADDRESS).
@@ -2596,7 +2600,8 @@ export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
         beneficiaryInvalid: Boolean(benRaw && lc(benRaw) !== ZERO_ADDRESS && !isValidAddress(benRaw)),
       };
     }
-    jsonRows(env.KEEPER_SKY_TAKES_JSON).forEach((t) => everywhere(t?.clipper, POLICY_SELECTORS.clipperTake));
+    // Clipper.take rows: chain 1 only (Sky exists there only).
+    if (chainIds.includes(1)) jsonRows(env.KEEPER_SKY_TAKES_JSON).forEach((t) => add(1, t?.clipper, POLICY_SELECTORS.clipperTake));
   }
   if (config.prefix === "HIDDEN_EDGES") add(Number(env.EULER_CHAIN_ID || 1), String(env.EULER_EVC ?? "").trim(), POLICY_SELECTORS.evcBatch);
   const P = config.prefix;
