@@ -55,9 +55,16 @@ test("relay bus: deltas wake, other topics do not, sequence gaps / restarts chan
   send({ seq: 2, topic: "meme_frame", line: "{}" });
   send({ seq: 3, topic: "logs", payload: {} });
   await settle();
-  assert.equal(triggers, 0, "heartbeats and other topics only prove the bus live");
+  assert.equal(triggers, 0, "heartbeats and other topics never wake a cycle");
   assert.equal(await p.beginCycle(), false, "nothing woke: no scan");
-  assert.equal(p.pollTick(), false, "live bus suppresses the poll");
+  // W69 r3: with no account delta yet, heartbeats prove nothing: the poll keeps running
+  assert.equal(p.set.health().healthy, false, "slot heartbeats alone never mark the push healthy");
+  assert.equal(p.pollTick(), true, "no delta yet: the poll fallback runs");
+  assert.equal(await p.beginCycle(), true, "the polled cycle");
+  send({ seq: 4, topic: "sol_delta", payload: { contentChanged: false } });
+  await settle();
+  assert.equal(triggers, 0, "an unchanged delta proves the stream live without a wake");
+  assert.equal(p.pollTick(), false, "live bus (a delta) suppresses the poll");
   send({ seq: 4, topic: "sol_delta", payload: { contentChanged: true } });
   await settle();
   assert.equal(triggers, 1);
@@ -103,7 +110,7 @@ test("a closed bus re-enables the poll at once; a reconnect needs no sequence re
   for (let i = 0; i < 100 && socks.length < 1; i += 1) await new Promise((r) => setTimeout(r, 10));
   const settle = () => new Promise((r) => setTimeout(r, 40));
   assert.equal(await p.beginCycle(), true, "initial polled cycle");
-  socks[0].write(`${JSON.stringify({ seq: 41, topic: "heartbeat", payload: {} })}\n`);
+  socks[0].write(`${JSON.stringify({ seq: 41, topic: "sol_delta", payload: { contentChanged: false } })}\n`); // W69 r3: a delta proves liveness
   await settle();
   assert.equal(p.pollTick(), false, "live bus suppresses the poll");
 

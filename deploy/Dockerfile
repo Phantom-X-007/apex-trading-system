@@ -79,6 +79,8 @@ WORKDIR /app
 
 COPY --from=node-runtime /opt/node/bin/node /usr/local/bin/node
 COPY deploy/fleet_supervisor.mjs deploy/multichain_route_cache_engine.mjs deploy/multiregion_vps_orchestrator.mjs ./deploy/
+# W69: the read-only Solana relay sidecar (APEX_FLEET_PROFILE=eu-solana-push) and the probe module it imports
+COPY deploy/solana_laserstream_relay.mjs deploy/shield_calibration_probe.mjs ./deploy/
 COPY --from=fleet-build /build/contracts ./contracts
 COPY --from=fleet-build /build/mev_bot ./mev_bot
 COPY sui_mev_bot ./sui_mev_bot
