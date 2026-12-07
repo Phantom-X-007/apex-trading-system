@@ -17,7 +17,7 @@ import * as S from "../../evm_live_signer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import { GWEI } from "../../flashloan_cascade_planner.mjs";
 import { createKeeperBreaker } from "../../evm_rpc.mjs";
-import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
 import * as KR from "../../keeper_runner.mjs";
 import {
   BACKRUN_L1_CHAIN_IDS,
@@ -109,8 +109,10 @@ const auction = (extra = {}) => ({
  * the mock signer's head (createMockEvm's default headNumber), so the armed boundary's drift rule forwards them.
  */
 const PRICED_AT = 20_000_000n;
+/** W68 scan price trust: the hash of that block on the mock chain (the signer hosts prove the pair canonical). */
+const PRICED_AT_HASH = headHashOf(PRICED_AT);
 const whaleSrc = (extra = {}) => ({
-  pricedAtBlock: PRICED_AT,
+  pricedAtBlock: PRICED_AT, pricedAtBlockHash: PRICED_AT_HASH,
   chainId: 1, executor: EXECUTOR, tokens: TOKENS, poolSteps: POOL_STEPS_3HOP, stepTargetAllowlist: STEP_TARGETS,
   pools: POOLS_3HOP, poolAllowlist: POOLS_3HOP.map((p) => p.id), anchors: [WETH_ANCHOR], lenders: LENDERS, maxHops: 3n,
   backrunTargets: [{ id: "whale-300", pendingSwap: whaleSwap() }],
@@ -138,7 +140,7 @@ const mixedSteps = (daiSym = "DAI") => ({
 const DAI_ANCHOR = { token: "DAI", decimals: 18, weiPerTokenWad: W / 3_000n };
 const MORPHO_DAI = { name: "MORPHO", feeBps: 0n, liquidity: { DAI: e18(100_000_000) }, flashKind: "MORPHO", provider: A(0xb0b) };
 const mixedSrc = (extra = {}, pools = MIXED) => ({
-  pricedAtBlock: PRICED_AT,
+  pricedAtBlock: PRICED_AT, pricedAtBlockHash: PRICED_AT_HASH,
   chainId: 1, executor: EXECUTOR, tokens: TOKENS, stepTargetAllowlist: STEP_TARGETS, poolSteps: mixedSteps(),
   graphState: { pools }, poolAllowlist: pools.map((p) => p.id), dirtyPools: ["UNIV2_WBTC_DAI"],
   anchors: [DAI_ANCHOR], lenders: [MORPHO_DAI], maxHops: 3n,
@@ -165,7 +167,7 @@ async function withLiveSession(onCall, fn, { chainId = 1, baseFeeWei = 10n * GWE
   const dir = tempDir("w68-backrun-");
   const mock = createMockEvm({ chainId, executor: EXECUTOR, onCall, baseFeeWei, estimateGas });
   try {
-    const env = armedEnv("KEEPER", { chainId, keyFile: writeKeyFile(dir), executor: EXECUTOR, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), ...noKeepers, ...extraEnv } });
+    const env = armedEnv("KEEPER", { chainId, keyFile: writeKeyFile(dir), executor: EXECUTOR, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), [`KEEPER_LIVE_RPC_URLS_${chainId}`]: `${RPC_URL},${RPC_URL_B}`, ...noKeepers, ...extraEnv } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     const live = await openKeeperLive({
@@ -636,7 +638,7 @@ describe("W68 P1-3: revert budget order and cascade + multi-hop merge", () => {
   };
   const cascadeSrc = (livePlanExtra = {}, extra = {}) => ({
     candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n, ...livePlanExtra } }] },
-    baseFeeWei: 10n * GWEI, pricedAtBlock: PRICED_AT, ...extra,
+    baseFeeWei: 10n * GWEI, pricedAtBlock: PRICED_AT, pricedAtBlockHash: PRICED_AT_HASH, ...extra,
   });
   const fakeLive = () => {
     const box = { seen: null };
@@ -706,7 +708,7 @@ describe("W68 P1-3: revert budget order and cascade + multi-hop merge", () => {
 
 /** Reviewer round-3 fixture: a 2-hop USDC(6) -> DAI(18) -> USDC(6) arb on two v2 pools, sized by reserves. */
 const usdcArbSrc = ({ chainId = 1, planBaseFeeWei = 10n * GWEI, reservesUsd = 10_000_000n, dislocationBps = 300n, l1DataFeeWei, extra = {} } = {}) => ({
-  pricedAtBlock: PRICED_AT,
+  pricedAtBlock: PRICED_AT, pricedAtBlockHash: PRICED_AT_HASH,
   chainId, executor: EXECUTOR, tokens: TOKENS, stepTargetAllowlist: STEP_TARGETS,
   poolSteps: { P1_USDC_DAI: { kind: "uniV3ExactInputSingle", router: ROUTER_V3, fee: 100 }, P2_DAI_USDC: { kind: "uniV3ExactInputSingle", router: ROUTER_V2, fee: 100 } },
   pools: [
@@ -841,7 +843,7 @@ describe("PR #728 round 3 P1-2: the profit clamp is gone; the signer is handed t
       livePlan: { chainId: 1, kind: "EOA", to: LIQ_TARGET, data: "0x1234567800", value: 0n },
     }] },
     baseFeeWei: 1n * GWEI,
-    pricedAtBlock: PRICED_AT,
+    pricedAtBlock: PRICED_AT, pricedAtBlockHash: PRICED_AT_HASH,
   };
   const CASCADE_ID = "cascade:aaveV3:small_liq";
   const bigArb = () => usdcArbSrc({ planBaseFeeWei: 1n * GWEI, dislocationBps: 400n });
@@ -1258,7 +1260,7 @@ describe("PR #728 F3 / round 3 P2-1: the shared revert budget binds live planner
     pools: [{ kind: "V2", id: "uni-v2-deep", reserveIn: 20_000n * W, reserveOut: 60_000_000n * E6, feeBps: 30n }],
     debtUnitsPerEth: 3_000n * E6, gasUnits: 1_200_000n, gasPriceWei: 20n * GWEI, minNetProfitDebt: 100n * E6, grid: 8n, splitChunks: 8n,
   };
-  const cascadeSrc = (extra = {}) => ({ candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n } }] }, baseFeeWei: 10n * GWEI, pricedAtBlock: PRICED_AT, ...extra });
+  const cascadeSrc = (extra = {}) => ({ candidates: { aaveV3: [{ id: "whale", input: aave, livePlan: { chainId: 1, kind: "EOA", to: A(0x22), data: "0xdeadbeef00", value: 0n } }] }, baseFeeWei: 10n * GWEI, pricedAtBlock: PRICED_AT, pricedAtBlockHash: PRICED_AT_HASH, ...extra });
   const CASCADE_ID = "cascade:aaveV3:whale";
   /** One cycle into a recording fake live session; cascade live-forwarding, backrun live-forwarding per `backrunLive`. */
   const cycle = async (backrunMultihop, { backrunLive = "1", cascade = cascadeSrc() } = {}) => {

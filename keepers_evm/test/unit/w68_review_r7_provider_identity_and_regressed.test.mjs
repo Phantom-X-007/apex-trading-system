@@ -179,11 +179,13 @@ async function avaxSequencerMain({ readUrls, headOf }) {
       KEEPER_MAX_FEE_GWEI_43114: "100", KEEPER_MAX_PRIORITY_GWEI_43114: "50", KEEPER_MAX_TX_COST_ETH_43114: "0.05", KEEPER_MIN_GAS_ETH_43114: "0.01",
       KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0", KEEPER_CASCADE_LIVE_PLANS: "1",
       KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId: 43114, to: COMET, selector: ABSORB_SEL, maxValueWei: "0" }]),
+      KEEPER_NATIVE_USD_43114: "30", // review round 2: an armed non-ETH-gas chain prices its own gas token (AVAX)
       KEEPER_STATE_DIR: path.join(dir, "state"),
     };
     const cascade = {
       baseFeeWei: 25n * GWEI,
       pricedAtBlock: 90n,
+      pricedAtBlockHash: hashOf("avax-90"), // W68 scan price trust: the hash of block 90 on the signer hosts' chain
       candidates: {
         compoundV3: [{
           id: "avax-comet-90",
