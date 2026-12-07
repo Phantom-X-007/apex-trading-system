@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 
 import {
   GWEI,
@@ -1127,29 +1128,16 @@ describe("PR #8: UniV4 Multicall3 hydration, Hooks.sol flags, Rust N-API quote h
     const mockSlotA = `0x${padUint256(Q96)}${padUint256(0n)}${padUint256(0n)}${padUint256(3_000n)}`;
     const mockLiqA = `0x${padUint256(5_000_000n * WAD)}`;
     // Pool B: reverted StateView call -> must fail closed (spotPriceWad=0n, poolLiquidityInWad=0n)
-    const rpc = makeReadOnlyRpc("https://base.example.invalid/v2/SECRET_KEY_123", {
-      fetchImpl: async (_url, opts) => {
-        const body = JSON.parse(opts.body);
-        if (body.method === "eth_getBlockByNumber") {
-          return {
-            status: 200,
-            text: async () =>
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id: body.id,
-                result: { number: "0x17d7840", timestamp: "0x69279680", baseFeePerGas: "0x2faf080" },
-              }),
-          };
-        }
-        const result = encodeAggregate3Return([
+    const rpc = asQuorumRpc({
+      async multicall3() {
+        return [
           { success: true, returnData: mockSlotA },
           { success: true, returnData: mockLiqA },
           { success: false, returnData: "0x" },
           { success: false, returnData: "0x" },
-        ]);
-        return { status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) };
+        ];
       },
-    });
+    }, { blockNumber: 0x17d7840n, timestampS: SAMPLE_NOW_MS / 1000n, baseFeeWei: 0x2faf080n, answerPoolManager: true });
 
     const opp = {
       opportunityId: "live-v4-multicall-test",

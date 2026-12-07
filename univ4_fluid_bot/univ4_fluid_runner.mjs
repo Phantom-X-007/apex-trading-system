@@ -36,28 +36,19 @@ import {
   Q192,
   WAD,
   ZERO_ADDRESS,
-  atomicWriteJson,
-  createSafetyBreaker,
-  enforceDisarmedMode,
-  errText,
-  isValidBytes32,
-  makeFailoverReadOnlyRpc,
-  makeReadOnlyRpc,
-  parseDecimalToBigInt,
-  redactUrl,
-  serializeJsonSafe,
+  atomicWriteJson, createSafetyBreaker, decodeAddressAt, decodeUint256At, encodeCall, enforceDisarmedMode, errText,
+  isValidBytes32, makeFailoverReadOnlyRpc, makeReadOnlyRpc, normalizeAddress, padBytes32, parseDecimalToBigInt,
+  redactUrl, serializeJsonSafe,
 } from "./rpc_safety.mjs";
 import {
-  LP_FEE_DYNAMIC_FLAG,
-  detectDynamicFeeHookRegime,
-  fetchUniV4PoolStatesViaMulticall,
-  scanUniV4Opportunities,
-  verifyUnlockDeltaInvariant,
+  DEFAULT_UNIV4_CONFIG, LP_FEE_DYNAMIC_FLAG, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR,
+  decodeUniV4Slot0, detectDynamicFeeHookRegime, fetchUniV4PoolStatesViaMulticall, scanUniV4Opportunities, verifyUnlockDeltaInvariant,
 } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
-import { discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
-import { parseUniV4HookLiveFeedConfig, readUniV4HookLiveFeed } from "./univ4_hook_live_feed.mjs";
+import { FLUID_VAULT_REGISTRY, discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
+import { LIVE_FEED_SELECTORS, openPinnedQuorumSession, parseUniV4HookLiveFeedConfig, readUniV4HookLiveFeed } from "./univ4_hook_live_feed.mjs";
 import { rpcProviderKey } from "../keepers_evm/evm_rpc.mjs";
+import { armedChainRpcHostProblems } from "../keepers_evm/keeper_runner.mjs";
 import {
   makeFluidSwapQuote, makeSplitExitQuote, makeUniV4MultiTickQuote, sizeFlashloan,
   V4_MIN_SQRT_PRICE_X96, v4TickPriceLimit,
@@ -230,29 +221,46 @@ function hopHookFlags(hop) {
   }
 }
 
+const hydrationFail = (code) => Object.assign(new Error(code), { code });
+
+export function verifyScanHeadFreshness(head, { nowMs, maxHeadAgeMs = DEFAULT_UNIV4_CONFIG.maxTelemetryAgeMs } = {}) {
+  const num = head?.blockNumber ?? head?.number;
+  const tsMs = typeof head?.timestampMs === "bigint" ? head.timestampMs
+    : typeof head?.timestampS === "bigint" ? head.timestampS * 1000n
+      : typeof head?.timestamp === "bigint" ? head.timestamp * 1000n : null;
+  const ageMs = tsMs === null ? null : BigInt(Math.floor(nowMs)) - tsMs;
+  if (typeof num !== "bigint" || num <= 0n || ageMs === null || ageMs < -2_000n || ageMs > BigInt(maxHeadAgeMs)) {
+    throw hydrationFail("SCAN_HEAD_STALE");
+  }
+  return head;
+}
+
 /**
- * Live on-chain Multicall3 pool-slot (`StateView.getSlot0` + `getLiquidity`) and V4 hook-flag
- * hydration path. Runs alongside existing env/sample JSON mode so offline tests stay 100% deterministic.
- * Fails closed: any unreadable on-chain pool zeroes its spot price and liquidity so scanners skip it.
+ * Live on-chain Multicall3 pool-slot (`StateView.getSlot0` + `getLiquidity` + `StateView.poolManager()`) and V4
+ * hook-flag hydration path, quorum-attested across >=2 distinct providers at a canonical pinned blockHash and stamped
+ * strictly with the attested block's timestamp (never the PC clock).
  */
 export async function hydrateUniV4OpportunitiesFromMulticall({
-  rpc,
-  stateViewAddress,
-  opportunities = [],
-  blockTag = "latest",
-  nowMs = Date.now(),
-  env = process.env,
+  rpc = null, providers = null, stateViewAddress, poolManagerAddress = null, chainId = 1, quorum = 2,
+  maxHeadAgeMs = DEFAULT_UNIV4_CONFIG.maxTelemetryAgeMs, maxHeadSpreadBlocks = 2n,
+  opportunities = [], blockTag: _unusedLegacyBlockTag = "latest", nowMs = Date.now(), env = process.env,
 } = {}) {
   enforceDisarmedMode(env);
   if (!Array.isArray(opportunities) || opportunities.length === 0) {
     return { opportunities: [], hydratedPools: 0, failedPools: 0, queriedPoolIds: [] };
   }
-  if (!rpc || typeof rpc.multicall3 !== "function") {
-    throw new TypeError("hydrateUniV4OpportunitiesFromMulticall requires a read-only rpc with multicall3()");
+  if (!Array.isArray(providers) && (!rpc || (typeof rpc.multicall3 !== "function" && typeof rpc.call !== "function" && !Array.isArray(rpc.providers)))) {
+    throw new TypeError("hydrateUniV4OpportunitiesFromMulticall requires providers or a read-only rpc client");
   }
   if (typeof stateViewAddress !== "string" || !ADDRESS_HEX_RE.test(stateViewAddress)) {
     throw new RangeError("stateViewAddress must be a valid 0x-prefixed 20-byte address");
   }
+  const stateView = normalizeAddress(stateViewAddress, "stateViewAddress");
+  if (stateView === ZERO_ADDRESS) throw new RangeError("stateViewAddress must be non-zero");
+  const effectiveChainId = strictChainId(chainId) ?? (() => { throw new RangeError("invalid hydration chainId"); })();
+  const batchExpectedManager = poolManagerAddress !== null && poolManagerAddress !== undefined
+    ? normalizeAddress(poolManagerAddress, "poolManagerAddress") : (FLUID_VAULT_REGISTRY[effectiveChainId]?.manager ?? null);
+  if (batchExpectedManager === ZERO_ADDRESS) throw new RangeError("poolManagerAddress must be non-zero");
 
   const uniqueIds = [];
   const seen = new Set();
@@ -277,15 +285,42 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
     }
   }
 
-  const states =
-    uniqueIds.length > 0
-      ? await fetchUniV4PoolStatesViaMulticall(rpc, stateViewAddress, uniqueIds, { blockTag, poolKeyFees })
-      : [];
-  const stateById = new Map(states.map((s) => [s.poolId, s]));
+  const stateById = new Map();
+  let blockTimestampMs = null; let stamp = {}; let onChainManager = null; let baseFeePerGasWei = null;
+  if (uniqueIds.length > 0) {
+    const session = await openPinnedQuorumSession({
+      providers, rpc, chainId: effectiveChainId, quorum, maxHeadAgeMs, maxHeadSpreadBlocks, ns: "HYDRATION", nowMs,
+    });
+    const calls = [
+      { target: stateView, allowFailure: true, callData: LIVE_FEED_SELECTORS.poolManager },
+      ...uniqueIds.flatMap((id) => [STATE_VIEW_GET_SLOT0_SELECTOR, STATE_VIEW_GET_LIQUIDITY_SELECTOR].map((sel) =>
+        ({ target: stateView, allowFailure: true, callData: encodeCall(sel, padBytes32(id)) }))),
+    ];
+    const { rows, attested } = await session.readBatch(calls);
+    try {
+      if (!rows[0]?.success || typeof rows[0].returnData !== "string" || rows[0].returnData.length < 66) throw new Error();
+      onChainManager = decodeAddressAt(rows[0].returnData, 0);
+    } catch { throw hydrationFail("STATE_VIEW_MANAGER_MISMATCH"); }
+    if (onChainManager === ZERO_ADDRESS || (batchExpectedManager !== null && onChainManager !== batchExpectedManager)) {
+      throw hydrationFail("STATE_VIEW_MANAGER_MISMATCH");
+    }
+    blockTimestampMs = attested.timestampS * 1000n; baseFeePerGasWei = attested.baseFeePerGasWei;
+    stamp = { blockNumber: attested.number, blockHash: session.pin.hash };
+    uniqueIds.forEach((id, i) => {
+      const s0 = rows[1 + i * 2]; const lq = rows[2 + i * 2];
+      const slot0 = s0?.success ? decodeUniV4Slot0(s0.returnData, { poolKeyFee: poolKeyFees.get(id) ?? null }) : null;
+      let liquidity = null;
+      if (lq?.success) { try { const w = decodeUint256At(lq.returnData, 0); if (w <= MAX_UINT128) liquidity = w; } catch { liquidity = null; } }
+      stateById.set(id, { poolId: id, ok: Boolean(slot0 && liquidity !== null), slot0, liquidity });
+    });
+  }
 
   let hydratedPools = 0;
   let failedPools = 0;
-  const ts = BigInt(Math.floor(nowMs));
+  const expectedManagerForOpp = (opp) => {
+    const raw = opp?.poolManager ?? (opp?.execution?.poolManager ?? null);
+    return raw !== null && raw !== undefined ? normalizeAddress(raw, "opportunity poolManager") : batchExpectedManager;
+  };
 
   const hydrateOne = (opp) => {
     let oppTouched = false;
@@ -367,10 +402,19 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
         onChainProtocolFee: st.slot0.protocolFee,
         hookFlags,
         hydratedOnChain: okHop,
-        ...(okHop ? { timestampMs: ts } : {}),
+        ...(okHop ? { ...stamp, timestampMs: blockTimestampMs } : {}),
         ...(hydrationError ? { onChainHydrationError: hydrationError } : {}),
       };
     });
+    if (oppTouched) {
+      if (opp?.chainId !== undefined && opp?.chainId !== null && strictChainId(opp.chainId) !== effectiveChainId) {
+        throw hydrationFail("HYDRATION_CHAIN_MISMATCH");
+      }
+      const oppExpectedManager = expectedManagerForOpp(opp);
+      if (!oppExpectedManager || onChainManager !== oppExpectedManager) {
+        throw hydrationFail("STATE_VIEW_MANAGER_MISMATCH");
+      }
+    }
     const failedHop = hops.find((h) => Boolean(h?.onChainHydrationError));
     // Wave 58: refresh the opportunity timestamp only when EVERY hop was re-read on chain now; a stale non-V4 leg
     // keeps the opportunity's original (stale) timestamp so the freshness gate still rejects it.
@@ -378,7 +422,8 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
     return oppTouched
       ? {
           ...opp,
-          ...(allHopsFresh ? { timestampMs: ts } : {}),
+          ...stamp,
+          ...(allHopsFresh ? { timestampMs: blockTimestampMs } : {}),
           hops,
           ...(failedHop ? { onChainHydrationError: failedHop.onChainHydrationError } : {}),
         }
@@ -389,6 +434,9 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
     try {
       return hydrateOne(opp);
     } catch (err) {
+      if (err?.code === "STATE_VIEW_MANAGER_MISMATCH" || err?.code === "HYDRATION_CHAIN_MISMATCH") {
+        return { ...opp, onChainHydrationError: err.code };
+      }
       return { ...opp, onChainHydrationError: `HOP_MALFORMED_${err?.code ?? "FIELD"}` };
     }
   });
@@ -398,6 +446,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
     hydratedPools,
     failedPools,
     queriedPoolIds: uniqueIds,
+    ...(uniqueIds.length > 0 ? { ...stamp, timestampMs: blockTimestampMs, baseFeePerGasWei, providersAgreed: quorum } : {}),
   };
 }
 
@@ -2105,18 +2154,6 @@ export async function runScanOnce({
     providers: liveFeedProviders ?? liveFeedClients(cfg), config: cfg.hookLiveFeed.config, nowMs: scanAtMs,
   }).then((r) => r, (err) => ({ error: err?.code ?? errText(err, 120) })) : null;
 
-  if (activeRpc && breakerStatus.ok) {
-    try {
-      rpcHead = await activeRpc.getLatestBlockSummary();
-    } catch (err) {
-      rpcError = errText(err, 180);
-    }
-  }
-
-  // getLatestBlockSummary() carries `blockNumber` (an injected test rpc may carry `number`): it pins the cycle's reads.
-  const rawHeadNumber = rpcHead?.blockNumber ?? rpcHead?.number;
-  const headNumber = typeof rawHeadNumber === "bigint" && rawHeadNumber > 0n ? rawHeadNumber : null;
-
   let univ4Summary = { scannedCount: 0, executableCount: 0, skippedCount: 0, best: null, results: [] };
   let fluidSummary = {
     scannedCount: 0,
@@ -2150,31 +2187,46 @@ export async function runScanOnce({
     });
 
     let univ4Inputs = feed.univ4Opportunities || [];
-    const hasBytes32Pool = univ4Inputs.some((opp) =>
-      (opp?.hops ?? []).some((h) => {
-        const pid = h?.onChainPoolId ?? h?.poolId;
-        return String(h?.venue || "univ4").toLowerCase() === "univ4" && typeof pid === "string" && isValidBytes32(pid);
-      }),
-    );
-    if (!cfg.useSample && activeRpc && typeof activeRpc.multicall3 === "function" && cfg.stateViewAddress && hasBytes32Pool) {
-      // Every hydration read of the cycle is pinned to the head block; with no head the reads go out as one atomic
-      // aggregate3 call (fetchUniV4PoolStatesViaMulticall), never as concurrent chunks at a moving "latest".
-      const blockTag = headNumber !== null ? `0x${headNumber.toString(16)}` : "latest";
-      const hydrated = await hydrateUniV4OpportunitiesFromMulticall({
-        rpc: activeRpc,
-        stateViewAddress: cfg.stateViewAddress,
-        opportunities: univ4Inputs,
-        blockTag,
-        nowMs: scanAtMs,
-        env,
-      });
-      univ4Inputs = hydrated.opportunities;
-      multicallHydration = {
-        enabled: true,
-        hydratedPools: hydrated.hydratedPools,
-        failedPools: hydrated.failedPools,
-        stateViewAddress: cfg.stateViewAddress,
-      };
+    const isBytes32V4Hop = (h) => String(h?.venue || "univ4").toLowerCase() === "univ4" && isValidBytes32(h?.onChainPoolId ?? h?.poolId);
+    const hasBytes32Pool = univ4Inputs.some((opp) => (opp?.hops ?? []).some(isBytes32V4Hop));
+    const shouldHydrate = Boolean(!cfg.useSample && activeRpc && cfg.stateViewAddress && hasBytes32Pool
+      && (typeof activeRpc.multicall3 === "function" || typeof activeRpc.call === "function" || Array.isArray(activeRpc.providers)));
+    if (activeRpc && !shouldHydrate) {
+      try {
+        rpcHead = verifyScanHeadFreshness(await activeRpc.getLatestBlockSummary(), { nowMs: scanAtMs, maxHeadAgeMs: cfg.univ4Config.maxTelemetryAgeMs });
+      } catch (err) { rpcHead = null; rpcError = err?.code ?? errText(err, 180); }
+    }
+    if (shouldHydrate) {
+      try {
+        const sameChain = cfg.discovery && strictChainId(cfg.discovery.chainId ?? 1) === cfg.scanChainId;
+        const hydrated = await hydrateUniV4OpportunitiesFromMulticall({
+          rpc: activeRpc, stateViewAddress: cfg.stateViewAddress,
+          poolManagerAddress: sameChain && cfg.discovery.poolManager ? cfg.discovery.poolManager : null,
+          chainId: cfg.scanChainId, maxHeadAgeMs: cfg.univ4Config.maxTelemetryAgeMs,
+          opportunities: univ4Inputs, nowMs: scanAtMs, env,
+        });
+        univ4Inputs = hydrated.opportunities;
+        if (typeof hydrated.blockNumber === "bigint" && hydrated.blockNumber > 0n) {
+          rpcHead = { blockNumber: hydrated.blockNumber, blockHash: hydrated.blockHash, timestampS: hydrated.timestampMs / 1000n,
+            timestampMs: hydrated.timestampMs, baseFeePerGasWei: hydrated.baseFeePerGasWei ?? 0n };
+        }
+        multicallHydration = { enabled: true, ok: true, blockNumber: hydrated.blockNumber ?? null, blockHash: hydrated.blockHash ?? null,
+          providersAgreed: hydrated.providersAgreed ?? 0, hydratedPools: hydrated.hydratedPools, failedPools: hydrated.failedPools,
+          stateViewAddress: cfg.stateViewAddress };
+      } catch (err) {
+        const code = err?.code ?? "STATE_VIEW_READ_FAILED";
+        rpcHead = null; rpcError = err?.code ?? errText(err, 180);
+        const failedIds = new Set();
+        univ4Inputs = univ4Inputs.map((opp) => !(opp?.hops ?? []).some(isBytes32V4Hop) ? opp : {
+          ...opp, onChainHydrationError: code,
+          hops: (opp?.hops ?? []).map((h) => {
+            if (!isBytes32V4Hop(h)) return h;
+            failedIds.add(String(h.onChainPoolId ?? h.poolId).toLowerCase());
+            return { ...h, hydratedOnChain: false, onChainHydrationError: code, spotPriceWad: 0n, poolLiquidityInWad: 0n };
+          }),
+        });
+        multicallHydration = { enabled: true, ok: false, error: code, hydratedPools: 0, failedPools: failedIds.size, stateViewAddress: cfg.stateViewAddress };
+      }
     }
 
     // Live-feed rows are already read at one quorum-attested block: they are never re-hydrated at another one. A feed
@@ -2273,6 +2325,8 @@ export async function runScanOnce({
     // W69: the revm pre-gate's head is the head this cycle read from the scan RPC, or nothing. With no head the gate
     // gets no simulation to judge (buildHookOevGateInputs) and every evaluation of the cycle carries NO_CHAIN_HEAD:
     // it never gets a placeholder block number.
+    const rawHeadNumber = rpcHead?.blockNumber ?? rpcHead?.number;
+    const headNumber = typeof rawHeadNumber === "bigint" && rawHeadNumber > 0n ? rawHeadNumber : null;
     const headBlockNum = headNumber !== null ? Number(headNumber) : null;
 
     for (const cand of candidates) {
@@ -3385,6 +3439,29 @@ export async function openUniv4FluidLive({ env, cfg, armedConfig, breaker, deps 
   };
 }
 
+const distinctProviderHosts = (urls) => new Set((Array.isArray(urls) ? urls : []).map(rpcProviderKey).filter(Boolean));
+
+export function armedUniv4FluidScanHostProblems(armedConfig, cfg) {
+  const problems = [];
+  if (cfg?.useSample) return problems;
+  if (cfg?.discovery) {
+    const cid = strictChainId(cfg.discovery?.chainId ?? 1) ?? 1;
+    const hosts = distinctProviderHosts(cfg.discoveryRpcUrls);
+    if (hosts.size < 2) {
+      problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${cid}: ${hosts.size} distinct discovery RPC host(s); set UNIV4_RPC_URLS or UNIV4_FLUID_RPC_URLS to at least two providers`);
+    }
+  }
+  const chains = armedConfig?.chains instanceof Map ? armedConfig.chains : new Map();
+  const scanCid = Number(cfg?.scanChainId ?? 1);
+  if (chains.has(scanCid) && ((Array.isArray(cfg?.rpcUrls) && cfg.rpcUrls.length > 0) || Boolean(cfg?.stateViewAddress))) {
+    const hosts = distinctProviderHosts(cfg.rpcUrls);
+    if (hosts.size < 2) {
+      problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${scanCid}: ${hosts.size} distinct scan RPC host(s); set UNIV4_FLUID_RPC_URLS to at least two providers`);
+    }
+  }
+  return problems;
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
   let cli;
   let cfg;
@@ -3395,11 +3472,19 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     cli = parseCliArgs(argv);
     arming = resolveLiveArming(env, univ4FluidLiveSpec(env), { sampleMode: cli.useSample || env.UNIV4_FLUID_USE_SAMPLE === "1" });
     if (!arming.armed) enforceDisarmedMode(env);
+    if (arming.armed) {
+      const hostProblems = armedChainRpcHostProblems(arming.config);
+      if (hostProblems.length) throw new LiveSignerError("LIVE_ARMED_REFUSED", `armed preflight failed: ${hostProblems.join("; ")}`);
+    }
     cfg = loadRunnerConfig(arming.armed ? scanPlaneEnv(env, "UNIV4_FLUID_LIVE_ARMED") : env, {
       pollMs: cli.pollMs,
       stateDir: cli.stateDir,
       useSample: cli.useSample,
     });
+    if (arming.armed) {
+      const scanProblems = armedUniv4FluidScanHostProblems(arming.config, cfg);
+      if (scanProblems.length) throw new LiveSignerError("LIVE_ARMED_REFUSED", `armed preflight failed: ${scanProblems.join("; ")}`);
+    }
   } catch (err) {
     const code = err instanceof LiveArmViolationError || (err instanceof LiveSignerError && err.code === "LIVE_ARMED_REFUSED") ? 2 : 1;
     process.stderr.write(`[univ4_fluid_runner] FATAL: ${errText(err, 240)}\n`);

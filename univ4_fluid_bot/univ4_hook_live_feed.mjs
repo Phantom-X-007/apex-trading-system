@@ -26,7 +26,8 @@
  * Prices: only a cycle's settlement token and the native gas token read a USD feed, each with its own staleness bound
  *   (tokens.<SYM>.maxFeedAgeS, else the root maxFeedAgeS, default 3600 s); intermediate hops read decimals only.
  */
-import { decodeAddressAt, decodeAggregate3, decodeInt256At, decodeUint256At, encodeAggregate3, encodeCall, hexToBigInt,
+import { MULTICALL3_ATTESTATION_EXCEPTIONS } from "../keepers_evm/evm_rpc.mjs";
+import { assertReadOnlyRpcMethod, decodeAddressAt, decodeAggregate3, decodeInt256At, decodeUint256At, encodeAggregate3, encodeCall, hexToBigInt,
   MULTICALL3_ADDRESS, mulDivDown, mulDivUp, normalizeAddress, normalizeBytes32, padAddress, padBytes32, parseDecimalToBigInt,
   Q192, toHexQuantity, toStrictBigInt, WAD, ZERO_ADDRESS } from "./rpc_safety.mjs";
 import { decodeUniV4Slot0, LP_FEE_DYNAMIC_FLAG, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "./univ4_scanner.mjs";
@@ -48,6 +49,8 @@ export const HEADER_ATTESTED_CHAIN_IDS = Object.freeze(new Set([1, 999, 43114, 1
 export const LIVE_FEED_CALL_GAS = 30_000_000n;
 const HEADER_FIELDS = Object.freeze([["chainId", "getChainId"], ["number", "getBlockNumber"], ["timestampS", "getCurrentBlockTimestamp"], ["baseFeePerGasWei", "getBasefee"]]);
 const S = LIVE_FEED_SELECTORS;
+const HEADER_AT = Object.freeze(Object.fromEntries(HEADER_FIELDS.map(([field], idx) => [`hdr:${field}`, idx])));
+const HEADER_CALLS = Object.freeze(HEADER_FIELDS.map(([, fn]) => Object.freeze({ target: MULTICALL3_ADDRESS, callData: S[fn], allowFailure: true })));
 const Q96 = 1n << 96n;
 const PPM = 1_000_000n;
 const CHAIN_NAMES = Object.freeze({ 1: "ethereum", 999: "hyperevm", 43114: "avalanche", 11155111: "sepolia" });
@@ -187,30 +190,112 @@ function buildCalls(cfg) {
   return { calls, at };
 }
 
-function parseHead(chainHex, blk, cfg, nowMs) {
-  if (hexToBigInt(chainHex) !== BigInt(cfg.chainId)) throw fail("LIVE_FEED_WRONG_CHAIN");
+function parseHead(chainHex, blk, { chainId, maxHeadAgeMs, wrongChainCode = "LIVE_FEED_WRONG_CHAIN", staleCode = "LIVE_FEED_STALE_HEAD" }, nowMs) {
+  if (hexToBigInt(chainHex) !== BigInt(chainId)) throw fail(wrongChainCode);
   const number = hexToBigInt(blk?.number, { maxBits: 64 }); const ts = hexToBigInt(blk?.timestamp, { maxBits: 64 });
   const baseFee = hexToBigInt(blk?.baseFeePerGas, { maxBits: 128 });
   const age = BigInt(nowMs) - ts * 1000n;
-  if (number === 0n || baseFee === 0n || age < -2_000n || age > cfg.maxHeadAgeMs) throw fail("LIVE_FEED_STALE_HEAD");
+  if (number === 0n || baseFee === 0n || age < -2_000n || age > maxHeadAgeMs) throw fail(staleCode);
   return { number, hash: normalizeBytes32(blk?.hash, "block hash"), timestampS: ts, baseFeePerGasWei: baseFee };
 }
 
 /**
  * The header every quorum provider's EVM executed the batch in (Multicall3 getters, inside the byte-compared bytes),
- * checked against the chain and the pinned head's claim. Pure; throws LIVE_FEED_HEADER_UNATTESTED (a getter reverted
- * or returned no word) or LIVE_FEED_HEADER_MISMATCH (field: chainId / number / timestampS / baseFeePerGasWei).
+ * checked against the chain and the pinned head's claim. Pure; throws <PREFIX>_HEADER_UNATTESTED (a getter reverted
+ * or returned no word) or <PREFIX>_HEADER_MISMATCH (field: chainId / number / timestampS / baseFeePerGasWei).
  */
-export function attestPinnedHeader(cfg, rows, at, head) {
+export function attestPinnedHeader(cfg, rows, at, head, { ns = "LIVE_FEED" } = {}) {
   const attested = {};
   for (const [field] of HEADER_FIELDS) {
     const r = rows[at[`hdr:${field}`]];
-    if (!r?.success || typeof r.returnData !== "string" || r.returnData.length !== 66) throw fail("LIVE_FEED_HEADER_UNATTESTED", field);
+    if (!r?.success || typeof r.returnData !== "string" || r.returnData.length !== 66) throw fail(`${ns}_HEADER_UNATTESTED`, field);
     attested[field] = word(r.returnData, 0);
   }
   const claimed = { chainId: BigInt(cfg.chainId), number: head.number, timestampS: head.timestampS, baseFeePerGasWei: head.baseFeePerGasWei };
-  for (const [field] of HEADER_FIELDS) if (attested[field] !== claimed[field]) throw fail("LIVE_FEED_HEADER_MISMATCH", field);
+  for (const [field] of HEADER_FIELDS) if (attested[field] !== claimed[field]) throw fail(`${ns}_HEADER_MISMATCH`, field);
   return attested;
+}
+
+/** Distinct provider clients from an explicit `providers` array or a `makeFailoverReadOnlyRpc` instance. */
+export function resolveQuorumProviders({ providers = null, rpc = null } = {}) {
+  if (Array.isArray(providers)) return providers;
+  return Array.isArray(rpc?.providers) ? rpc.providers : (rpc && typeof rpc.call === "function" ? [rpc] : []);
+}
+
+/**
+ * Shared >=2-distinct-provider head quorum + pinned-{blockHash, requireCanonical} Multicall3 batch reader (byte-compared
+ * across quorum providers, with in-batch getChainId/getBlockNumber/getCurrentBlockTimestamp/getBasefee attestation).
+ */
+export async function openPinnedQuorumSession({
+  providers = null, rpc = null, chainId, quorum = 2, maxHeadAgeMs = 15_000n, maxHeadSpreadBlocks = 2n,
+  ns = "LIVE_FEED", wrongChainCode = `${ns}_WRONG_CHAIN`, nowMs = Date.now(), clock = () => performance.now(),
+}) {
+  const t0 = clock(); const q = Number(quorum); const maxAge = BigInt(maxHeadAgeMs);
+  const staleCode = `${ns}_STALE_HEAD`; const quorumCode = `${ns}_QUORUM_UNMET`;
+  if (MULTICALL3_ATTESTATION_EXCEPTIONS.has(BigInt(chainId))) throw fail(`${ns}_HEADER_UNATTESTED`, "chainId");
+  const list = resolveQuorumProviders({ providers, rpc });
+  if (!Number.isInteger(q) || q < 2 || list.length < q) throw fail(quorumCode);
+  const heads = await Promise.all(list.map(async (p, i) => {
+    try {
+      assertReadOnlyRpcMethod("eth_chainId"); assertReadOnlyRpcMethod("eth_getBlockByNumber");
+      const [chainHex, blk] = await Promise.all([p.call("eth_chainId", []), p.call("eth_getBlockByNumber", ["latest", false])]);
+      return { i, ...parseHead(chainHex, blk, { chainId, maxHeadAgeMs: maxAge, wrongChainCode, staleCode }, nowMs) };
+    } catch (err) { return { i, error: err?.code ?? `${ns}_HEAD_UNREADABLE` }; }
+  }));
+  const good = heads.filter((h) => !h.error).sort((a, b) => (a.number < b.number ? -1 : a.number > b.number ? 1 : a.i - b.i));
+  if (good.length < q) {
+    const seen = new Set(heads.map((h) => h.error));
+    throw fail([staleCode, wrongChainCode].find((c) => seen.has(c)) ?? quorumCode);
+  }
+  if (good.at(-1).number - good[0].number > BigInt(maxHeadSpreadBlocks)) throw fail(`${ns}_HEAD_DIVERGENCE`);
+  const pin = good[0]; const quorumClients = good.slice(0, q).map((h) => list[h.i]);
+  const headMs = clock() - t0; const tag = { blockHash: pin.hash, requireCanonical: true };
+  const gas = toHexQuantity(LIVE_FEED_CALL_GAS); const gasPrice = toHexQuantity(pin.baseFeePerGasWei);
+
+  async function runOneChunk(chunkCalls) {
+    assertReadOnlyRpcMethod("eth_call");
+    const req = [{ to: MULTICALL3_ADDRESS, data: encodeAggregate3(chunkCalls), gas, gasPrice }, tag];
+    const raws = await Promise.all(quorumClients.map((c) => c.call("eth_call", req).catch(() => null)));
+    if (raws.some((r) => typeof r !== "string")) throw fail(`${ns}_READ_FAILED`);
+    if (raws.some((r) => r.toLowerCase() !== raws[0].toLowerCase())) throw fail(`${ns}_PROVIDER_DISAGREEMENT`);
+    let rows;
+    try { rows = decodeAggregate3(raws[0], { maxResults: chunkCalls.length + 1 }); } catch { throw fail(`${ns}_MALFORMED_RETURN`); }
+    if (rows.length !== chunkCalls.length) throw fail(`${ns}_MALFORMED_RETURN`);
+    const attested = attestPinnedHeader({ chainId }, rows, HEADER_AT, pin, { ns });
+    const age = BigInt(nowMs) - attested.timestampS * 1000n;
+    if (age < -2_000n || age > maxAge) throw fail(staleCode);
+    return { rows, attested };
+  }
+
+  async function readBatch(calls, { chunkSize = 128, concurrency = 4, includeHeaderRows = false } = {}) {
+    const r0 = clock();
+    if (includeHeaderRows) { const res = await runOneChunk(calls); return { ...res, readMs: clock() - r0 }; }
+    const size = Math.max(1, Math.floor(Number(chunkSize) || 128)); const width = Math.max(1, Math.floor(Number(concurrency) || 1));
+    const slices = calls.length === 0 ? [{ offset: 0, slice: [] }] : [];
+    for (let offset = 0; offset < calls.length; offset += size) slices.push({ offset, slice: calls.slice(offset, offset + size) });
+    const out = new Array(calls.length); let attested = null;
+    for (let i = 0; i < slices.length; i += width) {
+      const wave = await Promise.all(slices.slice(i, i + width).map(({ offset, slice }) =>
+        runOneChunk([...HEADER_CALLS, ...slice]).then((res) => ({ offset, slice, ...res }))));
+      for (const w of wave) { attested = w.attested; for (let k = 0; k < w.slice.length; k++) out[w.offset + k] = w.rows[HEADER_CALLS.length + k]; }
+    }
+    return { rows: out, attested, readMs: clock() - r0 };
+  }
+
+  async function verifyCanonicalHead(reorgCode = `${ns}_HEAD_REORGED`) {
+    assertReadOnlyRpcMethod("eth_getBlockByNumber");
+    const checks = await Promise.all(good.map(async (h) => {
+      try {
+        const blk = await list[h.i].call("eth_getBlockByNumber", [toHexQuantity(pin.number), false]);
+        return { i: h.i, hash: typeof blk?.hash === "string" ? blk.hash.toLowerCase() : null };
+      } catch { return { i: h.i, hash: null }; }
+    }));
+    if (checks.some((c) => c.hash !== null && c.hash !== pin.hash)) throw fail(reorgCode);
+    const confirmed = checks.filter((c) => c.hash === pin.hash);
+    if (confirmed.length < q || !confirmed.some((c) => c.i !== pin.i)) throw fail(reorgCode);
+  }
+
+  return { pin, quorum: q, headMs, readBatch, verifyCanonicalHead };
 }
 
 /** Decode one pinned aggregate3 result into opportunity rows (pure). The pinned header must be attested by the batch. */
@@ -269,42 +354,15 @@ export function decodeUniV4HookLiveFeed(cfg, rows, at, head) {
 export async function readUniV4HookLiveFeed({ providers, config, nowMs = Date.now(), clock = () => performance.now() }) {
   const cfg = config;
   const t0 = clock();
-  if (!Array.isArray(providers) || providers.length < cfg.quorum) throw fail("LIVE_FEED_QUORUM_UNMET");
-  const heads = await Promise.all(providers.map(async (p, i) => {
-    try {
-      const [chainHex, blk] = await Promise.all([p.call("eth_chainId", []), p.call("eth_getBlockByNumber", ["latest", false])]);
-      return { i, ...parseHead(chainHex, blk, cfg, nowMs) };
-    } catch (err) {
-      return { i, error: err?.code ?? "LIVE_FEED_HEAD_UNREADABLE" };
-    }
-  }));
-  const good = heads.filter((h) => !h.error).sort((a, b) => (a.number < b.number ? -1 : a.number > b.number ? 1 : a.i - b.i));
-  if (good.length < cfg.quorum) {
-    const seen = new Set(heads.map((h) => h.error));
-    throw fail(["LIVE_FEED_WRONG_CHAIN", "LIVE_FEED_STALE_HEAD"].find((c) => seen.has(c)) ?? "LIVE_FEED_QUORUM_UNMET");
-  }
-  if (good.at(-1).number - good[0].number > cfg.maxHeadSpreadBlocks) throw fail("LIVE_FEED_HEAD_DIVERGENCE");
-  const pin = good[0];
+  const session = await openPinnedQuorumSession({
+    providers, chainId: cfg.chainId, quorum: cfg.quorum, maxHeadAgeMs: cfg.maxHeadAgeMs,
+    maxHeadSpreadBlocks: cfg.maxHeadSpreadBlocks, ns: "LIVE_FEED", nowMs, clock,
+  });
   const { calls, at } = buildCalls(cfg);
-  // gasPrice = the claimed base fee: the EVM then runs at the block's BASEFEE (a node refuses a lower one) and
-  // getBasefee attests it; with no gas price an eth_call runs at BASEFEE 0 and the base fee would go unattested
-  const req = [{ to: MULTICALL3_ADDRESS, data: encodeAggregate3(calls), gas: toHexQuantity(LIVE_FEED_CALL_GAS), gasPrice: toHexQuantity(pin.baseFeePerGasWei) },
-    { blockHash: pin.hash, requireCanonical: true }];
-  const t1 = clock();
-  const raws = await Promise.all(good.slice(0, cfg.quorum).map((h) => providers[h.i].call("eth_call", req).catch(() => null)));
+  const { rows, attested, readMs } = await session.readBatch(calls, { includeHeaderRows: true });
   const t2 = clock();
-  if (raws.some((r) => typeof r !== "string")) throw fail("LIVE_FEED_READ_FAILED");
-  if (raws.some((r) => r.toLowerCase() !== raws[0].toLowerCase())) throw fail("LIVE_FEED_PROVIDER_DISAGREEMENT");
-  let rows;
-  try { rows = decodeAggregate3(raws[0], { maxResults: calls.length + 1 }); } catch { throw fail("LIVE_FEED_MALFORMED_RETURN"); }
-  if (rows.length !== calls.length) throw fail("LIVE_FEED_MALFORMED_RETURN");
-  // the pin is one provider's claim: the quorum's own executions must state the same header, and the age is
-  // re-checked on the attested timestamp (never on the claim alone)
-  const attested = attestPinnedHeader(cfg, rows, at, pin);
-  const age = BigInt(nowMs) - attested.timestampS * 1000n;
-  if (age < -2_000n || age > cfg.maxHeadAgeMs) throw fail("LIVE_FEED_STALE_HEAD");
-  const out = decodeUniV4HookLiveFeed(cfg, rows, at, { number: attested.number, hash: pin.hash, timestampS: attested.timestampS, baseFeePerGasWei: attested.baseFeePerGasWei });
+  const out = decodeUniV4HookLiveFeed(cfg, rows, at, { number: attested.number, hash: session.pin.hash, timestampS: attested.timestampS, baseFeePerGasWei: attested.baseFeePerGasWei });
   const t3 = clock();
-  return { rows: out, blockNumber: pin.number, blockHash: pin.hash, providersAgreed: cfg.quorum,
-    timings: { headMs: t1 - t0, readMs: t2 - t1, decodeMs: t3 - t2, cycleMs: t3 - t0 } };
+  return { rows: out, blockNumber: session.pin.number, blockHash: session.pin.hash, providersAgreed: cfg.quorum,
+    timings: { headMs: session.headMs, readMs, decodeMs: t3 - t2, cycleMs: t3 - t0 } };
 }
