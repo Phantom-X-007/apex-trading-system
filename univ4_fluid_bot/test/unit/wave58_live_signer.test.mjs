@@ -136,7 +136,7 @@ describe("runScanOnce / main armed end to end", () => {
       const res = await withExitCode(() => main(["--once"], env, { inputs: feedWithRoutes(), now: () => NOW, live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] } }));
       assert.equal(res.exitCode, 0, res.error);
       const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
-      assert.equal(status.mode, "LIVE_ARMED_V3_EXECUTOR");
+      assert.equal(status.mode, "LIVE_ARMED_EOA_SIGNER"); // W69: the shared EVM mode values (keepers_evm/evm_status_mode.mjs)
       assert.equal(status.liveArmed, true);
       assert.equal(status.gas_balance_base_units, "3000000000000000000");
       assert.equal(typeof status.gasObservedAtMs, "number");

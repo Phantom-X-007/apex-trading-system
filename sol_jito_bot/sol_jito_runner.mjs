@@ -1076,6 +1076,23 @@ export function evaluateSpeedStackShadowBundle({
  * Strictly disarmed (`SOL_JITO_LIVE_ARMED=0`), zero network I/O, zero host paths / URLs / secrets.
  * Writes `shadow_replay_summary.json` matching `apex/paper_book_health_auditor.py` schema conventions.
  */
+/**
+ * W69 status truth: the SOL/USD price behind this cycle's USD figures and lending-liquidation sizing is a STATIC
+ * assumption (DEFAULT_SOL_PRICE_USD_MICROS, $150, or the operator's SOL_JITO_SOL_PRICE_USD_MICROS), never a live read.
+ * The status names it so no USD figure reads as live-priced. Status only: the price used for sizing is unchanged.
+ */
+export function solPriceStatus(solPriceUsdMicros) {
+  const usdMicros = typeof solPriceUsdMicros === "bigint" && solPriceUsdMicros > 0n ? solPriceUsdMicros : null;
+  return {
+    usdMicros: usdMicros === null ? null : usdMicros.toString(),
+    static: true,
+    live: false,
+    source: usdMicros === null ? "unavailable" : usdMicros === DEFAULT_SOL_PRICE_USD_MICROS ? "STATIC_DEFAULT_ASSUMPTION" : "STATIC_OPERATOR_ASSUMPTION",
+    usedFor: ["usd_display", "lending_liquidation_sizing"],
+    note: "static SOL/USD assumption, not a live price",
+  };
+}
+
 export function emitShadowReplayTelemetry({
   targetDir,
   nowMs = Date.now(),
@@ -1147,6 +1164,7 @@ export function emitShadowReplayTelemetry({
     sampleJitoConfig.solPriceUsdMicros,
   );
   const nextgenAcceptedCount = bundleEvals.filter((b) => b.accepted).length;
+  const solPx = solPriceStatus(sampleJitoConfig.solPriceUsdMicros);
 
   const body = {
     schema: SHADOW_TELEMETRY_SCHEMA,
@@ -1167,6 +1185,8 @@ export function emitShadowReplayTelemetry({
     zero_revert_burn_model: true,
     revert_tip_burn_lamports: "0",
     blocked_protocols: ["drift", "drift_v2"],
+    // W69 status truth: aggregate_executable_net_profit_usd below is priced at this static SOL/USD assumption
+    sol_price_usd: { usd_micros: solPx.usdMicros, static: solPx.static, live: solPx.live, source: solPx.source, note: solPx.note },
     shadow_replay_metrics: {
       replay_slot: sampleJitoConfig.currentSlot.toString(),
       lending_scanned: lendingSummary.scannedCount,
@@ -1987,6 +2007,8 @@ export async function runScanOnce({
       lstSlippageBufferBp: String(effectiveJitoConfig.lstSlippageBufferBp ?? DEFAULT_LST_SLIPPAGE_BUFFER_BP),
       maxTipLamports: effectiveJitoConfig.maxTipLamports == null ? null : String(effectiveJitoConfig.maxTipLamports),
     },
+    // W69 status truth: every USD figure below (bestNetProfitUsd, ...) is priced at this static SOL/USD assumption
+    solPriceUsd: solPriceStatus(effectiveJitoConfig.solPriceUsdMicros),
     engines: {
       lendingLiquidations: {
         scannedCount: lendingSummary.scannedCount,
