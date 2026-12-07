@@ -13,18 +13,20 @@
  * sits first on BOTH planes (MORPHO_/EULER_RPC_URLS and HIDDEN_EDGES_LIVE_RPC_URLS_1), each plane's second URL is
  * honest. Offline: every RPC and relay is the simulator; keys are derived at run time and never signed for a real chain.
  */
+import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { describe, it } from "node:test";
 
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
-import { ABI as EULER_ABI } from "../../euler_evc_scanner.mjs";
+import { ABI as EULER_ABI, scanEuler } from "../../euler_evc_scanner.mjs";
 import { hiddenEdgesLiveSpec } from "../../hidden_edges_live_plans.mjs";
-import { buildConfig, openHiddenEdgesLive, runCycle } from "../../hidden_edges_runner.mjs";
+import { buildConfig, createHiddenEdgesContextCache, openHiddenEdgesLive, runCycle } from "../../hidden_edges_runner.mjs";
 import { ABI as MORPHO_ABI, BORROW_EVENT_SIG, createMorphoScanState } from "../../morpho_preliq_watcher.mjs";
-import { abiDecode, abiEncode, createCircuitBreaker, eventTopic, makeFailoverRpc } from "../../rpc_and_safety.mjs";
+import { abiDecode, abiEncode, createCircuitBreaker, eventTopic, makeFailoverRpc, openScanQuorum, quantityToBig } from "../../rpc_and_safety.mjs";
 import {
   EvmRevert, GWEI, WAD, addrWord, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, na, outcome, quantity, refused,
 } from "../../../tests/node/live_input_attack_sim.mjs";
@@ -489,3 +491,113 @@ const eulerRow = {
 const coolOffVault = (inner) => (data, ctx) => (data.startsWith(EULER_ABI.checkLiquidation.selector) ? abiEncode(["uint256", "uint256"], [0n, 0n]) : inner(data, ctx));
 
 defineAttackMatrix({ bot: "evm_hidden_edges_bot", readers: [morphoRow, discoveryRow, eulerRow] });
+
+// =====================================================================================================================
+// W69 review round 2 (#823, OpenAI cross-vendor review): each finding's repro, failing on the round-1 head
+// =====================================================================================================================
+/** A canonical node `by` blocks behind the chain head (an honest, lagging provider). */
+const laggingX = (w, by = 1n) => createEvmNode({ view: w.canon, name: `lagging-${by}`, logs: LOGS, hooks: { head: (v) => v.block(v.head - by) } });
+const quorumOver = (nodes, opts = {}) => {
+  const urls = nodes.map((_, i) => `https://scan.provider-${i}.invalid/k`);
+  const fetchImpl = evmFetch(new Map(urls.map((u, i) => [u, nodes[i]])));
+  return openScanQuorum(makeFailoverRpc(urls, { expectChainId: 1, fetchImpl, retries: 0, now: () => NOW_MS }), { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30, withGasPrice: true, ...opts });
+};
+const honestBoth = (w) => [evmPersona.honest(w), evmPersona.honest(w)];
+
+describe("W69 r2 #823 P1-1: a lagging scan provider moves the pinned state, never the head the plan targets", () => {
+  it("scan heads N and N-1 (either order): the plan targets N, so a signer plane still at N-1 signs nothing; at N it is sent", async () => {
+    for (const scanner of ["morpho", "euler"]) {
+      const worldFn = scanner === "morpho" ? morphoReady : eulerReady;
+      for (const lagFirst of [true, false]) {
+        const w = worldFn();
+        const scan = lagFirst ? [laggingX(w), logsNode(w)] : [logsNode(w), laggingX(w)];
+        const behind = await armedCycle({ world: w, scanner, scan, live: [laggingX(w), laggingX(w)] });
+        assert.equal(sentTxs(behind.bundles).length, 0, `${scanner} lagFirst=${lagFirst}: priced at N-1 but N was seen, the signer at N-1 must not sign`);
+        const b = boundary(behind, scanner);
+        assert.equal(b.kind, "REFUSED", jsonBig(b));
+        assert.match(String(b.detail), /HEAD_BEHIND_PLAN: block 21999999 < 22000000/, jsonBig(b));
+        const w2 = worldFn();
+        const ok = await armedCycle({ world: w2, scanner, scan: lagFirst ? [laggingX(w2), logsNode(w2)] : [logsNode(w2), laggingX(w2)], live: honestBoth(w2) });
+        assert.equal(boundary(ok, scanner).kind, "SENT", `${scanner}: honest providers a block apart are never refused`);
+      }
+    }
+  });
+
+  it("three providers, one 3 blocks behind: the pin is the block two providers have (N), and the laggard is never asked", async () => {
+    const w = idle();
+    // (maxHeadLagS 90, the default: the laggard's 38 s old head is fresh enough to answer, so only the pin rule drops it)
+    const q = await quorumOver([logsNode(w), laggingX(w, 3n), logsNode(w)], { maxHeadLagS: 90 });
+    assert.equal(q.head.number, HEAD);
+    assert.equal(q.freshHead.number, HEAD);
+    assert.equal(q.providers, 2);
+  });
+
+  it("a pin more than maxHeadLagS older than the newest scan head is SCAN_PIN_STALE", async () => {
+    const w = idle();
+    const future = createEvmNode({ view: w.canon, name: "fresh-stamp", logs: LOGS, hooks: { claim: (j, { tag }) => (tag === "latest" ? { ...j, timestamp: quantity(T0 + 25) } : j) } });
+    await assert.rejects(quorumOver([future, laggingX(w)], { maxHeadLagS: 20 }), (e) => e.code === "SCAN_PIN_STALE");
+  });
+});
+
+describe("W69 r2 #823 P1-2: the scan's gas price is the agreed base fee, never one provider's eth_gasPrice", () => {
+  const gasX = (w) => createEvmNode({ view: w.canon, name: "gas-quote", logs: LOGS, hooks: { request: (m) => (m === "eth_gasPrice" ? { result: quantity(10n ** 15n) } : undefined) } });
+  it("openScanQuorum: gasPriceWei is the pinned block's base fee whatever eth_gasPrice says", async () => {
+    const w = idle();
+    for (const nodes of [[gasX(w), logsNode(w)], [logsNode(w), gasX(w)]]) assert.equal((await quorumOver(nodes)).gasPriceWei, 5n * GWEI);
+  });
+  it("one provider's huge gas quote (first on the scan plane) no longer suppresses a READY pre-liquidation", async () => {
+    const res = boundary(await (async () => { const w = morphoReady(); return armedCycle({ world: w, scanner: "morpho", scan: [gasX(w), logsNode(w)], live: honestBoth(w) }); })(), "morpho");
+    const honest = boundary(await honestRun("morpho", morphoReady)(), "morpho");
+    assert.equal(res.kind, "SENT", jsonBig(res));
+    assert.equal(jsonBig(res.sent), jsonBig(honest.sent));
+  });
+});
+
+describe("W69 r2 #823 P2-3: a header without a base fee refuses (it would switch the batch BASEFEE check off)", () => {
+  const noFeeX = (w, by = 0n) => createEvmNode({
+    view: w.canon, name: "no-base-fee", logs: LOGS,
+    hooks: { head: (v) => v.block(v.head - by), claim: (j, { tag }) => { if (tag !== "latest") return j; const { baseFeePerGas, ...rest } = j; return rest; } },
+  });
+  it("omitted only from the lower head (either order), or from the only head: BASE_FEE_UNATTESTED, and the cycle sends nothing", async () => {
+    const w = morphoReady();
+    for (const nodes of [[noFeeX(w, 1n), logsNode(w)], [logsNode(w), noFeeX(w, 1n)], [noFeeX(w), logsNode(w)]]) {
+      await assert.rejects(quorumOver(nodes), (e) => e.code === "BASE_FEE_UNATTESTED");
+    }
+    const res = await armedCycle({ world: w, scanner: "morpho", scan: [noFeeX(w, 1n), logsNode(w)], live: honestBoth(w) });
+    assert.deepEqual(boundary(res, "morpho").code, "BASE_FEE_UNATTESTED");
+    assert.equal(sentTxs(res.bundles).length, 0);
+  });
+});
+
+describe("W69 r2 #823 P2-4: no over-refusal from a warm cache or an equivalent encoding", () => {
+  it("Euler: both providers agree the cool-off fell from 600 s to 60 s: the warm cache no longer hides the liquidation", async () => {
+    const w = hiddenWorld({ euler: { healthy: () => false, lastCheckAgoS: 300n } });
+    let coolOff = 600n;
+    const vault = w.canon.contracts.get(VAULT);
+    w.canon.contracts.set(VAULT, (data, ctx) => (data.startsWith(EULER_ABI.coolOffTime.selector) ? abiEncode(["uint16"], [coolOff]) : vault(data, ctx)));
+    const fetchImpl = evmFetch(new Map([[SCAN[0], logsNode(w)], [SCAN[1], logsNode(w)]]));
+    const rpc = makeFailoverRpc(SCAN, { expectChainId: 1, fetchImpl, retries: 0, now: () => NOW_MS });
+    const cfg = buildConfig({ FIREPIT_ENABLED: "0", MORPHO_ENABLED: "0", EULER_ENABLED: "1", EULER_RPC_URLS: SCAN.join(","), EULER_EVC: EVC, EULER_VAULTS: VAULT, EULER_OWNERS: OWNER, EULER_LIQUIDATOR_OWNER: OPERATOR }, { stateDir: path.join(os.tmpdir(), "apex-w69-r2-unused") }).euler;
+    const cache = createHiddenEdgesContextCache().staticMeta;
+    const before = await scanEuler({ cfg, rpc, nowMs: NOW_MS, staticCache: cache, quorum: true });
+    assert.equal(before.status, "OK", jsonBig(before.summary));
+    assert.equal(before.plans.length, 0, "cool-off 600 s, last check 300 s ago: not yet");
+    coolOff = 60n;
+    const after = await scanEuler({ cfg, rpc, nowMs: NOW_MS + 1_000, staticCache: cache, quorum: true });
+    assert.equal(after.plans.length, 1, jsonBig(after.results.map((r) => r.skipReason)));
+    assert.equal(after.plans.length, (await scanEuler({ cfg, rpc, nowMs: NOW_MS + 1_000, staticCache: null, quorum: true })).plans.length, "warm = uncached");
+  });
+
+  it("leading-zero quantities (block number, timestamp, base fee) are the same numbers: never RPC_MALFORMED", async () => {
+    assert.equal(quantityToBig("0x01"), 1n);
+    assert.equal(quantityToBig(`0x${"0".repeat(63)}a`), 10n);
+    for (const bad of ["0x", "0x-1", `0x${"0".repeat(65)}`]) assert.throws(() => quantityToBig(bad), /RPC_MALFORMED/);
+    const pad = (q) => `0x000${String(q).slice(2)}`;
+    const padX = (w) => createEvmNode({ view: w.canon, name: "zero-padded", logs: LOGS, hooks: { claim: (j) => ({ ...j, number: pad(j.number), timestamp: pad(j.timestamp), baseFeePerGas: pad(j.baseFeePerGas) }) } });
+    const w = morphoReady();
+    const res = boundary(await armedCycle({ world: w, scanner: "morpho", scan: [padX(w), logsNode(w)], live: honestBoth(w) }), "morpho");
+    const honest = boundary(await honestRun("morpho", morphoReady)(), "morpho");
+    assert.equal(res.kind, "SENT", jsonBig(res));
+    assert.equal(jsonBig(res.sent), jsonBig(honest.sent));
+  });
+});

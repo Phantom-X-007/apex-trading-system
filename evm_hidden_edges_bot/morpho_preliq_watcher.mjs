@@ -1796,7 +1796,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     skippedRows: skipped,
     gasPriceWei,
     meta: {
-      block: head.number, ...(q ? { blockHash: head.hash } : {}), markets: markets.length, templateMarkets: templates.size, marketOnlyRows: marketRows.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
+      block: head.number, ...(q ? { blockHash: head.hash, freshBlock: q.freshHead.number } : {}), markets: markets.length, templateMarkets: templates.size, marketOnlyRows: marketRows.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
       ...(cfg.discoveryBlocks > 0 ? { discoveryWaves, discoveryRequests, discoveryCoverage } : {}),
       ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred, oracleInvalidated } : {}),
     },
@@ -1955,8 +1955,8 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
     });
     const { ranking, tiers, sizedExecutable } = enriched;
     // W69: a quorum scan pins each plan to its block (number + hash): the armed boundary proves that block canonical
-    // on >= 2 signer providers before anything is signed
-    const plans = !meta.blockHash ? enriched.plans : enriched.plans.map((pl) => ({ ...pl, pricedAtBlock: meta.block, pricedAtBlockHash: meta.blockHash }));
+    // on >= 2 signer providers before anything is signed. r2: freshBlock (the newest scan head) is the plan's target
+    const plans = !meta.blockHash ? enriched.plans : enriched.plans.map((pl) => ({ ...pl, pricedAtBlock: meta.block, pricedAtBlockHash: meta.blockHash, freshBlock: meta.freshBlock }));
     const ready = results.filter((r) => r.executable).length;
     const watch = results.filter((r) => r.action === ACTION_WATCH).length;
     const standardLiquidation = results.filter((r) => r.action === ACTION_STANDARD_LIQUIDATION).length;

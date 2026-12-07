@@ -212,13 +212,14 @@ describe("W69 armed preflight: every plane of an armed chain names >= 2 distinct
 
 // =====================================================================================================================
 describe("W69 scan plane: openScanQuorum and Borrow-log discovery read every provider and compare", () => {
-  it("honest baseline: both providers agree, the reads are the pinned block's (and gas is never below the attested base fee)", async () => {
+  it("honest baseline: both providers agree, the reads are the pinned block's (and gas is the attested base fee, r2)", async () => {
     const q = await quorum(scanRpc(chainNode(), chainNode()));
     assert.equal(q.head.number, N);
     assert.equal(q.head.hash, headHashOf(N));
     assert.equal(q.providers, 2);
     assert.deepEqual((await q.callMany(probeItems)).map((r) => r.value[0]), [2n, 4n, 6n]);
-    assert.equal(q.gasPriceWei, 6n * GWEI);
+    assert.equal(q.gasPriceWei, 5n * GWEI, "the pinned block's base fee, not eth_gasPrice (6 gwei)");
+    assert.equal(q.freshHead.number, N);
   });
 
   it("provider A vs provider B: a row only the SECOND provider changes is caught (a field compared with itself would pass it)", async () => {

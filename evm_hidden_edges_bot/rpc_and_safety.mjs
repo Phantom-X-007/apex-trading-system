@@ -516,9 +516,12 @@ export class RpcAnswerError extends Error {
 }
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Strict JSON-RPC quantity: 0x then no leading zeros (or exactly 0x0). */
+/**
+ * JSON-RPC quantity: 0x then 1..64 hex digits. W69 r2: leading zeros ("0x01") are the same number, never RPC_MALFORMED
+ * (two providers that encode one value differently agree); "0x", a sign, a decimal or > 256 bits are still refused.
+ */
 export function quantityToBig(q, name = "quantity") {
-  if (typeof q !== "string" || !/^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(q)) throw new SafetyError("RPC_MALFORMED", `${name} is not a valid quantity`);
+  if (typeof q !== "string" || !/^0x[0-9a-fA-F]{1,64}$/.test(q)) throw new SafetyError("RPC_MALFORMED", `${name} is not a valid quantity`);
   return BigInt(q);
 }
 export const toQuantity = (n) => `0x${n.toString(16)}`;
@@ -723,7 +726,7 @@ export async function ethCall(rpc, to, data, blockTag = "latest") {
 const MC3_HEADER = ["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [MULTICALL3_ADDRESS, true, selector(sig)]);
 const NOT_CANONICAL_RE = /not currently canonical|unknown block|header not found|block not found|missing trie node/i;
 // a provider answering one of these contradicts the others: the read is refused, whoever else answered
-const QUORUM_REFUSALS = new Set(["RPC_MALFORMED", "RPC_WRONG_CHAIN", "SCAN_BLOCK_NOT_CANONICAL", "SCAN_HEADER_MISMATCH", "SCAN_HEADER_UNATTESTED", "BASE_FEE_MISMATCH", "MULTICALL_LENGTH_MISMATCH"]);
+const QUORUM_REFUSALS = new Set(["RPC_MALFORMED", "RPC_WRONG_CHAIN", "SCAN_BLOCK_NOT_CANONICAL", "SCAN_HEADER_MISMATCH", "SCAN_HEADER_UNATTESTED", "BASE_FEE_MISMATCH", "BASE_FEE_UNATTESTED", "MULTICALL_LENGTH_MISMATCH"]);
 /**
  * Settled per-provider answers -> the answers. Throws a contradiction (QUORUM_REFUSALS, first in provider order), or,
  * when fewer than 2 providers answered, the first named reason (STALE_HEAD, ...) or SCAN_QUORUM_UNMET. A provider
@@ -744,38 +747,50 @@ function quorumAnswers(settled, what) {
  * providers (rpc.providers, makeFailoverRpc), all asked in parallel, never from the first URL that answers:
  *   - head: every provider's latest block (with its hash and a fresh timestamp); a provider that is down, stale or
  *     ahead of the clock is no answer (fewer than 2 answers: refused). Two answers at one number with two hashes are
- *     SCAN_BLOCK_NOT_CANONICAL; one hash with two headers SCAN_HEADER_MISMATCH, or BASE_FEE_MISMATCH. The pin is the
- *     LOWEST head answered (honest providers a block apart agree on it), named by its hash;
+ *     SCAN_BLOCK_NOT_CANONICAL; one hash with two headers SCAN_HEADER_MISMATCH, or BASE_FEE_MISMATCH. A head without a
+ *     base fee is BASE_FEE_UNATTESTED (r2: a missing base fee would switch the batch BASEFEE check off). The pin is the
+ *     highest block >= 2 answering providers have reached (the second-highest head: with two providers the lower one,
+ *     so honest providers a block apart agree on it), named by its hash; a provider below the pin is lagging and is
+ *     not asked (never counted). `freshHead` is the newest head answered: the plans TARGET it (minBlockNumber, see the
+ *     builders), so a lagging provider can choose which state is read, never which head the signer simulates on;
+ *     the pin must be within maxHeadLagS of that newest head (SCAN_PIN_STALE), on top of every head's own clock check;
  *   - callMany(items): one Multicall3 batch per chunk on every answering provider, pinned to that hash (EIP-1898,
  *     requireCanonical) and led by getChainId / getBlockNumber / getCurrentBlockTimestamp / getBasefee (gasPrice = the
  *     pinned base fee, so BASEFEE is the block's): each provider's own execution must state the pinned header (an old
  *     block replayed as the head, a moving head or a spoofed base fee is SCAN_HEADER_MISMATCH / BASE_FEE_MISMATCH), a
  *     provider without that block refuses (SCAN_BLOCK_NOT_CANONICAL), and every row must be the same bytes on every
  *     provider that answered (case-insensitive), else `mismatchCode`. A provider that does not answer is never counted.
- * gasPriceWei (withGasPrice): the scan client's eth_gasPrice, never below the pinned (attested) base fee.
+ * gasPriceWei (withGasPrice, r2): the pinned block's base fee, never one provider's eth_gasPrice. Every pinned batch on
+ * every provider that answers must state that same BASEFEE, so any row priced with it rests on >= 2 agreeing providers;
+ * the priority on top is the scanner's configured bid (profit share, capped), sized separately.
  */
 export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGasPrice = false, chunkSize = 150, concurrency = 8 }) {
   const providers = Array.isArray(rpc?.providers) ? rpc.providers : [];
   if (providers.length < 2) throw new SafetyError("SCAN_QUORUM_UNMET", `${providers.length} distinct scan provider(s); 2 required`);
   const nowS = BigInt(Math.floor(nowMs / 1000));
-  const gasP = withGasPrice ? getGasPriceWei(rpc) : null;
-  gasP?.catch(() => {});
-  const heads = quorumAnswers(await Promise.allSettled(providers.map(async (p) => {
+  const answered = quorumAnswers(await Promise.allSettled(providers.map(async (p) => {
     const h = await getHead(p);
     if (h.hash === null) throw new SafetyError("RPC_MALFORMED", "latest block has no hash");
+    if (h.baseFeePerGas === null) throw new SafetyError("BASE_FEE_UNATTESTED", `block ${h.number} has no base fee`);
     const lag = nowS - h.timestampS;
     if (lag > BigInt(maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
     if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
     return { p, h };
   })), "scan head");
-  for (const { h: a } of heads) {
-    for (const { h: b } of heads) {
+  for (const { h: a } of answered) {
+    for (const { h: b } of answered) {
       if (a.number === b.number && a.hash !== b.hash) throw new SafetyError("SCAN_BLOCK_NOT_CANONICAL", `scan providers disagree on block ${a.number}`);
       if (a.hash === b.hash && (a.number !== b.number || a.timestampS !== b.timestampS)) throw new SafetyError("SCAN_HEADER_MISMATCH", `scan providers disagree on the header of ${a.hash.slice(0, 18)}`);
       if (a.hash === b.hash && a.baseFeePerGas !== b.baseFeePerGas) throw new SafetyError("BASE_FEE_MISMATCH", `scan providers disagree on the base fee of block ${a.number}`);
     }
   }
-  const head = heads.reduce((lo, x) => (x.h.number < lo.number ? x.h : lo), heads[0].h);
+  const byNumber = [...answered].sort((x, y) => (x.h.number > y.h.number ? -1 : x.h.number < y.h.number ? 1 : 0));
+  const freshHead = byNumber[0].h;
+  const head = byNumber[1].h; // the pin: the highest block two providers have
+  const heads = byNumber.filter((x) => x.h.number >= head.number); // (a provider below the pin is lagging: not asked)
+  if (freshHead.timestampS - head.timestampS > BigInt(maxHeadLagS)) {
+    throw new SafetyError("SCAN_PIN_STALE", `pinned block ${head.number} is ${freshHead.timestampS - head.timestampS}s older than the newest scan head ${freshHead.number}`);
+  }
   const parentNumber = MULTICALL3_ATTESTATION_EXCEPTIONS.get(BigInt(chainId))?.blockNumber === "PARENT_CHAIN";
   const tag = { blockHash: head.hash, requireCanonical: true };
   const step = Math.max(1, chunkSize - MC3_HEADER.length);
@@ -784,7 +799,7 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
     for (let i = 0; i < items.length; i += step) chunks.push(items.slice(i, i + step));
     const parts = await mapLimit(chunks, concurrency, async (chunk) => {
       const data = FN_AGGREGATE3.data([[...MC3_HEADER, ...chunk.map((it) => [reqAddress("call.target", it.target), true, it.fn.data(it.args ?? [])])]]);
-      const tx = { to: MULTICALL3_ADDRESS, data, ...(head.baseFeePerGas !== null ? { gas: "0x1c9c380", gasPrice: toQuantity(head.baseFeePerGas) } : {}) };
+      const tx = { to: MULTICALL3_ADDRESS, data, gas: "0x1c9c380", gasPrice: toQuantity(head.baseFeePerGas) };
       let raw;
       try {
         raw = await p.call("eth_call", [tx, tag]);
@@ -800,7 +815,7 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
       const [gotChain, gotNumber, gotTs, gotFee] = hdr.map(([, hex]) => BigInt(hex));
       if (gotChain !== BigInt(chainId)) throw new SafetyError("RPC_WRONG_CHAIN", `batch ran on chain ${gotChain}, expected ${chainId}`);
       if ((!parentNumber && gotNumber !== head.number) || gotTs !== head.timestampS) throw new SafetyError("SCAN_HEADER_MISMATCH", `batch ran at block ${gotNumber} (ts ${gotTs}), pinned ${head.number} (ts ${head.timestampS})`);
-      if (head.baseFeePerGas !== null && gotFee !== head.baseFeePerGas) throw new SafetyError("BASE_FEE_MISMATCH", `batch BASEFEE ${gotFee}, pinned head claims ${head.baseFeePerGas}`);
+      if (gotFee !== head.baseFeePerGas) throw new SafetyError("BASE_FEE_MISMATCH", `batch BASEFEE ${gotFee}, pinned head claims ${head.baseFeePerGas}`);
       return rows.slice(MC3_HEADER.length).map(([ok, returnData]) => ({ ok, returnData: String(returnData).toLowerCase() }));
     });
     return parts.flat();
@@ -822,8 +837,7 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
       }
     });
   };
-  const gasPriceWei = gasP ? await gasP.then((g) => (head.baseFeePerGas !== null && g < head.baseFeePerGas ? head.baseFeePerGas : g)) : null;
-  return { head, gasPriceWei, providers: heads.length, callMany };
+  return { head, freshHead, gasPriceWei: withGasPrice ? head.baseFeePerGas : null, providers: heads.length, callMany };
 }
 
 /**

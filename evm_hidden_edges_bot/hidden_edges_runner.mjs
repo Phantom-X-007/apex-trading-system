@@ -2011,7 +2011,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
           ethCall: (cid, call, opts) => quorumEthCall(probesFor(cid), call, opts?.blockHash),
           maxPlans: armedConfig.maxPlansPerCycle ?? 4, cooldown: (id) => eulerCooldown.reasonFor(id, cycle),
           // W68 round 7: checkLiquidation is pinned to the block the Euler scan read (its head), never "latest"
-          scanBlock: euler?.summary?.block ?? null, scanBlockHash: euler?.summary?.blockHash ?? null,
+          scanBlock: euler?.summary?.block ?? null, scanBlockHash: euler?.summary?.blockHash ?? null, freshBlock: euler?.summary?.freshBlock ?? null,
         })
         : { plans: [], skipped: [] };
       const proven = await provenP;

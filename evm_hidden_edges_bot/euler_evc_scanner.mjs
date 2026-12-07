@@ -393,7 +393,9 @@ export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null
   const uncachedVaults = [];
   for (const v of vaultList) {
     const vKey = `euler:${cfg.chainId}:vparams:${v}`;
-    const hit = staticCache ? staticCache.get(vKey, nowMs) : undefined;
+    // W69 r2: a quorum scan reads the vault's cool-off and discount in this same batch every time (0 added round
+    // trips): an agreed governance change (600 s -> 60 s) is seen at once and replaces the cached value
+    const hit = staticCache && !q ? staticCache.get(vKey, nowMs) : undefined;
     if (hit !== undefined) {
       vp.set(v, hit);
       staticCacheHits++;
@@ -486,7 +488,7 @@ export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null
       timestampMs: nowMs, // receipt clock
     });
   });
-  return { opportunities, meta: { block: head.number, ...(q ? { blockHash: head.hash } : {}), accountsScanned: accounts.length, indebted: indebted.length, unreadable, staticCacheHits, staticCacheMisses } };
+  return { opportunities, meta: { block: head.number, ...(q ? { blockHash: head.hash, freshBlock: q.freshHead.number } : {}), accountsScanned: accounts.length, indebted: indebted.length, unreadable, staticCacheHits, staticCacheMisses } };
 }
 
 /** Deterministic offline fixtures: single-collateral sub 0, multi-collateral sub 7, healthy, cool-off, dust. */
