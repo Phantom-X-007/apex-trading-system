@@ -160,10 +160,11 @@ async function armedCycle({ world, scan, live = null, urls = {}, multihop = fals
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-keepers-"));
   // a third (fourth, ...) scan node gets its own provider's URL
   const scanUrls = urls.scan ?? [...SCAN, ...scan.slice(2).map((_, i) => `https://scan-${i + 3}.invalid/scan`)];
-  const liveUrls = urls.live ?? LIVE;
-  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world)];
+  // a third (fourth, ...) signer node gets its own provider's URL too
+  const liveUrls = urls.live ?? [...LIVE, ...(live ?? []).slice(2).map((_, i) => `https://live-${i + 3}.invalid/live`)];
+  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world), ...(live ?? []).slice(2)];
   const relay = relayStub();
-  const routed = evmFetch(new Map([[RELAY, relay], ...scanUrls.map((u, i) => [u, scan[i] ?? scan[0]]), [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
+  const routed = evmFetch(new Map([[RELAY, relay], ...scanUrls.map((u, i) => [u, scan[i] ?? scan[0]]), ...liveUrls.map((u, i) => [u, liveNodes[i] ?? liveNodes[0]])]));
   const fetchImpl = delayMs > 0 ? async (url, init) => { if (!String(url).startsWith(RELAY)) await new Promise((r) => setTimeout(r, delayMs)); return routed(url, init); } : routed;
   const realFetch = globalThis.fetch;
   globalThis.fetch = fetchImpl; // nothing in this process may reach a real network
@@ -853,6 +854,21 @@ describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base
     const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [nonceOne, evmPersona.honest(world)] });
     assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
     assert.ok(hasRefusal(res, "NONCE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
+  // ---- W69 round 3 (OpenAI review of #827 at d9a38e82) ---------------------------------------------------------------
+  it("round 3 #827-1: a malformed nonce from a THIRD signer provider is its non-answer; two valid matching pairs still sign", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const scan = () => [evmPersona.honest(world), evmPersona.honest(world)];
+    const badNonce = honestWith(world, { request: (m) => (m === "eth_getTransactionCount" ? { result: "not-a-quantity" } : undefined) }, "nonce-malformed");
+    const res = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), evmPersona.honest(world), badNonce] });
+    assert.equal(res.bundles.length, 1, jsonBig(refusalsOf(res)));
+    // with only two signer providers, one malformed nonce leaves one answer: refused, never signed on one provider's word
+    const two = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), badNonce] });
+    assert.equal(two.bundles.length, 0, jsonBig(two.c?.liveExecution));
+    assert.ok(hasRefusal(two, "NONCE_QUORUM_UNMET"), jsonBig(refusalsOf(two)));
+  });
+
   // ---- W69 round 3 (OpenAI review of #826 at ce0558cf) ---------------------------------------------------------------
   it("round 3 #826-1: an outlier far ahead plus an honest pair ONE block apart: the pair decides at its lower head and broadcasts", async () => {
     for (const multihop of [false, true]) {

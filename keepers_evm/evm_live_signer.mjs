@@ -4132,7 +4132,11 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         const pairs = await Promise.all(simIdxs.map((idx) => Promise.all([
           ch.rpc.callAt(idx, "eth_getTransactionCount", [from, simTag]),
           ch.rpc.callAt(idx, "eth_getTransactionCount", [from, "pending"]),
-        ]).then(([l, p]) => ({ idx, latest: parseQuantity(l, "nonce"), pending: parseQuantity(p, "pending nonce") }), () => null)));
+        // (W69 round 3, Codex @ d9a38e82: a malformed quantity from ONE provider is that provider's non-answer; the
+        // parse runs inside its own try so it never rejects the whole round and discards two valid, matching pairs)
+        ]).then(([l, p]) => {
+          try { return { idx, latest: parseQuantity(l, "nonce"), pending: parseQuantity(p, "pending nonce") }; } catch { return null; }
+        }, () => null)));
         const okPairs = pairs.filter(Boolean);
         const odd = okPairs.find((x) => x.latest !== okPairs[0].latest);
         if (odd) return skip("NONCE_UNAVAILABLE", `NONCE_PROVIDER_DISAGREEMENT: signer providers report nonce ${okPairs[0].latest} and ${odd.latest} at block ${headNum} (nothing was signed)`);
