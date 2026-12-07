@@ -12,6 +12,7 @@
  * Offline: every RPC and relay is an in-memory mock; nothing is signed with a real key or sent.
  */
 import { describe, it } from "node:test";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -330,7 +331,7 @@ describe("P2-c: chain 1 sizes with exactly zero L1 data fee; every scan RPC clie
       steps: [{ kind: "fluidSwapIn", dex: fluidPool, swap0to1: false, tokenIn: WETH, tokenOut: USDC, amountIn: "FROM_BORROW", amountOutMin: "FROM_LEG_0_OUT", to: "$EXECUTOR" }],
     };
     const sel = S.functionSelector;
-    const discoveryRpc = () => ({
+    const discoveryRpc = () => asQuorumRpc({
       call: async (method) => {
         if (method === "eth_chainId") return "0x1";
         if (method === "eth_getBlockByNumber") return { number: "0x100", hash: `0x${"aa".repeat(32)}`, timestamp: `0x${Math.floor(NOW / 1000).toString(16)}`, baseFeePerGas: "0x989680", gasLimit: "0x1c9c380" };

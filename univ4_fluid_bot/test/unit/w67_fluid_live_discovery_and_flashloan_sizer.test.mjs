@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { asQuorumRpc } from "./_quorum_rpc_fixture.mjs";
 import { functionSelector, keccak256Hex } from "../../../keepers_evm/evm_live_signer.mjs";
-import { discoverFluidOpportunities } from "../../fluid_live_discovery.mjs";
+import { discoverFluidOpportunities, STATE_VIEW_GET_TICK_BITMAP_SELECTOR } from "../../fluid_live_discovery.mjs";
 import { computeProfitShareBidWei, sizeFlashloan } from "../../flashloan_optimal_sizer.mjs";
 import { bindDiscoveredFlashPlan, loadRunnerConfig, parseCliArgs, runScanOnce } from "../../univ4_fluid_runner.mjs";
 import { padAddress, padInt256, padUint256, ZERO_ADDRESS } from "../../rpc_safety.mjs";
@@ -54,6 +55,7 @@ function fixture({ timestampS = 1_800_000_000n, chainId = 1, changedHash = null,
         }
         if (target === view && selector === functionSelector("poolManager()")) data = asWords(manager);
         if (target === view && selector === functionSelector("getLiquidity(bytes32)")) data = asWords(10n ** 15n);
+        if (target === view && selector === STATE_VIEW_GET_TICK_BITMAP_SELECTOR) return { success: false };
         if (target === dexResolver && selector === functionSelector("getPoolReservesAdjusted(address)")) {
           data = asWords(fluidDex, token0, token1, 1000n, 10n ** 27n, 10n ** 15n, 10n ** 15n, 10n ** 15n, 12n * 10n ** 14n,
             ...Array(22).fill(0n));
@@ -69,7 +71,7 @@ function fixture({ timestampS = 1_800_000_000n, chainId = 1, changedHash = null,
       });
     },
   };
-  return { rpc, calls };
+  return { rpc: asQuorumRpc(rpc), calls };
 }
 
 const discovery = {

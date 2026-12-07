@@ -35,7 +35,23 @@ export const MIN_ATTESTING_PROVIDERS = 2;
 export const DEFAULT_LIVE_BOUNDS = Object.freeze({ maxHeadAgeS: 30n, maxClockSkewS: 5n, maxHermesLagS: 5n, maxConfidenceRatioBps: 25n });
 
 const BLOCK_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const REFUSAL_CODE_RE = /^[A-Z0-9_]{1,48}$/;
 const WORD_HEX = 64;
+
+/** Enforce strict XOR on `{ [evidenceKey] }` vs `{ refusedReason }`: never both and never neither. */
+export function guardExclusiveResult(res, evidenceKey, invalidReason) {
+  if (!res || typeof res !== "object") return { refusedReason: invalidReason };
+  const [ev, rr] = [res[evidenceKey], res.refusedReason];
+  if ((ev !== undefined && ev !== null) === (rr !== undefined && rr !== null)) return { refusedReason: invalidReason };
+  if (ev !== undefined && ev !== null) {
+    if (typeof ev !== "object" || Array.isArray(ev)) return { refusedReason: invalidReason };
+    const { refusedReason: _r, ...rest } = res;
+    return rest;
+  }
+  if (typeof rr !== "string" || !REFUSAL_CODE_RE.test(rr)) return { refusedReason: invalidReason };
+  const { [evidenceKey]: _e, ...rest } = res;
+  return rest;
+}
 
 /** Strict eth_getBlockByNumber header: { number, hash (lower case), timestampS }. */
 export function decodeBlockHeader(b) {
@@ -77,42 +93,97 @@ function feedRead(rows, i) {
   }
 }
 
+/** Attest the latest canonical head (`>= minBlockNumber`) answered identically by `>= minProviders` distinct providers. */
+export async function readAttestedLatestHead({ probes = [], chainId, minBlockNumber = 1n, minProviders = MIN_ATTESTING_PROVIDERS } = {}) {
+  const want = BigInt(chainId);
+  const excluded = [];
+  const parseBlk = (raw) => {
+    const header = decodeBlockHeader(raw);
+    let baseFee = null;
+    try { baseFee = quantityToBig(raw.baseFeePerGas, "baseFeePerGas"); } catch { /* validated by simulation */ }
+    return { header, baseFee };
+  };
+  const latest = await Promise.all(probes.map(async (p) => {
+    const ask = (m, ps) => settled(() => p.call(m, ps));
+    const [cid, blk] = await Promise.all([ask("eth_chainId", []), ask("eth_getBlockByNumber", ["latest", false])]);
+    if (!(cid.ok && /^0x[0-9a-fA-F]{1,16}$/.test(String(cid.value)) && BigInt(cid.value) === want)) {
+      excluded.push({ provider: p.provider, reason: cid.ok ? "WRONG_CHAIN" : "CHAIN_UNREADABLE" });
+      return null;
+    }
+    if (!blk.ok || !blk.value) { excluded.push({ provider: p.provider, reason: "BLOCK_UNAVAILABLE" }); return null; }
+    try {
+      const e = parseBlk(blk.value);
+      return { probe: p, provider: p.provider, headBlock: e.header.number, byNum: new Map([[e.header.number, e]]) };
+    } catch { return { probe: p, provider: p.provider, contradicts: true }; }
+  }));
+  const live = latest.filter(Boolean);
+  if (live.some((r) => r.contradicts)) return { ok: false, reason: "ONCHAIN_BLOCK_NOT_CANONICAL", excluded };
+  const cands = [...new Set(live.map((r) => r.headBlock).filter((n) => n >= minBlockNumber))].sort((a, b) => (b > a ? 1 : -1)).slice(0, 2);
+  if (minBlockNumber > 0n && !cands.includes(minBlockNumber)) cands.push(minBlockNumber);
+  for (const n of cands) {
+    const missing = live.filter((r) => !r.byNum.has(n));
+    if (missing.length > 0 && distinct(live) >= minProviders) {
+      await Promise.all(missing.map(async (r) => {
+        const blk = await settled(() => r.probe.call("eth_getBlockByNumber", [toQuantity(n), false]));
+        if (!blk.ok || !blk.value) return;
+        try { const e = parseBlk(blk.value); r.byNum.set(n, e.header.number === n ? e : { contradicts: true }); }
+        catch { r.byNum.set(n, { contradicts: true }); }
+      }));
+    }
+    const atN = live.filter((r) => r.byNum.has(n)).map((r) => ({ ...r, entry: r.byNum.get(n) }));
+    if (atN.some((r) => r.entry.contradicts) || new Set(atN.map((r) => `${r.entry.header.hash}:${r.entry.header.timestampS}`)).size > 1) {
+      return { ok: false, reason: "ONCHAIN_BLOCK_NOT_CANONICAL", excluded };
+    }
+    if (distinct(atN) >= minProviders) {
+      const attestedByProvider = new Map(atN.map((r) => [r.provider, { header: r.entry.header, baseFee: r.entry.baseFee, headBlock: r.headBlock }]));
+      return { ok: true, block: atN[0].entry.header, attestingProbes: atN.map((r) => r.probe), attestedByProvider, excluded };
+    }
+  }
+  return { ok: false, reason: "ONCHAIN_UNATTESTED", excluded };
+}
+
 /**
  * Read `feeds` ([{ key, feedAddress }]) at block `blockNumber`, attested by >= minProviders distinct providers.
  * probes: [{ provider, call(method, params) }]. Returns { ok: true, block, providers, rounds: Map(key -> { ok, round,
  * decimals } | { ok: false, reason }), excluded } or { ok: false, reason, excluded }. Never throws on provider faults.
  */
-export async function readAttestedOracleRounds({ probes = [], chainId, blockNumber, feeds = [], minProviders = MIN_ATTESTING_PROVIDERS } = {}) {
+export async function readAttestedOracleRounds({ probes = [], chainId, blockNumber, feeds = [], minProviders = MIN_ATTESTING_PROVIDERS, attestedHead = null } = {}) {
   const want = BigInt(chainId);
   const tag = toQuantity(blockNumber);
   const calls = feeds.flatMap((f) => [[f.feedAddress, true, FN_LATEST_ROUND_DATA.data()], [f.feedAddress, true, FN_DECIMALS.data()]]);
   const data = FN_AGGREGATE3.data([calls]);
-  const excluded = [];
-  const reads = await Promise.all(probes.map(async (p) => {
+  const excluded = [...(attestedHead?.excluded ?? [])];
+  const reads = await Promise.all((attestedHead ? attestedHead.attestingProbes : probes).map(async (p) => {
     const ask = (method, params) => settled(() => p.call(method, params));
-    const [cid, blk] = await Promise.all([ask("eth_chainId", []), ask("eth_getBlockByNumber", [tag, false])]);
-    if (!(cid.ok && /^0x[0-9a-fA-F]{1,16}$/.test(String(cid.value)) && BigInt(cid.value) === want)) {
+    const preHeader = attestedHead?.attestedByProvider?.get(p.provider)?.header ?? null;
+    const [cid, blk] = preHeader ? [{ ok: true, value: toQuantity(want) }, { ok: true, value: null }]
+      : await Promise.all([ask("eth_chainId", []), ask("eth_getBlockByNumber", [tag, false])]);
+    if (!preHeader && !(cid.ok && /^0x[0-9a-fA-F]{1,16}$/.test(String(cid.value)) && BigInt(cid.value) === want)) {
       excluded.push({ provider: p.provider, reason: cid.ok ? "WRONG_CHAIN" : "CHAIN_UNREADABLE" });
       return null; // a probe on another chain is no answer for any block, never a contradiction
     }
-    if (!blk.ok || !blk.value) {
+    if (!preHeader && (!blk.ok || !blk.value)) {
       excluded.push({ provider: p.provider, reason: "BLOCK_UNAVAILABLE" });
       return null; // the provider does not have block N (yet): no witness, never a contradiction
     }
-    let header;
-    try {
-      header = decodeBlockHeader(blk.value);
-    } catch {
-      return { provider: p.provider, contradicts: true }; // an answered but malformed block contradicts
+    let header = preHeader;
+    if (!header) {
+      try {
+        header = decodeBlockHeader(blk.value);
+      } catch {
+        return { provider: p.provider, contradicts: true }; // an answered but malformed block contradicts
+      }
+      if (header.number !== blockNumber) return { provider: p.provider, contradicts: true };
     }
-    if (header.number !== blockNumber) return { provider: p.provider, contradicts: true };
     // Gemini #802 follow-up 2: the read is pinned to the HASH this provider just answered for block N (EIP-1898), so a
     // provider that reorgs between the header read and the call can only answer for that block or refuse.
     const mc = await ask("eth_call", [{ to: MULTICALL3_ADDRESS, data }, { blockHash: header.hash, requireCanonical: true }]);
-    try {
-      const [rows] = FN_AGGREGATE3.decode(String(mc.ok ? mc.value : ""));
-      if (rows.length === calls.length) return { provider: p.provider, header, rows };
-    } catch { /* below */ }
+    if (mc.ok && typeof mc.value === "string") {
+      try {
+        const [rows] = FN_AGGREGATE3.decode(mc.value);
+        if (rows.length === calls.length) return { provider: p.provider, header, rows };
+      } catch { /* below */ }
+    }
     excluded.push({ provider: p.provider, reason: "MULTICALL_FAILED" });
     return { provider: p.provider, header, rows: null };
   }));
@@ -150,10 +221,10 @@ function hermesProblem(q, blockS, pcNowS, b) {
  */
 export function createLiveOracleLagEvidenceSource({ cfg, probes = [], refStream = () => null, now = () => Date.now(), bounds = {}, readFeeds = (f) => readJsonFile("ORACLE_LAG_FEEDS_FILE", f) } = {}) {
   const b = { ...DEFAULT_LIVE_BOUNDS, ...bounds };
-  return async function liveOracleLagEvidence({ scans = [] } = {}) {
+  return async function liveOracleLagEvidence({ scans = [], onWanted = null } = {}) {
     const byOpportunity = {};
     const out = { schema: LIVE_INPUTS_SCHEMA, byOpportunity };
-    const refuse = (id, reason) => { byOpportunity[id] = { refusedReason: reason }; };
+    const refuse = (id, reason) => { byOpportunity[id] = guardExclusiveResult({ refusedReason: reason }, "oracle", "ORACLE_EVIDENCE_RESULT_INVALID"); };
     const scan = (Array.isArray(scans) ? scans : []).find((s) => s?.scanner === "oracle_lag");
     const plans = (Array.isArray(scan?.plans) ? scan.plans : []).filter((p) => p?.kind === "ORACLE_LAG_PRESTAGE_PLAN" && typeof p.opportunityId === "string");
     if (!plans.length) return out;
@@ -187,16 +258,17 @@ export function createLiveOracleLagEvidenceSource({ cfg, probes = [], refStream 
       if (!feedAddress || Object.values(params).includes(null) || (f.decimals !== undefined && !Number.isSafeInteger(f.decimals))) { refuse(id, "FEED_ROW_INVALID"); continue; }
       if (!quotes) { refuse(id, "HERMES_UNAVAILABLE"); continue; }
       if (!Object.hasOwn(quotes, asset)) { refuse(id, "HERMES_MISSING"); continue; }
-      wanted.push({ key: id, feedAddress, f, asset, params });
+      wanted.push({ key: id, plan, feedAddress, f, asset, params });
     }
     if (!wanted.length) return out;
-    const read = await readAttestedOracleRounds({ probes, chainId: cfg.chainId, blockNumber: scanBlock, feeds: wanted }).catch(() => ({ ok: false, reason: "ONCHAIN_READ_FAILED" }));
+    const read = await (onWanted ? onWanted({ wanted, scan, scanBlock }) : readAttestedOracleRounds({ probes, chainId: cfg.chainId, blockNumber: scanBlock, feeds: wanted })).catch(() => ({ ok: false, reason: "ONCHAIN_READ_FAILED" }));
     if (!read.ok) {
       for (const w of wanted) refuse(w.key, read.reason);
       return out;
     }
     const { block } = read;
-    const headWhy = block.timestampS !== scanBlockS ? "SCAN_BLOCK_MISMATCH"
+    const badScanBlock = block.number === scanBlock ? block.timestampS !== scanBlockS : block.number < scanBlock || block.timestampS < scanBlockS;
+    const headWhy = badScanBlock ? "SCAN_BLOCK_MISMATCH"
       : block.timestampS > pcNowS + b.maxClockSkewS ? "CLOCK_SKEW" : pcNowS - block.timestampS > b.maxHeadAgeS ? "ONCHAIN_HEAD_STALE" : null;
     const graceS = cfg.maxStaleGraceS ?? 60n;
     const atBlock = quotesAt(block.timestampS);
@@ -209,7 +281,7 @@ export function createLiveOracleLagEvidenceSource({ cfg, probes = [], refStream 
       if (!why && block.timestampS - r.round.updatedAt > params.heartbeatS + graceS) why = "ONCHAIN_ROUND_STALE";
       if (why) { refuse(key, why); continue; }
       const { roundId, answer, updatedAt, answeredInRound } = r.round;
-      byOpportunity[key] = {
+      byOpportunity[key] = guardExclusiveResult({
         oracle: {
           chainlink: { roundId, answer, updatedAt, answeredInRound, decimals: r.decimals },
           pyth: { price: q.price, conf: q.conf, expo: q.expo, publishTime: q.publishTimeS },
@@ -219,7 +291,7 @@ export function createLiveOracleLagEvidenceSource({ cfg, probes = [], refStream 
           chainlink: { source: "onchain_multicall3", chainId: cfg.chainId, feedAddress, blockNumber: block.number, blockHash: block.hash, blockTimestampS: block.timestampS, providers: read.providers },
           pyth: { source: String(stream.protocol ?? "pyth_hermes"), priceId: q.priceId ?? null, publishTimeS: q.publishTimeS, heldMs: q.heldMs ?? null },
         },
-      };
+      }, "oracle", "ORACLE_EVIDENCE_RESULT_INVALID");
     }
     return out;
   };
