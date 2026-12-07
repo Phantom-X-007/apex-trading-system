@@ -4006,6 +4006,7 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
       haltFiles,
       now: deps.now,
       breaker: bridge,
+      isNativeProfitToken: isWrappedNativeToken, // W69: realized profit nets the wrapped native coin against gas
       onEvent: (ev) => {
         try {
           appendRotatedEvent(config.eventsPath, ev, { maxBytes: config.maxLogBytes, maxFiles: config.maxLogFiles });

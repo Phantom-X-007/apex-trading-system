@@ -58,7 +58,7 @@ import {
   LiveSignerError, l1FeeModelOf, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv,
   openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
-import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
+import { isWrappedNativeToken, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, evmHeadToGateHead, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
 import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
@@ -1630,6 +1630,7 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
       ...(deps.live ?? {}),
       now,
       breaker: bridge,
+      isNativeProfitToken: isWrappedNativeToken, // W69: realized profit nets the wrapped native coin against gas
       onEvent: (ev) => {
         try {
           appendEvent(eventsFile, ev);

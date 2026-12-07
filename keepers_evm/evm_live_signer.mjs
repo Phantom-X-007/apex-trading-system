@@ -37,6 +37,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 
+import { PROFIT_SWEPT_SIGNATURE, REALIZED_PROFIT_SCHEMA, createRealizedProfitLedger, realizedProfitPath } from "./realized_profit.mjs";
+
 export const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(MODULE_DIR, "..");
 export const EVM_LIVE_SIGNER_SCHEMA = "APEX_EVM_LIVE_SIGNER_V1";
@@ -3257,6 +3259,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * the flag is not on disk; nothing is settled and the next pass retries the flag (never the charge, this session).
    */
   async function accountLateLanding(ch, nonce, { cand, rc, rpc }) {
+    noteRealizedProfit(ch, cand.hash, rc, lateGasPaidWei(ch, cand, rc));
     const chainId = ch.cfg.chainId;
     if (cand.charged) return true;
     if (chargedHashes.has(cand.hash)) return ch.mark.noteCharged(nonce, cand.hash);
@@ -3333,6 +3336,43 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     return { probed: true, wei: null };
   }
 
+  // ---- W69: realized profit from the V3 executor's ProfitSwept logs (realized_profit.mjs) -------------------------
+  const realizedLedgers = new Map();
+  /** The durable realized-profit ledger of one chain (opened on first use); null when the chain has no V3 executor. */
+  const realizedLedger = (ch) => {
+    const { chainId, executorV3 } = ch.cfg;
+    if (!executorV3) return null;
+    if (!realizedLedgers.has(chainId)) {
+      const topic0 = keccak256Hex(utf8Bytes(PROFIT_SWEPT_SIGNATURE));
+      realizedLedgers.set(chainId, createRealizedProfitLedger(realizedProfitPath(stateDir, chainId, signer.address), { chainId, executor: executorV3, topic0, fsImpl }));
+    }
+    return realizedLedgers.get(chainId);
+  };
+  /**
+   * Record what the receipt of a landed transaction proves the executor swept, BEFORE the caller settles its journal
+   * record or heals its nonce mark. Once per hash. Throws REALIZED_PROFIT_UNWRITTEN when a new entry could not be made
+   * durable: the caller's record / mark then stays as it is and the next pass offers the same receipt again.
+   */
+  function noteRealizedProfit(ch, hash, rc, gasPaidWei) {
+    const out = realizedLedger(ch)?.record({ hash, receipt: rc, gasPaidWei });
+    if (!out) return;
+    if (!out.ok) throw new LiveSignerError("REALIZED_PROFIT_UNWRITTEN", out.reason);
+    if (out.recorded) {
+      const { hash: h, blockNumber, sweeps } = out.entry;
+      emit("LIVE_REALIZED_PROFIT", { chainId: ch.cfg.chainId, hash: h, blockNumber, gasPaidWei: gasPaidWei.toString(), sweeps: sweeps.map((s) => ({ token: s.token, profit: s.profit })) });
+    }
+    else if (out.anomaly) emit("LIVE_REALIZED_PROFIT_UNREAD", { chainId: ch.cfg.chainId, hash: lc(hash), reason: out.reason });
+  }
+  /** What a late landing paid: landedCostWei, plus the receipt's own l1Fee when an OP mark kept no bounds to charge by. */
+  const lateGasPaidWei = (ch, cand, rc) => landedCostWei(cand.bounds ?? {}, rc)
+    + (!cand.bounds && l1FeeModelOf(ch.cfg.chainId) === "OP" && typeof rc.l1Fee === "string" && HEX_QTY_RE.test(rc.l1Fee) ? BigInt(rc.l1Fee) : 0n);
+  /** The realized block of the status: one entry per chain that has a V3 executor. Sits beside the simulated totals. */
+  const realizedProfitStatus = () => ({
+    schema: REALIZED_PROFIT_SCHEMA,
+    chains: Object.fromEntries([...chains.values()].filter((ch) => ch.cfg.executorV3)
+      .map((ch) => [String(ch.cfg.chainId), realizedLedger(ch).status({ isNativeToken: deps.isNativeProfitToken })])),
+  });
+
   /** Account one mined receipt for the journalled record exactly once, then settle it. */
   async function settleMined(ch, rec, rc, servedBy = null) {
     const chainId = ch.cfg.chainId;
@@ -3357,9 +3397,13 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       stats.reverted += 1;
       breaker.recordRevert({ chainId, gasCostWei, outcome: "REVERTED", hash: rec.hash });
     }
-    // W69 (#755 nit): `charged` is on disk (journal record AND nonce mark) before the record is removed
+    // W69 (#755 nit): `charged` is on disk (journal record AND nonce mark) before the record is removed. It is written
+    // BEFORE the realized-profit ledger, so a ledger write that fails (and blocks the settle) never makes the retry
+    // charge the breaker again; the ledger record is idempotent per hash, so the retry only re-attempts it.
     const flagged = noteCharged(ch, rec);
-    if (!flagged || !ch.journal.settle(rec.hash)) return settleFailed(ch, rec, flagged);
+    if (!flagged) return settleFailed(ch, rec, flagged);
+    noteRealizedProfit(ch, rec.hash, rc, gasCostWei);
+    if (!ch.journal.settle(rec.hash)) return settleFailed(ch, rec, flagged);
     markSettled(ch, rec, true);
     stats.reconciled += 1;
     const fields = { chainId, hash: rec.hash, nonce: rec.nonce, gasCostWei: gasCostWei.toString() };
@@ -3992,6 +4036,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         recent: recent.slice(-10),
       },
       ...gas,
+      realizedProfit: realizedProfitStatus(),
     };
   }
 
