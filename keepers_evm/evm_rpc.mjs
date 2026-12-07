@@ -1755,16 +1755,21 @@ export function makeFailoverEvmRpc(
     const eligible = dated.length ? dated : verified;
     let freshest = eligible[0].block.number;
     for (const v of eligible) if (v.block.number > freshest) freshest = v.block.number;
-    // commonHead: among the heads within PREFERRED_MAX_LAG_BLOCKS of the freshest, the highest block two DISTINCT
-    // providers have both reached, read on the endpoint whose head it is: an honest provider one block behind can then
-    // confirm the block and the state read at its hash (the one ahead has it in its history). A provider further
-    // behind is not waited for (its head may be stale): as before, and the armed boundary refuses what it cannot confirm.
+    // commonHead: the highest block two DISTINCT providers have both reached (the second-highest per-provider head),
+    // read on the endpoint whose head it is: an honest provider one block behind can then confirm the block and the
+    // state read at its hash (the one ahead has it in its history). W69 round 2: decided over EVERY eligible head,
+    // before the freshest-lag filter, whenever two providers' heads sit within PREFERRED_MAX_LAG_BLOCKS of that block:
+    // one provider far ahead, honest or not, never displaces two that agree. Without such a pair (two providers far
+    // apart), the freshest heads' common block as before; the armed boundary refuses what it cannot confirm.
     let pool = eligible.filter((v) => v.block.number + PREFERRED_MAX_LAG_BLOCKS >= freshest);
     if (commonHead) {
       const tops = new Map();
-      for (const v of pool) if (!(tops.get(hostOf[v.idx]) >= v.block.number)) tops.set(hostOf[v.idx], v.block.number);
-      const common = [...tops.values()].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))[1];
-      if (common !== undefined) pool = pool.filter((v) => v.block.number === common);
+      for (const v of eligible) if (!(tops.get(hostOf[v.idx]) >= v.block.number)) tops.set(hostOf[v.idx], v.block.number);
+      const sorted = [...tops.values()].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+      const agreed = sorted[1];
+      const pair = agreed !== undefined && sorted.filter((n) => n >= agreed && n <= agreed + PREFERRED_MAX_LAG_BLOCKS).length >= 2;
+      const common = pair ? agreed : sorted.filter((n) => n + PREFERRED_MAX_LAG_BLOCKS >= freshest)[1];
+      if (common !== undefined) pool = eligible.filter((v) => v.block.number === common);
     }
     const t = now();
     const chosen = pool

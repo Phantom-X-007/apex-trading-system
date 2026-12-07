@@ -158,11 +158,12 @@ function relayStub() {
  */
 async function armedCycle({ world, scan, live = null, urls = {}, multihop = false, pools = [{ id: "pk0", address: PEGKEEPER, lpTokenAddress: PEG_LP }], extraEnv = {}, cycles = 1, beforeCycle = null, delayMs = 0 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-keepers-"));
-  const scanUrls = urls.scan ?? SCAN;
+  // a third (fourth, ...) scan node gets its own provider's URL
+  const scanUrls = urls.scan ?? [...SCAN, ...scan.slice(2).map((_, i) => `https://scan-${i + 3}.invalid/scan`)];
   const liveUrls = urls.live ?? LIVE;
   const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world)];
   const relay = relayStub();
-  const routed = evmFetch(new Map([[RELAY, relay], [scanUrls[0], scan[0]], [scanUrls[1], scan[1] ?? scan[0]], [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
+  const routed = evmFetch(new Map([[RELAY, relay], ...scanUrls.map((u, i) => [u, scan[i] ?? scan[0]]), [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
   const fetchImpl = delayMs > 0 ? async (url, init) => { if (!String(url).startsWith(RELAY)) await new Promise((r) => setTimeout(r, delayMs)); return routed(url, init); } : routed;
   const realFetch = globalThis.fetch;
   globalThis.fetch = fetchImpl; // nothing in this process may reach a real network
@@ -752,6 +753,49 @@ describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base
     const r1 = await armedCycle({ world: w1, scan: [evmPersona.honest(w1), evmPersona.honest(w1)], live: [evmPersona.honest(w1), nullState], multihop: true });
     assert.equal(r1.bundles.length, 0, jsonBig(r1.c?.liveExecution));
     assert.ok(hasRefusal(r1, "SCAN_STATE_UNCONFIRMED"), jsonBig(refusalsOf(r1)));
+  });
+
+  // ---- W69 round 2 (OpenAI review of #826 at edd60f73): each repro broadcast or over-refused on that head -------------
+  /** An honest node whose eth_estimateGas for the PegKeeper's update() answers `gas` (everything else honest). */
+  const pegEstimate = (world, gas) => honestWith(world, { request: (m, p) => (m === "eth_estimateGas" && String(p?.[0]?.to).toLowerCase() === PEGKEEPER ? { result: quantity(gas) } : undefined) }, `estimate-${gas}`);
+
+  it("round 2 #826-1: one scan provider's low eth_estimateGas never bypasses the PegKeeper gas ceiling (the signer's estimate is held to it)", async () => {
+    // a $1,000 reward and a 0.2 ETH per-transaction cost cap: neither profit nor the cost cap stops a 1.62M gas limit
+    const world = keeperWorld({ lp: 1_000n * WAD });
+    const extraEnv = { KEEPER_MAX_TX_COST_ETH_1: "0.2" };
+    // honest: every provider estimates update() at 1,350,000 gas; x 1.15 is above the 1.5M ceiling -> the scan refuses it
+    const honest = await armedCycle({ world, scan: [pegEstimate(world, 1_350_000n), pegEstimate(world, 1_350_000n)], live: [pegEstimate(world, 1_350_000n), pegEstimate(world, 1_350_000n)], extraEnv });
+    assert.equal(honest.bundles.length, 0);
+    assert.equal(honest.c.keepers.curve_pegkeeper_v2.opportunities[0].skipReason, "TX_GAS_ABOVE_CAP");
+    // the selected scan provider alone says 50,000: the scan admits the trade, the signer's own 1,350,000 refuses it
+    const res = await armedCycle({ world, scan: [pegEstimate(world, 50_000n), pegEstimate(world, 1_350_000n)], live: [pegEstimate(world, 1_350_000n), pegEstimate(world, 1_350_000n)], extraEnv });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "TX_GAS_ABOVE_CAP"), jsonBig(refusalsOf(res)));
+  });
+
+  it("round 2 #826-2: a scan header without baseFeePerGas leaves a Sky take with no attested base fee -> SCAN_BASE_FEE_UNBOUND, never unchecked", async () => {
+    const CLIPPER = A(0xc1199);
+    const CALLEE = A(0xca11ee);
+    const extraEnv = {
+      KEEPER_SKY_TAKE_CALLEES: CALLEE,
+      KEEPER_SKY_TAKES_JSON: JSON.stringify([{ clipper: CLIPPER, auctionId: "42", amt: "1000000000000000000", max: "3000000000000000000000000000000", who: CALLEE, data: "0x1234", minProfitDaiWad: "500000000000000000000" }]),
+    };
+    const world = keeperWorld();
+    const ok = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [evmPersona.honest(world), evmPersona.honest(world)], extraEnv });
+    assert.equal(ok.bundles.length, 1, `honest baseline: the take is signed ${jsonBig(refusalsOf(ok))}`);
+    const omit = () => evmPersona.nullHeaderField(world, { field: "baseFeePerGas", omit: true });
+    const res = await armedCycle({ world, scan: [omit(), omit()], live: [evmPersona.honest(world), evmPersona.honest(world)], extraEnv });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "SCAN_BASE_FEE_UNBOUND"), jsonBig(refusalsOf(res)));
+  });
+
+  it("round 2 #826-3: one scan provider 10 blocks ahead never displaces two that agree: the cycle prices at their block and broadcasts", async () => {
+    for (const multihop of [false, true]) {
+      const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });
+      const ahead = evmPersona.headerLiar(world, { lie: (j, b) => ({ ...j, number: quantity(b.number + 10n) }) });
+      const res = await armedCycle({ world, scan: [ahead, evmPersona.honest(world), evmPersona.honest(world)], live: [evmPersona.honest(world), evmPersona.honest(world)], multihop });
+      assert.equal(res.bundles.length, 1, `${multihop ? "multihop" : "pegkeeper"}: ${jsonBig(refusalsOf(res))} ${jsonBig(res.c?.backrunMultihop?.error ?? res.c?.keepers?.curve_pegkeeper_v2?.error ?? null)}`);
+    }
   });
 
   it("latency: the armed cycle adds no sequential round trip (every quorum read runs in parallel)", { skip: process.env.APEX_TRUST_LATENCY !== "1" && "set APEX_TRUST_LATENCY=1 to measure" }, async () => {
