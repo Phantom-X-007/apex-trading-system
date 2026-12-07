@@ -74,6 +74,28 @@ The source invents no evidence:
 
 Its frames are therefore decided and skipped by the shield until an enricher adds real evidence. All existing gates still apply.
 
+`pump_evidence_enricher.mjs` adds that evidence from real account reads. It is keyless and read-only. When `MEME_JITO_RPC_URLS` is set, `createPumpRelayStreamFactory()` sends every frame through it before the relay, using the same commitment as the logs stream (`MEME_JITO_PUMP_COMMITMENT`). Per frame it makes two dependent round trips: `getMultipleAccounts` for the mint, the bonding curve and the curve's associated token account, run in parallel with `getTokenLargestAccounts`, then `getMultipleAccounts` for the owners of those token accounts (`minContextSlot` = the later of the trigger slot and the list slot).
+
+The 206-byte BondingCurve has no mint field, so the curve is bound to its mint by address: it must be the canonical PDA `["bonding-curve", mint]` under the pump program (`solana_pda.mjs`, pure sha256 + Ed25519 decompression; about 0.3 ms the first time a mint is seen, then cached), and its token account for the mint must hold at least `realTokenReserves`.
+
+It adds three observations, each stamped with its source slot and read time:
+- `authority`: `mintLive` and `freezeLive` from the mint's authorities, and `lpLocked` only while the pump-owned curve is not complete.
+- `liquidity`: from the curve reserves.
+- `holders`: owner balances, with the curve excluded.
+
+It sets `complete: true` only when every read passes. A frame it cannot prove keeps no evidence, records `enrichment.reason`, and the shield refuses it as before. The refusal reasons are:
+- RPC error.
+- Missing account, wrong owner program, wrong size or layout.
+- Stale read: older than the triggering tx, more than 4 slots behind head or apart from the other reads, a holder re-read older than the list, slower than 2 s, or a read time before the launch (a backward clock step).
+- Curve not the mint's canonical PDA, or its token account missing, for another mint / owner, or holding less than `realTokenReserves`.
+- Holder skew: a re-read amount differs from the listed amount, or a list shorter than 20 accounts does not sum to supply.
+- Holder split: a full 20-account list that leaves supply unseen and shows one owner more than once.
+- Supply mismatch, complete curve, non-SOL quote, or a holder account of another mint.
+- Any Token-2022 mint extension other than MetadataPointer / TokenMetadata.
+- Drift (mint / freeze authority, curve creator, tax-exempt creator, MetadataPointer keys, holder owners).
+
+H1/H2 wash and bundler inputs are not account data, so the H1/H2 gate still reports `h1_h2_unverified`. Public `api.mainnet-beta` rate-limits `getTokenLargestAccounts` (HTTP 429), so use an indexed RPC.
+
 Refusals are counted per reason:
 - `FAILED_TX`, `DUPLICATE` and `DUPLICATE_LAUNCH`.
 - `STALE_AGE` (`MEME_JITO_PUMP_STALE_MS`, default 4000) and `STALE_SLOT` (`MEME_JITO_PUMP_MAX_SLOT_LAG`, default 8).
