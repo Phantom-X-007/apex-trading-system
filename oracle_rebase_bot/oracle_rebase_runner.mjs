@@ -54,6 +54,7 @@ import {
   LiveSignerError, isValidAddress, maskAddress, nativeUsdMicroForChain, nativeUsdMicroFromEnv, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const ORACLE_REBASE_SOAK_METRICS = new SoakMetrics();
@@ -406,6 +407,8 @@ export async function runCycle(ctx) {
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
+    // W69 status truth: the shared EVM mode fields (keepers_evm/evm_status_mode.mjs) name the effective mode.
+    ...evmStatusModeFields(live, { disarmedBroadcastCapable: BROADCAST_CAPABLE }),
     armed: Boolean(live),
     dryRun: !live,
     broadcastCapable: live ? true : BROADCAST_CAPABLE,
@@ -534,7 +537,7 @@ export async function runCycle(ctx) {
       lastAlerts.set(key, cycle);
       alerts++;
       appendEvent(eventsFile, { ts: nowMs, type: "ALERT", cycle, scanner: scan.scanner, plan });
-      say(`ALERT ${plan.kind} ${scan.scanner} ${plan.opportunityId} net_usd_micro=${plan.netProfitUsdMicro} dry-run only`);
+      say(`ALERT ${plan.kind} ${scan.scanner} ${plan.opportunityId} net_usd_micro=${plan.netProfitUsdMicro} ${live ? "armed session open (live outcome in liveExecution)" : "dry-run only"}`);
     }
   }
 
@@ -598,9 +601,10 @@ export async function runCycle(ctx) {
   const nextgenPendlePythGate = {
     schema: NEXTGEN_PENDLE_PYTH_SCHEMA,
     runnerWired: true,
-    liveArmed: false,
-    liveBroadcastCapable: BROADCAST_CAPABLE,
-    broadcastsAttempted: 0,
+    // W69 status truth: the effective mode and this cycle's real broadcast count (the gate itself never sends)
+    liveArmed: Boolean(live),
+    liveBroadcastCapable: live ? true : BROADCAST_CAPABLE,
+    broadcastsAttempted: Number.isSafeInteger(liveExecution?.broadcast) ? liveExecution.broadcast : 0,
     liveStateAvailable: livePendleState?.available === true,
     liveStateVerified: livePendleState?.verified === true,
     evaluatedCount: latencyEvaluations.length,

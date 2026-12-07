@@ -74,6 +74,7 @@ import {
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "./soak_metrics.mjs";
+import { EVM_STATUS_MODE_ARMED, EVM_STATUS_MODE_DISARMED } from "./evm_status_mode.mjs";
 import { o1LatencyPath, startMonotonicTimer, updateO1LatencyFile } from "./o1_measured_latency.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
@@ -1394,7 +1395,8 @@ export async function runKeeperCycle({
   const anchorBlockedSinceMs = anchorBlockedChains.length ? Math.min(...anchorBlockedChains.map((c) => anchorBlocked[c].sinceMs)) : null;
   const statusDoc = jsonSafe({
     schema: SCHEMA,
-    mode: live ? "LIVE_ARMED_EOA_SIGNER" : "DRY_RUN_SIMULATION_ONLY",
+    // W69: the one EVM mode vocabulary (evm_status_mode.mjs) the hidden_edges / oracle_rebase / depeg / univ4 bots share
+    mode: live ? EVM_STATUS_MODE_ARMED : EVM_STATUS_MODE_DISARMED,
     healthy: anchorBlockedChains.length === 0,
     ...(anchorBlockedChains.length ? { unhealthyReasons: ["HEAD_ANCHOR_BLOCKED"], heartbeat_ms: anchorBlockedSinceMs } : {}),
     headEvidence: { anchorBlocked: anchorBlockedChains.length ? anchorBlocked : null },

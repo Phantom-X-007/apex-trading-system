@@ -366,9 +366,15 @@ def test_evm_hidden_edges_revm_4builder_flashblocks_and_runner_cycle(tmp_path: P
     assert res["armedErr"] == "LIVE_ARMED_REFUSED"
     assert res["exitCode"] == 0
     assert res["scannerKeys"] == ["euler", "firepit", "morpho"]
-    assert res["cycleGate"]["runnerWired"] is True
-    assert res["cycleGate"]["evaluatedCount"] >= 3
-    assert res["cycleGate"]["acceptedCount"] == res["cycleGate"]["evaluatedCount"]
+    # W69 status truth: the cycle no longer feeds this gate an invented simulation ($3000 ETH, 12 gwei, block
+    # 22_000_500 + cycle). No revm simulation runs in the scan plane, so each plan is reported "unavailable", never accepted.
+    assert res["cycleGate"]["runnerWired"] is False
+    assert res["cycleGate"]["simulation"] == "unavailable"
+    assert res["cycleGate"]["planCount"] >= 3
+    assert res["cycleGate"]["unavailableCount"] == res["cycleGate"]["planCount"] == len(res["cycleGate"]["evaluations"])
+    assert res["cycleGate"]["evaluatedCount"] == res["cycleGate"]["acceptedCount"] == 0
+    assert all(e["accepted"] is None and e["simulation"] == "unavailable" for e in res["cycleGate"]["evaluations"])
+    assert res["cycleGate"]["liveArmed"] is False
     assert res["cycleGate"]["publicMempoolAllowed"] is False
     assert res["cycleGate"]["broadcastsAttempted"] == 0
 

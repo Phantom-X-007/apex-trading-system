@@ -92,6 +92,7 @@ import {
   toStrictBigInt,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
+import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const UNIV4_SOAK_METRICS = new SoakMetrics();
@@ -2223,9 +2224,9 @@ export async function runScanOnce({
     schema: SCHEMA,
     updatedUtc: new Date(scanAtMs).toISOString(),
     timestampMs: scanAtMs,
-    mode: live ? "LIVE_ARMED_V3_EXECUTOR" : "DISARMED_DRY_RUN_ONLY",
+    // W69 status truth: the shared EVM mode fields (keepers_evm/evm_status_mode.mjs), the values keepers_evm writes.
+    ...evmStatusModeFields(live, { disarmedBroadcastCapable: LIVE_BROADCAST_CAPABLE }),
     liveArmed: Boolean(live),
-    liveBroadcastCapable: live ? true : LIVE_BROADCAST_CAPABLE,
     rpcEndpoints: activeRpc ? activeRpc.redactedUrls || [activeRpc.redacted] : cfg.rpcUrls.map(redactUrl),
     triggerSource: wsHead ? "ws_newHeads" : "http_poll",
     rpcHead,
@@ -2263,9 +2264,10 @@ export async function runScanOnce({
     nextgenHookOevGate: {
       schema: NEXTGEN_HOOK_OEV_SCHEMA,
       runnerWired: true,
-      liveArmed: false,
-      liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
-      broadcastsAttempted: 0,
+      // W69 status truth: the effective mode and this cycle's real broadcast count (the gate itself never sends)
+      liveArmed: Boolean(live),
+      liveBroadcastCapable: live ? true : LIVE_BROADCAST_CAPABLE,
+      broadcastsAttempted: Number.isSafeInteger(liveExecution?.broadcast) ? liveExecution.broadcast : 0,
       hardMaxHookSlippageBp: HARD_MAX_HOOK_SLIPPAGE_BP.toString(),
       evaluatedCount: nextgenHookOevEvaluations.length,
       acceptedCount: nextgenHookOevEvaluations.filter((e) => e.accepted).length,
