@@ -6,7 +6,8 @@
  * last 4 also cross-checked against the exact JS BigInt twins in `fleet_twins.mjs`, and the stage
  * kernel by a seeded randomized native-vs-twin sweep), plus the 3 Wave 67-Max JSON-ABI kernels (Wave 68 Track 5:
  * `curve_stableswap_ng_quote`, `split_swap_waterfill_quote`, `multihop_cycle_eval_and_size`) swept bit for bit against
- * `stablecoin_depeg_bot/stableswap_math.mjs` and `univ4_fluid_bot/flashloan_optimal_sizer.mjs` by `w67max_parity.mjs`.
+ * `stablecoin_depeg_bot/stableswap_math.mjs` and `univ4_fluid_bot/flashloan_optimal_sizer.mjs` by `w67max_parity.mjs`
+ * (realistic pools) and by `w67max_adversarial_parity.mjs` (Wave 69: dust, 10^60 and near-u128 inputs, every bound).
  *
  * Usage:
  *   node rust/apex-napi/test_napi_parity.mjs           # human-readable report + assertions
@@ -31,6 +32,7 @@ import bridge, {
 } from "./index.mjs";
 import * as fleetTwins from "./fleet_twins.mjs";
 import { runW67MaxParity } from "./w67max_parity.mjs";
+import { runW67MaxAdversarialParity } from "./w67max_adversarial_parity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -1553,6 +1555,14 @@ function main() {
   }
   assert.throws(() => bridge.curve_stableswap_ng_quote({ i: 0, j: 1, dx: 1.5, xp: [1n, 1n], amp: 100n }), RangeError);
   const w67 = runW67MaxParity(bridge);
+  const w67adv = runW67MaxAdversarialParity(bridge);
+  assert.equal(w67adv.mismatches, 0, "w67max adversarial sweep: native vs JS twin mismatches");
+  // Coverage floors: the fixed seed must keep reaching the wide-arithmetic, dust, near-u128 and i128-limit paths.
+  assert.ok(
+    w67adv.curve.wideD >= 500 && w67adv.curve.dustD >= 300 && w67adv.split.feasible >= 600 &&
+      w67adv.cycles.sized >= 40 && w67adv.cycles.toleratedI128 >= 10,
+    `w67max adversarial sweep lost coverage: ${JSON.stringify(w67adv)}`,
+  );
   assert.equal(w67.mismatches, 0, "w67max native vs JS twin mismatches");
 
   const latency = runBenchmarks(vectors, KERNELS);
@@ -1578,6 +1588,7 @@ function main() {
     vectorsRefusalParity: refusalCount,
     stageRandomSweep: stageSweep,
     w67maxSweep: w67,
+    w67maxAdversarial: w67adv,
     maxP50Us: Number(maxP50Us.toFixed(2)),
     maxP99Us: Number(maxP99Us.toFixed(2)),
     latency,
@@ -1594,6 +1605,7 @@ function main() {
       console.log(`    ${k.padEnd(40)} p50=${String(r.p50_us).padStart(9)} us  p95=${String(r.p95_us).padStart(9)} us  p99=${String(r.p99_us).padStart(9)} us`);
     }
     console.log(`    JS twin multihop_cycle_eval_and_size_100cycles p50=${w67.jsTwinLatency.multihop_cycle_eval_and_size_100cycles.p50_us} us`);
+    console.log(`  w67max adversarial sweep (seed ${w67adv.seed}): curve ${w67adv.curve.cases} cases (${w67adv.curve.values} values, ${w67adv.curve.wideD} with D above 2^128, ${w67adv.curve.dustD} dust), split ${w67adv.split.cases} cases (${w67adv.split.feasible} feasible), cycles ${w67adv.cycles.cycles} (${w67adv.cycles.sized} sized, ${w67adv.cycles.toleratedI128} beyond the native i128 range), ${w67adv.mismatches} native vs JS twin mismatches`);
     console.log(`  binary:  ${summary.binaryPath}`);
     console.log(`  version: ${summary.version}`);
     console.log("  latency (hrtime.bigint, warmup=500, samples=2000):");
