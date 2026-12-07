@@ -80,21 +80,8 @@ const UNREAD_TEMPLATE_LINES = Object.freeze({
 // from the "read by nothing" and "no longer unread" checks in both states; kind "internal" also exempts it from the
 // "documented" check (a test-only switch the PR adds). Drop an entry once its PR has merged.
 const PENDING = Object.freeze({
-  KEEPER_PEGKEEPER_POOLS_FILE: { pr: "#776", kind: "template" },
-  MEME_JITO_PUMP_WS_URL: { pr: "#778", kind: "template" },
-  MEME_JITO_PUMP_COMMITMENT: { pr: "#778", kind: "template" },
-  MEME_JITO_PUMP_STALE_MS: { pr: "#778", kind: "template" },
-  SUI_MEV_STREAM: { pr: "#769", kind: "template" },
-  SOL_JITO_EVENT_BUS_PORT: { pr: "#769", kind: "template" },
-  SOL_JITO_EVENT_BUS_SOCKET: { pr: "#769", kind: "template" },
   SUI_MEV_TEST_STDIN_STOP: { pr: "#769", kind: "internal" },
-  MEME_JITO_BUS_PORT: { pr: "#779", kind: "template" },
-  MEME_JITO_BUS_SOCKET: { pr: "#779", kind: "template" },
-  STABLE_DEPEG_EXECUTION_ROUTES_FILE: { pr: "#784", kind: "template" },
-  STABLE_DEPEG_TOKEN_ALLOWLIST_FILE: { pr: "#784", kind: "template" },
-  KEEPER_SKY_CLIPPERS_JSON: { pr: "#791", kind: "template" },
-  KEEPER_SKY_CLIPPERS_FILE: { pr: "#791", kind: "template" },
-  KEEPER_BACKRUN_MULTIHOP_POOLS_FILE: { pr: "#788", kind: "template" },
+  UNIV4_HOOK_LIVE_FEED_JSON: { pr: "#799", kind: "template" },
 });
 
 const READS = Object.fromEntries(Object.keys(BOTS).map((b) => [b, readsOf(b)]));
