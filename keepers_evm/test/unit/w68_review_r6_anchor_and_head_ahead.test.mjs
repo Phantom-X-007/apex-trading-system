@@ -52,6 +52,7 @@ import * as S from "../../evm_live_signer.mjs";
 import { readHeartbeat } from "../../../deploy/fleet_supervisor.mjs";
 import { answerBatch, parentOf } from "./attested_multicall_fixture.mjs";
 import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { answerPegKeeperMembership } from "./pegkeeper_membership_fixture.mjs";
 
 const w = (n) => padUint256(BigInt(n));
 const wire = (n) => `0x${BigInt(n).toString(16)}`;
@@ -102,6 +103,8 @@ function nodeReply(body, node, date = null) {
       const tag = body.params[1];
       if (tag && typeof tag === "object" && tag.blockHash !== node.hash) return reply(body, { error: { code: -32000, message: "header not found" } }, date);
       const tx = body.params[0];
+      const pkWord = answerPegKeeperMembership(tx, [POOL]); // W69 r2: the armed startup PegKeeper membership proof
+      if (pkWord) return ok(pkWord);
       if (String(tx.to).toLowerCase() === MC) {
         return ok(answerBatch(tx.data, { chain, number: node.number, parentHash }, (calls) => calls.map((c) => {
           if (c.target.toLowerCase() === FEED) {

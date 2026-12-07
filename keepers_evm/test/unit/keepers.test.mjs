@@ -1237,7 +1237,7 @@ test("KEEPER_LIVE_ARMED=0 never broadcasts; runner writes atomic status, rotates
         KEEPER_LOG_MAX_BYTES: "200",
         KEEPER_LOG_MAX_FILES: "2",
         KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([
-          { id: "usdc-pk", address: "0x9999999999999999999999999999999999999991" },
+          { id: "usdc-pk", address: "0x9999999999999999999999999999999999999991", lpTokenAddress: "0x9999999999999999999999999999999999999992" },
         ]),
       },
       {},
@@ -1448,7 +1448,7 @@ test("PR #8: runKeeperCycle scans PegKeeperV2, Sky, and Avantis concurrently via
     const cfg = loadRunnerConfig({
       KEEPER_LIVE_ARMED: "0",
       KEEPER_STATE_DIR: dir,
-      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "pk-1", address: "0x9999999999999999999999999999999999999991" }]),
+      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "pk-1", address: "0x9999999999999999999999999999999999999991", lpTokenAddress: "0x9999999999999999999999999999999999999992" }]),
       KEEPER_SKY_DOG_ADDRESS: "0x6666666666666666666666666666666666666661",
       KEEPER_SKY_VAT_ADDRESS: "0x6666666666666666666666666666666666666662",
       KEEPER_SKY_VAULTS_JSON: JSON.stringify([{ ilk: "ETH-A", urn: "0x6666666666666666666666666666666666666664" }]),
@@ -1530,7 +1530,7 @@ test("W62 B16 P1-a: a cycle with no fulfilled scan still rewrites an existing O1
     const cfg = loadRunnerConfig({
       KEEPER_LIVE_ARMED: "0",
       KEEPER_STATE_DIR: dir,
-      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "pk-1", address: "0x9999999999999999999999999999999999999991" }]),
+      KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "pk-1", address: "0x9999999999999999999999999999999999999991", lpTokenAddress: "0x9999999999999999999999999999999999999992" }]),
     });
     const out = await runKeeperCycle({ config: cfg, ethRpc, now: () => nowMs });
     const doc = JSON.parse(fs.readFileSync(fp, "utf8"));

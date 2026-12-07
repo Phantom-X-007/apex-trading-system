@@ -41,6 +41,7 @@ import {
 } from "../../keeper_runner.mjs";
 import { resolveLiveArming, scanPlaneEnv } from "../../evm_live_signer.mjs";
 import { answerBatch, decodeAggregate3Calls, isAttested, parentOf } from "./attested_multicall_fixture.mjs";
+import { answerPegKeeperMembership } from "./pegkeeper_membership_fixture.mjs";
 
 const w = (n) => padUint256(BigInt(n));
 const wire = (n) => `0x${BigInt(n).toString(16)}`;
@@ -90,6 +91,8 @@ function nodeReply(body, node, date = null) {
       if (tag && typeof tag === "object" && tag.blockHash !== node.hash) return reply(body, { error: { code: -32000, message: "header not found" } }, date);
       if (body.method === "eth_estimateGas") return ok(wire(230_000));
       const tx = body.params[0];
+      const pkWord = answerPegKeeperMembership(tx, [POOL]); // W69 r2: the armed startup PegKeeper membership proof
+      if (pkWord) return ok(pkWord);
       if (String(tx.to).toLowerCase() === MC) {
         if (tx.data === GET_BLOCK_NUMBER) return ok(`0x${w(node.number)}`); // the signer-side head read
         return ok(answerBatch(tx.data, { chain: 1, number: node.number, parentHash }, (calls) => calls.map((c) => {

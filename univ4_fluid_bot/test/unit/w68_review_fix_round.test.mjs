@@ -476,7 +476,7 @@ describe("P1-1 / P1-2: no plan is forwarded on a chain with a separate L1 data f
         inputs: feedOf({ univ4: [univ4Opp(poolKey(), { chain: "base", execution: v4Route({ chainId: 8453 }) })] }) });
       assert.equal(out.univ4Summary.executableCount, 1);
       assert.equal(out.status.nextgenHookOevGate.evaluations[0].hookSafetyPassed, true);
-      assert.deepEqual([out.status.mode, out.status.broadcastsAttempted], ["DISARMED_DRY_RUN_ONLY", 0]);
+      assert.deepEqual([out.status.mode, out.status.broadcastsAttempted], ["DRY_RUN_SIMULATION_ONLY", 0]); // W69: the shared EVM mode values
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

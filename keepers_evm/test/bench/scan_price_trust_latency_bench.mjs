@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { WAD, padUint256 } from "../../evm_rpc.mjs";
 import * as S from "../../evm_live_signer.mjs";
 import { RPC_URL, RPC_URL_B, aggregate3WordsReturn, armedEnv, createMockEvm, headHashOf, writeKeyFile } from "../unit/live_harness.mjs";
+import { pegKeeperRow } from "../unit/pegkeeper_membership_fixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const runnerPath = path.resolve(process.argv[2] ?? path.join(HERE, "..", "..", "keeper_runner.mjs"));
@@ -76,7 +77,7 @@ const fetchImpl = async (url, init) => {
 const execMs = [];
 let broadcast = 0;
 try {
-  const env = armedEnv("KEEPER", { keyFile: writeKeyFile(dir), extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: POOL }]) } });
+  const env = armedEnv("KEEPER", { keyFile: writeKeyFile(dir), extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(POOL)]) } });
   const config = KR.loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
   const breaker = { check: () => ({ ok: true, halted: false }), recordRevert: () => {}, recordSuccess: () => {} };
   const live = await KR.openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, KR.keeperDynamicBidSpec(env)).config, breaker, deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });

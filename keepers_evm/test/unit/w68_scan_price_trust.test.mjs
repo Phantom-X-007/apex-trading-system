@@ -31,6 +31,8 @@ import {
 import * as S from "../../evm_live_signer.mjs";
 import { answerBatch, parentOf } from "./attested_multicall_fixture.mjs";
 import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
+import { answerPegKeeperMembership } from "./pegkeeper_membership_fixture.mjs";
 
 const w = (n) => padUint256(BigInt(n));
 const wire = (n) => `0x${BigInt(n).toString(16)}`;
@@ -76,6 +78,8 @@ function nodeReply(body, node) {
       const tag = body.params[1];
       if (tag && typeof tag === "object" && tag.blockHash !== node.hash) return reply(body, { error: { code: -32000, message: "header not found" } });
       const tx = body.params[0];
+      const pkWord = answerPegKeeperMembership(tx, [POOL]); // W69 r2: the armed startup PegKeeper membership proof
+      if (pkWord) return ok(pkWord);
       if (String(tx.to).toLowerCase() === MC) {
         return ok(answerBatch(tx.data, { chain: 1, number: node.number, parentHash }, (calls) => calls.map((c) => {
           if (c.target.toLowerCase() === FEED) {
@@ -288,7 +292,7 @@ async function withMockKeeper({ urls = [RPC_URL, RPC_URL_B], extraEnv = {}, halt
     return mock.fetchImpl(u.host.endsWith(".invalid") ? url : `${RPC_URL}`, init);
   };
   try {
-    const env = armedEnv("KEEPER", { keyFile: writeKeyFile(dir), extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_LIVE_RPC_URLS_1: urls.join(","), KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: PK_POOL }]), ...extraEnv } });
+    const env = armedEnv("KEEPER", { keyFile: writeKeyFile(dir), extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_LIVE_RPC_URLS_1: urls.join(","), KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(PK_POOL)]), ...extraEnv } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = {
       check: () => ({ ok: true, halted: false }),

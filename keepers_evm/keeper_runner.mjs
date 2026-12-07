@@ -74,6 +74,7 @@ import {
   stripSensitiveWorkerEnv,
 } from "../deploy/multichain_route_cache_engine.mjs";
 import { SoakMetrics, elapsedMs } from "./soak_metrics.mjs";
+import { EVM_STATUS_MODE_ARMED, EVM_STATUS_MODE_DISARMED } from "./evm_status_mode.mjs";
 import { o1LatencyPath, startMonotonicTimer, updateO1LatencyFile } from "./o1_measured_latency.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
@@ -91,6 +92,7 @@ import {
   nativeUsdMicroForChain,
   nativeUsdMicroFromEnv,
   openEvmLiveSession,
+  parsePegKeeperPools,
   resolveLiveArming,
   scanPlaneEnv,
   weiToUsdUnits,
@@ -676,6 +678,45 @@ function parseUrlList(raw) {
     .filter(Boolean);
 }
 
+/**
+ * W69: KEEPER_PEGKEEPER_POOLS_FILE names a JSON array of PegKeeper pool rows (the committed, generated
+ * keepers_evm/targets/pegkeeper_pools.json). main() inlines it into KEEPER_PEGKEEPER_POOLS_JSON before anything reads
+ * the env, so the scan config and the live signer's call policy (buildEvmCallPolicy) read the very same rows. A file
+ * plus a non-empty KEEPER_PEGKEEPER_POOLS_JSON (anything but blank or "[]") is refused as ambiguous; an unreadable file,
+ * a symlink, a non-regular file, a file over 256 KiB or one that is not a JSON array is refused.
+ * Round 2 (PR #776 review P1-1): every row, from the file OR from KEEPER_PEGKEEPER_POOLS_JSON, is validated here by
+ * the shared parsePegKeeperPools (evm_live_signer) before any I/O (CONFIG_INVALID; main() exits 2). File rows are
+ * inlined in that validator's normal form (lowercase addresses). Returns a new env object when a file is inlined (the
+ * input is never mutated), else the input itself; idempotent.
+ */
+export const PEGKEEPER_POOLS_FILE_MAX_BYTES = 256 * 1024;
+export function resolveKeeperTargetFiles(env = {}) {
+  const file = String(env.KEEPER_PEGKEEPER_POOLS_FILE ?? "").trim();
+  if (!file) {
+    parsePegKeeperPools(env.KEEPER_PEGKEEPER_POOLS_JSON, { source: "KEEPER_PEGKEEPER_POOLS_JSON" });
+    return env;
+  }
+  const inline = String(env.KEEPER_PEGKEEPER_POOLS_JSON ?? "").trim();
+  if (inline && inline !== "[]") throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE and a non-empty KEEPER_PEGKEEPER_POOLS_JSON are both set: keep one");
+  const abs = path.resolve(file);
+  let rows;
+  try {
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink()) throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE must not be a symlink");
+    if (!st.isFile()) throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE must be a regular file");
+    if (st.size > PEGKEEPER_POOLS_FILE_MAX_BYTES) throw new LiveSignerError("CONFIG_INVALID", `KEEPER_PEGKEEPER_POOLS_FILE is over ${PEGKEEPER_POOLS_FILE_MAX_BYTES} bytes`);
+    rows = JSON.parse(fs.readFileSync(abs, "utf8"));
+  } catch (err) {
+    if (err instanceof LiveSignerError) throw err;
+    throw new LiveSignerError("CONFIG_INVALID", `KEEPER_PEGKEEPER_POOLS_FILE is unreadable or not JSON: ${errText(err, 80)}`);
+  }
+  if (!Array.isArray(rows)) throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE must contain a JSON array");
+  const valid = parsePegKeeperPools(rows, { source: "KEEPER_PEGKEEPER_POOLS_FILE" });
+  const out = { ...env, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify(valid) };
+  delete out.KEEPER_PEGKEEPER_POOLS_FILE;
+  return out;
+}
+
 function parseJsonEnv(raw, fallback, name) {
   const s = String(raw || "").trim();
   if (!s) return fallback;
@@ -712,6 +753,7 @@ export function skyConfiguredClippers(env = {}) {
 }
 
 export function loadRunnerConfig(env = process.env, overrides = {}) {
+  env = resolveKeeperTargetFiles(env);
   assertKeeperDisarmed(env);
   const stateDir = path.resolve(overrides.stateDir || env.KEEPER_STATE_DIR || DEFAULT_STATE_DIR);
   const haltPath = path.resolve(overrides.haltPath || env.KEEPER_HALT_FILE || path.join(stateDir, "HALT"));
@@ -767,7 +809,8 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       maxBaseFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_MAX_GAS_GWEI || "50", 9),
       priorityFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_PRIORITY_GWEI || "0.1", 9),
       maxPriorityFeeWei: parseDecimalToBigInt(env.KEEPER_ETH_MAX_PRIORITY_GWEI || "2", 9),
-      pools: parseJsonEnv(env.KEEPER_PEGKEEPER_POOLS_JSON, [], "KEEPER_PEGKEEPER_POOLS_JSON"),
+      // W69 round 2: the same validator (and lowercase normal form) as the signer's call policy
+      pools: parsePegKeeperPools(env.KEEPER_PEGKEEPER_POOLS_JSON, { source: "KEEPER_PEGKEEPER_POOLS_JSON" }),
     },
     sky: {
       enabled: env.KEEPER_ENABLE_SKY !== "0",
@@ -1459,7 +1502,8 @@ export async function runKeeperCycle({
   const anchorBlockedSinceMs = anchorBlockedChains.length ? Math.min(...anchorBlockedChains.map((c) => anchorBlocked[c].sinceMs)) : null;
   const statusDoc = jsonSafe({
     schema: SCHEMA,
-    mode: live ? "LIVE_ARMED_EOA_SIGNER" : "DRY_RUN_SIMULATION_ONLY",
+    // W69: the one EVM mode vocabulary (evm_status_mode.mjs) the hidden_edges / oracle_rebase / depeg / univ4 bots share
+    mode: live ? EVM_STATUS_MODE_ARMED : EVM_STATUS_MODE_DISARMED,
     healthy: anchorBlockedChains.length === 0,
     ...(anchorBlockedChains.length ? { unhealthyReasons: ["HEAD_ANCHOR_BLOCKED"], heartbeat_ms: anchorBlockedSinceMs } : {}),
     headEvidence: { anchorBlocked: anchorBlockedChains.length ? anchorBlocked : null },
@@ -3244,14 +3288,20 @@ const posBig = (v) => {
 export function attachKeeperRealizedProbes({ plans = [], keepers = null, beneficiary, ethPriceUsdWad, vatAddress = null, lpTokenFor = new Map() }) {
   if (!isValidAddress(beneficiary) || typeof ethPriceUsdWad !== "bigint" || ethPriceUsdWad <= 0n) return plans;
   const vat = isValidAddress(vatAddress) ? String(vatAddress).toLowerCase() : null;
-  const pegById = new Map((keepers?.curve_pegkeeper_v2?.opportunities ?? []).map((o) => [`curve_pegkeeper_v2:${o?.poolId}`, o]));
+  // Review r2 P2-1: match each PegKeeper plan to the READY opportunity for the same PegKeeper address (the plan's `to`),
+  // never by pool id alone, and never let a SKIP row stand in for a ready one.
+  const pegByAddress = new Map();
+  for (const o of keepers?.curve_pegkeeper_v2?.opportunities ?? []) {
+    if (o?.action === "SIMULATED_READY" && isValidAddress(o.poolAddress)) pegByAddress.set(String(o.poolAddress).toLowerCase(), o);
+  }
   return plans.map((p) => {
     if ((p.source === "sky_dog_bark" || p.source === "sky_clipper_redo") && vat) {
       return { ...p, realizedProbe: { to: vat, data: `${SEL_VAT_DAI}${addrWord(beneficiary)}`, scaleNum: WAD, scaleDen: 10n ** 27n * ethPriceUsdWad } };
     }
     if (p.source === "curve_pegkeeper_v2") {
-      const o = pegById.get(p.id);
-      if (!o || !isValidAddress(p.to)) return p;
+      if (!isValidAddress(p.to)) return p;
+      const o = pegByAddress.get(String(p.to).toLowerCase());
+      if (!o || `curve_pegkeeper_v2:${o.poolId}` !== p.id) return p;
       const lp = lpTokenFor.get(String(p.to).toLowerCase());
       if (!isValidAddress(lp) || String(lp).toLowerCase() === String(p.to).toLowerCase()) return p; // never balanceOf on the PegKeeper
       const dec = o.rewardDecimals !== undefined && o.rewardDecimals !== null ? Number(o.rewardDecimals) : null;
@@ -3294,6 +3344,96 @@ export async function resolvePegKeeperLpTokens({ pools = [], pegKeepers = [], et
     }
   }
   return cache;
+}
+
+/**
+ * W69 round 2 (PR #776 review P1-2): armed-startup membership proof for every configured PegKeeper. The call policy
+ * allows PegKeeperV2.update() on every configured row, so a tampered or attacker-pointed row would otherwise let the
+ * signer pay for calls to an arbitrary contract. Before the armed session signs anything, each of the session's
+ * chain-1 read clients (chain-verified, one per configured read URL: two providers when the session has them) is asked,
+ * at its own pinned head, exactly what the generator walks:
+ *   crvUSD.minter() = ControllerFactory, factory.stablecoin() == crvUSD, factory.controllers(i) for i < n_collaterals(),
+ *   controller.monetary_policy(), policy.peg_keepers(i) until the zero address (or an error, which only shortens the
+ *   list: membership can then only be refused, never granted),
+ * plus PegKeeper.pool() for every configured row. Every row must be listed by some monetary policy and its pool() must
+ * equal its lpTokenAddress, on EVERY read client; anything else (an unreadable step, a disagreement, no read client)
+ * throws PEGKEEPER_NOT_VERIFIED. Sequential round trips per client: head, minter, stablecoin+n_collaterals, controllers,
+ * monetary_policy, then one per 8 peg_keepers indexes (1 for crvUSD today): ~6 RTTs, clients in parallel; pool() reads
+ * overlap the walk. A one-time startup cost, never on the scan or signing hot path.
+ */
+export const CRVUSD_MAINNET = "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e";
+export const PEGKEEPER_VERIFY_MAX_CONTROLLERS = 64;
+export const PEGKEEPER_VERIFY_MAX_PER_POLICY = 32;
+const PK_SEL = Object.freeze({
+  minter: functionSelector("minter()"),
+  stablecoin: functionSelector("stablecoin()"),
+  nCollaterals: functionSelector("n_collaterals()"),
+  controllers: functionSelector("controllers(uint256)"),
+  monetaryPolicy: functionSelector("monetary_policy()"),
+  pegKeepers: functionSelector("peg_keepers(uint256)"),
+});
+const uintArg = (n) => BigInt(n).toString(16).padStart(64, "0");
+
+export async function verifyPegKeeperMembership({ pools = [], probes = [], crvusd = CRVUSD_MAINNET }) {
+  const rows = Array.isArray(pools) ? pools : [];
+  if (!rows.length) return { verified: 0, clients: 0 };
+  const fail = (why) => new LiveSignerError("PEGKEEPER_NOT_VERIFIED", why);
+  const list = (Array.isArray(probes) ? probes : []).filter((p) => p && typeof p.call === "function");
+  if (!list.length) throw fail("no chain-1 read client to prove PegKeeper membership");
+  const want = String(crvusd).toLowerCase();
+  const verifyOne = async (probe, idx) => {
+    let head;
+    try {
+      head = await readMaxSignerHead([probe], 1);
+    } catch (err) {
+      throw fail(`read client ${idx}: head unreadable (${errText(err, 80)})`);
+    }
+    const tag = `0x${head.toString(16)}`;
+    const call = async (to, data, what) => {
+      let ret;
+      try {
+        ret = String(await probe.call("eth_call", [{ to, data }, tag], { pinned: true }));
+      } catch (err) {
+        throw fail(`read client ${idx}: ${what} unreadable (${errText(err, 80)})`);
+      }
+      if (!/^0x[0-9a-fA-F]{64}/.test(ret)) throw fail(`read client ${idx}: ${what} answered no word`);
+      return ret.slice(0, 66).toLowerCase();
+    };
+    const addr = async (to, data, what) => {
+      const w = await call(to, data, what);
+      if (!/^0x0{24}[0-9a-f]{40}$/.test(w)) throw fail(`read client ${idx}: ${what} is not an address word`);
+      return `0x${w.slice(26)}`;
+    };
+    const pools = Promise.all(rows.map((r) => addr(r.address, SEL_PEGKEEPER_POOL, `pool() of ${maskAddress(r.address)}`)));
+    pools.catch(() => {}); // awaited below; never an unhandled rejection while the walk runs
+    const factory = await addr(want, PK_SEL.minter, "crvUSD.minter()");
+    if (factory === ZERO_ADDRESS) throw fail(`read client ${idx}: crvUSD.minter() is the zero address`);
+    const [stable, nWord] = await Promise.all([addr(factory, PK_SEL.stablecoin, "factory.stablecoin()"), call(factory, PK_SEL.nCollaterals, "factory.n_collaterals()")]);
+    if (stable !== want) throw fail(`read client ${idx}: crvUSD.minter().stablecoin() is not crvUSD`);
+    const n = BigInt(nWord);
+    if (n < 1n || n > BigInt(PEGKEEPER_VERIFY_MAX_CONTROLLERS)) throw fail(`read client ${idx}: n_collaterals() = ${n} outside [1, ${PEGKEEPER_VERIFY_MAX_CONTROLLERS}]`);
+    const controllers = await Promise.all(Array.from({ length: Number(n) }, (_, i) => addr(factory, `${PK_SEL.controllers}${uintArg(i)}`, `factory.controllers(${i})`)));
+    const policies = [...new Set(await Promise.all(controllers.map((c) => addr(c, PK_SEL.monetaryPolicy, `monetary_policy() of controller ${maskAddress(c)}`))))].filter((p) => p !== ZERO_ADDRESS);
+    const listed = new Set();
+    await Promise.all(policies.map(async (policy) => {
+      for (let start = 0; start < PEGKEEPER_VERIFY_MAX_PER_POLICY; start += 8) {
+        const got = await Promise.all(Array.from({ length: 8 }, (_, k) => addr(policy, `${PK_SEL.pegKeepers}${uintArg(start + k)}`, "peg_keepers(i)").catch(() => ZERO_ADDRESS)));
+        const end = got.indexOf(ZERO_ADDRESS);
+        for (const pk of end < 0 ? got : got.slice(0, end)) listed.add(pk);
+        if (end >= 0) return;
+      }
+    }));
+    rows.forEach((r, i) => {
+      if (!listed.has(String(r.address).toLowerCase())) throw fail(`read client ${idx}: ${maskAddress(r.address)} (row ${i}) is not a crvUSD monetary policy PegKeeper`);
+    });
+    const lps = await pools;
+    rows.forEach((r, i) => {
+      if (lps[i] !== String(r.lpTokenAddress).toLowerCase()) throw fail(`read client ${idx}: pool() of ${maskAddress(r.address)} (row ${i}) is not its lpTokenAddress`);
+    });
+    return listed.size;
+  };
+  await Promise.all(list.map((p, i) => verifyOne(p, i)));
+  return { verified: rows.length, clients: list.length };
 }
 
 /** A plan may reach the signer only while the signer's head is at most this many blocks past the block it was priced at. */
@@ -3762,6 +3902,21 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
       for (const p of probes) if (typeof p.verifyEndpoint === "function") Promise.resolve().then(() => p.verifyEndpoint(0)).catch(() => {});
       headProbes.set(c.chainId, probes);
     }
+    // W69 round 2 (PR #776 P1-2): before anything is signed, every PegKeeper the call policy allows update() on (the
+    // same validated rows, chain 1 only) must be listed by a crvUSD monetary policy and have pool() == lpTokenAddress
+    // on every chain-1 read client; otherwise the session closes (catch below) and the runner refuses to arm.
+    if (env.KEEPER_ENABLE_PEGKEEPER !== "0" && headProbes.has(1)) {
+      const pegRows = parsePegKeeperPools(env.KEEPER_PEGKEEPER_POOLS_JSON, { code: "CALL_POLICY_INVALID" });
+      if (pegRows.length) {
+        const t0 = Date.now();
+        const proof = await verifyPegKeeperMembership({ pools: pegRows, probes: headProbes.get(1) });
+        try {
+          appendRotatedEvent(config.eventsPath, { ts: new Date().toISOString(), event: "PEGKEEPER_MEMBERSHIP_VERIFIED", rows: proof.verified, clients: proof.clients, ms: Date.now() - t0 }, { maxBytes: config.maxLogBytes, maxFiles: config.maxLogFiles });
+        } catch {
+          // the event log never blocks the signer
+        }
+      }
+    }
     const readHead = (cid) => {
       if (!headProbes.has(cid)) throw new LiveSignerError("CHAIN_NOT_ARMED", `chain ${cid} is not armed`);
       return readMaxSignerHead(headProbes.get(cid), cid);
@@ -3914,6 +4069,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   try {
     // KEEPER_LIVE_ARMED=1 arms only with a complete live preflight (else LIVE_ARMED_REFUSED, exit 2, before any I/O);
     // "0" / unset run the dry-run scan plane; any other value is refused by assertKeeperDisarmed exactly as before.
+    // W69: a PegKeeper pools file is inlined first, so the scan and the signer's call policy see the same rows.
+    env = resolveKeeperTargetFiles(env);
     arming = resolveLiveArming(env, keeperLiveSpec(env));
     if (!arming.armed) assertKeeperDisarmed(env);
     if (arming.armed) {

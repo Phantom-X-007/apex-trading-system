@@ -25,6 +25,7 @@ import { answerBatch, parentOf } from "./attested_multicall_fixture.mjs";
 import {
   RPC_URL, RPC_URL_B, SIGNER_HEAD_BATCH, aggregate3WordsReturn, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile,
 } from "./live_harness.mjs";
+import { answerPegKeeperMembership, pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
 const { keeperDynamicBidSpec, loadRunnerConfig, openKeeperLive, readCanonicalBlockHashes, signerHeadGate } = R;
 const w = (n) => padUint256(BigInt(n));
@@ -64,7 +65,7 @@ async function withSession({ chainId = 1, urls = [RPC_URL, RPC_URL_B], route = n
       extra: {
         KEEPER_STATE_DIR: path.join(dir, "state"), [`KEEPER_LIVE_RPC_URLS_${chainId}`]: urls.join(","),
         [`KEEPER_MAX_FEE_GWEI_${chainId}`]: "50", [`KEEPER_MAX_PRIORITY_GWEI_${chainId}`]: "2",
-        KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: PK_POOL }]),
+        KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(PK_POOL)]),
         KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId, to: TO, selector: "0x12345678", maxValueWei: "0" }]),
         ...extraEnv,
       },
@@ -313,6 +314,8 @@ test("F3 fork one block behind: the ACTIVE signer endpoint on a fork at N-1 (nul
       return reply(body, { result: n > N1 ? null : blk(n, n === N1 ? forkHash : headHashOf(n)) });
     }
     if (body.method === "eth_call" && String(body.params[0].data).toLowerCase() === SIGNER_HEAD_BATCH) return reply(body, { result: aggregate3WordsReturn([1n, N1, 0xabcdefn]) });
+    // W69 r2: the armed startup PegKeeper membership proof reads every chain-1 client once; it is no plan simulation
+    if (body.method === "eth_call" && answerPegKeeperMembership(body.params[0])) return mock.fetchImpl(RPC_URL, init);
     if (body.method === "eth_call" || body.method === "eth_estimateGas") p0Sims.push([body.method, body.params[1]]);
     return mock.fetchImpl(RPC_URL, init);
   };

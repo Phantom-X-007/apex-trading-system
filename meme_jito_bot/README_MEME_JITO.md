@@ -52,6 +52,36 @@ Use a local, read-only decoding relay for Helius LaserStream or Triton Yellowsto
 
 `sampleFrames()` in `meme_jito_runner.mjs` is an executable four-frame feed example with a later quote for entry, a half exit at 2×, and a developer-sale exit.
 
+## Live pump.fun candidate source (W69)
+
+`pump_candidate_source.mjs` is the production producer of real frames. It is keyless and read-only: it uses only `logsSubscribe` (`mentions: [6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P]`) and `slotSubscribe`. `pump_event_decoder.mjs` decodes pump.fun's Anchor events. Layouts come from the public IDL `pump-fun/pump-public-docs` `idl/pump.json` @ `e244b35b` (pump 0.1.0) and were verified against real mainnet transactions in `test/fixtures/w69_pump_mainnet_events.json`.
+
+The decoded events are:
+- `CreateEvent`, which becomes the `launch`.
+- `TradeEvent`, which becomes `buy` / `sell` plus a `liquidity` observation from the curve reserves.
+- `PostCompleteBuyEvent`, the extra `buy` of the curve-completing trade.
+- `CompleteEvent`.
+- `CompletePumpAmmMigrationEvent`, which becomes `migration` with `pool: 'pumpswap'`.
+
+A `Program data:` line counts only while pump is on top of the runtime invoke stack.
+
+Wiring: pass `createPumpRelayStreamFactory()` as the `streamFactory` of the relay's `createYellowstoneStreamTransport`. The relay's MemeFeedEmitter then validates every frame and fans it to `feed.jsonl` and the bus. The relay's built-in WS `onLogs` path cuts log lines at 512 chars, and real TradeEvent lines are 546, so it is not used.
+
+The source invents no evidence:
+- `complete: false` and `metadataBps: '0'`.
+- No authority, social or H1/H2 fields.
+- No quote. The armed executor quotes and sets min-out itself.
+
+Its frames are therefore decided and skipped by the shield until an enricher adds real evidence. All existing gates still apply.
+
+Refusals are counted per reason:
+- `FAILED_TX`, `DUPLICATE` and `DUPLICATE_LAUNCH`.
+- `STALE_AGE` (`MEME_JITO_PUMP_STALE_MS`, default 4000) and `STALE_SLOT` (`MEME_JITO_PUMP_MAX_SLOT_LAG`, default 8).
+- `CLOCK_AHEAD`, `NON_SOL_QUOTE` and `BLOCKED_PROTOCOL_DRIFT`.
+- Malformed or partial input: `MALFORMED_*`, `PARTIAL_*`, `LOG_TRUNCATED`.
+
+Each refusal is per transaction, and nothing partial is emitted. Memory is bounded by the dedup FIFO, the market LRU and the per-market event ring.
+
 ## EU or New York VPS runbook
 
 1. Place the decoding relay and Node 22 runner on the same VPS in Frankfurt, Amsterdam, or New York. Synchronize clocks, pin the provider region, and run the offline sample before pointing the runner at a feed. Keep subscription credentials in the relay's secret store. Solana RPC is allowlisted and the Jito tip-floor request is a public GET. Provider references are the [Yellowstone protobuf contract](https://github.com/rpcpool/yellowstone-grpc/blob/master/yellowstone-grpc-proto/proto/geyser.proto), [Solana simulation reference](https://solana.com/docs/rpc/http/simulatetransaction), and [Jito tip-floor and atomic bundle documentation](https://docs.jito.wtf/lowlatencytxnsend/).

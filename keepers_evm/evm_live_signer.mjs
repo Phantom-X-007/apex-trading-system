@@ -2379,6 +2379,79 @@ export const V3_ENTRY_SELECTORS = Object.freeze([
 export const ERC20_MOVE_SELECTORS = Object.freeze(["transfer(address,uint256)", "approve(address,uint256)", "transferFrom(address,address,uint256)"].map(sig4));
 const SEL_RE = /^0x(?:[0-9a-f]{8})?$/;
 
+/**
+ * W69 round 2 (PR #776 review P1-1/P1-2): the ONE validator for Curve PegKeeperV2 pool rows, shared by the pools file
+ * (keeper_runner.resolveKeeperTargetFiles), the scan config (loadRunnerConfig) and the live call policy
+ * (buildEvmCallPolicy), so the scanner and the signer can never disagree about a row. Every failure throws `code`
+ * (CONFIG_INVALID for config, CALL_POLICY_INVALID for the policy); nothing is skipped. A row is a plain object with only
+ * these keys:
+ *   address              required; EIP-55 checksummed or one-case hex, non-zero, unique
+ *   lpTokenAddress       required; same address rules, != address (every armed plan then carries a realised-reward probe)
+ *   decimals             optional, exactly 18 (the Curve LP token's decimals; the scanner's default)
+ *   rewardTokenPriceUsd  optional decimal in (0, 2] USD (default "1"): a huge price or tiny decimals would turn a 1-wei
+ *                        reward into a large bid
+ *   actionDelayS         optional positive integer <= 9,999,999 (the generator's --action-delay bound)
+ *   id, label            optional, [A-Za-z0-9._:-]{1,96}
+ * rewardTokenPriceUsdWad, estimateCallerProfitSelector, beneficiary (and any other key) are refused: no env row or test
+ * uses them (only direct scanPegKeepersV2 callers do, which this does not touch). Returns the rows with lowercase
+ * addresses (the form the scanner and the policy both use), other fields as given.
+ */
+export const PEGKEEPER_ROW_KEYS = Object.freeze(["id", "label", "address", "lpTokenAddress", "decimals", "rewardTokenPriceUsd", "actionDelayS"]);
+export const PEGKEEPER_MAX_REWARD_PRICE_USD_WAD = 2n * 10n ** 18n;
+export const PEGKEEPER_MAX_ROWS = 64;
+const PK_ID_RE = /^[A-Za-z0-9._:-]{1,96}$/;
+const PK_PRICE_RE = /^(?:0|[1-9]\d{0,2})(?:\.\d{1,18})?$/;
+export function parsePegKeeperPools(raw, { code = "CONFIG_INVALID", source = "KEEPER_PEGKEEPER_POOLS_JSON" } = {}) {
+  const bad = (why) => new LiveSignerError(code, `${source}: ${why}`);
+  let rows = raw;
+  if (!Array.isArray(raw)) {
+    const s = String(raw ?? "").trim();
+    if (!s) return [];
+    try {
+      rows = JSON.parse(s);
+    } catch {
+      throw bad("is not valid JSON");
+    }
+  }
+  if (!Array.isArray(rows)) throw bad("must be a JSON array of PegKeeper rows");
+  if (rows.length > PEGKEEPER_MAX_ROWS) throw bad(`has ${rows.length} rows (max ${PEGKEEPER_MAX_ROWS})`);
+  const seen = new Set();
+  const seenIds = new Set();
+  return rows.map((r, i) => {
+    const at = (why) => bad(`row ${i}: ${why}`);
+    if (!r || typeof r !== "object" || Array.isArray(r) || Object.getPrototypeOf(r) !== Object.prototype) throw at("must be a plain object");
+    const extra = Object.keys(r).filter((k) => !PEGKEEPER_ROW_KEYS.includes(k));
+    if (extra.length) throw at(`unsupported key(s) ${extra.slice(0, 3).map((k) => JSON.stringify(String(k).slice(0, 40))).join(", ")} (allowed: ${PEGKEEPER_ROW_KEYS.join(", ")})`);
+    for (const k of ["id", "label"]) if (r[k] !== undefined && (typeof r[k] !== "string" || !PK_ID_RE.test(r[k]))) throw at(`${k} must match ${PK_ID_RE}`);
+    if (!isValidAddress(r.address)) throw at("address must be a non-zero hex address (EIP-55 checksummed or one case)");
+    if (!isValidAddress(r.lpTokenAddress)) throw at("lpTokenAddress is required: a non-zero hex address (EIP-55 checksummed or one case)");
+    const address = lc(r.address);
+    const lpTokenAddress = lc(r.lpTokenAddress);
+    if (lpTokenAddress === address) throw at("lpTokenAddress must differ from address (the reward is paid in the pool's LP token)");
+    if (seen.has(address)) throw at("duplicate address");
+    seen.add(address);
+    // The scanner keys each row by this id (pegkeeper_v2.mjs: p.id || p.label || pegkeeper_<i>) and the armed plan id is
+    // built from it; two rows with one id would let one row's scan result stand in for the other's (review r2 P2-1).
+    const poolId = String(r.id || r.label || `pegkeeper_${i}`);
+    if (seenIds.has(poolId)) throw at(`duplicate pool id ${JSON.stringify(poolId)}`);
+    seenIds.add(poolId);
+    if (r.decimals !== undefined && r.decimals !== 18) throw at("decimals must be 18 (the Curve LP token's decimals)");
+    if (r.rewardTokenPriceUsd !== undefined) {
+      const p = typeof r.rewardTokenPriceUsd === "number" && Number.isFinite(r.rewardTokenPriceUsd) ? String(r.rewardTokenPriceUsd) : r.rewardTokenPriceUsd;
+      if (typeof p !== "string" || !PK_PRICE_RE.test(p)) throw at("rewardTokenPriceUsd must be a decimal string");
+      const [whole, frac = ""] = p.split(".");
+      const wad = BigInt(whole) * 10n ** 18n + BigInt((frac + "0".repeat(18)).slice(0, 18));
+      if (wad <= 0n || wad > PEGKEEPER_MAX_REWARD_PRICE_USD_WAD) throw at("rewardTokenPriceUsd must be in (0, 2] USD");
+    }
+    if (r.actionDelayS !== undefined) {
+      const d = r.actionDelayS;
+      const ok = (typeof d === "number" && Number.isSafeInteger(d) && d > 0 && d <= 9_999_999) || (typeof d === "string" && /^[1-9]\d{0,6}$/.test(d));
+      if (!ok) throw at("actionDelayS must be a positive integer (<= 9999999)");
+    }
+    return { ...r, address, lpTokenAddress };
+  });
+}
+
 function jsonRows(raw) {
   try {
     const v = JSON.parse(String(raw ?? "").trim() || "[]");
@@ -2446,7 +2519,12 @@ export function buildEvmCallPolicy({ config, env = {}, signerAddress = null }) {
   for (const c of config.chains?.values?.() ?? []) if (c.executorV3) V3_ENTRY_SELECTORS.forEach((s) => add(c.chainId, c.executorV3, s));
   let skyPokeBark = null;
   if (config.prefix === "KEEPER") {
-    if (env.KEEPER_ENABLE_PEGKEEPER !== "0") jsonRows(env.KEEPER_PEGKEEPER_POOLS_JSON).forEach((p) => everywhere(p?.address, POLICY_SELECTORS.pegKeeperUpdate));
+    // W69 round 2: PegKeeperV2.update() exists on Ethereum only (crvUSD's PegKeepers): chain 1 rules, never `everywhere`.
+    // A malformed row throws CALL_POLICY_INVALID (the session never opens) instead of being skipped.
+    if (env.KEEPER_ENABLE_PEGKEEPER !== "0") {
+      const pegRows = parsePegKeeperPools(env.KEEPER_PEGKEEPER_POOLS_JSON, { code: "CALL_POLICY_INVALID" });
+      if (chainIds.includes(1)) pegRows.forEach((p) => add(1, p.address, POLICY_SELECTORS.pegKeeperUpdate));
+    }
     if (env.KEEPER_ENABLE_SKY !== "0") {
       const dogRaw = String(env.KEEPER_SKY_DOG_ADDRESS ?? "").trim();
       const spotterRaw = String(env.KEEPER_SKY_SPOTTER_ADDRESS ?? "").trim();

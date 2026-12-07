@@ -13,6 +13,7 @@ import * as S from "../../evm_live_signer.mjs";
 import { keeperLiveSpec, parseSkyTakes } from "../../keeper_live_plans.mjs";
 import { hiddenEdgesLiveSpec } from "../../../evm_hidden_edges_bot/hidden_edges_live_plans.mjs";
 import { armedEnv, createMockEvm, tempDir, word, writeKeyFile } from "./live_harness.mjs";
+import { pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
 const A = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
 const WAD = 10n ** 18n;
@@ -31,7 +32,7 @@ async function open(dir, mock, { prefix = "KEEPER", spec = keeperLiveSpec({}), e
   return { session, events };
 }
 const pk = (mock, extra = {}) => ({ id: "pk", chainId: 1, kind: "EOA", to: POOL, data: E.encodePegKeeperUpdate({ beneficiary: mock.signer.address }), value: 0n, expectedProfitWei: 10n ** 16n, ...extra });
-const POOLS = { KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "p", address: POOL }]) };
+const POOLS = { KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(POOL, { id: "p" })]) };
 const positive = () => createMockEvm({ onCall: () => ({ result: `0x${word(50n * WAD)}` }) });
 const evcBatchRaw = (items) => E.encodeFunctionCall(E.EOA_SIGNATURES.evcBatch, [items.map((i) => [i.targetContract, i.onBehalfOfAccount, i.value ?? 0n, i.data])]);
 /** The liquidation + its risk-reducing unwind, as the Euler builder emits it: liquidate, redeem collateral to the swapper, repay, disable, verify no debt. */

@@ -61,6 +61,7 @@ import {
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, evmHeadToGateHead, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
+import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
@@ -663,6 +664,8 @@ export async function runCycle({
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
+    // W69 status truth: the shared EVM mode fields (keepers_evm/evm_status_mode.mjs) name the effective mode.
+    ...evmStatusModeFields(live, { disarmedBroadcastCapable: BROADCAST_CAPABLE }),
     dryRunOnly: !live,
     liveArmed: Boolean(live),
     broadcastCapable: live ? true : BROADCAST_CAPABLE,
@@ -750,7 +753,7 @@ export async function runCycle({
     alerts++;
     appendEvent(eventsFile, { ts: nowMs, type: "ALERT", cycle, scanner: scan.scanner, plan });
     say(
-      `ALERT ${plan.regime} ${plan.routeKind} [${plan.chainName}] ${plan.opportunityId} dir=${plan.direction} flash=$${plan.optimalFlashUsd} net=$${plan.netProfitUsd} dry-run only`,
+      `ALERT ${plan.regime} ${plan.routeKind} [${plan.chainName}] ${plan.opportunityId} dir=${plan.direction} flash=$${plan.optimalFlashUsd} net=$${plan.netProfitUsd} ${live ? "armed session open (live outcome in liveExecution)" : "dry-run only"}`,
     );
   }
 
@@ -840,9 +843,10 @@ export async function runCycle({
   const nextgenRedemptionParArb = {
     schema: NEXTGEN_REDEMPTION_GATE_SCHEMA,
     runnerWired: true,
-    liveArmed: false,
-    liveBroadcastCapable: BROADCAST_CAPABLE,
-    broadcastsAttempted: 0,
+    // W69 status truth: the effective mode and this cycle's real broadcast count (the gate itself never sends)
+    liveArmed: Boolean(live),
+    liveBroadcastCapable: live ? true : BROADCAST_CAPABLE,
+    broadcastsAttempted: Number.isSafeInteger(liveExecution?.broadcast) ? liveExecution.broadcast : 0,
     verifiedRails: [...VERIFIED_REDEMPTION_RAIL_IDS],
     liveStateAvailable: liveDepegState?.available === true,
     liveStateVerified: liveDepegState?.verified === true,

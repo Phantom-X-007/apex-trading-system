@@ -32,6 +32,7 @@ import {
 } from "../keepers_evm/evm_live_signer.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
+import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
@@ -47,7 +48,6 @@ import {
 } from "./euler_evc_scanner.mjs";
 import {
   FOUR_PRIVATE_BUILDERS,
-  GWEI as NEXTGEN_GWEI,
   SCHEMA as NEXTGEN_REVM_GATE_SCHEMA,
   evaluateHiddenEdgeBundle,
   planMultiBuilderPrivateFanout,
@@ -665,6 +665,64 @@ export function evaluateHiddenEdgeWithRevmGate(params = {}) {
   };
 }
 
+/**
+ * W69 status truth: the revm multi-builder gate telemetry written into keeper_status.json, built ONLY from values this
+ * cycle observed. Before W69 the cycle fed evaluateHiddenEdgeWithRevmGate a made-up simulation ($3000 ETH, 12 gwei /
+ * 0.05 gwei, head block 22_000_500 + cycle, simReverted false, a $25 net when the plan had none) and wrote the verdict.
+ * The scan plane runs no revm simulation, so no plan is accepted or rejected here: each entry says the simulation is
+ * unavailable and carries the scan's real head block (`summary.block`), the PGA advisory gas price actually applied, and
+ * the plan's own net estimate, each null when the cycle did not observe it. Status only: nothing here reaches a signer
+ * (armed plans go to live.execute before this runs).
+ */
+export function hiddenEdgesRevmGateTelemetry({ scans = [], chainIdOf = () => null, feeWeiForChain = () => null, live = null, liveExecution = null } = {}) {
+  const evaluations = [];
+  for (const scan of scans) {
+    const rawChainId = chainIdOf(scan?.scanner);
+    const chainId = Number.isSafeInteger(rawChainId) && rawChainId > 0 ? rawChainId : null;
+    const rawHead = scan?.summary?.block;
+    const headBlock = (typeof rawHead === "bigint" && rawHead > 0n) || (Number.isSafeInteger(rawHead) && rawHead > 0) ? rawHead : null;
+    const rawGas = chainId === null ? null : feeWeiForChain(chainId);
+    const gasPriceWei = typeof rawGas === "bigint" && rawGas > 0n ? rawGas : null;
+    for (const plan of Array.isArray(scan?.plans) ? scan.plans : []) {
+      const net =
+        typeof plan?.expectedNetUsdMicro === "bigint" ? plan.expectedNetUsdMicro
+          : typeof plan?.netProfitUsdMicro === "bigint" ? plan.netProfitUsdMicro
+            : null;
+      evaluations.push({
+        scanner: scan.scanner,
+        opportunityId: plan?.opportunityId ?? null,
+        chainId,
+        simulation: "unavailable",
+        accepted: null,
+        reasons: ["REVM_SIMULATION_UNAVAILABLE"],
+        headBlock,
+        gasPriceWei,
+        gasPriceSource: gasPriceWei === null ? "unavailable" : "pga_advisory",
+        nativeUsdMicro: null,
+        nativeUsdSource: "unavailable",
+        expectedNetUsdMicro: net,
+      });
+    }
+  }
+  return {
+    schema: NEXTGEN_REVM_GATE_SCHEMA,
+    runnerWired: false,
+    simulation: "unavailable",
+    liveArmed: Boolean(live),
+    liveBroadcastCapable: live ? true : BROADCAST_CAPABLE,
+    broadcastsAttempted: Number.isSafeInteger(liveExecution?.broadcast) ? liveExecution.broadcast : 0,
+    publicMempoolAllowed: false,
+    zeroMempoolLeakage: true,
+    privateBuilders: [...FOUR_PRIVATE_BUILDERS],
+    planCount: evaluations.length,
+    evaluatedCount: 0,
+    acceptedCount: 0,
+    rejectedCount: 0,
+    unavailableCount: evaluations.length,
+    evaluations,
+  };
+}
+
 export {
   FLEET_KERNELS_CONTRACT,
   FOUR_PRIVATE_BUILDERS,
@@ -710,6 +768,8 @@ export async function runCycle(ctx) {
     schema: SCHEMA_VERSION,
     ts: nowMs,
     cycle,
+    // W69 status truth: the shared EVM mode fields (keepers_evm/evm_status_mode.mjs) name the effective mode.
+    ...evmStatusModeFields(live, { disarmedBroadcastCapable: BROADCAST_CAPABLE }),
     armed: Boolean(live),
     dryRun: !live,
     broadcastCapable: live ? true : BROADCAST_CAPABLE,
@@ -777,64 +837,8 @@ export async function runCycle(ctx) {
   }
 
   let alerts = 0;
-  const revmEvaluations = [];
-  const evalNowMs = Math.max(1, Math.floor(nowMs));
   for (const scan of [firepit, morpho, euler]) {
-    const proto = scan.scanner === "morpho" ? "morpho_preliq" : scan.scanner === "euler" ? "euler_evc" : "firepit";
-    const oppKind = scan.scanner === "firepit" ? "firepit_release" : scan.scanner === "morpho" ? "preliquidation" : "liquidation";
     for (const plan of scan.plans) {
-      const planChain = String(plan.chain || "ethereum").toLowerCase();
-      const targetChain = planChain === "base" ? "base" : "ethereum";
-      const targetChainId = targetChain === "base" ? 8453 : 1;
-      const gasUsed = 280_000n;
-      const pgaGasPriceWei = feeWeiForChain(targetChainId);
-      const gasPriceWei = pgaGasPriceWei ?? (targetChain === "base" ? 50_000_000n : 12n * NEXTGEN_GWEI);
-      const gasCostWei = gasUsed * gasPriceWei;
-      const rawUsdMicro =
-        typeof plan.expectedNetUsdMicro === "bigint" && plan.expectedNetUsdMicro > 0n
-          ? plan.expectedNetUsdMicro
-          : typeof plan.netProfitUsdMicro === "bigint" && plan.netProfitUsdMicro > 0n
-            ? plan.netProfitUsdMicro
-            : 25_000_000n;
-      const estNetWei = (rawUsdMicro * 10n ** 18n) / 3_000_000_000n;
-      const netWei = estNetWei > 2_000_000_000_000_000n ? estNetWei : 2_000_000_000_000_000n;
-      const builderTipWei = netWei / 5n;
-      const safetyMarginWei = 500_000_000_000_000n;
-      const gated = evaluateHiddenEdgeWithRevmGate({
-        chain: targetChain,
-        protocol: proto,
-        opportunityKind: oppKind,
-        revm: {
-          simEngine: "local_revm",
-          simReverted: false,
-          simulatedGasUsed: gasUsed,
-          gasSafetyCeiling: 600_000n,
-          gasPriceWei,
-          builderTipWei,
-          flashFeeWei: 0n,
-          grossProfitWei: netWei + gasCostWei + builderTipWei + safetyMarginWei,
-          safetyMarginWei,
-          simStateBlock: 22_000_500 + cycle,
-          headBlock: 22_000_500 + cycle,
-          simTsMs: evalNowMs,
-          nowMs: evalNowMs,
-        },
-        flashblocksElapsedMs: 45,
-        rpcRttMs: 15,
-        env: { HIDDEN_EDGES_LIVE_ARMED: "0" },
-      });
-      revmEvaluations.push({
-        scanner: scan.scanner,
-        opportunityId: plan.opportunityId ?? null,
-        chain: gated.chain,
-        inclusionPath: gated.inclusionPath,
-        accepted: gated.accepted,
-        builderCount: gated.builderCount,
-        selectedBuilders: gated.selectedBuilders,
-        publicMempoolAllowed: gated.publicMempoolAllowed,
-        reasons: gated.reasons,
-      });
-
       const key = alertKey(plan);
       const last = lastAlerts.get(key);
       if (last !== undefined && cycle - last < REALERT_EVERY_CYCLES) continue;
@@ -842,7 +846,7 @@ export async function runCycle(ctx) {
       alerts++;
       appendEvent(eventsFile, { ts: nowMs, type: "ALERT", cycle, scanner: scan.scanner, plan });
       const who = plan.borrower ?? plan.violator ?? plan.tokenJarId;
-      say(`ALERT ${plan.kind} ${scan.scanner} ${String(who).startsWith("0x") ? maskAddress(who) : who} dry-run only, nothing broadcast`);
+      say(`ALERT ${plan.kind} ${scan.scanner} ${String(who).startsWith("0x") ? maskAddress(who) : who} ${live ? "armed session open (live outcome in liveExecution)" : "dry-run only, nothing broadcast"}`);
     }
   }
   const scanners = {};
@@ -850,20 +854,14 @@ export async function runCycle(ctx) {
     scanners[scan.scanner] = { status: scan.status, error: scan.error ?? null, evaluated: scan.results.length, plans: scan.plans.length, summary: scan.summary };
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
   }
-  const nextgenRevmMultiBuilder = {
-    schema: NEXTGEN_REVM_GATE_SCHEMA,
-    runnerWired: true,
-    liveArmed: false,
-    liveBroadcastCapable: BROADCAST_CAPABLE,
-    broadcastsAttempted: 0,
-    publicMempoolAllowed: false,
-    zeroMempoolLeakage: true,
-    privateBuilders: [...FOUR_PRIVATE_BUILDERS],
-    evaluatedCount: revmEvaluations.length,
-    acceptedCount: revmEvaluations.filter((e) => e.accepted).length,
-    rejectedCount: revmEvaluations.filter((e) => !e.accepted).length,
-    evaluations: revmEvaluations,
-  };
+  const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };
+  const nextgenRevmMultiBuilder = hiddenEdgesRevmGateTelemetry({
+    scans: [firepit, morpho, euler],
+    chainIdOf: (name) => scanChainIds[name] ?? null,
+    feeWeiForChain,
+    live,
+    liveExecution,
+  });
   let acceleratorTelemetry = null;
   if (accelerator && typeof accelerator.recordCycleLatency === "function" && cycleMonoStartNs !== null) {
     const cycleMonoEndNs = process.hrtime.bigint();

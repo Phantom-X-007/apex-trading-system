@@ -163,6 +163,7 @@ test("keeper_runner armed SIGTERM mid-cycle: the lock is held until the cycle fi
   const blockTs = 1_700_050_000n;
   // PR #731 review r6 P1-1: the signer's head is the scan's (0x1400100): a plan priced past signer head + 1 is refused
   const mock = createMockEvm({ headNumber: 0x1400100n, onCall: ({ to }) => (to === POOL ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
+  mock.state.headHash = `0x${"ab".repeat(32)}`; // W68 scan price trust (#774): the signer hosts and the scan are on ONE chain
   const hold = holdFirstEstimate(mock);
   const stateDir = path.join(dir, "state", "keepers_evm");
   const lockDir = path.join(dir, "locks");

@@ -35,7 +35,7 @@ import { aggregate3Return, answerBatch, decodeAggregate3Calls, isAttested, paren
 
 const NOW_S = 1_800_000_000;
 const KEEPER = "0x9999999999999999999999999999999999999999";
-const POOL = { id: "pk0", address: "0x1111111111111111111111111111111111111111" };
+const POOL = { id: "pk0", address: "0x1111111111111111111111111111111111111111", lpTokenAddress: "0x2222222222222222222222222222222222222222" };
 const DOG = "0xd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
 const VAT = "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
 const CLIP = "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
