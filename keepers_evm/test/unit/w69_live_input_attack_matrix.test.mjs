@@ -798,6 +798,19 @@ describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base
     }
   });
 
+  // ---- W69 round 3 (OpenAI review of #826 at ce0558cf) ---------------------------------------------------------------
+  it("round 3 #826-1: an outlier far ahead plus an honest pair ONE block apart: the pair decides at its lower head and broadcasts", async () => {
+    for (const multihop of [false, true]) {
+      const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });
+      const ahead = () => evmPersona.headerLiar(world, { lie: (j, b) => ({ ...j, number: quantity(b.number + 10n) }) });
+      const behind = () => evmPersona.stale(world, { blocksBehind: 1n });
+      for (const scan of [[ahead(), evmPersona.honest(world), behind()], [ahead(), behind(), evmPersona.honest(world)], [evmPersona.honest(world), behind(), ahead()]]) {
+        const res = await armedCycle({ world, scan, live: [evmPersona.honest(world), evmPersona.honest(world)], multihop });
+        assert.equal(res.bundles.length, 1, `${multihop ? "multihop" : "pegkeeper"}: ${jsonBig(refusalsOf(res))} ${jsonBig(res.c?.backrunMultihop?.error ?? res.c?.keepers?.curve_pegkeeper_v2?.error ?? null)}`);
+      }
+    }
+  });
+
   it("latency: the armed cycle adds no sequential round trip (every quorum read runs in parallel)", { skip: process.env.APEX_TRUST_LATENCY !== "1" && "set APEX_TRUST_LATENCY=1 to measure" }, async () => {
     for (const multihop of [false, true]) {
       const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });

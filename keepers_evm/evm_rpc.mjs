@@ -1766,9 +1766,15 @@ export function makeFailoverEvmRpc(
       const tops = new Map();
       for (const v of eligible) if (!(tops.get(hostOf[v.idx]) >= v.block.number)) tops.set(hostOf[v.idx], v.block.number);
       const sorted = [...tops.values()].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-      const agreed = sorted[1];
-      const pair = agreed !== undefined && sorted.filter((n) => n >= agreed && n <= agreed + PREFERRED_MAX_LAG_BLOCKS).length >= 2;
-      const common = pair ? agreed : sorted.filter((n) => n + PREFERRED_MAX_LAG_BLOCKS >= freshest)[1];
+      // W69 round 3 (Codex @ ce0558cf): search every head, highest first, for a block that two distinct providers both
+      // reached within PREFERRED_MAX_LAG_BLOCKS of it (an outlier far ahead plus an honest pair one block apart: the pair
+      // decides at the lower of its two heads, which both have); only without any such pair, the old fallback
+      let common;
+      for (let i = 1; i < sorted.length && common === undefined; i += 1) {
+        const h = sorted[i];
+        if (sorted.filter((n) => n >= h && n <= h + PREFERRED_MAX_LAG_BLOCKS).length >= 2) common = h;
+      }
+      if (common === undefined) common = sorted.filter((n) => n + PREFERRED_MAX_LAG_BLOCKS >= freshest)[1];
       if (common !== undefined) pool = eligible.filter((v) => v.block.number === common);
     }
     const t = now();
