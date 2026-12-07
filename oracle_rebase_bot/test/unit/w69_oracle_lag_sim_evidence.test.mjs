@@ -192,7 +192,8 @@ describe("W69 simulation supplier: a real eth_call of the exact plan at the atte
     ["providers disagree on the profit by 1 raw unit", { probes: [simProbe("a.example"), simProbe("b.example", { actual: PROFIT + 1n })] }, "SIM_PROVIDER_DISAGREE", null],
     ["providers disagree on the base fee", { probes: [simProbe("a.example"), simProbe("b.example", { baseFee: GWEI + 1n })] }, "SIM_PROVIDER_DISAGREE", null],
     ["a stale block: one provider's head is past the simulated block", { probes: [simProbe("a.example"), simProbe("b.example", { head: BLOCK + 1n })] }, "SIM_BLOCK_STALE", /head 101 > simulated 100/],
-    ["a provider's block N is not the evidence block (fork / reorg)", { probes: [simProbe("a.example"), simProbe("b.example", { hash: FORK }), simProbe("c.example")] }, "SIM_BLOCK_MISMATCH", /b\.example/],
+    // #816 round 6: with two providers a forked one leaves too few attesting; with three, the two on the evidence block attest
+    ["a provider's block N is not the evidence block (fork / reorg)", { probes: [simProbe("a.example"), simProbe("b.example", { hash: FORK })] }, "SIM_BLOCK_MISMATCH", /b\.example/],
     ["the evidence block is not the scan block", { world: attested({ prov: provenance({ blockNumber: BLOCK - 1n }) }) }, "SIM_BLOCK_MISMATCH", /not the scan block/],
     ["the evidence names no block", { world: attested({ prov: null }) }, "SIM_EVIDENCE_BLOCK_UNKNOWN", null],
     ["no executor address", { env: { ...ENV, ORACLE_REBASE_EXECUTOR_V3_ADDRESS_1: "" } }, "SIM_NO_EXECUTOR", null],

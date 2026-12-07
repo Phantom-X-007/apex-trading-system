@@ -71,259 +71,136 @@ function probe(provider, { fault = null, faultOn = "exact" } = {}) {
 }
 const simulate = (probes, { fromHint = null } = {}) => S.simulatePlanAtBlock({ probes, built: builtPlan(), block: { number: BLOCK, hash: hashOf(BLOCK) }, fromHint, now: () => NOW_MS });
 
-const PROVIDER_FAULTS = {
-  "rate limit -32005": () => new RS.RpcAnswerError("too many requests", -32005),
-  "internal error -32603": () => new RS.RpcAnswerError("internal error", -32603),
-  "-32000 request timed out": () => new RS.RpcAnswerError("request timed out", -32000),
+// #816 round 6 (redesign): a provider ATTESTS only with a fully well-formed success on every call at the pinned hash;
+// any other answer, of any shape, means it does not attest (it can neither veto nor pass a plan). >= 2 distinct
+// attesting providers must AGREE. Every response shape the cross-vendor reviews used in rounds 1-5 is swept below.
+const RATE = () => new RS.RpcAnswerError("too many requests", -32005);
+const TIMEOUT = () => new RS.RpcAnswerError("request timed out", -32000);
+const code3 = (data) => () => new RS.RpcAnswerError("execution reverted", 3, data);
+let deep = { code: 3, data: "0x" };
+for (let i = 0; i < 40; i += 1) deep = { data: deep };
+const IP_MAX = E.encodeV3Error("InsufficientProfit(uint256,uint256)", [PROFIT, Signer.MAX_UINT256]);
+const SHAPES = {
+  // errors
+  "rate limit -32005": () => { throw RATE(); },
+  "timeout -32000": () => { throw TIMEOUT(); },
+  "internal -32603": () => { throw new RS.RpcAnswerError("internal error", -32603); },
+  "transport down": () => { throw new RS.RpcTransportError("down", { network: true }); },
+  "revert code 3, no data": () => { throw code3()(); },
+  "revert code 3, 0x": () => { throw code3("0x")(); },
+  "revert StepFailed": () => { throw code3(E.encodeV3Error("StepFailed(uint256)", [1n]))(); },
+  "revert Unauthorized": () => { throw code3(E.encodeV3Error("Unauthorized()"))(); },
+  "-32000 execution reverted": () => { throw new RS.RpcAnswerError("execution reverted: x", -32000); },
+  "-32000 invalid jump": () => { throw new RS.RpcAnswerError("invalid jump destination", -32000); },
+  "-32603 wrapping code 3": () => { throw new RS.RpcAnswerError("internal error", -32603, { originalError: { code: 3, data: "0x" } }); },
+  "-32603 cause reverted": () => { throw new RS.RpcAnswerError("internal error", -32603, { cause: { reverted: true } }); },
+  "-32603 body echo with code 3": () => { throw new RS.RpcAnswerError("internal error", -32603, { body: { error: { code: 3 } } }); },
+  "40-deep nested code 3": () => { throw new RS.RpcAnswerError("internal error", -32603, deep); },
+  "unknown block with request echo": () => { throw new RS.RpcAnswerError("resource not found", -32001, { request: { params: [{ data: "0xdeadbeef" }] } }); },
+  "gas required exceeds": () => { throw new RS.RpcAnswerError("gas required exceeds allowance", -32000); },
+  // results
+  null: () => null,
+  "empty string": () => "",
+  "odd hex": () => "0x1",
+  "unexpected bytes": () => "0xdeadbeef",
+  "structured reverted 0x": () => ({ reverted: true, returnData: "0x" }),
+  "structured success with error": () => ({ success: true, returnData: "0x", error: { code: 3, message: "execution reverted" } }),
+  "structured status 0": () => ({ status: "0x0", returnData: "0x" }),
 };
-// fail closed: anything not positively a provider fault vetoes (Codex review of #816 at a8e32147)
-const CALL_ANSWERS = {
-  "data-less revert, code 3": () => new RS.RpcAnswerError("execution reverted", 3),
-  "-32000 with revert wording": () => new RS.RpcAnswerError("execution reverted: StepFailed", -32000),
-  "-32603 wrapping revert data": () => new RS.RpcAnswerError("internal error", -32603, E.encodeV3Error("StepFailed(uint256)", [0n])),
-  "out of gas": () => new RS.RpcAnswerError("out of gas", -32000),
-  "Geth -32000 invalid jump destination (no revert data)": () => new RS.RpcAnswerError("invalid jump destination", -32000),
-  "Geth -32000 stack underflow": () => new RS.RpcAnswerError("stack underflow (0 <=> 1)", -32000),
-  "unrecognised -32000 server error": () => new RS.RpcAnswerError("server error", -32000),
-};
+// a forged success: a well-formed answer with a different probed profit (must make attesting providers disagree)
+const FORGED_PROBE = () => { throw new RS.RpcAnswerError("execution reverted", 3, E.encodeV3Error("InsufficientProfit(uint256,uint256)", [PROFIT * 10n, Signer.MAX_UINT256])); };
 
-describe("N2: a provider's own RPC fault is no answer, never a veto", () => {
-  for (const [name, fault] of Object.entries(PROVIDER_FAULTS)) {
-    for (const faultOn of ["operator", "probe", "exact", "gas"]) {
-      it(`${name} on ${faultOn} from 1 of 3 providers: the other 2 attest`, async () => {
-        const res = await simulate([probe("a.example"), probe("b.example"), probe("c.example", { fault, faultOn })]);
-        assert.equal(res.refusedReason, undefined, RS.safeJson(res));
-        assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
-        assert.equal(res.simulation.profitRaw, PROFIT);
-      });
-    }
-    it(`${name} from 1 of 2 providers: refused SIM_UNATTESTED (cannot reach 2 attesting providers), not SIM_REVERTED`, async () => {
-      const res = await simulate([probe("a.example"), probe("b.example", { fault, faultOn: "exact" })]);
-      assert.equal(res.refusedReason, "SIM_UNATTESTED", RS.safeJson(res));
-      assert.equal(res.simulation, undefined);
+function shaped(provider, call, fn) {
+  const base = probe(provider);
+  return {
+    provider,
+    async call(method, params) {
+      const tx = params?.[0];
+      if (method === "eth_blockNumber" && call === "head") return fn();
+      if (method === "eth_getBlockByNumber" && call === "block") return fn();
+      if (method === "eth_estimateGas" && call === "gas") return fn();
+      if (method === "eth_call" && tx?.data === SEL_OPERATOR && call === "operator") return fn();
+      if (method === "eth_call" && tx?.data !== SEL_OPERATOR) {
+        const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${tx.data.slice(10)}`);
+        if (minProfit === Signer.MAX_UINT256 && call === "probe") return fn();
+        if (minProfit !== Signer.MAX_UINT256 && call === "exact") return fn();
+      }
+      return base.call(method, params);
+    },
+  };
+}
+
+describe("#816 round 6: one provider can neither veto nor pass; >= 2 agreeing well-formed successes decide", () => {
+  const CALLS = ["operator", "probe", "exact", "gas", "head", "block"];
+  for (const warm of [false, true]) {
+    it(`sweep (${warm ? "warm" : "cold"}): ${Object.keys(SHAPES).length} shapes x ${CALLS.length} calls, 3 and 2 providers`, async () => {
+      const bad = [];
+      for (const call of CALLS) {
+        for (const [name, fn] of Object.entries(SHAPES)) {
+          // a hex gas estimate is a well-formed answer (the max of attesting estimates is used: it can only overstate cost)
+          if (call === "gas" && (name === "odd hex" || name === "unexpected bytes")) continue;
+          // a head ABOVE the block is a well-formed (if inflated) head: covered by the dedicated staleness test below
+          if (call === "head" && name === "unexpected bytes") continue;
+          const opts = { fromHint: warm ? OPERATOR : null };
+          // 3 providers: the two honest decide; c never attests with a non-success
+          const r3 = await simulate([probe("a.example"), probe("b.example"), shaped("c.example", call, fn)], opts);
+          if (r3.refusedReason || JSON.stringify(r3.simulation?.providers) !== JSON.stringify(["a.example", "b.example"])) bad.push(`3:${call}:${name}:${r3.refusedReason ?? r3.simulation.providers}`);
+          // 2 providers: one honest is never enough
+          const r2 = await simulate([probe("a.example"), shaped("c.example", call, fn)], opts);
+          if (!r2.refusedReason || r2.simulation) bad.push(`2:${call}:${name}:passed`);
+        }
+      }
+      assert.deepEqual(bad, []);
     });
   }
 
-  for (const [name, answer] of Object.entries(CALL_ANSWERS)) {
-    it(`${name} on the plan call from 1 of 3 providers still vetoes`, async () => {
-      const res = await simulate([probe("a.example"), probe("b.example"), probe("c.example", { fault: answer, faultOn: "exact" })]);
-      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-      assert.equal(res.simulation, undefined);
-    });
-  }
-
-  it("a sibling call's provider fault never hides the same provider's revert (code 3 0x on plan + -32005 on gas)", async () => {
-    const mixed = {
-      provider: "c.example",
-      async call(method, params) {
-        const p = probe("c.example");
-        if (method === "eth_estimateGas") throw new RS.RpcAnswerError("too many requests", -32005);
-        if (method === "eth_call" && params[0].data !== SEL_OPERATOR) {
-          const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${params[0].data.slice(10)}`);
-          if (minProfit !== Signer.MAX_UINT256) throw new RS.RpcAnswerError("execution reverted", 3, "0x");
-        }
-        return p.call(method, params);
-      },
-    };
-    const res = await simulate([probe("a.example"), probe("b.example"), mixed]);
-    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-    assert.equal(res.simulation, undefined);
+  it("staleness: the highest attesting head refuses a stale simulation (accepted trade-off: one inflated head forces a refusal, never a pass)", async () => {
+    const ahead = await simulate([probe("a.example"), probe("b.example"), shaped("c.example", "head", () => q(BLOCK + 1n))]);
+    assert.equal(ahead.refusedReason, "SIM_BLOCK_STALE", RS.safeJson(ahead));
+    const inflated = await simulate([probe("a.example"), probe("b.example"), shaped("c.example", "head", () => "0xdeadbeef")]);
+    assert.equal(inflated.refusedReason, "SIM_BLOCK_STALE", "documented liveness cost");
+    assert.equal(inflated.simulation, undefined);
+    const below = await simulate([probe("a.example"), shaped("c.example", "head", () => q(BLOCK - 1n))]);
+    assert.notEqual(below.refusedReason, undefined, "a provider whose head is below the block it served does not attest");
   });
 
-  it("a probe that reverts with anything but InsufficientProfit still vetoes when a sibling call has a provider fault", async () => {
-    const wrongProbe = {
-      provider: "c.example",
-      async call(method, params) {
-        if (method === "eth_estimateGas") throw new RS.RpcAnswerError("too many requests", -32005);
-        if (method === "eth_call" && params[0].data !== SEL_OPERATOR) {
-          const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${params[0].data.slice(10)}`);
-          if (minProfit === Signer.MAX_UINT256) throw revertErr("StepFailed(uint256)", [1n]);
-        }
-        return probe("c.example").call(method, params);
-      },
-    };
-    const res = await simulate([probe("a.example"), probe("b.example"), wrongProbe]);
-    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-  });
-
-  // Codex review of 855ab739 (round 2): every call a provider answered is judged before any sibling fault counts
-  const RATE = () => new RS.RpcAnswerError("too many requests", -32005);
-  const TIMEOUT = () => new RS.RpcAnswerError("request timed out", -32000);
-  const ipErr = (minProfitArg) => new RS.RpcAnswerError("execution reverted", 3, E.encodeV3Error("InsufficientProfit(uint256,uint256)", [PROFIT, minProfitArg]));
-  /** provider c with per-call overrides: each is () => value or throws */
-  function custom(provider, { probeFn, exactFn, gasFn, opFn, headFn } = {}) {
-    const base = probe(provider);
-    return {
-      provider,
-      async call(method, params) {
-        if (method === "eth_blockNumber" && headFn) return headFn();
-        if (method === "eth_estimateGas" && gasFn) return gasFn();
-        if (method === "eth_call" && params[0].data === SEL_OPERATOR && opFn) return opFn();
-        if (method === "eth_call" && params[0].data !== SEL_OPERATOR) {
-          const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${params[0].data.slice(10)}`);
-          if (minProfit === Signer.MAX_UINT256 && probeFn) return probeFn();
-          if (minProfit !== Signer.MAX_UINT256 && exactFn) return exactFn();
-        }
-        return base.call(method, params);
-      },
-    };
-  }
-  const throws = (mk) => () => { throw mk(); };
-  const three = (c, opts) => simulate([probe("a.example"), probe("b.example"), c], opts);
-
-  it("R2-1: a structured {reverted:true} exact result vetoes even with a sibling gas fault or probe timeout", async () => {
-    const reverted = () => ({ reverted: true, returnData: "0x" });
-    for (const c of [custom("c.example", { exactFn: reverted, gasFn: throws(RATE) }), custom("c.example", { exactFn: reverted, probeFn: throws(TIMEOUT) })]) {
-      const res = await three(c);
-      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-    }
-  });
-
-  it("R2-2a: a probe InsufficientProfit with the wrong minProfit arg is malformed even when gas is rate-limited", async () => {
-    const res = await three(custom("c.example", { probeFn: throws(() => ipErr(10n)), gasFn: throws(RATE) }));
-    assert.equal(res.refusedReason, "SIM_RETURN_MALFORMED", RS.safeJson(res));
-  });
-
-  it("R2-2b: a valid structured InsufficientProfit probe + rate-limited gas is no answer (3 providers attest, 2 -> SIM_UNATTESTED)", async () => {
-    const structuredProbe = () => ({ reverted: true, returnData: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [PROFIT, Signer.MAX_UINT256]) });
-    const c = () => custom("c.example", { probeFn: structuredProbe, gasFn: throws(RATE) });
-    const ok = await three(c());
-    assert.equal(ok.refusedReason, undefined, RS.safeJson(ok));
-    assert.deepEqual(ok.simulation.providers, ["a.example", "b.example"]);
-    const two = await simulate([probe("a.example"), c()]);
-    assert.equal(two.refusedReason, "SIM_UNATTESTED", RS.safeJson(two));
-  });
-
-  it("R2-3: revert evidence nested inside a -32603 envelope vetoes (string data, code 3 under data.data)", async () => {
-    for (const mk of [
-      () => new RS.RpcAnswerError("internal error", -32603, "execution reverted"),
-      () => new RS.RpcAnswerError("internal error", -32603, { data: { code: 3, message: "execution reverted", data: "0x" } }),
-      () => new RS.RpcAnswerError("internal error", -32603, { data: { code: 3, data: "0x" } }),
+  it("a forged well-formed success (different probed profit) refuses SIM_PROVIDER_DISAGREE with 3 or 2 providers", async () => {
+    for (const probes of [
+      [probe("a.example"), probe("b.example"), shaped("c.example", "probe", FORGED_PROBE)],
+      [probe("a.example"), shaped("c.example", "probe", FORGED_PROBE)],
     ]) {
-      const res = await three(custom("c.example", { exactFn: throws(mk) }));
-      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
+      const r = await simulate(probes);
+      assert.equal(r.refusedReason, "SIM_PROVIDER_DISAGREE", RS.safeJson(r));
     }
   });
 
-  it("R2-4: an operator() revert vetoes even when the same provider's eth_blockNumber timed out", async () => {
-    const res = await three(custom("c.example", { headFn: throws(TIMEOUT), opFn: throws(() => new RS.RpcAnswerError("execution reverted", 3)) }));
-    assert.equal(res.refusedReason, "SIM_EXECUTOR_UNREADABLE", RS.safeJson(res));
+  it("every provider reverting the plan the same way is labelled SIM_REVERTED; all faulting is SIM_UNATTESTED", async () => {
+    const step = SHAPES["revert StepFailed"];
+    const rev = await simulate([shaped("a.example", "exact", step), shaped("b.example", "exact", step)]);
+    assert.equal(rev.refusedReason, "SIM_REVERTED", RS.safeJson(rev));
+    const down = await simulate([shaped("a.example", "exact", SHAPES["rate limit -32005"]), shaped("b.example", "exact", SHAPES["rate limit -32005"])]);
+    assert.equal(down.refusedReason, "SIM_UNATTESTED", RS.safeJson(down));
   });
 
-  for (const warm of [false, true]) it(`exhaustive (${warm ? "warm: operator cached, plan calls sent early" : "cold"}): over every (operator, probe, exact, gas) outcome mix of provider c, any veto refuses, faults alone never veto`, async () => {
-    const IP_MAX = E.encodeV3Error("InsufficientProfit(uint256,uint256)", [PROFIT, Signer.MAX_UINT256]);
-    const code3 = () => new RS.RpcAnswerError("execution reverted", 3);
-    const OP = { normal: null, fault: throws(RATE), veto: throws(code3) };
-    const PROBE = {
-      normal: null, normalStructured: () => ({ reverted: true, returnData: IP_MAX }), fault: throws(TIMEOUT),
-      vetoErr: throws(code3), vetoWrongArg: throws(() => ipErr(10n)), vetoNoRevert: () => "0x",
-    };
-    const EXACT = { normal: null, fault: throws(RATE), vetoErr: throws(code3), vetoStructured: () => ({ reverted: true, returnData: "0x" }), vetoBytes: () => "0xdeadbeef" };
-    const GAS = { normal: null, fault: throws(() => new RS.RpcAnswerError("internal error", -32603)), vetoErr: throws(code3), vetoZero: () => "0x0" };
-    const bad = [];
-    for (const [on, of] of Object.entries(OP)) for (const [pn, pf] of Object.entries(PROBE)) for (const [en, ef] of Object.entries(EXACT)) for (const [gn, gf] of Object.entries(GAS)) {
-      const names = [on, pn, en, gn];
-      const anyVeto = names.some((n) => n.startsWith("veto"));
-      const anyFault = names.includes("fault");
-      const res = await three(custom("c.example", { opFn: of ?? undefined, probeFn: pf ?? undefined, exactFn: ef ?? undefined, gasFn: gf ?? undefined }), { fromHint: warm ? OPERATOR : null });
-      const label = names.join("/");
-      // an operator() fault stops that provider before the plan calls run, so its later vetoes are never asked for
-      // (on the warm path the plan calls are sent with the cached operator in parallel, so their vetoes ARE asked)
-      const vetoAsked = on === "veto" || (anyVeto && (on !== "fault" || warm));
-      if (vetoAsked) { if (!res.refusedReason) bad.push(`${label}: passed`); continue; }
-      const want = anyFault ? ["a.example", "b.example"] : ["a.example", "b.example", "c.example"];
-      if (res.refusedReason || JSON.stringify(res.simulation.providers) !== JSON.stringify(want)) bad.push(`${label}: ${res.refusedReason ?? res.simulation.providers}`);
-    }
-    assert.deepEqual(bad, []);
-  });
-
-  // Codex review of 29ce6d87 (round 3)
-  it("R3-1: warm path, operator() rate-limited and the exact call reverted: SIM_REVERTED (the early answer is judged)", async () => {
-    const res = await three(custom("c.example", { opFn: throws(RATE), exactFn: throws(() => new RS.RpcAnswerError("execution reverted", 3, "0x")) }), { fromHint: OPERATOR });
-    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-  });
-
-  it("R3-2: a structured reverted operator() result vetoes even when the header read timed out", async () => {
-    const res = await three(custom("c.example", { headFn: throws(TIMEOUT), opFn: () => ({ reverted: true, returnData: "0x" }) }));
-    assert.equal(res.refusedReason, "SIM_EXECUTOR_UNREADABLE", RS.safeJson(res));
-  });
-
-  it("R3-3: nested revert evidence vetoes inside an unknown-block-shaped error and at any depth", async () => {
-    let deep = { code: 3, data: "0x" };
-    for (let i = 0; i < 10; i++) deep = { data: deep };
-    for (const mk of [
-      () => new RS.RpcAnswerError("resource not found", -32001, { data: { code: 3, data: "0x" } }),
-      () => new RS.RpcAnswerError("internal error", -32603, deep),
-    ]) {
-      const res = await three(custom("c.example", { exactFn: throws(mk) }));
-      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-    }
-  });
-
-  it("R3-over-refusal: hex metadata (a request id) in a provider fault is not revert evidence", async () => {
-    const res = await three(custom("c.example", { exactFn: throws(() => new RS.RpcAnswerError("too many requests", -32005, { requestId: "0xabcdef01" })) }));
-    assert.equal(res.refusedReason, undefined, RS.safeJson(res));
-    assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
-  });
-
-  // Codex review of 03327eaf (round 4)
-  it("R4-1: a JSON-RPC revert answer sent with HTTP 400 is the node's answer; a 429 rate-limit body stays a transport fault", async () => {
-    const httpRpc = (status, error) => RS.makeRpc("https://c.example/rpc", {
-      retries: 0,
-      fetchImpl: async (_u, init) => ({ ok: status < 300, status, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, error }) }),
-    });
-    await assert.rejects(httpRpc(400, { code: 3, message: "execution reverted", data: "0x" }).call("eth_call", [{ to: EXECUTOR, data: "0x" }, "latest"]),
-      (e) => e instanceof RS.RpcAnswerError && e.code === 3);
-    await assert.rejects(httpRpc(429, { code: -32005, message: "too many requests" }).call("eth_call", [{ to: EXECUTOR, data: "0x" }, "latest"]),
-      (e) => e instanceof RS.RpcTransportError);
-    // end to end: provider c's 400 revert vetoes
-    const c400 = { provider: "c.example", call: (m, p) => (m === "eth_call" && p[0].data !== SEL_OPERATOR && E.abiDecode(BATCH_IN, `0x${p[0].data.slice(10)}`)[2] !== Signer.MAX_UINT256
-      ? httpRpc(400, { code: 3, message: "execution reverted", data: "0x" }).call(m, p) : probe("c.example").call(m, p)) };
-    const res = await three(c400);
-    assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-  });
-
-  it("R4-2: an execution failure wrapped in a provider-fault envelope vetoes (nested originalError / cause)", async () => {
-    for (const mk of [
-      () => new RS.RpcAnswerError("internal error", -32603, { originalError: { code: -32000, message: "max code size exceeded" } }),
-      () => new RS.RpcAnswerError("internal error", -32603, { cause: { reverted: true } }),
-      () => new RS.RpcAnswerError("too many requests", -32005, { originalError: { code: -32015, message: "something odd" } }),
-    ]) {
-      const res = await three(custom("c.example", { exactFn: throws(mk) }));
-      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-    }
-  });
-
-  it("R4-3: an unknown-block answer that echoes the request calldata is no answer (not a veto)", async () => {
-    const echo = () => new RS.RpcAnswerError("resource not found", -32001, { request: { method: "eth_call", params: [{ to: EXECUTOR, data: "0xdeadbeef" }] } });
-    const res = await three(custom("c.example", { exactFn: throws(echo) }));
-    assert.equal(res.refusedReason, undefined, RS.safeJson(res));
-    assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
-  });
-
-  it("R4-4: warm path, operator changed and the header timed out: the stale operator's early revert does not veto", async () => {
+  it("warm path: a stale cached operator's early answers never count; the fresh operator's do", async () => {
     const STALE = A(0x0a0a);
-    // every provider rejects plan calls sent from the stale operator (Unauthorized), like the real executor
-    const opAware = (provider, { headTimeout = false } = {}) => ({
-      provider,
-      async call(method, params) {
-        if (method === "eth_blockNumber" && headTimeout) throw TIMEOUT();
-        const tx = params[0];
-        if ((method === "eth_call" || method === "eth_estimateGas") && tx?.data !== SEL_OPERATOR && tx?.from && tx.from.toLowerCase() !== OPERATOR.toLowerCase()) {
-          throw revertErr("Unauthorized()");
-        }
-        return probe(provider).call(method, params);
-      },
-    });
-    const res = await simulate([opAware("a.example"), opAware("b.example"), opAware("c.example", { headTimeout: true })], { fromHint: STALE });
-    // a and b answer operator() = OPERATOR (!= STALE), re-simulate from OPERATOR and attest; c timed out on its header
+    const res = await simulate([probe("a.example"), probe("b.example"), shaped("c.example", "operator", () => { throw RATE(); })], { fromHint: STALE });
     assert.equal(res.refusedReason, undefined, RS.safeJson(res));
     assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
   });
 
-  it("a call-shaped revert from operator() still refuses SIM_EXECUTOR_UNREADABLE", async () => {
-    const res = await simulate([probe("a.example"), probe("b.example"), probe("c.example", { fault: CALL_ANSWERS["data-less revert, code 3"], faultOn: "operator" })]);
-    assert.equal(res.refusedReason, "SIM_EXECUTOR_UNREADABLE", RS.safeJson(res));
+  it("scan path: makeRpc keeps retry/failover for provider-fault HTTP answers (round-5 regression)", async () => {
+    let n = 0;
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body);
+      n += 1;
+      if (String(url).includes("primary")) return { ok: false, status: 429, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32005, message: "rate", data: null } }) };
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: body.method === "eth_chainId" ? "0x1" : { number: "0x64", timestamp: q(TS), hash: hashOf(100n), baseFeePerGas: q(GWEI) } }) };
+    };
+    const rpc = RS.makeFailoverRpc(["https://primary.example.invalid", "https://secondary.example.invalid"], { expectChainId: 1, fetchImpl, retries: 0, retryDelayMs: 0 });
+    const head = await RS.getHead(rpc);
+    assert.equal(head.number, 100n);
+    assert.ok(n >= 2);
   });
 });
 

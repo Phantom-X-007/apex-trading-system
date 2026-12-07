@@ -466,17 +466,28 @@ describe("4. Strict revert & return-data check in simulatePlanAtBlock", () => {
     };
   }
 
-  it("a data-less revert on 1 of 3 providers vetoes as SIM_REVERTED (never ignored as unanswered)", async () => {
+  // #816 round 6 (redesign): a provider attests only with a fully well-formed success; anything else (here a data-less
+  // revert) means it does not attest. Two agreeing providers at the pinned hash outvote it; with only two providers it
+  // leaves too few attesting, so the plan is still refused.
+  it("a data-less revert on 1 of 3 providers does not attest: the 2 agreeing providers decide; with 2 providers it refuses", async () => {
     const datalessRevert = () => { throw new RS.RpcAnswerError("execution reverted", 3); };
     for (const hook of [{ exactFn: datalessRevert }, { probeFn: datalessRevert }, { gasFn: datalessRevert }]) {
-      const res = await S.simulatePlanAtBlock({
+      const three = await S.simulatePlanAtBlock({
         probes: [customProbe("a.example"), customProbe("b.example"), customProbe("c.example", hook)],
         built: builtPlan(),
         block: { number: BLOCK, hash: hashOf(BLOCK) },
         now: () => NOW_MS,
       });
-      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-      assert.equal(res.simulation, undefined);
+      assert.equal(three.refusedReason, undefined, RS.safeJson(three));
+      assert.deepEqual(three.simulation.providers, ["a.example", "b.example"]);
+      const two = await S.simulatePlanAtBlock({
+        probes: [customProbe("a.example"), customProbe("c.example", hook)],
+        built: builtPlan(),
+        block: { number: BLOCK, hash: hashOf(BLOCK) },
+        now: () => NOW_MS,
+      });
+      assert.notEqual(two.refusedReason, undefined, RS.safeJson(two));
+      assert.equal(two.simulation, undefined);
     }
   });
 

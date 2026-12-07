@@ -22,7 +22,7 @@ import {
   MIN_ATTESTING_PROVIDERS, createLiveOracleLagEvidenceSource, decodeBlockHeader, guardExclusiveResult,
   readAttestedLatestHead, readAttestedOracleRounds,
 } from "./oracle_lag_live_inputs.mjs";
-import { MAX_UINT256, functionSelector, isProviderRpcError, isUnknownBlockRpcError, isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
+import { MAX_UINT256, functionSelector, isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
 import { abiDecode } from "../keepers_evm/executor_v3_encoder.mjs";
 
 export const SIM_EVIDENCE_SCHEMA = "apex.oracle_rebase_bot.oracle_lag_sim_evidence.v1";
@@ -35,43 +35,15 @@ const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const settled = (fn) => Promise.resolve().then(fn).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
 const refuse = (refusedReason, detail = null) => ({ refusedReason, ...(detail ? { detail: String(detail).slice(0, 96) } : {}) });
 const maxBig = (xs) => xs.reduce((a, b) => (b > a ? b : a));
-// W69 #815 follow-up (N2): an error is "no answer" from that provider (it can neither veto nor attest; the >= 2 distinct
-// attesting providers rule still has to be met by the others) ONLY when it is positively a provider fault: transport,
-// unknown block, or isProviderRpcError (rate limit -32005, internal -32603 / -32002, timeout / busy / upstream wording;
-// it is false for anything revert-shaped, incl. -32603 wrapping code 3 or revert data). Everything else fails closed and
-// vetoes: revert data, code 3, revert wording, and any unrecognised execution error (e.g. Geth -32000 "invalid jump
-// destination", "stack underflow", which carry no revert data).
-// #816 round 3 (Codex review of 855ab739): isProviderRpcError looks only at the outer error and the first nesting levels,
-// so a -32603 envelope with data "execution reverted", or code 3 under error.data.data, still read as a provider fault.
-// A provider fault must carry NO revert evidence anywhere in the error: code 3, call-failure wording, or a hex data
-// string (revert bytes, even a bare "0x") at any depth.
-const CALL_EVIDENCE_WORDING_RE = /revert|invalid opcode|invalid jump|out of gas|gas required exceeds|insufficient (?:funds|balance)|nonce|stack (?:underflow|overflow|limit)|vm execution|execution error|write protection|call depth|return data out of bounds|max code size|contract creation|precompile|invalid code/i;
-// #816 round 5: revert evidence anywhere in an error, by an ALLOW-list for faults rather than a list of bad shapes:
-//  - any nested error-shaped object (it has a numeric code) must itself be a recognised provider fault or unknown-block
-//    answer; an unrecognised nested error (e.g. -32000 "max code size exceeded" under data.originalError) is evidence
-//  - structured revert markers (reverted: true, success: false, status 0) and code 3 are evidence
-//  - call-failure wording in any string is evidence; hex counts as revert bytes only under revert-data keys
-//  - request echoes (request / params / body / payload ...) are the caller's own calldata, never evidence
-const REVERT_DATA_KEYS = new Set(["data", "returnData", "output", "result", "revert", "revertData", "error", "originalError", "cause"]);
-const ECHO_KEYS = new Set(["request", "requests", "params", "body", "payload", "requestBody", "call", "tx", "transaction", "url", "headers", "stack"]);
-const isFaultShape = (o) => isProviderRpcError(o) || isUnknownBlockRpcError(o);
-function hasCallEvidence(v, depth = 0, seen = new Set(), key = "data") {
-  if (depth > 32 || v === null || v === undefined) return false;
-  if (typeof v === "string") return CALL_EVIDENCE_WORDING_RE.test(v) || (REVERT_DATA_KEYS.has(key) && /^0x(?:[0-9a-fA-F]{2})*$/.test(v));
-  if (typeof v !== "object" || seen.has(v)) return false;
-  seen.add(v);
-  if (Number(v.code) === 3) return true;
-  if (v.reverted === true || v.success === false || v.status === 0 || v.status === "0x0" || v.status === false) return true;
-  if (typeof v.message === "string" && CALL_EVIDENCE_WORDING_RE.test(v.message)) return true;
-  if (depth > 0 && v.code !== undefined && v.code !== null && Number.isFinite(Number(v.code)) && !isFaultShape(v)) return true;
-  for (const k of Object.keys(v)) {
-    if (k === "code" || ECHO_KEYS.has(k)) continue;
-    if (hasCallEvidence(v[k], depth + 1, seen, k)) return true;
-  }
-  return false;
-}
-// #816 round 4: the unknown-block class gets the same deep revert-evidence scan as the provider-fault class
-const isUnansweredError = (err) => Boolean(err?.transport === true || ((isUnknownBlockRpcError(err) || isProviderRpcError(err)) && !hasCallEvidence(err)));
+// #816 round 6 (redesign): no error classification. A provider ATTESTS only with a fully well-formed successful answer to
+// every call (operator(), the InsufficientProfit probe, the exact plan call, eth_estimateGas) at the pinned block hash.
+// Anything else from a provider, whatever its shape (an error, a revert, a timeout, a malformed or contradictory
+// result), means that provider does not attest: it can neither veto nor pass a plan. Safety comes from requiring >= 2
+// distinct attesting providers that AGREE (same profit, operator and base fee): two EVMs executing the same call at the
+// same pinned block hash are deterministic, so one provider answering differently is faulty or off-chain and is
+// outvoted only when two others agree, and a disagreement between attesting providers refuses. The executor's
+// on-chain minProfit check still bounds any loss to gas. Five rounds of classifying RPC error shapes kept finding new
+// shapes in both directions; this removes the classifier instead of extending it.
 
 /** Enforce strict XOR on a simulation result: `{ simulation }` OR `{ refusedReason }`, never both and never neither. */
 export const guardSimulationResult = (res) => guardExclusiveResult(res, "simulation", "SIM_RESULT_INVALID");
@@ -79,6 +51,7 @@ export const guardSimulationResult = (res) => guardExclusiveResult(res, "simulat
 function unwrapCallResult(val) {
   if (typeof val === "string") return HEX_BYTES_RE.test(val) ? { ok: true, hex: val.toLowerCase() } : { ok: false, reverted: false, detail: "non-hex return data" };
   if (val && typeof val === "object" && !Array.isArray(val)) {
+    if (val.error !== undefined) return { ok: false, reverted: false, detail: "result object also carries an error" };
     const raw = val.returnData ?? val.output ?? val.data;
     const hex = typeof raw === "string" && HEX_BYTES_RE.test(raw) ? raw.toLowerCase() : null;
     if (val.reverted === true || val.success === false || val.status === 0 || val.status === "0x0" || val.status === false) return { ok: false, reverted: true, data: hex };
@@ -116,6 +89,7 @@ function checkProbe(built, probe) {
     if (!pu.reverted) return refuse("SIM_RETURN_MALFORMED", `probe:${pu.detail}`);
     hex = pu.data;
   } else {
+    if (!isRevertAnswer(probe.error)) return refuse("PROBE_UNANSWERED");
     hex = revertDataOf(probe.error);
   }
   if (!hex || hex === "0x") return refuse("SIM_REVERTED", "probe:UNDECODED");
@@ -129,8 +103,10 @@ function checkProbe(built, probe) {
 }
 
 /** The exact plan call must succeed with well-formed return data: null (ok) or a refusal. */
+// label only: an error answer with revert evidence is a revert, anything else is no answer (neither attests)
+const isRevertAnswer = (err) => Number(err?.code) === 3 || revertDataOf(err) !== null;
 function checkExact(built, exact) {
-  if (!exact.ok) return refuse("SIM_REVERTED", `plan:${built.v3.decodeRevert(revertDataOf(exact.error) ?? "0x")?.name ?? "UNDECODED"}`);
+  if (!exact.ok) return isRevertAnswer(exact.error) ? refuse("SIM_REVERTED", `plan:${built.v3.decodeRevert(revertDataOf(exact.error) ?? "0x")?.name ?? "UNDECODED"}`) : refuse("PLAN_UNANSWERED");
   const res = unwrapCallResult(exact.value);
   if (!res.ok) return res.reverted ? refuse("SIM_REVERTED", `plan:${(res.data && built.v3.decodeRevert(res.data)?.name) ?? "UNDECODED"}`) : refuse("SIM_RETURN_MALFORMED", `plan:${res.detail}`);
   return checkExactReturn(built, res.hex);
@@ -138,7 +114,7 @@ function checkExact(built, exact) {
 
 /** eth_estimateGas must answer a positive quantity: { gasUsed } or a refusal. */
 function checkGas(built, gas) {
-  if (!gas.ok) return refuse("SIM_REVERTED", `gas:${built.v3.decodeRevert(revertDataOf(gas.error) ?? "0x")?.name ?? "UNDECODED"}`);
+  if (!gas.ok) return isRevertAnswer(gas.error) ? refuse("SIM_REVERTED", `gas:${built.v3.decodeRevert(revertDataOf(gas.error) ?? "0x")?.name ?? "UNDECODED"}`) : refuse("GAS_UNANSWERED");
   try {
     const gasUsed = quantityToBig(gas.value, "eth_estimateGas");
     if (gasUsed <= 0n) throw new Error("zero");
@@ -159,6 +135,7 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
   const tag = { blockHash: block.hash, requireCanonical: true };
   const numTag = toQuantity(block.number);
   const excluded = [];
+  const revertedPlan = [];
   const reads = await Promise.all(probes.map(async (p) => {
     const ask = (method, params) => settled(() => p.call(method, params));
     const out = (reason) => { excluded.push({ provider: p.provider, reason }); return null; }; // no witness, never a contradiction
@@ -171,56 +148,55 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     const [blk, head, op] = pre
       ? [{ ok: true, value: pre }, { ok: true, value: pre.headBlock }, await ask("eth_call", [{ to: built.to, data: SEL_OPERATOR }, tag])]
       : await Promise.all([ask("eth_getBlockByNumber", [numTag, false]), ask("eth_blockNumber", []), ask("eth_call", [{ to: built.to, data: SEL_OPERATOR }, tag])]);
-    const veto = (reason, detail) => ({ provider: p.provider, ...refuse(reason, detail) });
-    const isFault = (r) => !r.ok && isUnansweredError(r.error);
-    // #816 round 3: an operator() call answer vetoes even when this provider's header reads failed
-    if (!op.ok && !isFault(op)) return veto("SIM_EXECUTOR_UNREADABLE", "operator() reverted");
-    // #816 round 4: a structured reverted result from operator() vetoes too, before any header fault can exclude this provider
-    if (op.ok && unwrapCallResult(op.value).reverted) return veto("SIM_EXECUTOR_UNREADABLE", "operator() reverted");
-    // #816 round 4: on the warm path the plan calls were already sent with the cached operator; a veto they returned must
-    // not be dropped when this provider's header or operator() read faulted
-    // (only when the early calls used THIS round's operator: if operator() answered a different address, the early
-    // calls ran from a stale operator and their reverts say nothing about the plan)
-    const opNow = (() => { if (!op.ok) return null; const r = unwrapCallResult(op.value); return r.ok && WORD_RE.test(r.hex) ? `0x${r.hex.slice(26)}` : null; })();
-    const earlyVeto = async () => {
-      if (!early || (op.ok && opNow !== fromHint)) return null;
-      const [ep, ee, eg] = await early;
-      const c = [isFault(ep) ? null : checkProbe(built, ep), isFault(ee) ? null : checkExact(built, ee), isFault(eg) ? null : checkGas(built, eg)];
-      const v = c.find((x) => x?.refusedReason);
-      return v ? { provider: p.provider, ...v } : null;
-    };
-    if (!blk.ok || !blk.value || !head.ok) return (await earlyVeto()) ?? out(!blk.ok || !blk.value ? "BLOCK_UNAVAILABLE" : "HEAD_UNREADABLE");
-    if (!op.ok) return (await earlyVeto()) ?? out("OPERATOR_UNREADABLE");
+    // Every early return below is "this provider does not attest" (with the reason kept for the refusal detail); a
+    // well-formed revert of the PLAN itself is remembered only to label a refusal SIM_REVERTED when too few attest.
+    if (!blk.ok || !blk.value || !head.ok) return out(!blk.ok || !blk.value ? "BLOCK_UNAVAILABLE" : "HEAD_UNREADABLE");
+    // (label only: a revert says the address is not an executor; anything else is just no answer)
+    if (!op.ok) return out(Number(op.error?.code) === 3 || revertDataOf(op.error) !== null ? "SIM_EXECUTOR_UNREADABLE operator() reverted" : "OPERATOR_UNREADABLE");
     let header, headBlock, baseFee;
     try {
       header = pre ? pre.header : decodeBlockHeader(blk.value);
       headBlock = pre ? pre.headBlock : quantityToBig(head.value, "eth_blockNumber");
       baseFee = pre ? (typeof pre.baseFee === "bigint" ? pre.baseFee : quantityToBig(null, "baseFeePerGas")) : quantityToBig(blk.value.baseFeePerGas, "baseFeePerGas");
     } catch {
-      return { provider: p.provider, ...refuse(header ? "SIM_HEAD_OR_BASE_FEE_MALFORMED" : "SIM_BLOCK_MISMATCH") };
+      return out(header ? "SIM_HEAD_OR_BASE_FEE_MALFORMED" : "SIM_BLOCK_MISMATCH");
     }
-    // the provider's block at this number is not the block the oracle evidence was read at (a fork, or a reorg since)
-    if (header.number !== block.number || header.hash !== block.hash) return { provider: p.provider, ...refuse("SIM_BLOCK_MISMATCH") };
+    // the provider's block at this number is not the block the evidence was read at (a fork, or a reorg since)
+    if (header.number !== block.number || header.hash !== block.hash) return out("SIM_BLOCK_MISMATCH");
+    // a provider that served block N but reports a head below N contradicts itself: it does not attest
+    if (headBlock < block.number) return out("HEAD_BELOW_BLOCK");
     const opRes = unwrapCallResult(op.value);
     const from = opRes.ok && WORD_RE.test(opRes.hex) ? `0x${opRes.hex.slice(26)}` : null;
-    if (!from || !/^0x0{24}/.test(opRes.hex) || !isValidAddress(from)) return { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() is not a non-zero address") };
+    if (!from || !/^0x0{24}/.test(opRes.hex) || !isValidAddress(from)) return out("SIM_EXECUTOR_UNREADABLE operator() is not a non-zero address");
+    // warm path: the early calls count only when they were sent from the operator this round reads
     const [probe, exact, gas] = await (early && from === fromHint ? early : sim(from));
-    // #816 round 3: judge EVERY call this provider answered first (structured results and error answers alike); a veto
-    // from any of them wins. Only when none vetoes does a provider fault on some call make this provider unanswered.
-    const probeCheck = isFault(probe) ? null : checkProbe(built, probe);
-    const exactCheck = isFault(exact) ? null : checkExact(built, exact);
-    const gasCheck = isFault(gas) ? null : checkGas(built, gas);
-    for (const c of [probeCheck, exactCheck, gasCheck]) if (c?.refusedReason) return { provider: p.provider, ...c };
-    for (const [r, what] of [[probe, "probe"], [exact, "plan"], [gas, "gas"]]) if (isFault(r)) return out(`${what.toUpperCase()}_UNANSWERED`);
+    const probeCheck = checkProbe(built, probe);
+    const exactCheck = checkExact(built, exact);
+    const gasCheck = checkGas(built, gas);
+    const failed = [probeCheck, exactCheck, gasCheck].find((c) => c?.refusedReason);
+    if (failed) {
+      const planReverted = failed.refusedReason === "SIM_REVERTED" && /:(?!UNDECODED)/.test(String(failed.detail ?? ""));
+      if (planReverted) revertedPlan.push({ provider: p.provider, detail: failed.detail });
+      return out(`${failed.refusedReason}${failed.detail ? ` ${failed.detail}` : ""}`);
+    }
     return { provider: p.provider, from, headBlock, baseFee, actual: probeCheck.actual, gasUsed: gasCheck.gasUsed };
   }));
   const answered = reads.filter(Boolean);
-  const refused = answered.find((r) => r.refusedReason);
-  if (refused) return guardSimulationResult(refuse(refused.refusedReason, `${refused.provider}${refused.detail ? ` ${refused.detail}` : ""}`));
   const providers = [...new Set(answered.map((r) => r.provider))].sort();
-  if (providers.length < minProviders) return guardSimulationResult(refuse("SIM_UNATTESTED", excluded.map((e) => `${e.provider}:${e.reason}`).join(",")));
+  if (providers.length < minProviders) {
+    // too few attest: label it SIM_REVERTED when a provider decoded a revert of the plan itself, else SIM_UNATTESTED
+    if (revertedPlan.length) return guardSimulationResult(refuse("SIM_REVERTED", `${revertedPlan[0].provider} ${revertedPlan[0].detail}`));
+    // every excluded provider failed the same named way (e.g. all report the probe did not revert): keep that code
+    const codes = new Set(excluded.map((e) => String(e.reason).split(" ")[0]));
+    const only = codes.size === 1 ? [...codes][0] : null;
+    const detail = excluded.map((e) => `${e.provider}:${e.reason}`).join(",");
+    return guardSimulationResult(refuse(only && only.startsWith("SIM_") ? only : "SIM_UNATTESTED", detail));
+  }
   const a = answered[0];
   if (!answered.every((r) => r.actual === a.actual && r.from === a.from && r.baseFee === a.baseFee)) return guardSimulationResult(refuse("SIM_PROVIDER_DISAGREE"));
+  // staleness uses the HIGHEST head any attesting provider reports (maxBlockLag 0 is never relaxed): one honest provider
+  // already on a newer block must refuse a stale simulation. The trade-off, accepted on purpose: one attesting provider
+  // can force this refusal by inflating its head (a liveness cost only: it can never make a plan pass).
   const headBlock = maxBig([block.number, ...answered.map((r) => r.headBlock)]);
   if (headBlock - block.number > maxBlockLag) return guardSimulationResult(refuse("SIM_BLOCK_STALE", `head ${headBlock} > simulated ${block.number}`));
   const grossProfitWei = typeof built.v3.profitToWei === "function" ? built.v3.profitToWei(a.actual) : null;
