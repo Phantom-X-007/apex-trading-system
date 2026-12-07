@@ -137,3 +137,21 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
 - **Latency check:** `node univ4_fluid_bot/test/bench/latency_bench.mjs 25` times a discovery cycle against a mock RPC.
 - **Supervisor telemetry:** `keeper_status.json` carries `gas_balance_base_units` (exact wei) and `gasObservedAtMs` only while
   the operator balance reading is under 30 s old. A missing or stale reading omits both, so the fleet supervisor fails closed.
+
+## W69 — live UniV4 cycle feed (Lane B)
+
+`univ4_hook_live_feed.mjs` replaces the hand-written `UNIV4_OPPORTUNITIES_JSON` rows when `UNIV4_HOOK_LIVE_FEED_JSON`
+is set (see `env.example`). Per cycle: every provider's head in parallel, the lowest fresh same-chain head pinned, then
+ONE Multicall3 batch (StateView `getSlot0` / `getLiquidity`, PoolManager flash balances, token `decimals`, Chainlink
+`latestRoundData`) at `{blockHash, requireCanonical: true}` on `quorum` distinct providers whose return bytes must be
+identical. Rows and hops carry the `blockNumber` / `blockHash` they were read at. A stale, future, wrong-chain or
+short-quorum head, diverging heads, a reverted, malformed or disagreeing batch refuse the whole sleeve for that cycle
+(`keeper_status.json` `hookLiveFeed.error`); a bad pool, token or price fails only its own cycle. Hop depth is the
+virtual reserve of the current tick range and the cycle input is capped so no hop leaves it; the V4 protocol fee is
+taken out of the price. The pinned head is one provider's claim (EIP-1898 binds only its hash to the canonical chain),
+so the batch opens with Multicall3 `getChainId` / `getBlockNumber` / `getCurrentBlockTimestamp` / `getBasefee` and is
+sent with `gasPrice` = the claimed base fee (an `eth_call` without one runs at BASEFEE 0): every quorum provider's EVM
+attests the header inside the byte-compared bytes, and a claim that differs is `LIVE_FEED_HEADER_MISMATCH` (round 2,
+Gemini P1). Only settlement tokens and the native token read a USD feed, each under its own bound (`tokens.SYM.maxFeedAgeS`,
+else `maxFeedAgeS`, default 3600 s). Read-only check against public RPCs: `node univ4_fluid_bot/test/live/univ4_hook_live_feed_mainnet_check.mjs`;
+latency: `node univ4_fluid_bot/test/bench/univ4_hook_live_feed_bench.mjs`.

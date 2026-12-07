@@ -478,7 +478,8 @@ export function buildUniv4FluidLivePlans({
       skipped.push({ id, reason: gate ? "HOOK_SAFETY_FAILED" : "HOOK_GATE_MISSING" });
       continue;
     }
-    const route = feedById.get(oppId)?.execution ?? routes.get(lc(oppId));
+    const feedRow = feedById.get(oppId);
+    const route = feedRow?.execution ?? routes.get(lc(oppId));
     if (!route) {
       skipped.push({ id, reason: "NO_EXECUTION_ROUTE" });
       continue;
@@ -501,6 +502,9 @@ export function buildUniv4FluidLivePlans({
         id, source: cand.venue ?? (route.path === "UNIV4_UNLOCK" ? "univ4" : "fluid"), chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
         expectedProfitWei: expectedProfitWei ?? (scannerUsd !== null ? usdMicroToWei(scannerUsd, chainNativeUsd) : null),
         floorUsdMicros: floorUsdMicrosOf(cand),
+        // W69: a row priced at a block (the live feed's attested pin) is never simulated or signed below it: a signer
+        // endpoint whose head lags is HEAD_BEHIND_PLAN and the signer fails over (as keepers #774)
+        ...(typeof feedRow?.blockNumber === "bigint" && feedRow.blockNumber > 0n ? { minBlockNumber: feedRow.blockNumber } : {}),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "ROUTE_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
