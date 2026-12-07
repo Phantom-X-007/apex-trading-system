@@ -87,6 +87,7 @@ import {
   VERIFIED_LENDING_PROTOCOLS,
   scanLendingLiquidations,
 } from "./lending_liq_scanner.mjs";
+import { createKlendFeedRpcClient, createKlendLiquidationFeed } from "./kamino_liquidation_feed.mjs";
 import {
   DEFAULT_LST_SLIPPAGE_BUFFER_BP,
   SAMPLE_LST_CLMM_OPPORTUNITIES,
@@ -1498,6 +1499,22 @@ function readWriterConfigFile(file, fsImpl = fs) {
 }
 
 /**
+ * W69: the read-only live Kamino KLend liquidation feed (`kamino_liquidation_feed.mjs`) when `SOL_JITO_KLEND_LIQ_SCAN=1`
+ * (unset / "0" = off; anything else refuses startup). Keyless env only; never signs or sends. Window per cycle:
+ * `SOL_JITO_KLEND_LIQ_MAX_OBLIGATIONS` (default 500, 1..5000).
+ */
+export function createRunnerKlendLiquidationFeed({ env, rpcUrls, fetchImpl = globalThis.fetch, rpc = null } = {}) {
+  assertKeylessEnv(env, "the Kamino liquidation feed");
+  const flag = String(env.SOL_JITO_KLEND_LIQ_SCAN ?? "0").trim() || "0";
+  if (flag !== "0" && flag !== "1") throw new RangeError("SOL_JITO_KLEND_LIQ_SCAN must be 0 or 1");
+  if (flag === "0") return null;
+  const maxObligations = parseOptionalPositiveIntEnv(env, "SOL_JITO_KLEND_LIQ_MAX_OBLIGATIONS", 500, 1);
+  if (maxObligations > 5_000) throw new RangeError("SOL_JITO_KLEND_LIQ_MAX_OBLIGATIONS must be <= 5000");
+  const timeoutMs = parseOptionalPositiveIntEnv(env, "SOL_JITO_RPC_TIMEOUT_MS", 8_000, 500);
+  return createKlendLiquidationFeed({ rpc: rpc ?? createKlendFeedRpcClient({ rpcUrls, fetchImpl, timeoutMs }), maxObligations });
+}
+
+/**
  * Builds the read-only live opportunity producer (SOLJITO-1) from, in order: an injected source; W68's live snapshot refresh
  * (`SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE`, a PR #705 writer config, optionally also writing `SOL_JITO_POOL_SNAPSHOT_FILE`);
  * or the `SOL_JITO_POOL_SNAPSHOT_FILE` reader. Returns null when no source is configured or `SOL_JITO_PRODUCER=0`. Throws on an
@@ -1694,6 +1711,7 @@ export async function runScanOnce({
   live = null,
   opportunityProducer = null,
   tipFloorFeed = null,
+  liquidationFeed = null,
   soakMetrics = SOL_JITO_SOAK_METRICS,
 } = {}) {
   const soakStartNs = process.hrtime.bigint();
@@ -1802,11 +1820,21 @@ export async function runScanOnce({
         : cfg.jitoConfig.microLamportsPerCu,
   };
 
-  const lendingInputs = Array.isArray(obligations)
+  const baseLendingInputs = Array.isArray(obligations)
     ? obligations
     : cfg.useSample
       ? SAMPLE_LENDING_OBLIGATIONS
       : [];
+  // W69: live Kamino obligations (never in --sample, halted or headless); explicit / file entries win on an id collision.
+  // Round 2 F4: the feed's sequential reads run CONCURRENTLY with the opportunity producer (awaited after it), so they never
+  // sit ahead of the producer on the armed hot path. The scan never rejects here (its refusal becomes the cycle's reason).
+  const liqFeedHeadSlot = rpcHead?.slot ?? null;
+  const liqFeedPromise =
+    liquidationFeed && !cfg.useSample && breakerStatus.ok && !rpcError && liqFeedHeadSlot
+      ? Promise.resolve()
+          .then(() => liquidationFeed.scan({ headSlot: liqFeedHeadSlot }))
+          .catch((err) => ({ ok: false, reason: err?.code ?? "KLEND_FEED_ERROR", detail: errText(err, 160), obligations: [] }))
+      : null;
   const baseLstInputs = Array.isArray(lstOpportunities)
     ? lstOpportunities
     : cfg.useSample
@@ -1833,6 +1861,14 @@ export async function runScanOnce({
       }
     }
   }
+  const liqFeedCycle = liqFeedPromise ? await liqFeedPromise : null;
+  // Same rule as the producer (P1-2): reserves read after the head prove a newer head for the scanner's slot gate.
+  if (typeof liqFeedCycle?.observedSlot === "bigint" && liqFeedCycle.observedSlot > (effectiveJitoConfig.currentSlot ?? liqFeedHeadSlot)) {
+    effectiveJitoConfig.currentSlot = liqFeedCycle.observedSlot;
+  }
+  const liveObligations = Array.isArray(liqFeedCycle?.obligations) ? liqFeedCycle.obligations : [];
+  const baseIds = new Set(baseLendingInputs.map((o) => String(o?.obligationId ?? "")));
+  const lendingInputs = [...baseLendingInputs, ...liveObligations.filter((o) => !baseIds.has(String(o?.obligationId ?? "")))];
   const dynamicTip = opportunityProducer?.config?.dynamicTip === true;
   const lstInputs = mergeLstInputs(
     baseLstInputs,
@@ -1919,6 +1955,7 @@ export async function runScanOnce({
   const promotedTriangularIds = new Set();
   let liveCycle = null;
   let liveError = null;
+  let lendingShadowOnlyCount = 0;
   if (live && breakerStatus.ok && !rpcError) {
     try {
       // Upstream inputs may carry a resolved `execution` block (verified encoders); the scanners rebuild their results,
@@ -1941,10 +1978,18 @@ export async function runScanOnce({
           promotedTriangular.push({ ...tri, executable: true, executionStatus: "LIVE_TRIANGULAR_ENABLED" });
         }
       }
+      // Round 2 F4: a lending liquidation with no resolved `execution` block is refused by the executor
+      // (EXECUTION_UNRESOLVED: NO_VERIFIED_ENCODER), so it never takes one of the K live slots; it stays in lendingSummary
+      // and the shadow / keeper telemetry (counted below as shadowOnly).
       const liveCandidates = [
-        ...executableCandidates.map((c) => {
+        ...executableCandidates.flatMap((c) => {
           const src = inputById.get(String(c.obligationId ?? c.opportunityId ?? ""));
-          return src?.execution ? { ...c, execution: src.execution } : c;
+          if (src?.execution) return [{ ...c, execution: src.execution }];
+          if (c.kind === "SOL_LENDING_LIQUIDATION") {
+            lendingShadowOnlyCount += 1;
+            return [];
+          }
+          return [c];
         }),
         ...promotedTriangular,
       ];
@@ -2022,6 +2067,10 @@ export async function runScanOnce({
         bestNetProfitLamports: lendingSummary.best?.netProfitLamports?.toString() || "0",
         bestNetProfitSol: lendingSummary.best?.netProfitSol || "0",
         bestNetProfitUsd: lendingSummary.best?.netProfitUsd || "0",
+        ...(live ? { liveExcludedNoEncoderCount: lendingShadowOnlyCount } : {}),
+        ...(liquidationFeed
+          ? { kaminoLiveFeed: liqFeedCycle ? { ok: liqFeedCycle.ok === true, ...(liqFeedCycle.ok ? { stats: liqFeedCycle.stats } : { reason: liqFeedCycle.reason, detail: liqFeedCycle.detail }) } : { ok: false, reason: "NOT_RUN" } }
+          : {}),
       },
       sanctumLstClmm: {
         scannedCount: lstSummary.scannedCount,
@@ -2194,6 +2243,17 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       return { ok: false, exitCode: 2, armed: true, problems: [`PRODUCER_CONFIG_INVALID (${errText(err, 160)})`] };
     }
   }
+  // W69: the read-only Kamino liquidation feed, also configured before the key / lock / network (bad config refuses here).
+  let liquidationFeed = null;
+  try {
+    if (!deps.obligations) {
+      liquidationFeed = (deps.createLiquidationFeed ?? createRunnerKlendLiquidationFeed)({ env: scannerEnv, rpcUrls: cfg.rpcUrls, fetchImpl: deps.fetchImpl ?? globalThis.fetch });
+    }
+  } catch (err) {
+    log(`[sol_jito_runner] ARMED PREFLIGHT REFUSED (${SOL_ARMED_KEY}=1): klend liquidation feed: ${errText(err, 200)}\n`);
+    process.exitCode = 2;
+    return { ok: false, exitCode: 2, armed: true, problems: [`KLEND_LIQ_FEED_CONFIG_INVALID (${errText(err, 160)})`] };
+  }
   // The live Jupiter legs take the same deep-pool slippage the scanner and producer price with, unless the operator set
   // SOL_JITO_LIVE_SLIPPAGE_BPS explicitly (the leg-2 on-chain profit floor of R-219 is unchanged either way).
   const liveSlippageExplicit = env.SOL_JITO_LIVE_SLIPPAGE_BPS !== undefined && String(env.SOL_JITO_LIVE_SLIPPAGE_BPS).trim() !== "";
@@ -2289,6 +2349,7 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
   const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, fetchImpl, { once: cli.once });
   const scanArgs = {
     env: scannerEnv,
+    liquidationFeed,
     config: cfg,
     breaker,
     ...(deps.nowFn ? { nowFn: deps.nowFn } : {}),
@@ -2635,8 +2696,17 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
   }
   const tipFloorFeed = buildRunnerTipFloorFeed(cfg, deps, deps.fetchImpl ?? globalThis.fetch, { once: cli.once });
+  let liquidationFeed = null;
+  if (!cfg.useSample) {
+    try {
+      liquidationFeed = (deps.createLiquidationFeed ?? createRunnerKlendLiquidationFeed)({ env: keylessScanEnv, rpcUrls: cfg.rpcUrls, fetchImpl: deps.fetchImpl ?? globalThis.fetch });
+    } catch (err) {
+      return fatal(err, "klend liquidation feed");
+    }
+  }
   const scanArgs = {
     env,
+    liquidationFeed,
     config: cfg,
     breaker,
     rpcClient: sharedRpc,
