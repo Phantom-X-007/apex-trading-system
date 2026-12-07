@@ -1631,9 +1631,6 @@ export function depegArmedScanHostProblems(armedConfig, cfg) {
   return problems;
 }
 
-/** The env keys a chain's scan URL list is resolved from (depegChainRpcUrls). */
-const SCAN_URL_KEYS = Object.freeze({ ethereum: ["STABLE_DEPEG_ETH_RPC_URLS", "STABLE_DEPEG_RPC_URLS"] });
-
 /**
  * The armed scan-host problems decidable from the process environment alone, before any file is read: only for a run
  * that the raw env already arms, and only for chains whose every scan-URL key is already set in that env (an unset key
@@ -1641,25 +1638,25 @@ const SCAN_URL_KEYS = Object.freeze({ ethereum: ["STABLE_DEPEG_ETH_RPC_URLS", "S
  * here is decided by the full preflight.
  */
 function earlyArmedScanHostProblems(rawEnv, argv) {
+  // W69 review round 3 (Codex @ 1462e198): decide early ONLY when every key that decides the answer is already set in
+  // the process env (loadEnvFile only fills UNSET keys, so .env cannot change it): the arming flag, the armed chain list
+  // (STABLE_DEPEG_LIVE_CHAIN_IDS), and each armed chain's scan URL key(s) as depegChainRpcUrls reads them. If any is
+  // unset, .env may still supply it (e.g. a different chain list), so the full check after loading .env decides.
   try {
     const args = parseArgs(argv);
-    const arming = resolveLiveArming(rawEnv, depegLiveSpec(rawEnv), { sampleMode: args.offlineSample });
+    const spec = depegLiveSpec(rawEnv);
+    if (rawEnv[spec.armedKey] === undefined || rawEnv.STABLE_DEPEG_LIVE_CHAIN_IDS === undefined) return [];
+    const arming = resolveLiveArming(rawEnv, spec, { sampleMode: args.offlineSample });
     if (!arming.armed) return [];
-    const urls = depegChainRpcUrls(rawEnv);
-    const finalUrls = {};
-    for (const [name, list] of Object.entries(urls)) {
-      const keys = SCAN_URL_KEYS[name] ?? [SCAN_URL_ENV[name]];
-      // final when every key is set, or (ethereum) the chain's own key is set and non-empty
-      const ownSet = rawEnv[keys[0]] !== undefined && splitList(rawEnv[keys[0]] || "").length > 0;
-      if (ownSet || keys.every((k) => rawEnv[k] !== undefined)) finalUrls[name] = list;
+    for (const c of arming.config?.chains instanceof Map ? arming.config.chains.values() : []) {
+      const name = Object.keys(SUPPORTED_CHAINS).find((n) => SUPPORTED_CHAINS[n].chainId === Number(c?.chainId));
+      if (!name) return [];
+      const own = SCAN_URL_ENV[name];
+      if (rawEnv[own] === undefined) return [];
+      // ethereum falls back to STABLE_DEPEG_RPC_URLS when its own list is empty
+      if (name === "ethereum" && splitList(rawEnv[own] || "").length === 0 && rawEnv.STABLE_DEPEG_RPC_URLS === undefined) return [];
     }
-    const problems = depegArmedScanHostProblems(arming.config, { chainRpcUrls: finalUrls });
-    // a chain missing from finalUrls was undecidable here (its list may come from .env): drop its problem
-    return problems.filter((p) => {
-      const id = /chain (\d+):/.exec(p)?.[1];
-      const name = Object.keys(SUPPORTED_CHAINS).find((n) => String(SUPPORTED_CHAINS[n].chainId) === id);
-      return name && Object.hasOwn(finalUrls, name);
-    });
+    return depegArmedScanHostProblems(arming.config, { chainRpcUrls: depegChainRpcUrls(rawEnv) });
   } catch {
     return [];
   }

@@ -14,13 +14,16 @@ import { main } from "../../depeg_runner.mjs";
 const EXECUTOR = `0x${"e6".repeat(20)}`;
 const LIVE = ["https://rpc-alpha.invalid/v1", "https://rpc-beta.invalid/v1"];
 
-async function runWithProcessEnv(extra) {
+async function runWithProcessEnv(extra, { dotenv = null, unset = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-depeg-envorder-"));
   const saved = { ...process.env };
   const realRead = fs.readFileSync;
   const envReads = [];
   fs.readFileSync = function spy(file, ...rest) {
-    if (String(file).replace(/\\/g, "/").endsWith("stablecoin_depeg_bot/.env")) envReads.push(String(file));
+    if (String(file).replace(/\\/g, "/").endsWith("stablecoin_depeg_bot/.env")) {
+      envReads.push(String(file));
+      if (dotenv !== null) return dotenv; // a fake .env served to loadEnvFile (no file is written)
+    }
     return realRead.call(this, file, ...rest);
   };
   const realFetch = globalThis.fetch;
@@ -33,6 +36,7 @@ async function runWithProcessEnv(extra) {
     });
     for (const k of Object.keys(process.env)) if (k.startsWith("STABLE_DEPEG_")) delete process.env[k];
     for (const [k, v] of Object.entries(env)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    for (const k of unset) delete process.env[k];
     let out = "";
     const code = await main(["--once"], { now: () => 1_800_000_000_000, stdout: { write: (s) => { out += s; } }, live: { lockDir: path.join(dir, "locks"), haltFiles: [] } });
     return { code, out, envReads, fetches, statusWritten: fs.existsSync(path.join(dir, "state", "keeper_status.json")) };
@@ -68,5 +72,22 @@ describe("#820 review round 2: the armed scan-host refusal comes before the .env
     assert.match(r.out, /ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain 1: 0 distinct/);
     assert.equal(r.envReads.length, 1, "the .env file is consulted when it could still supply the list");
     assert.equal(r.fetches, 0);
+  });
+
+  it("Codex round-3 repro: the chain list is unset in the process env and .env selects Base: no early Ethereum refusal; .env decides", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-depeg-envorder-base-"));
+    try {
+      const base = armedEnv("STABLE_DEPEG", { keyFile: writeKeyFile(dir), chainId: 8453, executor: EXECUTOR, extra: {
+        STABLE_DEPEG_LIVE_RPC_URLS_8453: LIVE.join(","), STABLE_DEPEG_BASE_RPC_URLS: "https://base-a.invalid/rpc,https://base-b.invalid/rpc",
+      } });
+      const dotenv = Object.entries(base)
+        .filter(([k, v]) => v !== undefined && /^STABLE_DEPEG_LIVE_CHAIN_IDS$|_8453$|^STABLE_DEPEG_BASE_RPC_URLS$/.test(k))
+        .map(([k, v]) => `${k}=${v}`).join("\n");
+      const r = await runWithProcessEnv({ STABLE_DEPEG_ETH_RPC_URLS: "https://scan-only.invalid/rpc" }, { dotenv, unset: ["STABLE_DEPEG_LIVE_CHAIN_IDS"] });
+      assert.equal(r.envReads.length, 1, ".env must be consulted when it can still set the armed chain list");
+      assert.doesNotMatch(r.out, /chain 1: 1 distinct/, r.out);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
