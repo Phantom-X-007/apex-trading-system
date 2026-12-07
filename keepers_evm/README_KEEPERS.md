@@ -41,6 +41,10 @@ W69: PegKeeper rows can come from a file (`KEEPER_PEGKEEPER_POOLS_FILE`, inlined
 start so the scan and the signer's `update()` allowlist read the same rows). `env.example` points at the committed,
 generated `targets/pegkeeper_pools.json` (crvUSD PegKeeperV2s discovered on chain). Regenerate it with
 `node keepers_evm/targets/generate_pegkeeper_targets.mjs`; see `docs/EVM_BOT_TARGETS.md`.
+Round 2 (PR #776 review): file and JSON rows go through one validator (`parsePegKeeperPools`: required `lpTokenAddress`,
+`decimals` 18, `rewardTokenPriceUsd` in (0, 2], no other keys, no symlinked file) before any I/O; `update()` is allowed
+on chain 1 only; an armed start proves every row on chain (crvUSD monetary policy membership, `pool() == lpTokenAddress`)
+on every chain-1 signer read URL before anything is signed, else `PEGKEEPER_NOT_VERIFIED` (exit 2).
 
 ## 3. Operational Runbook & Commands
 

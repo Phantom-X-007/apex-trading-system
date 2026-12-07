@@ -47,6 +47,7 @@ import * as E from "../../executor_v3_encoder.mjs";
 import * as BE from "../../backrun_multihop_auction_engine.mjs";
 import { answerBatch, decodeAggregate3Calls, isAttested, parentOf } from "./attested_multicall_fixture.mjs";
 import { RPC_URL, RPC_URL_B, SIGNER_HEAD_BATCH, aggregate3WordsReturn, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
+import { answerPegKeeperMembership } from "./pegkeeper_membership_fixture.mjs";
 
 const w = (n) => padUint256(BigInt(n));
 const wire = (n) => `0x${BigInt(n).toString(16)}`;
@@ -99,6 +100,8 @@ function nodeReply(body, node, date = null) {
       if (tag && typeof tag === "object" && tag.blockHash !== node.hash) return reply(body, { error: { code: -32000, message: "header not found" } }, date);
       if (body.method === "eth_estimateGas") return ok(wire(230_000));
       const tx = body.params[0];
+      const pkWord = answerPegKeeperMembership(tx, [POOL]); // W69 r2: the armed startup PegKeeper membership proof
+      if (pkWord) return ok(pkWord);
       if (String(tx.to).toLowerCase() === MC) {
         return ok(answerBatch(tx.data, { chain: node.chain ?? 1, number: node.number, parentHash }, (calls) => calls.map((c) => {
           if (c.target.toLowerCase() === FEED) {
@@ -262,7 +265,7 @@ const cometSource = (pricedAtBlock) => ({
 /** An armed session on the createMockEvm chain (signer head 101, Comet.absorb a non-reverting no-op). */
 async function withMockSession({ extraEnv = {}, executor = null, onCall = () => ({ result: "0x" }), estimateGas = 85_000n, scanUrl = null }, fn) {
   const dir = tempDir("apex-w68-r5-mock-");
-  const mock = createMockEvm({ chainId: 1, headNumber: 101n, baseFeeWei: 25n * GWEI, estimateGas, onCall, ...(executor ? { executor } : {}) });
+  const mock = createMockEvm({ chainId: 1, headNumber: 101n, baseFeeWei: 25n * GWEI, estimateGas, onCall, pegKeepers: [POOL], ...(executor ? { executor } : {}) });
   const fetchImpl = async (url, init) => (scanUrl && url === scanUrl ? http503() : mock.fetchImpl(url, init));
   const realFetch = globalThis.fetch;
   globalThis.fetch = fetchImpl;

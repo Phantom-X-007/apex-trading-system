@@ -27,6 +27,19 @@ the file into `KEEPER_PEGKEEPER_POOLS_JSON` before anything reads the env, so th
 `PegKeeperV2.update()` allowlist (`buildEvmCallPolicy`) read the same rows. Setting both the file and a non-empty JSON is
 refused (exit 2 before any I/O).
 
+Round 2 (cross-vendor review P1-1 / P1-2): every row, from the file or from `KEEPER_PEGKEEPER_POOLS_JSON`, goes through
+one validator (`evm_live_signer.parsePegKeeperPools`) before any I/O, so the scanner and the signer always agree: a plain
+object; `address` and `lpTokenAddress` required, non-zero, EIP-55 checksummed or one-case hex, distinct, no duplicate
+addresses; `decimals` 18; `rewardTokenPriceUsd` in (0, 2] USD; optional positive integer `actionDelayS`; any other key
+(`rewardTokenPriceUsdWad`, `estimateCallerProfitSelector`, `beneficiary`, ...) refused. A symlinked, non-regular or
+over-256 KiB file is refused. The call policy grants `update()` on chain 1 only and throws `CALL_POLICY_INVALID` on a
+bad row instead of skipping it. At an armed start, before anything is signed, `openKeeperLive` re-walks
+`crvUSD.minter() -> controllers -> monetary_policy().peg_keepers(i)` on every chain-1 signer read URL (chain-verified,
+pinned to that URL's head) and requires each row to be listed and its `pool()` to equal its `lpTokenAddress`; otherwise
+the session closes and the runner exits 2 (`PEGKEEPER_NOT_VERIFIED`). Measured against mainnet (publicnode, drpc): the
+two committed rows verify in 1.3-2.1 s per URL (40 `eth_call`s in 6 sequential stages, URLs in parallel), once per
+armed start, never on the scan or signing path.
+
 ## Regenerate
 
 ```

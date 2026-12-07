@@ -19,6 +19,7 @@ import { attestingFetch } from "./attested_multicall_fixture.mjs";
 import { CHAINLINK_ETH_USD_MAINNET, LIVE_BROADCAST_CAPABLE, loadRunnerConfig, main as runKeeperMain, openKeeperLive, runKeeperCycle } from "../../keeper_runner.mjs";
 import { MULTICALL3_ADDRESS, createKeeperBreaker, encodeDynamicBytes, makeEvmRpc, padBool, padUint256 } from "../../evm_rpc.mjs";
 import { GWEI, RELAY_URL, RELAY2_URL, RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm, headHashOf, tempDir, testKey, word, writeKeyFile } from "./live_harness.mjs";
+import { pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..", "..");
@@ -459,7 +460,7 @@ test("live config preflight (no I/O): key, https-only endpoints without userinfo
 async function openSession({ dir, mock, prefix = "KEEPER", spec = keeperLiveSpec({}), executor = null, extraEnv = {}, haltFiles = [], breaker, clock } = {}) {
   const keyFile = writeKeyFile(dir);
   // W65: the call policy only admits configured callees; the test pools 0x9001..0x9004 are configured PegKeeper pools
-  const pools = JSON.stringify([0x9001, 0x9002, 0x9003, 0x9004].map((n) => ({ address: A(n) })));
+  const pools = JSON.stringify([0x9001, 0x9002, 0x9003, 0x9004].map((n) => pegKeeperRow(A(n))));
   const env = armedEnv(prefix, { keyFile, executor, extra: { KEEPER_PEGKEEPER_POOLS_JSON: pools, ...extraEnv } });
   const arming = S.resolveLiveArming(env, executor ? { ...spec, requiresV3: () => true } : spec);
   const events = [];
@@ -606,7 +607,7 @@ test("a HALT that appears after signing but before broadcast: nothing leaves the
     return fs.statSync(f, ...rest);
   } };
   const keyFile = writeKeyFile(dir);
-  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: pool }]) } });
+  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(pool)]) } });
   const arming = S.resolveLiveArming(env, keeperLiveSpec({}));
   const session = await S.openEvmLiveSession({ config: arming.config, env, stateDir: path.join(dir, "state"), deps: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [halt], fsImpl } });
   try {
@@ -760,7 +761,8 @@ test("sequencer mode (L2): eth_sendRawTransaction only to the configured sequenc
     const keyFile = writeKeyFile(dir);
     const env = {
       KEEPER_LIVE_ARMED: "1", KEEPER_PRIVATE_KEY_FILE: keyFile, KEEPER_LIVE_CHAIN_IDS: "8453", KEEPER_LIVE_RPC_URLS_8453: RPC_URL,
-      KEEPER_SEQUENCER_URLS_8453: SEQUENCER_URL, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: target }]),
+      // W69 r2: PegKeeper rows grant update() on chain 1 only, so this Base call is an explicit owner row
+      KEEPER_SEQUENCER_URLS_8453: SEQUENCER_URL, KEEPER_ALLOWED_CALLS_JSON: JSON.stringify([{ chainId: 8453, to: target, selector: "0x1c1b8772", maxValueWei: "0" }]),
     };
     const cfg = S.resolveLiveArming(env, keeperLiveSpec({})).config;
     assert.equal(cfg.chains.get(8453).submitMode, "sequencer", "Base defaults to sequencer submission");
@@ -853,7 +855,7 @@ test("keepers_evm main() armed end to end: PegKeeperV2.update(beneficiary) SIMUL
   const stateDir = path.join(dir, "state", "keepers_evm");
   const keyFile = writeKeyFile(dir);
   // review r5: an armed chain reads its signer head from two providers on distinct hosts (main()'s preflight)
-  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ id: "crvusd-usdc", address: pool }]), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
+  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(pool, { id: "crvusd-usdc" })]), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
   const deps = () => ({
     ethRpc: pegKeeperScanRpc(blockTs), now: () => Number(blockTs) * 1000, stdout: { write: () => {} }, stderr: { write: () => {} },
     live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] },
@@ -967,7 +969,7 @@ test("a builder's private eth_sendRawTransaction pool has no block expiry: the r
   const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }), now: () => clock }); // W68 round 8: head on the test clock
   try {
     const keyFile = writeKeyFile(dir);
-    const env = { ...armedEnv("KEEPER", { keyFile }), KEEPER_RELAYS_1: `buildernet=${RELAY_URL}|eth_sendRawTransaction`, KEEPER_DROP_AFTER_MS: "60000", KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: A(0x9006) }]) };
+    const env = { ...armedEnv("KEEPER", { keyFile }), KEEPER_RELAYS_1: `buildernet=${RELAY_URL}|eth_sendRawTransaction`, KEEPER_DROP_AFTER_MS: "60000", KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(A(0x9006))]) };
     const cfg = S.resolveLiveArming(env, keeperLiveSpec({})).config;
     const session = await S.openEvmLiveSession({ config: cfg, env, stateDir: path.join(dir, "state"), deps: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [], now: () => clock } });
     const r = await session.executeOne({ id: "raw", chainId: 1, kind: "EOA", to: A(0x9006), data: `0x1c1b8772${"00".repeat(32)}`, expectedProfitWei: 10n ** 16n });
@@ -1011,7 +1013,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
   const mock = createMockEvm({ onCall: ({ to }) => (to === pool ? { result: `0x${word(liveReturnRaw)}` } : null) });
   try {
     const keyFile = writeKeyFile(dir);
-    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: pool }]), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } });
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(pool)]), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
@@ -1062,7 +1064,7 @@ test("custom KEEPER_HALT_FILE outside stateDir is enforced fail-closed at h1/h2 
   try {
     const keyFile = writeKeyFile(dir);
     const stateDir = path.join(dir, "state");
-    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_HALT_FILE: customHalt, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([{ address: pool }]) } });
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_HALT_FILE: customHalt, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(pool)]) } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     // Note: do NOT pass deps.live.haltFiles — exercise openKeeperLive's real haltFiles assembly (with repoRoot isolated to dir)

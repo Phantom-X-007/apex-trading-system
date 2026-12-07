@@ -14,7 +14,7 @@ import { POLICY_SELECTORS, buildEvmCallPolicy } from "../../evm_live_signer.mjs"
 
 const ROWS = [
   { id: "pk-a", address: "0x1111111111111111111111111111111111111111", decimals: 18, rewardTokenPriceUsd: "1", lpTokenAddress: "0x2222222222222222222222222222222222222222" },
-  { id: "pk-b", address: "0x3333333333333333333333333333333333333333", decimals: 18, rewardTokenPriceUsd: "1" },
+  { id: "pk-b", address: "0x3333333333333333333333333333333333333333", decimals: 18, rewardTokenPriceUsd: "1", lpTokenAddress: "0x4444444444444444444444444444444444444444" },
 ];
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-pk-file-"));
 const write = (name, text) => {
