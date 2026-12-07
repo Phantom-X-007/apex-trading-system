@@ -9,6 +9,7 @@ import {
   tickToSqrtPriceX96, v4TickPriceLimit, V4_MAX_SQRT_PRICE_X96, V4_MAX_TICK,
   V4_MIN_SQRT_PRICE_LIMIT, V4_MIN_SQRT_PRICE_X96, V4_MIN_TICK,
 } from "./flashloan_optimal_sizer.mjs";
+import { openPinnedQuorumSession } from "./univ4_hook_live_feed.mjs";
 
 // Fluid's published deployments/{mainnet,arbitrum,base} and Uniswap v4's deployment registry.
 const DEX_RESOLVER = "0x05bd8269a20c472b148246de20e6852091bf16ff";
@@ -148,7 +149,9 @@ function parseConfig(config) {
     view: address(config.stateView ?? defaults.view),
     vaultResolver: address(config.vaultResolver ?? defaults.resolver),
     dexResolver: address(config.dexReservesResolver ?? DEX_RESOLVER),
+    quorum: Number(configInt(config.quorum ?? 2, "quorum", 2n, 4n)),
     maxHeadAgeMs: configInt(config.maxHeadAgeMs ?? 15_000, "maxHeadAgeMs", 1n, 120_000n),
+    maxHeadSpreadBlocks: configInt(config.maxHeadSpreadBlocks ?? 2, "maxHeadSpreadBlocks", 0n, 8n),
     tickBitmapWords: configInt(config.tickBitmapWords ?? DEFAULT_TICK_BITMAP_WORDS, "tickBitmapWords", 0n, MAX_TICK_BITMAP_WORDS),
     maxInitializedTicksPerPool: configInt(
       config.maxInitializedTicksPerPool ?? DEFAULT_MAX_TICKS_PER_POOL,
@@ -504,25 +507,18 @@ function decodeSource(source, results) {
   return { ...source, feeBps, capacity: capacity < source.maxAmount ? capacity : source.maxAmount };
 }
 
-/** A scan RPC list is same-chain failover. Every subcall is pinned by hash and must see canonical state. */
-export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now() }) {
+/** Quorum-attested discovery: >=2 distinct providers confirm the head and every pinned Multicall3 batch. */
+export async function discoverFluidOpportunities({ rpc = null, providers = null, config, nowMs = Date.now() }) {
   const cfg = parseConfig(config);
-  const read = (method, params) => {
-    assertReadOnlyRpcMethod(method);
-    return rpc.call(method, params);
-  };
-  const [chain, head] = await Promise.all([read("eth_chainId", []), read("eth_getBlockByNumber", ["latest", false])]);
-  if (hexToBigInt(chain) !== BigInt(cfg.chainId)) throw new Error("DISCOVERY_CHAIN_MISMATCH");
-  const blockNumber = hexToBigInt(head?.number, { maxBits: 64 });
-  const timestampMs = hexToBigInt(head?.timestamp, { maxBits: 64 }) * 1000n;
-  const baseFeePerGasWei = hexToBigInt(head?.baseFeePerGas, { maxBits: 128 });
-  const age = BigInt(nowMs) - timestampMs;
-  if (blockNumber === 0n || age < -1000n || age > cfg.maxHeadAgeMs || baseFeePerGasWei === 0n) throw new Error("DISCOVERY_STALE_HEAD");
-  const blockHash = normalizeBytes32(head?.hash, "block hash");
-  const blockTag = { blockHash, requireCanonical: true };
-  const batch = (calls) => {
-    assertReadOnlyRpcMethod("eth_call");
-    return rpc.multicall3(calls, { blockTag, chunkSize: 12 });
+  const session = await openPinnedQuorumSession({
+    providers, rpc, chainId: cfg.chainId, quorum: cfg.quorum, maxHeadAgeMs: cfg.maxHeadAgeMs,
+    maxHeadSpreadBlocks: cfg.maxHeadSpreadBlocks, ns: "DISCOVERY", wrongChainCode: "DISCOVERY_CHAIN_MISMATCH", nowMs,
+  });
+  const blockHash = session.pin.hash;
+  const batch = async (calls, { allowEmpty = false } = {}) =>
+    (allowEmpty && calls.length === 0 ? [] : (await session.readBatch(calls)).rows);
+  const rethrowTrustError = (err) => {
+    if (String(err?.code ?? "").startsWith("DISCOVERY_")) throw err;
   };
   const jobs = [];
   const failures = [];
@@ -565,7 +561,10 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
   for (const source of cfg.sources) {
     job(source.id, sourceReads(source), (rows) => sources.push(decodeSource(source, rows)));
   }
-  const results = await batch(jobs.flatMap((j) => j.calls));
+  const { rows: results, attested } = await session.readBatch(jobs.flatMap((j) => j.calls));
+  const blockNumber = attested.number;
+  const timestampMs = attested.timestampS * 1000n;
+  const baseFeePerGasWei = attested.baseFeePerGasWei;
   let offset = 0;
   for (const { id, calls, consume } of jobs) {
     try {
@@ -580,7 +579,7 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
     .filter((t) => t !== ZERO_ADDRESS).sort();
   // Token decimals and the V4 tick reads below both depend only on the first batch: the decimals request is sent
   // now and awaited after the tick reads, so the two share a round trip.
-  const decimalsRead = batch(tokens.map((t) => request(t, SEL.decimals)));
+  const decimalsRead = batch(tokens.map((t) => request(t, SEL.decimals)), { allowEmpty: true });
   decimalsRead.catch(() => {}); // rethrown by the await below; never an unhandled rejection in between
   // Fluid's getVaultLiquidation(vault, 0) already returns the protocol maximum liquidatable ceiling.
   // Skip redundant extra eth_calls unless caller explicitly configures custom sub-probes or opts into cascade probes.
@@ -633,7 +632,8 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
             }
           });
         }
-      } catch {
+      } catch (err) {
+        rethrowTrustError(err);
         // Optional cascade probes unavailable; keep verified initial ceiling.
       }
     }
@@ -793,7 +793,8 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
                 }
               });
             }
-          } catch {
+          } catch (err) {
+            rethrowTrustError(err);
             // Tick info batch unavailable; directions with pending ticks fail closed to single-tick limit.
           }
         }
@@ -882,7 +883,8 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
           };
         }
       }
-    } catch {
+    } catch (err) {
+      rethrowTrustError(err);
       // Optional StateView.getTickBitmap unavailable on this RPC; pools stay on single-tick fallback.
     }
   }
@@ -915,8 +917,7 @@ export async function discoverFluidOpportunities({ rpc, config, nowMs = Date.now
     chainId: cfg.chainId, blockHash, blockNumber, timestampMs, baseFeePerGasWei, maxHeadAgeMs: cfg.maxHeadAgeMs,
     failures, liquidations: rankedLiquidations, spreads, legs, sources,
     async verifyHead() {
-      const canonical = await read("eth_getBlockByNumber", [head.number, false]);
-      if (canonical?.hash?.toLowerCase() !== blockHash) throw new Error("DISCOVERY_HEAD_REORGED");
+      await session.verifyCanonicalHead("DISCOVERY_HEAD_REORGED");
     },
     async verifyFluidLegs(candidate, amount, inputs) {
       const calls = [];

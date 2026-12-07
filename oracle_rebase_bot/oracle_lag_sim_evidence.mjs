@@ -18,25 +18,67 @@
  * `refusedReason` (+ `detail`). The record is stamped with block number, block hash and providers.
  */
 import { quantityToBig, toQuantity } from "./rpc_safety.mjs";
-import { MIN_ATTESTING_PROVIDERS, decodeBlockHeader } from "./oracle_lag_live_inputs.mjs";
-import { MAX_UINT256, functionSelector, isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
+import {
+  MIN_ATTESTING_PROVIDERS, createLiveOracleLagEvidenceSource, decodeBlockHeader, guardExclusiveResult,
+  readAttestedLatestHead, readAttestedOracleRounds,
+} from "./oracle_lag_live_inputs.mjs";
+import { MAX_UINT256, functionSelector, isUnknownBlockRpcError, isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
+import { abiDecode } from "../keepers_evm/executor_v3_encoder.mjs";
 
 export const SIM_EVIDENCE_SCHEMA = "apex.oracle_rebase_bot.oracle_lag_sim_evidence.v1";
 const SEL_OPERATOR = functionSelector("operator()");
+const SEL_INSUFFICIENT_PROFIT = functionSelector("InsufficientProfit(uint256,uint256)");
 const HASH_RE = /^0x[0-9a-f]{64}$/;
 const WORD_RE = /^0x[0-9a-fA-F]{64}$/;
+const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 
 const settled = (fn) => Promise.resolve().then(fn).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
 const refuse = (refusedReason, detail = null) => ({ refusedReason, ...(detail ? { detail: String(detail).slice(0, 96) } : {}) });
 const maxBig = (xs) => xs.reduce((a, b) => (b > a ? b : a));
+const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err));
+
+/** Enforce strict XOR on a simulation result: `{ simulation }` OR `{ refusedReason }`, never both and never neither. */
+export const guardSimulationResult = (res) => guardExclusiveResult(res, "simulation", "SIM_RESULT_INVALID");
+
+function unwrapCallResult(val) {
+  if (typeof val === "string") return HEX_BYTES_RE.test(val) ? { ok: true, hex: val.toLowerCase() } : { ok: false, reverted: false, detail: "non-hex return data" };
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const raw = val.returnData ?? val.output ?? val.data;
+    const hex = typeof raw === "string" && HEX_BYTES_RE.test(raw) ? raw.toLowerCase() : null;
+    if (val.reverted === true || val.success === false || val.status === 0 || val.status === "0x0" || val.status === false) return { ok: false, reverted: true, data: hex };
+    if (!(val.reverted === false || val.success === true || val.status === 1 || val.status === "0x1" || val.status === true)) return { ok: false, reverted: false, detail: "missing explicit non-reverted status" };
+    return hex !== null ? { ok: true, hex } : { ok: false, reverted: false, detail: "malformed returnData" };
+  }
+  return { ok: false, reverted: false, detail: "empty or non-string return data" };
+}
+
+function checkExactReturn(built, hex) {
+  const [decodeReturn, returnTypes] = [built.decodeReturn ?? built.v3?.decodeReturn ?? null, built.returnTypes ?? built.v3?.returnTypes ?? null];
+  if (typeof decodeReturn === "function" || (Array.isArray(returnTypes) && returnTypes.length > 0)) {
+    if (hex === "0x") return refuse("SIM_RETURN_EMPTY", "plan:empty return data");
+    if ((hex.length - 2) % 64 !== 0 || (Array.isArray(returnTypes) && hex.length < 2 + returnTypes.length * 64)) return refuse("SIM_RETURN_PARTIAL", "plan:partial return data");
+    try {
+      const decoded = typeof decodeReturn === "function" ? decodeReturn(hex) : abiDecode(returnTypes, hex);
+      if (decoded === null || decoded === undefined || decoded === false) return refuse("SIM_RETURN_UNDECODABLE", "plan:undecodable return data");
+    } catch (err) {
+      return refuse(/too short|out of bounds|overrun/i.test(String(err?.message ?? "")) ? "SIM_RETURN_PARTIAL" : "SIM_RETURN_UNDECODABLE", "plan:return decode failed");
+    }
+  } else if (hex !== "0x") {
+    const rev = built.v3?.decodeRevert?.(hex);
+    return rev ? refuse("SIM_REVERTED", `plan:${rev.name}`) : refuse("SIM_RETURN_MALFORMED", "plan:unexpected bytes on void V3 call");
+  }
+  const why = typeof built.checkReturn === "function" ? built.checkReturn(hex) : null;
+  return why ? refuse("SIM_RETURN_MALFORMED", `plan:${why}`) : null;
+}
 
 /**
  * Simulate one built V3 plan ({ to, data, v3: binding }) at block { number, hash } on every probe ([{ provider,
  * call(method, params) }]). `fromHint`: the operator a previous attested simulation read; the simulation is then sent
- * in the same round as the header read and kept only if this round's own operator() read equals it. Returns
+ * in the same round as the header read and kept only if this round's own operator() read equals it. When
+ * `attestedByProvider` is supplied (coalesced head attestation), skips redundant block/head RPCs. Returns
  * { simulation } or { refusedReason, detail? }. Never throws on provider faults.
  */
-export async function simulatePlanAtBlock({ probes = [], built, block, fromHint = null, minProviders = MIN_ATTESTING_PROVIDERS, maxBlockLag = 0n, now = () => Date.now() } = {}) {
+export async function simulatePlanAtBlock({ probes = [], built, block, fromHint = null, attestedByProvider = null, minProviders = MIN_ATTESTING_PROVIDERS, maxBlockLag = 0n, now = () => Date.now() } = {}) {
   const tag = { blockHash: block.hash, requireCanonical: true };
   const numTag = toQuantity(block.number);
   const excluded = [];
@@ -48,32 +90,58 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
       return Promise.all([ask("eth_call", [{ ...tx, data: built.v3.encode(MAX_UINT256) }, tag]), ask("eth_call", [tx, tag]), ask("eth_estimateGas", [tx, numTag])]);
     };
     const early = fromHint ? sim(fromHint) : null;
-    const [blk, head, op] = await Promise.all([ask("eth_getBlockByNumber", [numTag, false]), ask("eth_blockNumber", []), ask("eth_call", [{ to: built.to, data: SEL_OPERATOR }, tag])]);
+    const pre = attestedByProvider?.get(p.provider) ?? null;
+    const [blk, head, op] = pre
+      ? [{ ok: true, value: pre }, { ok: true, value: pre.headBlock }, await ask("eth_call", [{ to: built.to, data: SEL_OPERATOR }, tag])]
+      : await Promise.all([ask("eth_getBlockByNumber", [numTag, false]), ask("eth_blockNumber", []), ask("eth_call", [{ to: built.to, data: SEL_OPERATOR }, tag])]);
     if (!blk.ok || !blk.value || !head.ok) return out(!blk.ok || !blk.value ? "BLOCK_UNAVAILABLE" : "HEAD_UNREADABLE");
-    if (!op.ok) return revertDataOf(op.error) === null ? out("OPERATOR_UNREADABLE") : { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() reverted") };
+    if (!op.ok) return isUnansweredError(op.error) ? out("OPERATOR_UNREADABLE") : { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() reverted") };
     let header, headBlock, baseFee;
     try {
-      header = decodeBlockHeader(blk.value);
-      headBlock = quantityToBig(head.value, "eth_blockNumber");
-      baseFee = quantityToBig(blk.value.baseFeePerGas, "baseFeePerGas");
+      header = pre ? pre.header : decodeBlockHeader(blk.value);
+      headBlock = pre ? pre.headBlock : quantityToBig(head.value, "eth_blockNumber");
+      baseFee = pre ? (typeof pre.baseFee === "bigint" ? pre.baseFee : quantityToBig(null, "baseFeePerGas")) : quantityToBig(blk.value.baseFeePerGas, "baseFeePerGas");
     } catch {
       return { provider: p.provider, ...refuse(header ? "SIM_HEAD_OR_BASE_FEE_MALFORMED" : "SIM_BLOCK_MISMATCH") };
     }
     // the provider's block at this number is not the block the oracle evidence was read at (a fork, or a reorg since)
     if (header.number !== block.number || header.hash !== block.hash) return { provider: p.provider, ...refuse("SIM_BLOCK_MISMATCH") };
-    const from = WORD_RE.test(String(op.value)) ? `0x${op.value.slice(26).toLowerCase()}` : null;
-    if (!from || !/^0x0{24}/.test(op.value) || !isValidAddress(from)) return { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() is not a non-zero address") };
+    const opRes = unwrapCallResult(op.value);
+    const from = opRes.ok && WORD_RE.test(opRes.hex) ? `0x${opRes.hex.slice(26)}` : null;
+    if (!from || !/^0x0{24}/.test(opRes.hex) || !isValidAddress(from)) return { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() is not a non-zero address") };
     const [probe, exact, gas] = await (early && from === fromHint ? early : sim(from));
-    // an error answer that carries no revert payload (unknown block, transport) is no witness; a revert is final
+    // only transport / unknown-block errors count as unanswered; every other error (including a data-less revert) vetoes
     for (const [r, what] of [[probe, "probe"], [exact, "plan"], [gas, "gas"]]) {
-      if (!r.ok && revertDataOf(r.error) === null) return out(`${what.toUpperCase()}_UNANSWERED`);
+      if (!r.ok && isUnansweredError(r.error)) return out(`${what.toUpperCase()}_UNANSWERED`);
     }
-    if (probe.ok) return { provider: p.provider, ...refuse("SIM_PROBE_DID_NOT_REVERT") };
-    const dec = built.v3.decodeRevert(revertDataOf(probe.error));
+    let probeRevertHex;
+    if (probe.ok) {
+      const pu = unwrapCallResult(probe.value);
+      if (pu.ok) return { provider: p.provider, ...refuse("SIM_PROBE_DID_NOT_REVERT") };
+      if (!pu.reverted) return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", `probe:${pu.detail}`) };
+      probeRevertHex = pu.data;
+    } else {
+      probeRevertHex = revertDataOf(probe.error);
+    }
+    if (!probeRevertHex || probeRevertHex === "0x") return { provider: p.provider, ...refuse("SIM_REVERTED", "probe:UNDECODED") };
+    if (probeRevertHex.slice(0, 10) === SEL_INSUFFICIENT_PROFIT && probeRevertHex.length !== 10 + 128) {
+      return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", "probe:partial or trailing InsufficientProfit bytes") };
+    }
+    const dec = built.v3.decodeRevert(probeRevertHex);
     if (dec?.name !== "InsufficientProfit") return { provider: p.provider, ...refuse("SIM_REVERTED", `probe:${dec?.name ?? "UNDECODED"}`) };
+    if (!Array.isArray(dec.args) || dec.args.length !== 2 || typeof dec.args[0] !== "bigint" || dec.args[0] < 0n || dec.args[1] !== MAX_UINT256) {
+      return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", "probe:bad InsufficientProfit args") };
+    }
     for (const [r, what] of [[exact, "plan"], [gas, "gas"]]) {
       if (!r.ok) return { provider: p.provider, ...refuse("SIM_REVERTED", `${what}:${built.v3.decodeRevert(revertDataOf(r.error))?.name ?? "UNDECODED"}`) };
     }
+    const exactRes = unwrapCallResult(exact.value);
+    if (!exactRes.ok) {
+      if (exactRes.reverted) return { provider: p.provider, ...refuse("SIM_REVERTED", `plan:${(exactRes.data && built.v3.decodeRevert(exactRes.data)?.name) ?? "UNDECODED"}`) };
+      return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", `plan:${exactRes.detail}`) };
+    }
+    const retProblem = checkExactReturn(built, exactRes.hex);
+    if (retProblem) return { provider: p.provider, ...retProblem };
     let gasUsed;
     try {
       gasUsed = quantityToBig(gas.value, "eth_estimateGas");
@@ -81,20 +149,20 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     } catch {
       return { provider: p.provider, ...refuse("SIM_GAS_MALFORMED") };
     }
-    return { provider: p.provider, from, headBlock, baseFee, actual: BigInt(dec.args[0]), gasUsed };
+    return { provider: p.provider, from, headBlock, baseFee, actual: dec.args[0], gasUsed };
   }));
   const answered = reads.filter(Boolean);
   const refused = answered.find((r) => r.refusedReason);
-  if (refused) return refuse(refused.refusedReason, `${refused.provider}${refused.detail ? ` ${refused.detail}` : ""}`);
+  if (refused) return guardSimulationResult(refuse(refused.refusedReason, `${refused.provider}${refused.detail ? ` ${refused.detail}` : ""}`));
   const providers = [...new Set(answered.map((r) => r.provider))].sort();
-  if (providers.length < minProviders) return refuse("SIM_UNATTESTED", excluded.map((e) => `${e.provider}:${e.reason}`).join(","));
+  if (providers.length < minProviders) return guardSimulationResult(refuse("SIM_UNATTESTED", excluded.map((e) => `${e.provider}:${e.reason}`).join(",")));
   const a = answered[0];
-  if (!answered.every((r) => r.actual === a.actual && r.from === a.from && r.baseFee === a.baseFee)) return refuse("SIM_PROVIDER_DISAGREE");
+  if (!answered.every((r) => r.actual === a.actual && r.from === a.from && r.baseFee === a.baseFee)) return guardSimulationResult(refuse("SIM_PROVIDER_DISAGREE"));
   const headBlock = maxBig([block.number, ...answered.map((r) => r.headBlock)]);
-  if (headBlock - block.number > maxBlockLag) return refuse("SIM_BLOCK_STALE", `head ${headBlock} > simulated ${block.number}`);
+  if (headBlock - block.number > maxBlockLag) return guardSimulationResult(refuse("SIM_BLOCK_STALE", `head ${headBlock} > simulated ${block.number}`));
   const grossProfitWei = typeof built.v3.profitToWei === "function" ? built.v3.profitToWei(a.actual) : null;
-  if (typeof grossProfitWei !== "bigint") return refuse("SIM_PROFIT_WEI_UNKNOWN", "cannot convert the probed profit to native wei");
-  return {
+  if (typeof grossProfitWei !== "bigint") return guardSimulationResult(refuse("SIM_PROFIT_WEI_UNKNOWN", "cannot convert the probed profit to native wei"));
+  return guardSimulationResult({
     simulation: {
       schema: SIM_EVIDENCE_SCHEMA, simEngine: "local_eth_call", simReverted: false,
       // gas: the highest estimate any provider gave; price: the block's base fee carried one block up (EIP-1559 +12.5%)
@@ -102,6 +170,41 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
       grossProfitWei, profitRaw: a.actual, profitToken: built.v3.profitToken ?? null, minProfitFloorRaw: built.v3.floor,
       blockNumber: block.number, blockHash: block.hash, headBlock, simTsMs: Math.floor(now()), providers, from: a.from, to: built.to,
     },
+  });
+}
+
+/** Coalesced fast-chain oracle-lag supplier: attests latest >=2-provider head, then runs oracle read + V3 simulation pinned to that blockHash in parallel. */
+export function createCoalescedOracleLagSource({ cfg, probes = [], buildPlan, refStream = () => null, now = () => Date.now(), bounds = {}, maxBlockLag = 0n, readFeeds } = {}) {
+  const operators = new Map();
+  const evidenceSrc = createLiveOracleLagEvidenceSource({ cfg, probes, refStream, now, bounds, ...(readFeeds ? { readFeeds } : {}) });
+  return async function coalescedOracleLag({ scans = [] } = {}) {
+    const simulations = new Map();
+    const evidence = await evidenceSrc({
+      scans,
+      onWanted: async ({ wanted, scan, scanBlock }) => {
+        const jobs = wanted.map((w) => {
+          try {
+            const built = buildPlan({ scanner: scan.scanner, chainId: scan.chainId, plan: w.plan });
+            return built?.plan ? { w, built: built.plan } : { w, built: null, refused: refuse(built?.reason || "SIM_ROUTE_REFUSED", built?.detail) };
+          } catch (e) { return { w, built: null, refused: refuse("SIM_FAILED", e?.code || e?.message) }; }
+        });
+        const head = await readAttestedLatestHead({ probes, chainId: cfg.chainId, minBlockNumber: scanBlock });
+        if (!head.ok) return head;
+        const [oracleRead, ...simResults] = await Promise.all([
+          readAttestedOracleRounds({ chainId: cfg.chainId, blockNumber: head.block.number, feeds: wanted, attestedHead: head }),
+          ...jobs.map((j) => (j.built
+            ? simulatePlanAtBlock({ probes: head.attestingProbes, built: j.built, block: head.block, fromHint: operators.get(j.built.to) ?? null, attestedByProvider: head.attestedByProvider, maxBlockLag, now }).catch((e) => refuse("SIM_FAILED", e?.code || e?.message))
+            : Promise.resolve(j.refused))),
+        ]);
+        jobs.forEach((j, idx) => {
+          const res = guardSimulationResult(simResults[idx]);
+          if (j.built && res.simulation) operators.set(j.built.to, res.simulation.from);
+          simulations.set(j.w.plan, res);
+        });
+        return oracleRead;
+      },
+    });
+    return { evidence, simulations };
   };
 }
 
@@ -115,23 +218,26 @@ export function createLiveOracleLagSimulationSource({ probes = [], buildPlan, no
   const operators = new Map(); // executor -> the operator the last attested simulation read (a hint, re-read every cycle)
   return async function liveOracleLagSimulation({ scans = [], evidence = null } = {}) {
     const out = new Map();
+    const set = (plan, r) => out.set(plan, guardSimulationResult(r));
     const scan = (Array.isArray(scans) ? scans : []).find((s) => s?.scanner === "oracle_lag");
     const plans = (Array.isArray(scan?.plans) ? scan.plans : []).filter((p) => p?.kind === "ORACLE_LAG_PRESTAGE_PLAN" && typeof p.opportunityId === "string" && p.oracleEvidence);
     await Promise.all(plans.map(async (plan) => {
       const by = evidence?.byOpportunity;
       const at = by && Object.hasOwn(by, plan.opportunityId) ? by[plan.opportunityId]?.provenance?.chainlink : null;
-      if (typeof at?.blockNumber !== "bigint" || at.blockNumber <= 0n || !HASH_RE.test(String(at.blockHash))) return out.set(plan, refuse("SIM_EVIDENCE_BLOCK_UNKNOWN"));
-      if (at.chainId !== scan.chainId || at.blockNumber !== scan.summary?.blockNumber) return out.set(plan, refuse("SIM_BLOCK_MISMATCH", "evidence block is not the scan block"));
+      if (typeof at?.blockNumber !== "bigint" || at.blockNumber <= 0n || !HASH_RE.test(String(at.blockHash))) return set(plan, refuse("SIM_EVIDENCE_BLOCK_UNKNOWN"));
+      if (at.chainId !== scan.chainId || typeof scan.summary?.blockNumber !== "bigint" || at.blockNumber < scan.summary.blockNumber) {
+        return set(plan, refuse("SIM_BLOCK_MISMATCH", "evidence block is not the scan block"));
+      }
       let res;
       try {
         const built = buildPlan({ scanner: scan.scanner, chainId: scan.chainId, plan });
-        if (!built?.plan) return out.set(plan, refuse(built?.reason || "SIM_ROUTE_REFUSED", built?.detail));
+        if (!built?.plan) return set(plan, refuse(built?.reason || "SIM_ROUTE_REFUSED", built?.detail));
         res = await simulatePlanAtBlock({ probes, built: built.plan, block: { number: at.blockNumber, hash: at.blockHash }, fromHint: operators.get(built.plan.to) ?? null, maxBlockLag, now });
         if (res.simulation) operators.set(built.plan.to, res.simulation.from);
       } catch (e) {
         res = refuse("SIM_FAILED", e?.code || e?.message);
       }
-      return out.set(plan, res);
+      return set(plan, res);
     }));
     return out;
   };
