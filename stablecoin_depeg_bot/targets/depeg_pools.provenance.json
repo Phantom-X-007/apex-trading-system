@@ -1,0 +1,650 @@
+{
+  "schema": "apex.evm_bot_targets.v1",
+  "bot": "stablecoin_depeg_bot",
+  "envVar": "STABLE_DEPEG_POOLS_FILE",
+  "file": "depeg_pools.json",
+  "regenerate": "node stablecoin_depeg_bot/targets/generate_depeg_targets.mjs",
+  "params": {
+    "minTvlUsd": "50000",
+    "univ3FeeTiers": [
+      100,
+      500
+    ],
+    "psmDexFeeTier": 100,
+    "chains": [
+      1,
+      8453,
+      42161
+    ]
+  },
+  "counts": {
+    "specs": 5,
+    "byChain": {
+      "1": 4,
+      "8453": 0,
+      "42161": 1
+    },
+    "addresses": 30,
+    "excluded": 10
+  },
+  "chains": {
+    "1": {
+      "chainName": "ethereum",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "curveApiCandidatesRead": 10
+    },
+    "8453": {
+      "chainName": "base",
+      "blockNumber": 67145205,
+      "verifiedOn": "2026-12-07",
+      "curveApiCandidatesRead": 0
+    },
+    "42161": {
+      "chainName": "arbitrum",
+      "blockNumber": 531000363,
+      "verifiedOn": "2026-12-07",
+      "curveApiCandidatesRead": 3
+    }
+  },
+  "addresses": [
+    {
+      "chainId": 1,
+      "address": "0x02950460e2b9529d0e00284a5fa2d7bdf3fa4d72",
+      "role": "curve-stableswap-pool",
+      "source": "Curve API https://api.curve.finance/v1/getPools/all/ethereum (factory-stable-ng-12); verified on chain",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "coins(0)=0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "coins(1)=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "coins(2) none",
+        "gamma() reverts (stableswap)",
+        "get_balances()=[276440672519038326355810,194851543031]",
+        "A_precise()=80000",
+        "fee()=1000000",
+        "offpeg_fee_multiplier()=50000000000",
+        "stored_rates() readable"
+      ],
+      "usedBy": [
+        "eth-usde-usdc-curve-029504-univ3-100"
+      ],
+      "tvlUsd": "471291"
+    },
+    {
+      "chainId": 1,
+      "address": "0x4f493b7de8aac7d55f71853688b1f7c8f0243c85",
+      "role": "curve-stableswap-pool",
+      "source": "Curve API https://api.curve.finance/v1/getPools/all/ethereum (factory-stable-ng-355); verified on chain",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "coins(0)=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "coins(1)=0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "coins(2) none",
+        "gamma() reverts (stableswap)",
+        "get_balances()=[702699817509,4210331272760]",
+        "A_precise()=1000000",
+        "fee()=100000",
+        "offpeg_fee_multiplier()=200000000000",
+        "stored_rates() readable"
+      ],
+      "usedBy": [
+        "eth-usdc-usdt-curve-4f493b-univ3-100"
+      ],
+      "tvlUsd": "4913030"
+    },
+    {
+      "chainId": 1,
+      "address": "0xefc6516323fbd28e80b85a497b65a86243a54b3e",
+      "role": "curve-stableswap-pool",
+      "source": "Curve API https://api.curve.finance/v1/getPools/all/ethereum (factory-stable-ng-455); verified on chain",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "coins(0)=0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "coins(1)=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "coins(2) none",
+        "gamma() reverts (stableswap)",
+        "get_balances()=[1354045776001565618288502,4847502361179]",
+        "A_precise()=30000",
+        "fee()=4000000",
+        "offpeg_fee_multiplier()=20000000000",
+        "stored_rates() readable"
+      ],
+      "usedBy": [
+        "eth-bold-usdc-curve-efc651-univ3-500"
+      ],
+      "tvlUsd": "6201547"
+    },
+    {
+      "chainId": 1,
+      "address": "0xda0ab1e0017debcd72be8599041a2aa3ba7e740f",
+      "role": "sky-chainlog",
+      "source": "Sky ChainLog (https://chainlog.sky.money/api/mainnet/active.json CHANGELOG)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "getAddress(\"CHANGELOG\")=self",
+        "version()=1.20.23"
+      ],
+      "usedBy": []
+    },
+    {
+      "chainId": 1,
+      "address": "0xa188eec8f81263234da3622a406892f3d630f98c",
+      "role": "sky-lite-psm",
+      "source": "Sky ChainLog getAddress(\"WRAPPER_USDS_LITE_PSM_USDC_A\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "gem()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "usds()=0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+        "pocket()=0x37305b1cd40574e4c5ce33f8e8306be057fd7341",
+        "tin()=0",
+        "tout()=0"
+      ],
+      "usedBy": [],
+      "chainlogKey": "WRAPPER_USDS_LITE_PSM_USDC_A"
+    },
+    {
+      "chainId": 1,
+      "address": "0xf6e72db5454dd049d0788e411b06cfaf16853042",
+      "role": "sky-lite-psm",
+      "source": "Sky ChainLog getAddress(\"MCD_LITE_PSM_USDC_A\") at 0xda0ab1e0017debcd72be8599041a2aa3ba7e740f",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "gem()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "dai()=0x6b175474e89094c44da98b954eedeac495271d0f",
+        "pocket()=0x37305b1cd40574e4c5ce33f8e8306be057fd7341",
+        "tin()=0",
+        "tout()=0"
+      ],
+      "usedBy": [
+        "eth-dai-usdc-mcdlitepsmusdca-univ3-100"
+      ],
+      "chainlogKey": "MCD_LITE_PSM_USDC_A"
+    },
+    {
+      "chainId": 1,
+      "address": "0x37305b1cd40574e4c5ce33f8e8306be057fd7341",
+      "role": "sky-lite-psm-pocket",
+      "source": "MCD_LITE_PSM_USDC_A.pocket() = Sky ChainLog MCD_LITE_PSM_USDC_A_POCKET",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "pocket() equals the chainlog entry"
+      ],
+      "usedBy": []
+    },
+    {
+      "chainId": 1,
+      "address": "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
+      "role": "token",
+      "source": "token anchor (https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=GHO",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "GHO"
+    },
+    {
+      "chainId": 1,
+      "address": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+      "role": "token",
+      "source": "token anchor (https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USDe",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "USDe"
+    },
+    {
+      "chainId": 1,
+      "address": "0x6440f144b7e50d6a8439336510312d2f54beb01d",
+      "role": "token",
+      "source": "token anchor (https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=BOLD",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "BOLD"
+    },
+    {
+      "chainId": 1,
+      "address": "0x6b175474e89094c44da98b954eedeac495271d0f",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=DAI",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "DAI"
+    },
+    {
+      "chainId": 1,
+      "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USDC",
+        "decimals()=6"
+      ],
+      "usedBy": [],
+      "symbol": "USDC"
+    },
+    {
+      "chainId": 1,
+      "address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USDT",
+        "decimals()=6"
+      ],
+      "usedBy": [],
+      "symbol": "USDT"
+    },
+    {
+      "chainId": 1,
+      "address": "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USDS",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "USDS"
+    },
+    {
+      "chainId": 1,
+      "address": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+      "role": "token",
+      "source": "token anchor (https://tokens.coingecko.com/ethereum/all.json)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=crvUSD",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "crvUSD"
+    },
+    {
+      "chainId": 1,
+      "address": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+      "role": "univ3-factory",
+      "source": "Uniswap/sdk-core src/addresses.ts (https://raw.githubusercontent.com/Uniswap/sdk-core/main/src/addresses.ts)",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "listed in sdk-core v3CoreFactoryAddress"
+      ],
+      "usedBy": []
+    },
+    {
+      "chainId": 1,
+      "address": "0x1e4dbb639ebbf725fd243a6190df5440ee38740e",
+      "role": "univ3-pool",
+      "source": "UniswapV3Factory(0x1f98431c8ad98523631ae4a59f267346ea31f984).getPool",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "factory()=0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "getPool(token0,token1,500)=self",
+        "token0()=0x6440f144b7e50d6a8439336510312d2f54beb01d",
+        "token1()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "fee()=500",
+        "liquidity()=72898267432723146030",
+        "slot0() readable",
+        "balances 422925803905445145476085 / 1000577791961"
+      ],
+      "usedBy": [
+        "eth-bold-usdc-curve-efc651-univ3-500"
+      ],
+      "tvlUsd": "1423502"
+    },
+    {
+      "chainId": 1,
+      "address": "0x3416cf6c708da44db2624d63ea0aaef7113527c6",
+      "role": "univ3-pool",
+      "source": "UniswapV3Factory(0x1f98431c8ad98523631ae4a59f267346ea31f984).getPool",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "factory()=0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "getPool(token0,token1,100)=self",
+        "token0()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "token1()=0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "fee()=100",
+        "liquidity()=29636819457620837",
+        "slot0() readable",
+        "balances 9553944855585 / 23355274855109"
+      ],
+      "usedBy": [
+        "eth-usdc-usdt-curve-4f493b-univ3-100"
+      ],
+      "tvlUsd": "32909218"
+    },
+    {
+      "chainId": 1,
+      "address": "0x5777d92f208679db4b9778590fa3cab3ac9e2168",
+      "role": "univ3-pool",
+      "source": "UniswapV3Factory(0x1f98431c8ad98523631ae4a59f267346ea31f984).getPool",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "factory()=0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "getPool(token0,token1,100)=self",
+        "token0()=0x6b175474e89094c44da98b954eedeac495271d0f",
+        "token1()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "fee()=100",
+        "liquidity()=6339206060510643313331",
+        "slot0() readable",
+        "balances 666486349688036237502783 / 276623512535"
+      ],
+      "usedBy": [
+        "eth-dai-usdc-mcdlitepsmusdca-univ3-100"
+      ],
+      "tvlUsd": "943109"
+    },
+    {
+      "chainId": 1,
+      "address": "0xe6d7ebb9f1a9519dc06d557e03c522d53520e76a",
+      "role": "univ3-pool",
+      "source": "UniswapV3Factory(0x1f98431c8ad98523631ae4a59f267346ea31f984).getPool",
+      "blockNumber": 26576081,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "factory()=0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "getPool(token0,token1,100)=self",
+        "token0()=0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+        "token1()=0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "fee()=100",
+        "liquidity()=1503206293863787207636",
+        "slot0() readable",
+        "balances 652777772798700989433756 / 142573771417"
+      ],
+      "usedBy": [
+        "eth-usde-usdc-curve-029504-univ3-100"
+      ],
+      "tvlUsd": "795350"
+    },
+    {
+      "chainId": 8453,
+      "address": "0x417ac0e078398c154edfadd9ef675d30be60af93",
+      "role": "token",
+      "source": "token anchor (https://tokens.coingecko.com/base/all.json)",
+      "blockNumber": 67145205,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=crvUSD",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "crvUSD"
+    },
+    {
+      "chainId": 8453,
+      "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/base/all.json)",
+      "blockNumber": 67145205,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USDC",
+        "decimals()=6"
+      ],
+      "usedBy": [],
+      "symbol": "USDC"
+    },
+    {
+      "chainId": 8453,
+      "address": "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/base/all.json)",
+      "blockNumber": 67145205,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USDbC",
+        "decimals()=6"
+      ],
+      "usedBy": [],
+      "symbol": "USDbC"
+    },
+    {
+      "chainId": 8453,
+      "address": "0x33128a8fc17869897dce68ed026d694621f6fdfd",
+      "role": "univ3-factory",
+      "source": "Uniswap/sdk-core src/addresses.ts (https://raw.githubusercontent.com/Uniswap/sdk-core/main/src/addresses.ts)",
+      "blockNumber": 67145205,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "listed in sdk-core v3CoreFactoryAddress"
+      ],
+      "usedBy": []
+    },
+    {
+      "chainId": 42161,
+      "address": "0x49b720f1aab26260beaec93a7beb5bf2925b2a8f",
+      "role": "curve-stableswap-pool",
+      "source": "Curve API https://api.curve.finance/v1/getPools/all/arbitrum (factory-stable-ng-155); verified on chain",
+      "blockNumber": 531000363,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "coins(0)=0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "coins(1)=0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "coins(2) none",
+        "gamma() reverts (stableswap)",
+        "get_balances()=[9127540035,90028984473]",
+        "A_precise()=2000000",
+        "fee()=300000",
+        "offpeg_fee_multiplier()=100000000000",
+        "stored_rates() readable"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100"
+      ],
+      "tvlUsd": "99155"
+    },
+    {
+      "chainId": 42161,
+      "address": "0x498bf2b1e120fed3ad3d42ea2165e9b73f99c1e5",
+      "role": "token",
+      "source": "token anchor (https://tokens.coingecko.com/arbitrum-one/all.json)",
+      "blockNumber": 531000363,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=crvUSD",
+        "decimals()=18"
+      ],
+      "usedBy": [],
+      "symbol": "crvUSD"
+    },
+    {
+      "chainId": 42161,
+      "address": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/arbitrum-one/all.json)",
+      "blockNumber": 531000363,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USDC",
+        "decimals()=6"
+      ],
+      "usedBy": [],
+      "symbol": "USDC"
+    },
+    {
+      "chainId": 42161,
+      "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+      "role": "token",
+      "source": "token anchor (https://tokens.uniswap.org + https://tokens.coingecko.com/arbitrum-one/all.json)",
+      "blockNumber": 531000363,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "symbol()=USD₮0",
+        "decimals()=6"
+      ],
+      "usedBy": [],
+      "symbol": "USDT0"
+    },
+    {
+      "chainId": 42161,
+      "address": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+      "role": "univ3-factory",
+      "source": "Uniswap/sdk-core src/addresses.ts (https://raw.githubusercontent.com/Uniswap/sdk-core/main/src/addresses.ts)",
+      "blockNumber": 531000363,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "listed in sdk-core v3CoreFactoryAddress"
+      ],
+      "usedBy": []
+    },
+    {
+      "chainId": 42161,
+      "address": "0xbe3ad6a5669dc0b8b12febc03608860c31e2eef6",
+      "role": "univ3-pool",
+      "source": "UniswapV3Factory(0x1f98431c8ad98523631ae4a59f267346ea31f984).getPool",
+      "blockNumber": 531000363,
+      "verifiedOn": "2026-12-07",
+      "checks": [
+        "code",
+        "factory()=0x1f98431c8ad98523631ae4a59f267346ea31f984",
+        "getPool(token0,token1,100)=self",
+        "token0()=0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "token1()=0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+        "fee()=100",
+        "liquidity()=2048658379274799",
+        "slot0() readable",
+        "balances 399946945292 / 431057023586"
+      ],
+      "usedBy": [
+        "arb-usdc-usdt0-curve-49b720-univ3-100"
+      ],
+      "tvlUsd": "831003"
+    }
+  ],
+  "excluded": [
+    {
+      "chainId": 1,
+      "address": "0x390f3595bca2df7d23783dfd126427cceb997bf4",
+      "what": "Curve pool Curve.fi Factory Plain Pool: crvUSD/USDT (factory-crvusd-1)",
+      "reason": "no get_balances() (pre-NG pool): the bot's Curve reader (fetchCurvePoolOnChain) requires it"
+    },
+    {
+      "chainId": 1,
+      "address": "0x4dece678ceceb27446b35c672dc7d61f30bad69e",
+      "what": "Curve pool Curve.fi Factory Plain Pool: crvUSD/USDC (factory-crvusd-0)",
+      "reason": "no get_balances() (pre-NG pool): the bot's Curve reader (fetchCurvePoolOnChain) requires it"
+    },
+    {
+      "chainId": 1,
+      "address": "0x5b03cccab7ba3010fa5cad23746cbf0794938e96",
+      "what": "Curve pool Curve Strategic Ethena Reserves (factory-stable-ng-365)",
+      "reason": "no Uniswap V3 pool of the same pair with TVL >= 50000 USD (100: TVL 33679 USD < 50000; 500: zero in-range liquidity)"
+    },
+    {
+      "chainId": 1,
+      "address": "0x635ef0056a597d13863b73825cca297236578595",
+      "what": "Curve pool GHO/crvUSD (factory-stable-ng-117)",
+      "reason": "no Uniswap V3 pool of the same pair with TVL >= 50000 USD (100: zero in-range liquidity; 500: no pool)"
+    },
+    {
+      "chainId": 1,
+      "address": "0x670a72e6d22b0956c0d2573288f82dcc5d6e3a61",
+      "what": "Curve pool GHOTHENA (factory-stable-ng-105)",
+      "reason": "on-chain TVL 43515 USD < 50000"
+    },
+    {
+      "chainId": 1,
+      "address": "0xa188eec8f81263234da3622a406892f3d630f98c",
+      "what": "WRAPPER_USDS_LITE_PSM_USDC_A x Uniswap V3 1 bp leg",
+      "reason": "100: zero in-range liquidity"
+    },
+    {
+      "chainId": 1,
+      "address": "0xf36a4ba50c603204c3fc6d2da8b78a7b69cbc67d",
+      "what": "Curve pool USDe/DAI (factory-stable-ng-100)",
+      "reason": "no Uniswap V3 pool of the same pair with TVL >= 50000 USD (100: zero in-range liquidity; 500: no pool)"
+    },
+    {
+      "chainId": 1,
+      "address": "0xf55b0f6f2da5ffddb104b58a60f2862745960442",
+      "what": "Curve pool USDe-crvUSD (factory-stable-ng-11)",
+      "reason": "no Uniswap V3 pool of the same pair with TVL >= 50000 USD (100: no pool; 500: no pool)"
+    },
+    {
+      "chainId": 42161,
+      "address": "0x73af1150f265419ef8a5db41908b700c32d49135",
+      "what": "Curve pool crvUSD/USDT (factory-stable-ng-0)",
+      "reason": "no Uniswap V3 pool of the same pair with TVL >= 50000 USD (100: zero in-range liquidity; 500: zero in-range liquidity)"
+    },
+    {
+      "chainId": 42161,
+      "address": "0xec090cf6dd891d2d014bea6edada6e05e025d93d",
+      "what": "Curve pool crvUSD/USDC (factory-stable-ng-2)",
+      "reason": "no Uniswap V3 pool of the same pair with TVL >= 50000 USD (100: no pool; 500: no pool)"
+    }
+  ],
+  "notIncluded": [
+    "Uniswap V4 pools: the scanner's CLMM reader (fetchClmmPoolOnChain) calls slot0() / liquidity() on a pool contract; a V4 pool lives inside the PoolManager singleton and has no such contract, so no spec can point at one.",
+    "Base (8453) and Arbitrum (42161) PSMs: Spark PSM3 is a swapExactIn pool with no tin() / tout() / pocket(), not a LitePSM, so it does not fit the PSM_DEX_ARB reader.",
+    "Curve pools without get_balances() (pre-NG factory plain pools such as the crvUSD/USDC and crvUSD/USDT pools on Ethereum) cannot be read by the bot's Curve reader; they are listed under `excluded` when the API reports them above the TVL hint."
+  ],
+  "ownerAsks": [
+    "Trade vs watch: every spec in depeg_pools.json is scan-only. The bot only executes an opportunity that has an owner route in STABLE_DEPEG_EXECUTION_ROUTES_JSON (and STABLE_DEPEG_LIVE_ARMED=1); none is generated here. Pick which opportunityIds get a route.",
+    "Size caps: no spec sets minFlashUsdMicro / maxFlashUsdMicro, so the scanner's existing defaults apply (CURVE_CLMM_ARB 10,000-2,000,000 USD, PSM_DEX_ARB 5,000-2,000,000 USD, always capped by pool depth). Set per-spec caps if you want smaller.",
+    "Tokens allowed: token_allowlist.proposed.json lists exactly the tokens these pools touch. STABLE_DEPEG_TOKEN_ALLOWLIST_JSON stays blank in env.example (it is only needed to arm); copy the entries you accept.",
+    "PSM mint direction: every Sky LitePSM spec carries mintCapRemainingUsdMicro \"0\", which keeps the mint (sellGem) direction off because the LitePSM mint cap is not read on chain. Raise it only after checking the ilk's remaining debt ceiling.",
+    "TVL floor: pools below the --min-tvl-usd floor (default 50,000 USD of on-chain balances, both legs) are left out; lower it to watch thinner pools."
+  ]
+}

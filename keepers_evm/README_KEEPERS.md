@@ -37,6 +37,11 @@ All three keepers target permissionless on-chain protocol entrypoints where the 
 | Base GasPriceOracle | `getL1Fee(bytes)` | `0x49948e0e` |
 | Avantis (Base) | `executeLimitOrder(uint8,address,uint256,uint256,bytes[])` | `0x46f6c8f5` |
 
+W69: PegKeeper rows can come from a file (`KEEPER_PEGKEEPER_POOLS_FILE`, inlined into `KEEPER_PEGKEEPER_POOLS_JSON` at
+start so the scan and the signer's `update()` allowlist read the same rows). `env.example` points at the committed,
+generated `targets/pegkeeper_pools.json` (crvUSD PegKeeperV2s discovered on chain). Regenerate it with
+`node keepers_evm/targets/generate_pegkeeper_targets.mjs`; see `docs/EVM_BOT_TARGETS.md`.
+
 ## 3. Operational Runbook & Commands
 
 Requires **Node.js >= 20** (tested on Node 22). Zero `npm install` or `node_modules` needed.

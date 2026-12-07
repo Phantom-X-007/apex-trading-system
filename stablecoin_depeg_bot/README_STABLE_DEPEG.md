@@ -72,6 +72,8 @@ node --test stablecoin_depeg_bot/test/unit/stable_depeg.test.mjs
 
 A JSON array of opportunity specs. With `"onChain": true` every pool, PSM and fee field is read from the chain each cycle (one round trip per cycle on the critical path); without it the static numbers in the file are evaluated as given and need a fresh `timestampMs`. Integers may be JSON strings.
 
+W69: `env.example` points at the committed, generated `targets/depeg_pools.json` (on-chain-verified specs on chains 1 and 42161, with per-address provenance). Regenerate it with `node stablecoin_depeg_bot/targets/generate_depeg_targets.mjs`; see `docs/EVM_BOT_TARGETS.md`.
+
 ```json
 [
   { "opportunityId": "eth-usdc-usdt-curve-univ3", "routeKind": "CURVE_CLMM_ARB", "chainName": "ethereum", "chainId": 1,

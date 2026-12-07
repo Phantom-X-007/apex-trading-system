@@ -613,6 +613,30 @@ function parseUrlList(raw) {
     .filter(Boolean);
 }
 
+/**
+ * W69: KEEPER_PEGKEEPER_POOLS_FILE names a JSON array of PegKeeper pool rows (the committed, generated
+ * keepers_evm/targets/pegkeeper_pools.json). main() inlines it into KEEPER_PEGKEEPER_POOLS_JSON before anything reads
+ * the env, so the scan config and the live signer's call policy (buildEvmCallPolicy) read the very same rows. A file
+ * plus a non-empty KEEPER_PEGKEEPER_POOLS_JSON (anything but blank or "[]") is refused as ambiguous; an unreadable file
+ * or one that is not a JSON array is refused. Returns a new env object (the input is never mutated); idempotent.
+ */
+export function resolveKeeperTargetFiles(env = {}) {
+  const file = String(env.KEEPER_PEGKEEPER_POOLS_FILE ?? "").trim();
+  if (!file) return env;
+  const inline = String(env.KEEPER_PEGKEEPER_POOLS_JSON ?? "").trim();
+  if (inline && inline !== "[]") throw new RangeError("KEEPER_PEGKEEPER_POOLS_FILE and a non-empty KEEPER_PEGKEEPER_POOLS_JSON are both set: keep one");
+  let rows;
+  try {
+    rows = JSON.parse(fs.readFileSync(path.resolve(file), "utf8"));
+  } catch (err) {
+    throw new RangeError(`KEEPER_PEGKEEPER_POOLS_FILE is unreadable or not JSON: ${errText(err, 80)}`);
+  }
+  if (!Array.isArray(rows)) throw new RangeError("KEEPER_PEGKEEPER_POOLS_FILE must contain a JSON array");
+  const out = { ...env, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify(rows) };
+  delete out.KEEPER_PEGKEEPER_POOLS_FILE;
+  return out;
+}
+
 function parseJsonEnv(raw, fallback, name) {
   const s = String(raw || "").trim();
   if (!s) return fallback;
@@ -649,6 +673,7 @@ export function skyConfiguredClippers(env = {}) {
 }
 
 export function loadRunnerConfig(env = process.env, overrides = {}) {
+  env = resolveKeeperTargetFiles(env);
   assertKeeperDisarmed(env);
   const stateDir = path.resolve(overrides.stateDir || env.KEEPER_STATE_DIR || DEFAULT_STATE_DIR);
   const haltPath = path.resolve(overrides.haltPath || env.KEEPER_HALT_FILE || path.join(stateDir, "HALT"));
@@ -3849,6 +3874,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   try {
     // KEEPER_LIVE_ARMED=1 arms only with a complete live preflight (else LIVE_ARMED_REFUSED, exit 2, before any I/O);
     // "0" / unset run the dry-run scan plane; any other value is refused by assertKeeperDisarmed exactly as before.
+    // W69: a PegKeeper pools file is inlined first, so the scan and the signer's call policy see the same rows.
+    env = resolveKeeperTargetFiles(env);
     arming = resolveLiveArming(env, keeperLiveSpec(env));
     if (!arming.armed) assertKeeperDisarmed(env);
     if (arming.armed) {
