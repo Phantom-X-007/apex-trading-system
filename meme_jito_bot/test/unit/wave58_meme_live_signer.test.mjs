@@ -10,7 +10,7 @@ import test from 'node:test';
 
 import { main, runOnce } from '../../meme_jito_runner.mjs';
 import { LIVE_MAX_HOLD_MS, createMemeLiveRuntime } from '../../meme_live_executor.mjs';
-import { stampDecisions, withConfirmedTx } from './w67_live_risk_helpers.mjs';
+import { landAndAdvance, stampDecisions, withConfirmedTx } from './w67_live_risk_helpers.mjs';
 import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
 import * as B from '../../../sol_jito_bot/jito_bundle_broadcaster.mjs';
 import { createAtaIdempotentIx } from '../../../sol_jito_bot/sol_live_executor.mjs';
@@ -253,7 +253,7 @@ test('M2 live position lifecycle: lands -> OPEN -> max-hold exit is reduce-only 
   await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: 'launch-m2' }] }]);
   assert.equal(net.calls.sentBundles.length, 1);
   const entrySig = net.calls.sentBundles[0].sigs[0];
-  net.land(entrySig);
+  landAndAdvance(net, entrySig);
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
   net.scenario.tokenHeld = 200_000_000_000n;
   await live.tick({ force: true });
@@ -275,7 +275,7 @@ test('M2 live position lifecycle: lands -> OPEN -> max-hold exit is reduce-only 
   const ex = exitTx.message.compiledInstructions.find((ix) => exitTx.message.staticAccountKeys[ix.programIdIndex] === S.PUMP_FUN_PROGRAM_ID);
   assert.ok(ex.data.subarray(0, 8).equals(S.anchorDiscriminator('sell')));
   assert.equal(ex.data.readBigUInt64LE(8), 200_000_000_000n, 'sells the full live balance');
-  net.land(exitTx.txSignature);
+  landAndAdvance(net, exitTx.txSignature);
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 0n });
   await live.tick({ force: true });
   assert.equal(live.ledger.list().find((p) => p.mint === MINT).status, 'CLOSED');
@@ -515,7 +515,7 @@ test('exit safety: simulate/guard refusal leaves position OPEN and retryable und
   const live = await runtimeFor(t, net, { stateDir: dir, haltPaths: [join(haltDir, 'GLOBAL_HALT'), join(haltDir, 'HALT')], clock });
   await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: 'launch-wedge' }] }]);
   assert.equal(net.calls.sentBundles.length, 1);
-  net.land(net.calls.sentBundles[0].sigs[0]);
+  landAndAdvance(net, net.calls.sentBundles[0].sigs[0]);
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
   net.scenario.tokenHeld = 200_000_000_000n;
   await live.tick({ force: true });
@@ -550,7 +550,7 @@ test('exit safety: simulate/guard refusal leaves position OPEN and retryable und
   assert.equal(pos.status, 'PENDING_EXIT');
   assert.equal(live.statusFields().live.stats.exitsSubmitted, 1);
   assert.equal(net.calls.sentBundles.length, 2);
-  net.land(pos.exitTxSignature, { confirmationStatus: 'confirmed' });
+  landAndAdvance(net, pos.exitTxSignature, { confirmationStatus: 'confirmed' });
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 0n });
   await live.tick({ force: true });
   assert.equal(live.ledger.get(pos.positionId).status, 'CLOSED');
@@ -560,7 +560,7 @@ test('exit safety: simulate/guard refusal leaves position OPEN and retryable und
   const net2 = memeNetwork();
   const live2 = await runtimeFor(t, net2, { stateDir: dir2, clock });
   await live2.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: 'launch-legacy-heal' }] }]);
-  net2.land(net2.calls.sentBundles[0].sigs[0], { confirmationStatus: 'confirmed' });
+  landAndAdvance(net2, net2.calls.sentBundles[0].sigs[0], { confirmationStatus: 'confirmed' });
   net2.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
   net2.scenario.tokenHeld = 200_000_000_000n;
   await live2.tick({ force: true });
@@ -591,7 +591,7 @@ test('concurrency: overlapping tick() calls on a half take-profit exit serialize
   const live = await runtimeFor(t, net, { stateDir: dir, swapProvider: slowEnc });
   await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M1', budgetLamports: STAKE, triggerRef: 'tp-race' }] }]);
   assert.equal(net.calls.sentBundles.length, 1);
-  net.land(net.calls.sentBundles[0].sigs[0]);
+  landAndAdvance(net, net.calls.sentBundles[0].sigs[0]);
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
   net.scenario.tokenHeld = 200_000_000_000n;
   await live.tick({ force: true });
@@ -616,7 +616,7 @@ test('reconcile: processed exit keeps position PENDING_EXIT; confirmed exit read
   const net = memeNetwork();
   const live = await runtimeFor(t, net, { stateDir: dir, clock });
   await live.onRecords([{ market: { chain: 'solana', venue: 'pump.fun', asset: MINT }, actions: [{ kind: 'entry_intent', strategy: 'M2', budgetLamports: STAKE, triggerRef: 'proc-exit' }] }]);
-  net.land(net.calls.sentBundles[0].sigs[0], { confirmationStatus: 'confirmed' });
+  landAndAdvance(net, net.calls.sentBundles[0].sigs[0], { confirmationStatus: 'confirmed' });
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 200_000_000_000n });
   net.scenario.tokenHeld = 200_000_000_000n;
   await live.tick({ force: true });
@@ -630,14 +630,14 @@ test('reconcile: processed exit keeps position PENDING_EXIT; confirmed exit read
   assert.equal(live.ledger.list()[0].status, 'PENDING_EXIT');
 
   // Exit reported only at "processed" with 0 balance: MUST NOT finalize LANDED or mark position CLOSED!
-  net.land(exitSig, { confirmationStatus: 'processed' });
+  landAndAdvance(net, exitSig, { confirmationStatus: 'processed' });
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: 0n });
   await live.tick({ force: true });
   assert.equal(live.journal.get(exitSig).state, 'SENT', 'processed exit never finalizes journal');
   assert.equal(live.ledger.list()[0].status, 'PENDING_EXIT', 'processed exit never falsely closes position');
 
   // Once "confirmed", tick() finalizes LANDED, reads heldUnits at commitment: "confirmed", and closes position.
-  net.land(exitSig, { confirmationStatus: 'confirmed' });
+  landAndAdvance(net, exitSig, { confirmationStatus: 'confirmed' });
   const rpcBefore = net.calls.rpc.length;
   await live.tick({ force: true });
   assert.equal(live.journal.get(exitSig).state, 'LANDED');

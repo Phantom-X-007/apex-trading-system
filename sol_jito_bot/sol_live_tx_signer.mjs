@@ -798,6 +798,40 @@ export function composeFlashArbInstructions({
   throw new SolanaSignerError("UNVERIFIED_FLASH_PROVIDER", "flash provider must be klend or marginfi");
 }
 
+/** SPL Token / Token-2022 `TransferChecked` instruction tag (data = [12, amount u64 LE, decimals u8]). */
+export const TOKEN_TRANSFER_CHECKED_TAG = 12;
+
+/**
+ * W69 round 9: an on-chain balance ASSERTION, not a transfer. A `TransferChecked` of `minUnits` from the owner's
+ * associated token account to ITSELF: SPL Token and Token-2022 both check `source.amount < amount -> InsufficientFunds`
+ * (and the mint and decimals) BEFORE their `if self_transfer { return Ok(()) }`, and a successful self-transfer writes
+ * nothing (Token-2022's `test_self_transfer` asserts both). So the transaction it is in fails on chain unless the account
+ * still holds at least `minUnits`: a sell sized from a balance of B that carries this with B can never execute after any
+ * other sell of that account has landed. Uses only the token program the account already belongs to; moves nothing.
+ */
+export function tokenBalanceAssertIx({ owner, mint, tokenProgram = SPL_TOKEN_PROGRAM_ID, minUnits, decimals, account = null }) {
+  if (!TOKEN_PROGRAM_IDS.has(tokenProgram)) throw new SolanaSignerError("INVALID_INSTRUCTION", "balance assert needs SPL Token or Token-2022");
+  const units = exactBigInt(minUnits, "minUnits");
+  if (units < 1n || units > U64_MAX) throw new SolanaSignerError("INVALID_INSTRUCTION", "balance assert minUnits must be 1..u64 max");
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new SolanaSignerError("INVALID_INSTRUCTION", "balance assert decimals must be a u8");
+  // `account` (the caller's recorded ATA) skips one derivation; validateAtomicLayout re-derives it before anything is signed
+  const ata = account ?? getAssociatedTokenAddress({ owner, mint, tokenProgram });
+  const data = Buffer.alloc(10);
+  data[0] = TOKEN_TRANSFER_CHECKED_TAG;
+  data.writeBigUInt64LE(units, 1);
+  data[9] = decimals;
+  return normalizeInstruction({
+    programId: tokenProgram,
+    keys: [
+      { pubkey: ata, isSigner: false, isWritable: true },
+      { pubkey: mint, isSigner: false, isWritable: false },
+      { pubkey: ata, isSigner: false, isWritable: true },
+      { pubkey: owner, isSigner: true, isWritable: true },
+    ],
+    data,
+  }, "balanceAssert");
+}
+
 /** `[CU limit, CU price, ...setup, ...swaps, ...cleanup, tip]` for a single-signer swap (meme entry / exit). */
 export function composeSwapInstructions({
   payer,
@@ -899,6 +933,10 @@ function classify(ix, index) {
   if (TOKEN_PROGRAM_IDS.has(ix.programId)) {
     if (d.length === 1 && d[0] === 17) return { ...base, kind: "token_sync_native" };
     if (d.length === 1 && d[0] === 9) return { ...base, kind: "token_close" };
+    // W69 round 9: a self TransferChecked is a balance assertion (tokenBalanceAssertIx); validateAtomicLayout decides
+    if (d.length === 10 && d[0] === TOKEN_TRANSFER_CHECKED_TAG && ix.keys.length === 4 && ix.keys[0].pubkey === ix.keys[2].pubkey) {
+      return { ...base, kind: "token_balance_assert", minUnits: readU64(d, 1), decimals: d[9] };
+    }
     return { ...base, kind: "token_other" };
   }
   if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
@@ -999,6 +1037,13 @@ export function validateAtomicLayout(instructions, {
       if (account?.pubkey !== wsolAta || dest?.pubkey !== payer || owner?.pubkey !== payer) {
         fail("TOKEN_INSTRUCTION_FORBIDDEN", "close_account may only close the payer's WSOL account back to the payer");
       }
+    } else if (c.kind === "token_balance_assert") {
+      // W69 round 9: only in a swap, only the payer's own associated token account for that mint, authorized by the payer
+      const [account, mint, , authority] = c.ix.keys;
+      if (kind !== "swap" || authority.pubkey !== payer || !authority.isSigner || c.minUnits === null || c.minUnits < 1n
+        || getAssociatedTokenAddress({ owner: payer, mint: mint.pubkey, tokenProgram: c.programId }) !== account.pubkey) {
+        fail("TOKEN_INSTRUCTION_FORBIDDEN", `instruction #${c.index} is a forbidden top-level token instruction`);
+      }
     } else if (c.kind === "token_other" || c.kind === "ata_other") {
       fail("TOKEN_INSTRUCTION_FORBIDDEN", `instruction #${c.index} is a forbidden top-level token instruction`);
     } else if (c.kind === "ata_create") {
@@ -1022,6 +1067,8 @@ export function validateAtomicLayout(instructions, {
     tipLamports: tip.lamports,
     swapIndexes: body.filter((c) => c.kind === "swap").map((c) => c.index),
     wsolAta,
+    balanceAsserts: body.filter((c) => c.kind === "token_balance_assert")
+      .map((c) => ({ index: c.index, account: c.ix.keys[0].pubkey, mint: c.ix.keys[1].pubkey, tokenProgram: c.programId, minUnits: c.minUnits, decimals: c.decimals })),
   };
 
   if (kind === "swap") {

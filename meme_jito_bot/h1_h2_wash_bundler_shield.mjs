@@ -189,7 +189,7 @@ export function scoreH1WashVolume(input, { env = process.env } = {}) {
     }
     const nowMs = parseStrictInt(input.nowMs ?? input.now_ms, "nowMs", { min: 1 });
     const observedMs = parseStrictInt(input.observedMs ?? input.observed_ms, "observedMs", { min: 1 });
-    const maxAgeMs = parseStrictInt(input.maxAgeMs ?? input.max_age_ms ?? HOUR_MS, "maxAgeMs", { min: 0, max: DAY_MS });
+    const maxAgeMs = Math.min(HOUR_MS, parseStrictInt(input.maxAgeMs ?? input.max_age_ms ?? HOUR_MS, "maxAgeMs", { min: 0, max: DAY_MS })); // tighten only
 
     if (observedMs > nowMs) throw new H1H2InputError("FUTURE_OBSERVATION", "observedMs exceeds nowMs");
     if (nowMs - observedMs > maxAgeMs) throw new H1H2InputError("STALE_OBSERVATION", "H1 observation exceeds freshness window");
@@ -287,7 +287,7 @@ export function scoreH2BundlerOverhang(input, { env = process.env } = {}) {
     const nowMs = parseStrictInt(input.nowMs ?? input.now_ms, "nowMs", { min: 1 });
     const observedMs = parseStrictInt(input.observedMs ?? input.observed_ms, "observedMs", { min: 1 });
     const previousMs = parseStrictInt(input.previousMs ?? input.previous_ms, "previousMs", { min: 1 });
-    const maxAgeMs = parseStrictInt(input.maxAgeMs ?? input.max_age_ms ?? HOUR_MS, "maxAgeMs", { min: 0, max: DAY_MS });
+    const maxAgeMs = Math.min(HOUR_MS, parseStrictInt(input.maxAgeMs ?? input.max_age_ms ?? HOUR_MS, "maxAgeMs", { min: 0, max: DAY_MS })); // tighten only
 
     if (observedMs > nowMs) throw new H1H2InputError("FUTURE_OBSERVATION", "observedMs exceeds nowMs");
     if (nowMs - observedMs > maxAgeMs) throw new H1H2InputError("STALE_OBSERVATION", "H2 observation exceeds freshness window");

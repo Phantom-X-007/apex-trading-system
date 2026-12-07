@@ -263,6 +263,8 @@ KNOWN_PUBLIC_CRYPTO_CONSTANTS = frozenset({
     "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",  # secp256k1 order n
     "0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",  # secp256k1 generator Gx
     "0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",  # secp256k1 generator Gy
+    "0x7ae96a2b657c07106e64479eac3434e99cf0497512f58995c1396c28719501ee",  # secp256k1 GLV beta (cube root of 1 mod p)
+    "0x5363ad4cc05c30e0a5261c028812645a122e22ea20816678df02967c1b23bd72",  # secp256k1 GLV lambda (cube root of 1 mod n)
 })
 
 _KNOWN_PUBLIC_HEX64 = KNOWN_PUBLIC_EVM_BYTES32 | KNOWN_PUBLIC_CRYPTO_CONSTANTS

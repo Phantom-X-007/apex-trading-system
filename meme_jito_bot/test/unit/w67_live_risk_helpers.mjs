@@ -25,3 +25,13 @@ export function withConfirmedTx(fetchImpl, payer, deltaFor = () => ({ pre: 0, po
     return d ? confirmedTxResponse(body.id, { payer, ...d }) : new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: null }), { status: 200 });
   };
 }
+
+/**
+ * W69 round 4: `net.land(sig)` records the landing at `state.slot + 1` without moving the chain tip, so a confirmed read
+ * right after it carries a context slot BELOW the landed slot (a lagging RPC), which the executor now ignores. A healthy
+ * chain has reached the landing by the time it reports it: land, then advance the tip to the landed slot.
+ */
+export function landAndAdvance(net, sig, opts) {
+  net.land(sig, opts);
+  net.state.slot = BigInt(net.signatureStatuses.get(sig).slot);
+}
