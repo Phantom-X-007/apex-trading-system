@@ -3,7 +3,7 @@
   "bot": "evm_hidden_edges_bot",
   "envVar": "MORPHO_BLUE + MORPHO_TARGETS_FILE (one chain per bot instance: MORPHO_CHAIN_ID)",
   "regenerate": "node evm_hidden_edges_bot/targets/generate_morpho_targets.mjs",
-  "bytes32Format": "committed rows' market ids are 0x-prefixed (and listed in apex/security_audit.py KNOWN_PUBLIC_EVM_BYTES32); excluded market ids and tx hashes are bare hex",
+  "bytes32Format": "every market id and tx hash here is bare hex; the market ids of the files the bot reads are 0x-prefixed, each listed for its file in reviewed_public_ids.json (apex/security_audit.py REVIEWED_PUBLIC_ID_LISTS)",
   "sources": {
     "addresses": "https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts",
     "tokenLists": [
@@ -154,7 +154,7 @@
       "usedBy": [
         "morpho-ethereum-DAI-sUSDe-1247f1"
       ],
-      "marketId": "0x1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28",
+      "marketId": "1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22274328, tx 25953b6f1e421239134491ef3e22489fb123db7ee2f617e67dbca171073dd74c)",
       "checks": [
         "code",
@@ -163,7 +163,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 897868776651447149, preLCF 1135586186384195..239205538157954887, preLIF 1026167265264238070..1026167265264238070)",
         "preLltv < lltv 915000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0x1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=2022317 USD, totalBorrowAssets=393780 USD (DAI at 1)",
         "current opt-ins (Morpho.isAuthorized)=1"
       ]
@@ -223,7 +223,7 @@
       "usedBy": [
         "morpho-ethereum-USDT-sUSDS-327464"
       ],
-      "marketId": "0x3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b",
+      "marketId": "3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22274328, tx db6aa21e644a868372288c67d14f8944c662cdcb4aed13b4837542ce9793470a)",
       "checks": [
         "code",
@@ -232,7 +232,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 957768981497388846, preLCF 441038514876104..234108264807531861, preLIF 1010611419909044972..1010611419909044972)",
         "preLltv < lltv 965000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0x3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=3544352 USD, totalBorrowAssets=3104663 USD (USDT at 1)",
         "current opt-ins (Morpho.isAuthorized)=9"
       ]
@@ -293,7 +293,7 @@
       "usedBy": [
         "morpho-ethereum-USDT-cbBTC-45671f"
       ],
-      "marketId": "0x45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca",
+      "marketId": "45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23783968, tx 3119644e22777098a25eda86e3825795f8679763061fd70a023737472ca54693)",
       "checks": [
         "code",
@@ -302,7 +302,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0x45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=1212267 USD, totalBorrowAssets=1065887 USD (USDT at 1)",
         "current opt-ins (Morpho.isAuthorized)=3"
       ]
@@ -348,7 +348,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-weETH-617656"
       ],
-      "marketId": "0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664",
+      "marketId": "61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182427, tx 8a3642a14bda0a1b5a8a7689c0d621c186f724483de5d22751192a0f4c316ab4)",
       "checks": [
         "code",
@@ -357,7 +357,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=782270 USD, totalBorrowAssets=527503 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=3"
       ]
@@ -425,7 +425,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-cbBTC-64d65c"
       ],
-      "marketId": "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64",
+      "marketId": "64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182427, tx eea243ff71461fab5bcb48abf23589f585c57acb2ba6e328423556bdc05812dc)",
       "checks": [
         "code",
@@ -434,7 +434,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=193331482 USD, totalBorrowAssets=131144032 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=71"
       ]
@@ -464,7 +464,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-wstETH-6d2fba"
       ],
-      "marketId": "0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2",
+      "marketId": "6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23783968, tx be2a9d16332251127039128d3239d9248d356593404b63561a20428d7e32c29a)",
       "checks": [
         "code",
@@ -473,7 +473,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=170134 USD, totalBorrowAssets=153306 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=5"
       ]
@@ -517,7 +517,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-USR-8e7cc0"
       ],
-      "marketId": "0x8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77",
+      "marketId": "8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182427, tx 33a41052e28b379c1aaabd2157db231b487978b6fd036bd7cc423c738b9e000c)",
       "checks": [
         "code",
@@ -526,7 +526,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 897868776651447149, preLCF 1135586186384195..239205538157954887, preLIF 1026167265264238070..1026167265264238070)",
         "preLltv < lltv 915000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0x8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=49386696 USD, totalBorrowAssets=49386696 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=3"
       ]
@@ -570,7 +570,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-OETH-b8fef9"
       ],
-      "marketId": "0xb8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e",
+      "marketId": "b8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23784073, tx aaa327bebd14ef81209a39766509a3afc708af51eacf2b4c17abed86d0ea97ba)",
       "checks": [
         "code",
@@ -579,7 +579,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0xb8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=b8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=7642034 USD, totalBorrowAssets=6159524 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=5"
       ]
@@ -623,7 +623,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-cbBTC-ba3ba0"
       ],
-      "marketId": "0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7",
+      "marketId": "ba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23784073, tx a7e52fe96752335f9319d92b871ffa29e396ee3bfea1dcd53a405bd864d34fa3)",
       "checks": [
         "code",
@@ -632,7 +632,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=ba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=243059 USD, totalBorrowAssets=217437 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=2"
       ]
@@ -662,7 +662,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-siUSD-bbf7ce"
       ],
-      "marketId": "0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99",
+      "marketId": "bbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 23784073, tx d46f1f2fa0d1deb65522ad6bf7305903d2e19b125a5a6bf26960f0ba995961e4)",
       "checks": [
         "code",
@@ -671,7 +671,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 897868776651447149, preLCF 1135586186384195..239205538157954887, preLIF 1026167265264238070..1026167265264238070)",
         "preLltv < lltv 915000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=bbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=452727 USD, totalBorrowAssets=354344 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=2"
       ]
@@ -715,7 +715,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-LBTC-bf02d6"
       ],
-      "marketId": "0xbf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0",
+      "marketId": "bf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182426, tx 529c5c901512e06a013e64383b2d5900818d1b7877749ccbb1f43d4805222a7e)",
       "checks": [
         "code",
@@ -724,7 +724,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0xbf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=bf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=1714733 USD, totalBorrowAssets=1506516 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=8"
       ]
@@ -768,7 +768,7 @@
       "usedBy": [
         "morpho-ethereum-USDC-RLP-e1b653"
       ],
-      "marketId": "0xe1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33",
+      "marketId": "e1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33",
       "source": "PreLiquidationFactory 0x6ff33615e792e35ed1026ea7caccf42d9bf83476 CreatePreLiquidation log (block 22182376, tx 6a10a356d6b5542179e6c61cfd56a86399eafe2547a45543c9013261ae40f89c)",
       "checks": [
         "code",
@@ -777,7 +777,7 @@
         "ID()=marketId",
         "preLiquidationParams()=log (preLltv 832603694978499652, preLCF 2001493508968667..245311807032632372, preLIF 1043841336116910229..1043841336116910229)",
         "preLltv < lltv 860000000000000000",
-        "market: keccak256(abi.encode(idToMarketParams))=0xe1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33, irm=AdaptiveCurveIRM",
+        "market: keccak256(abi.encode(idToMarketParams))=e1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33, irm=AdaptiveCurveIRM",
         "market(id): totalSupplyAssets=345225114 USD, totalBorrowAssets=345225114 USD (USDC at 1)",
         "current opt-ins (Morpho.isAuthorized)=8"
       ]

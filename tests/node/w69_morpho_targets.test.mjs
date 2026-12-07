@@ -13,7 +13,7 @@ import test from "node:test";
 
 import { buildConfig } from "../../evm_hidden_edges_bot/hidden_edges_runner.mjs";
 import { parseTargets } from "../../evm_hidden_edges_bot/morpho_preliq_watcher.mjs";
-import { MORPHO_CHAINS, OWNER_BOOK_FILE, PROVENANCE_FILE, decodeCreatePreLiquidation, morphoMarketId, CREATE_PRELIQ_TOPIC } from "../../evm_hidden_edges_bot/targets/generate_morpho_targets.mjs";
+import { MORPHO_CHAINS, OWNER_BOOK_FILE, PROVENANCE_FILE, bareHex, decodeCreatePreLiquidation, morphoMarketId, CREATE_PRELIQ_TOPIC } from "../../evm_hidden_edges_bot/targets/generate_morpho_targets.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DIR = path.join(ROOT, "evm_hidden_edges_bot", "targets");
@@ -65,7 +65,7 @@ test("every MORPHO_BLUE value in env.example's per-chain list is a verified prov
 test("provenance: every address of every row is recorded (PreLiquidation, oracle, loan / collateral tokens) and the market id re-derives", () => {
   const irm = MORPHO_CHAINS[1].adaptiveCurveIrm;
   for (const r of FILE.targets) {
-    const of = (role) => PROV.addresses.filter((a) => a.chainId === 1 && a.role === role && (a.marketId === r.marketId || (a.usedBy ?? []).includes(r.label)));
+    const of = (role) => PROV.addresses.filter((a) => a.chainId === 1 && a.role === role && (a.marketId === bareHex(r.marketId) || (a.usedBy ?? []).includes(r.label)));
     const [pl] = of("morpho-preliquidation");
     assert.equal(pl?.address, r.preLiquidation, r.label);
     assert.ok(pl.checks.includes("factory.isPreLiquidation()=true") && pl.checks.includes("ID()=marketId"));

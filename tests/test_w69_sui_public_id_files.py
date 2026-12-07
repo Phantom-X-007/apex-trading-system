@@ -48,7 +48,7 @@ def _edit(root: Path, rel: str, fn) -> None:
 
 
 def test_the_one_list_is_reviewed_and_lists_exactly_the_full_ids_of_each_covered_file() -> None:
-    assert set(sa.REVIEWED_PUBLIC_ID_LISTS) == {LIST}
+    assert LIST in sa.REVIEWED_PUBLIC_ID_LISTS   # one list per bot folder; the Morpho list is tests/test_w69_morpho_public_id_files.py
     assert len(sa.REVIEWED_PUBLIC_ID_LISTS[LIST].strip()) >= 40
     doc = json.loads((REPO_ROOT / LIST).read_text(encoding="utf-8"))
     assert set(doc) == {"schema", "generator", "files"} and doc["schema"] == sa.REVIEWED_PUBLIC_IDS_SCHEMA
@@ -60,7 +60,7 @@ def test_the_one_list_is_reviewed_and_lists_exactly_the_full_ids_of_each_covered
     union = set().union(*map(set, doc["files"].values()))
     assert len(union) <= 41, "only ids the bot uses are written in full (round 1: 153)"
     covered, findings = sa._reviewed_public_ids(REPO_ROOT)
-    assert findings == [] and set(covered) == set(COVERED) | {LIST}
+    assert findings == [] and {rel for rel in covered if rel.startswith("sui_mev_bot/")} == set(COVERED) | {LIST}
 
 
 def test_the_real_files_pass_only_with_the_list(tmp_path: Path) -> None:
