@@ -41,7 +41,23 @@ const maxBig = (xs) => xs.reduce((a, b) => (b > a ? b : a));
 // it is false for anything revert-shaped, incl. -32603 wrapping code 3 or revert data). Everything else fails closed and
 // vetoes: revert data, code 3, revert wording, and any unrecognised execution error (e.g. Geth -32000 "invalid jump
 // destination", "stack underflow", which carry no revert data).
-const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err) || isProviderRpcError(err));
+// #816 round 3 (Codex review of 855ab739): isProviderRpcError looks only at the outer error and the first nesting levels,
+// so a -32603 envelope with data "execution reverted", or code 3 under error.data.data, still read as a provider fault.
+// A provider fault must carry NO revert evidence anywhere in the error: code 3, call-failure wording, or a hex data
+// string (revert bytes, even a bare "0x") at any depth.
+const CALL_EVIDENCE_WORDING_RE = /revert|invalid opcode|invalid jump|out of gas|gas required exceeds|insufficient (?:funds|balance)|nonce|stack (?:underflow|overflow|limit)|vm execution|execution error|write protection|call depth|return data out of bounds/i;
+function hasCallEvidence(v, depth = 0) {
+  if (depth > 6 || v === null || v === undefined) return false;
+  if (typeof v === "string") return CALL_EVIDENCE_WORDING_RE.test(v) || /^0x(?:[0-9a-fA-F]{2})*$/.test(v);
+  if (typeof v !== "object") return false;
+  if (Number(v.code) === 3) return true;
+  for (const k of Object.keys(v)) {
+    if (k === "code" || k === "stack") continue;
+    if (hasCallEvidence(v[k], depth + 1)) return true;
+  }
+  return typeof v.message === "string" && CALL_EVIDENCE_WORDING_RE.test(v.message);
+}
+const isUnansweredError = (err) => Boolean(err?.transport === true || isUnknownBlockRpcError(err) || (isProviderRpcError(err) && !hasCallEvidence(err)));
 
 /** Enforce strict XOR on a simulation result: `{ simulation }` OR `{ refusedReason }`, never both and never neither. */
 export const guardSimulationResult = (res) => guardExclusiveResult(res, "simulation", "SIM_RESULT_INVALID");
@@ -77,6 +93,47 @@ function checkExactReturn(built, hex) {
   return why ? refuse("SIM_RETURN_MALFORMED", `plan:${why}`) : null;
 }
 
+/** The minProfit = MAX probe must revert exactly InsufficientProfit(actual, MAX): { actual } or a refusal. */
+function checkProbe(built, probe) {
+  let hex;
+  if (probe.ok) {
+    const pu = unwrapCallResult(probe.value);
+    if (pu.ok) return refuse("SIM_PROBE_DID_NOT_REVERT");
+    if (!pu.reverted) return refuse("SIM_RETURN_MALFORMED", `probe:${pu.detail}`);
+    hex = pu.data;
+  } else {
+    hex = revertDataOf(probe.error);
+  }
+  if (!hex || hex === "0x") return refuse("SIM_REVERTED", "probe:UNDECODED");
+  if (hex.slice(0, 10) === SEL_INSUFFICIENT_PROFIT && hex.length !== 10 + 128) return refuse("SIM_RETURN_MALFORMED", "probe:partial or trailing InsufficientProfit bytes");
+  const dec = built.v3.decodeRevert(hex);
+  if (dec?.name !== "InsufficientProfit") return refuse("SIM_REVERTED", `probe:${dec?.name ?? "UNDECODED"}`);
+  if (!Array.isArray(dec.args) || dec.args.length !== 2 || typeof dec.args[0] !== "bigint" || dec.args[0] < 0n || dec.args[1] !== MAX_UINT256) {
+    return refuse("SIM_RETURN_MALFORMED", "probe:bad InsufficientProfit args");
+  }
+  return { actual: dec.args[0] };
+}
+
+/** The exact plan call must succeed with well-formed return data: null (ok) or a refusal. */
+function checkExact(built, exact) {
+  if (!exact.ok) return refuse("SIM_REVERTED", `plan:${built.v3.decodeRevert(revertDataOf(exact.error) ?? "0x")?.name ?? "UNDECODED"}`);
+  const res = unwrapCallResult(exact.value);
+  if (!res.ok) return res.reverted ? refuse("SIM_REVERTED", `plan:${(res.data && built.v3.decodeRevert(res.data)?.name) ?? "UNDECODED"}`) : refuse("SIM_RETURN_MALFORMED", `plan:${res.detail}`);
+  return checkExactReturn(built, res.hex);
+}
+
+/** eth_estimateGas must answer a positive quantity: { gasUsed } or a refusal. */
+function checkGas(built, gas) {
+  if (!gas.ok) return refuse("SIM_REVERTED", `gas:${built.v3.decodeRevert(revertDataOf(gas.error) ?? "0x")?.name ?? "UNDECODED"}`);
+  try {
+    const gasUsed = quantityToBig(gas.value, "eth_estimateGas");
+    if (gasUsed <= 0n) throw new Error("zero");
+    return { gasUsed };
+  } catch {
+    return refuse("SIM_GAS_MALFORMED");
+  }
+}
+
 /**
  * Simulate one built V3 plan ({ to, data, v3: binding }) at block { number, hash } on every probe ([{ provider,
  * call(method, params) }]). `fromHint`: the operator a previous attested simulation read; the simulation is then sent
@@ -100,8 +157,12 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     const [blk, head, op] = pre
       ? [{ ok: true, value: pre }, { ok: true, value: pre.headBlock }, await ask("eth_call", [{ to: built.to, data: SEL_OPERATOR }, tag])]
       : await Promise.all([ask("eth_getBlockByNumber", [numTag, false]), ask("eth_blockNumber", []), ask("eth_call", [{ to: built.to, data: SEL_OPERATOR }, tag])]);
+    const veto = (reason, detail) => ({ provider: p.provider, ...refuse(reason, detail) });
+    const isFault = (r) => !r.ok && isUnansweredError(r.error);
+    // #816 round 3: an operator() call answer vetoes even when this provider's header reads failed
+    if (!op.ok && !isFault(op)) return veto("SIM_EXECUTOR_UNREADABLE", "operator() reverted");
     if (!blk.ok || !blk.value || !head.ok) return out(!blk.ok || !blk.value ? "BLOCK_UNAVAILABLE" : "HEAD_UNREADABLE");
-    if (!op.ok) return isUnansweredError(op.error) ? out("OPERATOR_UNREADABLE") : { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() reverted") };
+    if (!op.ok) return out("OPERATOR_UNREADABLE");
     let header, headBlock, baseFee;
     try {
       header = pre ? pre.header : decodeBlockHeader(blk.value);
@@ -116,54 +177,14 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     const from = opRes.ok && WORD_RE.test(opRes.hex) ? `0x${opRes.hex.slice(26)}` : null;
     if (!from || !/^0x0{24}/.test(opRes.hex) || !isValidAddress(from)) return { provider: p.provider, ...refuse("SIM_EXECUTOR_UNREADABLE", "operator() is not a non-zero address") };
     const [probe, exact, gas] = await (early && from === fromHint ? early : sim(from));
-    // a vetoing error on ANY of the three calls takes precedence over a provider fault on a sibling call (a rate-limited
-    // gas estimate must not hide the same provider's revert on the exact call); only when no call vetoes does a
-    // provider fault make this provider unanswered
-    // (the probe is MEANT to revert InsufficientProfit at minProfit = MAX; any other probe outcome counts as a veto signal)
-    const vetoing = (r) => !r.ok && !isUnansweredError(r.error);
-    const probeData = probe.ok ? null : revertDataOf(probe.error);
-    const probeVetoes = probe.ok || (vetoing(probe) && (!probeData || built.v3.decodeRevert(probeData)?.name !== "InsufficientProfit"));
-    if (!(probeVetoes || vetoing(exact) || vetoing(gas))) {
-      for (const [r, what] of [[probe, "probe"], [exact, "plan"], [gas, "gas"]]) {
-        if (!r.ok && isUnansweredError(r.error)) return out(`${what.toUpperCase()}_UNANSWERED`);
-      }
-    }
-    let probeRevertHex;
-    if (probe.ok) {
-      const pu = unwrapCallResult(probe.value);
-      if (pu.ok) return { provider: p.provider, ...refuse("SIM_PROBE_DID_NOT_REVERT") };
-      if (!pu.reverted) return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", `probe:${pu.detail}`) };
-      probeRevertHex = pu.data;
-    } else {
-      probeRevertHex = revertDataOf(probe.error);
-    }
-    if (!probeRevertHex || probeRevertHex === "0x") return { provider: p.provider, ...refuse("SIM_REVERTED", "probe:UNDECODED") };
-    if (probeRevertHex.slice(0, 10) === SEL_INSUFFICIENT_PROFIT && probeRevertHex.length !== 10 + 128) {
-      return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", "probe:partial or trailing InsufficientProfit bytes") };
-    }
-    const dec = built.v3.decodeRevert(probeRevertHex);
-    if (dec?.name !== "InsufficientProfit") return { provider: p.provider, ...refuse("SIM_REVERTED", `probe:${dec?.name ?? "UNDECODED"}`) };
-    if (!Array.isArray(dec.args) || dec.args.length !== 2 || typeof dec.args[0] !== "bigint" || dec.args[0] < 0n || dec.args[1] !== MAX_UINT256) {
-      return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", "probe:bad InsufficientProfit args") };
-    }
-    for (const [r, what] of [[exact, "plan"], [gas, "gas"]]) {
-      if (!r.ok) return { provider: p.provider, ...refuse("SIM_REVERTED", `${what}:${built.v3.decodeRevert(revertDataOf(r.error))?.name ?? "UNDECODED"}`) };
-    }
-    const exactRes = unwrapCallResult(exact.value);
-    if (!exactRes.ok) {
-      if (exactRes.reverted) return { provider: p.provider, ...refuse("SIM_REVERTED", `plan:${(exactRes.data && built.v3.decodeRevert(exactRes.data)?.name) ?? "UNDECODED"}`) };
-      return { provider: p.provider, ...refuse("SIM_RETURN_MALFORMED", `plan:${exactRes.detail}`) };
-    }
-    const retProblem = checkExactReturn(built, exactRes.hex);
-    if (retProblem) return { provider: p.provider, ...retProblem };
-    let gasUsed;
-    try {
-      gasUsed = quantityToBig(gas.value, "eth_estimateGas");
-      if (gasUsed <= 0n) throw new Error("zero");
-    } catch {
-      return { provider: p.provider, ...refuse("SIM_GAS_MALFORMED") };
-    }
-    return { provider: p.provider, from, headBlock, baseFee, actual: dec.args[0], gasUsed };
+    // #816 round 3: judge EVERY call this provider answered first (structured results and error answers alike); a veto
+    // from any of them wins. Only when none vetoes does a provider fault on some call make this provider unanswered.
+    const probeCheck = isFault(probe) ? null : checkProbe(built, probe);
+    const exactCheck = isFault(exact) ? null : checkExact(built, exact);
+    const gasCheck = isFault(gas) ? null : checkGas(built, gas);
+    for (const c of [probeCheck, exactCheck, gasCheck]) if (c?.refusedReason) return { provider: p.provider, ...c };
+    for (const [r, what] of [[probe, "probe"], [exact, "plan"], [gas, "gas"]]) if (isFault(r)) return out(`${what.toUpperCase()}_UNANSWERED`);
+    return { provider: p.provider, from, headBlock, baseFee, actual: probeCheck.actual, gasUsed: gasCheck.gasUsed };
   }));
   const answered = reads.filter(Boolean);
   const refused = answered.find((r) => r.refusedReason);
