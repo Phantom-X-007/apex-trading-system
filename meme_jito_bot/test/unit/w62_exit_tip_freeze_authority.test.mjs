@@ -33,7 +33,7 @@ import {
 import { landAndAdvance, stampDecisions } from './w67_live_risk_helpers.mjs';
 import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
 import { createAtaIdempotentIx } from '../../../sol_jito_bot/sol_live_executor.mjs';
-import { FAKE_BLOCK_ENGINE_URL, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
+import { FAKE_BLOCK_ENGINE_URL, FAKE_FALLBACK_RPC_URL, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
 
 const SIGNER = S.solanaSignerFromSeed(seedFor('w62-exit-tip-operator'));
 const PAYER = SIGNER.publicKey;
@@ -158,7 +158,7 @@ async function runtime(t, net, { swapProvider = localPumpEncoder(), fetchImpl = 
   const stateDir = mkdtempSync(join(tmpdir(), 'apex-w62-meme-exit-tip-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const rt = await createMemeLiveRuntime({
-    env: { MEME_JITO_LIVE_ARMED: '1', MEME_JITO_RPC_URLS: FAKE_RPC_URL, MEME_JITO_BLOCK_ENGINE_URLS: FAKE_BLOCK_ENGINE_URL },
+    env: { MEME_JITO_LIVE_ARMED: '1', MEME_JITO_RPC_URLS: `${FAKE_RPC_URL},${FAKE_FALLBACK_RPC_URL}`, MEME_JITO_BLOCK_ENGINE_URLS: FAKE_BLOCK_ENGINE_URL },
     stateDir,
     limits: { maxConcurrent: 3 }, // no maxTipLamports: the cap is DEFAULT_MAX_TIP_LAMPORTS
     fetchImpl,
