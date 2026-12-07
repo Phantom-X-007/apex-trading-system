@@ -3221,14 +3221,20 @@ const posBig = (v) => {
 export function attachKeeperRealizedProbes({ plans = [], keepers = null, beneficiary, ethPriceUsdWad, vatAddress = null, lpTokenFor = new Map() }) {
   if (!isValidAddress(beneficiary) || typeof ethPriceUsdWad !== "bigint" || ethPriceUsdWad <= 0n) return plans;
   const vat = isValidAddress(vatAddress) ? String(vatAddress).toLowerCase() : null;
-  const pegById = new Map((keepers?.curve_pegkeeper_v2?.opportunities ?? []).map((o) => [`curve_pegkeeper_v2:${o?.poolId}`, o]));
+  // Review r2 P2-1: match each PegKeeper plan to the READY opportunity for the same PegKeeper address (the plan's `to`),
+  // never by pool id alone, and never let a SKIP row stand in for a ready one.
+  const pegByAddress = new Map();
+  for (const o of keepers?.curve_pegkeeper_v2?.opportunities ?? []) {
+    if (o?.action === "SIMULATED_READY" && isValidAddress(o.poolAddress)) pegByAddress.set(String(o.poolAddress).toLowerCase(), o);
+  }
   return plans.map((p) => {
     if ((p.source === "sky_dog_bark" || p.source === "sky_clipper_redo") && vat) {
       return { ...p, realizedProbe: { to: vat, data: `${SEL_VAT_DAI}${addrWord(beneficiary)}`, scaleNum: WAD, scaleDen: 10n ** 27n * ethPriceUsdWad } };
     }
     if (p.source === "curve_pegkeeper_v2") {
-      const o = pegById.get(p.id);
-      if (!o || !isValidAddress(p.to)) return p;
+      if (!isValidAddress(p.to)) return p;
+      const o = pegByAddress.get(String(p.to).toLowerCase());
+      if (!o || `curve_pegkeeper_v2:${o.poolId}` !== p.id) return p;
       const lp = lpTokenFor.get(String(p.to).toLowerCase());
       if (!isValidAddress(lp) || String(lp).toLowerCase() === String(p.to).toLowerCase()) return p; // never balanceOf on the PegKeeper
       const dec = o.rewardDecimals !== undefined && o.rewardDecimals !== null ? Number(o.rewardDecimals) : null;

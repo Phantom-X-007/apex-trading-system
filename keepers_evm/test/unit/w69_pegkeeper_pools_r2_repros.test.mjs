@@ -295,3 +295,29 @@ test("control: a listed PegKeeper with its own LP token arms, logs the proof (2 
   assert.equal(proof.rows, 1);
   assert.equal(proof.clients, 2);
 });
+
+// Review r2 P2-1 (Gemini on 0d0600a0): two verified PegKeepers sharing one pool id let a SKIP row replace the ready row
+// in the probe lookup, so the armed plan went out with realizedProbe undefined (a 0-LP fill settled as MINED_SUCCESS).
+test("r2 P2-1: duplicate pool ids are refused, and a SKIP row can never strip a ready plan's realised-reward probe", async () => {
+  const { parsePegKeeperPools } = await import("../../evm_live_signer.mjs");
+  const { attachKeeperRealizedProbes } = await import("../../keeper_runner.mjs");
+  const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
+  const row = (n, extra = {}) => ({ address: A(0x9990 + n), lpTokenAddress: A(0x8880 + n), ...extra });
+  assert.throws(() => parsePegKeeperPools([row(1, { id: "same-id" }), row(2, { id: "same-id" })]), /duplicate pool id/);
+  assert.throws(() => parsePegKeeperPools([row(1, { id: "pegkeeper_1" }), row(2)]), /duplicate pool id/, "an explicit id equal to a default id");
+  assert.throws(() => parsePegKeeperPools([row(1, { label: "x" }), row(2, { id: "x" })]), /duplicate pool id/);
+  assert.equal(parsePegKeeperPools([row(1, { id: "a" }), row(2, { id: "b" })]).length, 2);
+
+  const WAD = 10n ** 18n;
+  const ben = A(0xbe);
+  const ready = { poolId: "same-id", poolAddress: A(0x99a1), action: "SIMULATED_READY", rewardDecimals: 18, rewardTokenPriceUsdWad: WAD };
+  const skip = { poolId: "same-id", poolAddress: A(0x99b2), action: "SKIP" };
+  const lpTokenFor = new Map([[A(0x99a1), A(0x88a1)], [A(0x99b2), A(0x88b2)]]);
+  const plans = [{ id: "curve_pegkeeper_v2:same-id", source: "curve_pegkeeper_v2", to: A(0x99a1) }];
+  const out = attachKeeperRealizedProbes({ plans, keepers: { curve_pegkeeper_v2: { opportunities: [ready, skip] } }, beneficiary: ben, ethPriceUsdWad: 2_000n * WAD, lpTokenFor });
+  assert.ok(out[0].realizedProbe, "the ready plan keeps its probe even when a SKIP row shares its id");
+  assert.equal(out[0].realizedProbe.to, A(0x88a1), "the probe reads the plan's own PegKeeper's LP token");
+  // a plan whose PegKeeper has no READY opportunity gets no probe from another row
+  const other = attachKeeperRealizedProbes({ plans: [{ ...plans[0], to: A(0x99b2) }], keepers: { curve_pegkeeper_v2: { opportunities: [ready, skip] } }, beneficiary: ben, ethPriceUsdWad: 2_000n * WAD, lpTokenFor });
+  assert.equal(other[0].realizedProbe, undefined);
+});

@@ -2413,6 +2413,7 @@ export function parsePegKeeperPools(raw, { code = "CONFIG_INVALID", source = "KE
   if (!Array.isArray(rows)) throw bad("must be a JSON array of PegKeeper rows");
   if (rows.length > PEGKEEPER_MAX_ROWS) throw bad(`has ${rows.length} rows (max ${PEGKEEPER_MAX_ROWS})`);
   const seen = new Set();
+  const seenIds = new Set();
   return rows.map((r, i) => {
     const at = (why) => bad(`row ${i}: ${why}`);
     if (!r || typeof r !== "object" || Array.isArray(r) || Object.getPrototypeOf(r) !== Object.prototype) throw at("must be a plain object");
@@ -2426,6 +2427,11 @@ export function parsePegKeeperPools(raw, { code = "CONFIG_INVALID", source = "KE
     if (lpTokenAddress === address) throw at("lpTokenAddress must differ from address (the reward is paid in the pool's LP token)");
     if (seen.has(address)) throw at("duplicate address");
     seen.add(address);
+    // The scanner keys each row by this id (pegkeeper_v2.mjs: p.id || p.label || pegkeeper_<i>) and the armed plan id is
+    // built from it; two rows with one id would let one row's scan result stand in for the other's (review r2 P2-1).
+    const poolId = String(r.id || r.label || `pegkeeper_${i}`);
+    if (seenIds.has(poolId)) throw at(`duplicate pool id ${JSON.stringify(poolId)}`);
+    seenIds.add(poolId);
     if (r.decimals !== undefined && r.decimals !== 18) throw at("decimals must be 18 (the Curve LP token's decimals)");
     if (r.rewardTokenPriceUsd !== undefined) {
       const p = typeof r.rewardTokenPriceUsd === "number" && Number.isFinite(r.rewardTokenPriceUsd) ? String(r.rewardTokenPriceUsd) : r.rewardTokenPriceUsd;
