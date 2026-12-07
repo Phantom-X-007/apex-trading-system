@@ -2786,6 +2786,7 @@ export class SolanaLaserstreamRelay {
     maxDepthSamples = 2_048,
     haltPollMs = 250,
     haltProbeMinIntervalMs = 0,
+    statusIntervalMs = 1_000,
     probe = probeFile,
     nowFn = () => Date.now(),
     env = process.env,
@@ -2821,6 +2822,10 @@ export class SolanaLaserstreamRelay {
     this.onEvent = typeof onEvent === "function" ? onEvent : null;
     this.haltPollMs = Math.max(10, Math.trunc(haltPollMs));
     this.haltProbeMinIntervalMs = Math.max(0, Math.trunc(haltProbeMinIntervalMs));
+    // W69: with persistStatus the status file is rewritten at this cadence (its `heartbeat_ms` is the fleet supervisor's
+    // deadman for the supervised relay: a hung process stops it, a crash removes the writer).
+    this.statusIntervalMs = Math.max(100, Math.trunc(statusIntervalMs));
+    this._lastStatusWriteMs = -Infinity;
     this._lastHaltProbeAtMs = -Infinity;
     this.maxQueueDepth = maxQueueDepth;
     this.maxDepthSamples = maxDepthSamples;
@@ -2933,6 +2938,7 @@ export class SolanaLaserstreamRelay {
 
   _writeStatusIfEnabled() {
     if (!this.persistStatus) return;
+    this._lastStatusWriteMs = this.nowFn();
     try {
       const payload = `${serializeJsonSafe(this.getStatus(), 2)}\n`;
       atomicWriteFileSync(this.statusPath, payload, 0o600);
@@ -3349,10 +3355,13 @@ export class SolanaLaserstreamRelay {
       const check = this.checkGlobalHalt();
       if (check.halted) {
         void this._triggerHalt(check.reason, check.error);
-      } else if (this.calibration?.pending()) {
+        return;
+      }
+      if (this.persistStatus && this.nowFn() - this._lastStatusWriteMs >= this.statusIntervalMs) this._writeStatusIfEnabled();
+      if (this.calibration?.pending()) {
         void this.runCalibrationProbes().catch(() => {});
       }
-    }, this.haltPollMs);
+    }, Math.min(this.haltPollMs, this.statusIntervalMs));
     if (typeof this._haltTimer.unref === "function") {
       this._haltTimer.unref();
     }
@@ -3442,6 +3451,7 @@ export class SolanaLaserstreamRelay {
     return scrubRelayDeep({
       schema: RELAY_STATUS_SCHEMA,
       version: RELAY_VERSION,
+      heartbeat_ms: this.nowFn(),
       state: this.state,
       mode: "DISARMED_READ_ONLY_RELAY",
       disarmed: true,
@@ -3678,6 +3688,31 @@ export const RELAY_USAGE =
   "Live modes are read-only and disarmed (SOL_RELAY_LIVE_ARMED / SOL_JITO_LIVE_ARMED / MEME_JITO_LIVE_ARMED must be 0).\n" +
   "Prefer --endpoint-env over --endpoint so provider tokens never appear in the process list.\n";
 
+/**
+ * W69: the supervised relay (deploy/fleet_supervisor.mjs `sol_laserstream_relay`) takes its settings from its scoped env,
+ * as CLI defaults that explicit arguments override: SOL_RELAY_STREAM, SOL_RELAY_EVENT_BUS_PORT | SOL_RELAY_EVENT_BUS_SOCKET,
+ * SOL_RELAY_PROGRAMS, SOL_RELAY_ACCOUNTS, SOL_RELAY_LOGS_MENTIONS, SOL_RELAY_COMMITMENT, SOL_RELAY_MEME_FEED, and
+ * APEX_FLEET_STATE_DIR as the status directory (relay_status.json, rewritten every second). Endpoint and x-token stay in
+ * SOL_RELAY_ENDPOINT / SOL_RELAY_X_TOKEN (read by name, never put on the command line).
+ */
+export function relayArgvFromEnv(env = process.env) {
+  const out = [];
+  const val = (k) => (env?.[k] === undefined || env?.[k] === null ? "" : String(env[k]).trim());
+  const pairs = [
+    ["SOL_RELAY_STREAM", "--mode"],
+    ["SOL_RELAY_EVENT_BUS_PORT", "--event-bus-port"],
+    ["SOL_RELAY_EVENT_BUS_SOCKET", "--event-bus-socket"],
+    ["SOL_RELAY_PROGRAMS", "--programs"],
+    ["SOL_RELAY_ACCOUNTS", "--accounts"],
+    ["SOL_RELAY_LOGS_MENTIONS", "--logs-mentions"],
+    ["SOL_RELAY_COMMITMENT", "--commitment"],
+    ["SOL_RELAY_MEME_FEED", "--meme-feed"],
+    ["APEX_FLEET_STATE_DIR", "--state-dir"],
+  ];
+  for (const [k, flag] of pairs) if (val(k)) out.push(flag, val(k));
+  return out;
+}
+
 /** Builds the transport for a parsed CLI (`transportFactory` lets tests inject a fake live transport). */
 export function buildRelayTransport(opts, env = process.env, { transportFactory = null } = {}) {
   if (!opts.mode.startsWith("live-")) {
@@ -3713,11 +3748,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   try {
     // Disarmed guard FIRST: a non-"0" arming flag exits 2 before any argument parsing, network or disk I/O.
     enforceRelayDisarmed(env);
-    opts = parseRelayCliArgs(argv);
+    const supervised = env?.APEX_FLEET_SUPERVISED === "1";
+    opts = parseRelayCliArgs(supervised ? [...relayArgvFromEnv(env), ...argv] : argv);
     if (opts.help) {
       stdout.write(RELAY_USAGE);
       return EXIT.OK;
     }
+    // A supervised relay with no live stream would exit at once (replay of nothing) and leave the bots polling unnoticed.
+    if (supervised && !opts.mode.startsWith("live-")) throw new RangeError("the supervised relay needs SOL_RELAY_STREAM=live-grpc or live-ws");
     transport = buildRelayTransport(opts, env, deps);
   } catch (err) {
     process.stderr.write(`[solana_laserstream_relay] ${safeRelayError(err, 220)}\n`);
@@ -3752,7 +3790,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
 
   let durationTimer = null;
   const signals = [];
+  let stoppedBy = null;
   const stopWith = (reason) => {
+    stoppedBy = reason;
     void relay.stop(reason);
   };
   if (opts.durationSec !== null) {
@@ -3774,6 +3814,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     stdout.write(`${serializeJsonSafe(status, opts.json ? 0 : 2)}\n`);
   }
   if (startRes.exitCode === EXIT.OK && status.tapeError) return EXIT.FAILED;
+  // W69: a supervised live stream that ended is a failure (the supervisor restarts it with backoff), never a clean
+  // COMPLETED that would leave the bots on their poll fallback for good.
+  if (startRes.exitCode === EXIT.OK && env?.APEX_FLEET_SUPERVISED === "1" && opts.mode.startsWith("live-") && stoppedBy === null) return EXIT.FAILED;
   return startRes.exitCode;
 }
 
