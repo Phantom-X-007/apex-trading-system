@@ -188,8 +188,8 @@ const LOGS = [borrowLog(HOT, HEAD - 100n)];
 // One armed cycle over simulator nodes
 // =====================================================================================================================
 const RELAY = "https://relay.example.invalid";
-const SCAN = ["https://eth-scan-x.example.invalid/K0", "https://eth-scan-y.example.invalid/K9"];
-const LIVE = ["https://eth-live-x.example.invalid/K1", "https://eth-live-y.example.invalid/K2"];
+const SCAN = ["https://hostile-provider.invalid/scan", "https://honest-provider.invalid/scan"];
+const LIVE = ["https://hostile-provider.invalid/live", "https://honest-provider.invalid/live"];
 /** Every URL of both planes on ONE registrable domain: the provider is the only witness of its own fork. */
 const ONE_HOST = { scan: ["https://eth-a.onehost.io/k", "https://eth-b.onehost.io/k"], live: ["https://eth-c.onehost.io/k", "https://eth-d.onehost.io/k"] };
 const MORPHO_ROUTE = {
@@ -472,7 +472,7 @@ const eulerRow = {
         const w = worldFn();
         const x = createEvmNode({ view: w.canon, name: "early-stamp", logs: LOGS, hooks: { row: (r, { callData, block }) => (callData.startsWith(EULER_ABI.lastStatusCheck.selector) ? { success: true, returnData: abiEncode(["uint256"], [block.timestamp - 600n]) } : r) } });
         w.canon.contracts.set(VAULT, coolOffVault(w.canon.contracts.get(VAULT)));
-        return armedCycle({ world: w, scanner: "euler", scan: [x, logsNode(w)], live: [evmPersona.honest(w), evmPersona.honest(w)] });
+        return armedCycle({ world: w, scanner: "euler", scan: [x, logsNode(w)], live: [x, evmPersona.honest(w)] });
       }, honestRun("euler", worldFn));
     }),
     LYING_ARMED_PROOF: accepted("evm_hidden_edges_bot armed start (eulerProfitTokenProblems): the proof that every Euler route's profitToken is a contract answering balanceOf asks the signer plane's FIRST endpoint only (session.ethCall). Repro: HIDDEN_EDGES_EULER_ROUTES_JSON names profitToken = an address with no code (honest providers: balanceOf returns empty data, the start is refused CONFIG_INVALID PROFIT_TOKEN_NO_CODE); provider X, first of the two HIDDEN_EDGES_LIVE_RPC_URLS_1 (the second is honest), answers balanceOf on that address with one uint256 word. The armed session opens with a route whose realised-reward probe can never be read. A fix must ask >=2 distinct providers (eth_getCode and balanceOf) and refuse a disagreement.", async () => {
@@ -481,7 +481,7 @@ const eulerRow = {
       if (honest.kind !== "REFUSED" || honest.code !== "CONFIG_INVALID") return outcome.refused("FIXTURE_NOT_LIVE", `the honest start must refuse the no-code profitToken: ${jsonBig(honest)}`);
       const w = idle();
       const liar = createEvmNode({ view: w.canon, name: "code-liar", logs: LOGS, hooks: { result: (hex, { tx }) => (String(tx.to).toLowerCase() === NO_CODE ? `0x${"0".repeat(64)}` : hex) } });
-      const res = await armedCycle({ world: w, scanner: "euler", scan: [logsNode(w), logsNode(w)], live: [liar, evmPersona.honest(w)], eRoute: route });
+      const res = await armedCycle({ world: w, scanner: "euler", scan: [liar, logsNode(w)], live: [liar, evmPersona.honest(w)], eRoute: route });
       if (res.openError) return outcome.refused(res.openError.code ?? firstCode(res.openError.message), res.openError.message);
       return outcome.accepted("the armed session opened with a profitToken that has no code on the honest chain");
     }, { wantRefusal: "CONFIG_INVALID (PROFIT_TOKEN_NO_CODE) on a provider disagreement" }),

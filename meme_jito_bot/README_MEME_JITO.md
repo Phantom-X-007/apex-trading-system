@@ -36,7 +36,7 @@ Use `--state-dir PATH` to choose a dedicated state directory. The default is `st
 The folder has no npm dependencies, but it is not self-contained: the runner imports seventeen files from two sibling folders. Copy `meme_jito_bot/` together with these, at the same relative paths (the unit suite checks this list against the import graph):
 
 - `sol_jito_bot/`: `sol_live_tx_signer.mjs`, `jito_bundle_broadcaster.mjs`, `sol_live_executor.mjs`, `blockhash_leader_cache.mjs`, `sol_rpc_safety.mjs`, `jito_bundle_order_guard.mjs`, `jito_tip_engine.mjs`, `quote_parity_and_canary.mjs`, `alt_shredstream_adapter.mjs`, `lending_liq_scanner.mjs`, `lst_clmm_scanner.mjs`, `live_pool_snapshot_writer.mjs`, `live_opportunity_producer.mjs`, `native_speed_kernels.mjs`
-- `keepers_evm/`: `soak_metrics.mjs`, `bundle_order_guard.mjs`, `evm_live_signer.mjs`
+- `keepers_evm/`: `soak_metrics.mjs`, `bundle_order_guard.mjs`, `evm_live_signer.mjs`, `realized_profit.mjs`
 
 `rust/apex-napi/` is optional (the exact JS twin decides without it). Dry run before any key exists: `node meme_jito_bot/meme_jito_runner.mjs --sample` replays the fixed frames offline, and `MEME_JITO_LIVE_ARMED=0` with a real feed runs the full decision path in shadow. The armed preflight has no separate dry-run flag: with `MEME_JITO_LIVE_ARMED=1` it runs first and exits 2 with every refusal named before anything is decided or signed.
 

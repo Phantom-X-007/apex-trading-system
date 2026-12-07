@@ -41,7 +41,7 @@ import {
   eulerProfitTokenProblems,
   hiddenEdgesLiveSpec, isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
-import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
+import { isWrappedNativeToken, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { checkMorphoTargetsFile, createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
@@ -1849,6 +1849,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       ...(deps.live ?? {}),
       now,
       breaker: bridge,
+      isNativeProfitToken: isWrappedNativeToken, // W69: realized profit nets the wrapped native coin against gas
       onEvent: (ev) => {
         try {
           appendEvent(eventsFile, ev);
