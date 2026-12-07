@@ -36,6 +36,9 @@ import {
   toStrictBigInt,
 } from "./rpc_safety.mjs";
 
+/** Set ONLY by our quorum-pinned readers (univ4_hook_live_feed / runner hydration): the age bound the pin already met. */
+export const PIN_MAX_TELEMETRY_AGE = Symbol("univ4.pinMaxTelemetryAgeMs");
+
 // -----------------------------------------------------------------------------
 // Uniswap V4 LPFeeLibrary & StateView Constants
 // -----------------------------------------------------------------------------
@@ -413,10 +416,12 @@ export function evaluateUniV4Cycle(opportunity, configOverrides = {}, nowMs = nu
   const cfg = { ...DEFAULT_UNIV4_CONFIG, ...configOverrides };
   const minNetProfitUsdMicros = toStrictBigInt(cfg.minNetProfitUsdMicros, "minNetProfitUsdMicros", { min: 1n });
   const minProfitDeltaWad = toStrictBigInt(cfg.minProfitDeltaWad, "minProfitDeltaWad", { min: 0n });
-  // a row read at a quorum-pinned block carries the bound that session already enforced on the pin (#817); it can only
-  // widen the configured bound up to that value, never shorten the checks below
+  // a row read at a quorum-pinned block carries the bound that session already enforced on the pin (#817), under a
+  // module-private Symbol only our own quorum readers set (JSON / operator inputs cannot carry it, #817 review round 2);
+  // it can only widen the configured bound up to that value, never shorten the checks below
   const cfgMaxAge = toStrictBigInt(cfg.maxTelemetryAgeMs, "maxTelemetryAgeMs", { min: 0n });
-  const rowMaxAge = typeof opportunity.maxTelemetryAgeMs === "bigint" && opportunity.maxTelemetryAgeMs > 0n ? opportunity.maxTelemetryAgeMs : null;
+  const pinned = opportunity[PIN_MAX_TELEMETRY_AGE];
+  const rowMaxAge = typeof pinned === "bigint" && pinned > 0n ? pinned : null;
   const maxTelemetryAgeMs = rowMaxAge !== null && rowMaxAge > cfgMaxAge ? rowMaxAge : cfgMaxAge;
 
   const opportunityId = String(opportunity.opportunityId || "").trim();

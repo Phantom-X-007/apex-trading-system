@@ -42,8 +42,7 @@ import {
 } from "./rpc_safety.mjs";
 import {
   DEFAULT_UNIV4_CONFIG, LP_FEE_DYNAMIC_FLAG, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR,
-  decodeUniV4Slot0, detectDynamicFeeHookRegime, fetchUniV4PoolStatesViaMulticall, scanUniV4Opportunities, verifyUnlockDeltaInvariant,
-} from "./univ4_scanner.mjs";
+  decodeUniV4Slot0, detectDynamicFeeHookRegime, fetchUniV4PoolStatesViaMulticall, scanUniV4Opportunities, verifyUnlockDeltaInvariant, PIN_MAX_TELEMETRY_AGE } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
 import { FLUID_VAULT_REGISTRY, discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
 import { LIVE_FEED_SELECTORS, openPinnedQuorumSession, parseUniV4HookLiveFeedConfig, readUniV4HookLiveFeed } from "./univ4_hook_live_feed.mjs";
@@ -424,7 +423,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
       ? {
           ...opp,
           ...stamp,
-          ...(allHopsFresh ? { timestampMs: blockTimestampMs, ...(pinMaxAgeMs !== null ? { maxTelemetryAgeMs: pinMaxAgeMs } : {}) } : {}),
+          ...(allHopsFresh ? { timestampMs: blockTimestampMs, ...(pinMaxAgeMs !== null ? { [PIN_MAX_TELEMETRY_AGE]: pinMaxAgeMs } : {}) } : {}),
           hops,
           ...(failedHop ? { onChainHydrationError: failedHop.onChainHydrationError } : {}),
         }

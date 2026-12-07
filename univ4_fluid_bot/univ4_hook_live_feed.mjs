@@ -30,7 +30,7 @@ import { MULTICALL3_ATTESTATION_EXCEPTIONS } from "../keepers_evm/evm_rpc.mjs";
 import { assertReadOnlyRpcMethod, decodeAddressAt, decodeAggregate3, decodeInt256At, decodeUint256At, encodeAggregate3, encodeCall, hexToBigInt,
   MULTICALL3_ADDRESS, mulDivDown, mulDivUp, normalizeAddress, normalizeBytes32, padAddress, padBytes32, parseDecimalToBigInt,
   Q192, toHexQuantity, toStrictBigInt, WAD, ZERO_ADDRESS } from "./rpc_safety.mjs";
-import { decodeUniV4Slot0, LP_FEE_DYNAMIC_FLAG, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "./univ4_scanner.mjs";
+import { decodeUniV4Slot0, LP_FEE_DYNAMIC_FLAG, PIN_MAX_TELEMETRY_AGE, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "./univ4_scanner.mjs";
 import { NO_L1_DATA_FEE_CHAIN_IDS, v4PoolKey } from "./univ4_fluid_live_plans.mjs";
 import { tickToSqrtPriceX96, V4_MAX_TICK, V4_MIN_TICK } from "./flashloan_optimal_sizer.mjs";
 
@@ -259,7 +259,10 @@ export async function openPinnedQuorumSession({
   if (BigInt(nowMs) - good.at(-1).timestampS * 1000n > maxAge) throw fail(staleCode);
   // the quorum is the q HIGHEST admitted heads and the pin is the lowest of those: a slower extra provider (admitted under
   // the widened age bound) neither drags the pin back nor fails the spread check of a healthy quorum (#817 review)
-  const chosen = good.slice(-q);
+  // highest heads first; among equal heights the configured order wins (a later-listed provider never displaces an
+  // earlier one at the same height, #817 review round 2)
+  const chosen = [...good].sort((a, b) => (a.number > b.number ? -1 : a.number < b.number ? 1 : a.i - b.i)).slice(0, q)
+    .sort((a, b) => (a.number < b.number ? -1 : a.number > b.number ? 1 : a.i - b.i));
   if (chosen.at(-1).number - chosen[0].number > BigInt(maxHeadSpreadBlocks)) throw fail(`${ns}_HEAD_DIVERGENCE`);
   const pin = chosen[0]; const quorumClients = chosen.map((h) => list[h.i]);
   const headMs = clock() - t0; const tag = { blockHash: pin.hash, requireCanonical: true };
@@ -333,7 +336,7 @@ export function decodeUniV4HookLiveFeed(cfg, rows, at, head) {
   const stamp = { blockNumber: head.number, blockHash: head.hash };
   return cfg.cycles.map((c) => {
     const base = { opportunityId: `univ4-live:${cfg.chainId}:${c.id}`, chain: CHAIN_NAMES[cfg.chainId], chainId: cfg.chainId,
-      settlementToken: c.settle.sym, timestampMs: head.timestampS * 1000n, ...(typeof head.maxAgeMs === "bigint" ? { maxTelemetryAgeMs: head.maxAgeMs } : {}), liveFeed: { source: LIVE_FEED_SOURCE, ...stamp, providers: cfg.quorum }, ...stamp };
+      settlementToken: c.settle.sym, timestampMs: head.timestampS * 1000n, ...(typeof head.maxAgeMs === "bigint" ? { [PIN_MAX_TELEMETRY_AGE]: head.maxAgeMs } : {}), liveFeed: { source: LIVE_FEED_SOURCE, ...stamp, providers: cfg.quorum }, ...stamp };
     try {
       const settle = settleInfo(c.settle);
       let cap = c.maxFlashWad < settle.pmBalanceWad ? c.maxFlashWad : settle.pmBalanceWad;

@@ -26,7 +26,7 @@ import {
   armedUniv4FluidScanHostProblems, buildSampleOpportunities, hydrateUniV4OpportunitiesFromMulticall, loadRunnerConfig,
   main, runScanOnce, verifyScanHeadFreshness,
 } from "../../univ4_fluid_runner.mjs";
-import { STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR, evaluateUniV4Cycle } from "../../univ4_scanner.mjs";
+import { PIN_MAX_TELEMETRY_AGE, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR, evaluateUniV4Cycle } from "../../univ4_scanner.mjs";
 
 const T0 = 1_800_000_000;
 const BLOCK_TS_S = BigInt(T0 - 4); // deliberately 4,000 ms earlier than NOW_MS so block time !== PC clock
@@ -381,15 +381,39 @@ describe("#817: one honest provider a block behind reaches the scanner; a slow e
     }
   });
 
-  it("the scanner honours a pinned row's own age bound (a 17 s-old pinned row is not STALE_TELEMETRY) and never shortens the configured one", () => {
+  it("the scanner honours ONLY a session-stamped pin bound (Symbol), never a plain row field, and never shortens the configured one", () => {
     const why = (r) => r.skipReason ?? r.reason;
     const opp = buildSampleOpportunities(NOW_MS - 17_000).univ4Opportunities[0];
     assert.equal(why(evaluateUniV4Cycle(opp, {}, NOW_MS)), "STALE_TELEMETRY");
-    assert.notEqual(why(evaluateUniV4Cycle({ ...opp, maxTelemetryAgeMs: 39_000n }, {}, NOW_MS)), "STALE_TELEMETRY");
-    assert.equal(why(evaluateUniV4Cycle({ ...opp, maxTelemetryAgeMs: 5_000n }, {}, NOW_MS)), "STALE_TELEMETRY");
+    assert.notEqual(why(evaluateUniV4Cycle({ ...opp, [PIN_MAX_TELEMETRY_AGE]: 39_000n }, {}, NOW_MS)), "STALE_TELEMETRY");
+    // #817 review round 2: a plain field (JSON / programmatic inputs) cannot widen its own bound
+    assert.equal(why(evaluateUniV4Cycle({ ...opp, maxTelemetryAgeMs: 900_000n }, {}, NOW_MS)), "STALE_TELEMETRY");
+    assert.equal(why(evaluateUniV4Cycle({ ...opp, [PIN_MAX_TELEMETRY_AGE]: 5_000n }, {}, NOW_MS)), "STALE_TELEMETRY");
     const fresh = buildSampleOpportunities(NOW_MS - 10_000).univ4Opportunities[0];
-    assert.notEqual(why(evaluateUniV4Cycle({ ...fresh, maxTelemetryAgeMs: 5_000n }, {}, NOW_MS)), "STALE_TELEMETRY", "a smaller row bound never shortens the configured 15 s");
-    assert.equal(why(evaluateUniV4Cycle({ ...opp, maxTelemetryAgeMs: 39_000n }, {}, NOW_MS + 23_000)), "STALE_TELEMETRY", "past the row bound still refuses");
+    assert.notEqual(why(evaluateUniV4Cycle({ ...fresh, [PIN_MAX_TELEMETRY_AGE]: 5_000n }, {}, NOW_MS)), "STALE_TELEMETRY", "a smaller pin bound never shortens the configured 15 s");
+    assert.equal(why(evaluateUniV4Cycle({ ...opp, [PIN_MAX_TELEMETRY_AGE]: 39_000n }, {}, NOW_MS + 23_000)), "STALE_TELEMETRY", "past the pin bound still refuses");
+  });
+
+  it("runScanOnce: a 60 s-old programmatic input row that claims maxTelemetryAgeMs 900 s is still STALE_TELEMETRY", async () => {
+    const dir = tempDir();
+    try {
+      const cfg = loadRunnerConfig({ ...DISARMED, UNIV4_FLUID_STATE_DIR: dir });
+      const inputs = buildSampleOpportunities(NOW_MS - 60_000);
+      inputs.univ4Opportunities = inputs.univ4Opportunities.map((o) => ({ ...o, maxTelemetryAgeMs: 900_000n }));
+      const freshHead = { async getLatestBlockSummary() { return { blockNumber: 22_000_000n, blockHash: `0x${"aa".repeat(32)}`, timestampS: BigInt(T0 - 2) }; } };
+      const out = await runScanOnce({ env: DISARMED, config: cfg, rpc: freshHead, inputs, now: () => NOW_MS });
+      for (const r of out.univ4Summary.results) assert.equal(r.skipReason ?? r.reason, "STALE_TELEMETRY", JSON.stringify(r, (_, v) => (typeof v === "bigint" ? String(v) : v)));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("equal-height providers keep their configured order: a third provider failing the batch does not break a healthy first two", async () => {
+    const w = makeWorld({ headTimestampS: BigInt(T0 - 2) });
+    const urls = ["https://rpc-alpha.invalid/v1", "https://rpc-beta.invalid/v1", "https://rpc-gamma.invalid/v1"];
+    const flaky = createEvmNode({ view: w.canon, name: "flaky-call", hooks: { request: (method) => (method === "eth_call" ? { error: { code: -32603, message: "temporary upstream error" } } : undefined) } });
+    const scan = await discoverFluidOpportunities({ rpc: makeFailover([evmPersona.honest(w), evmPersona.honest(w), flaky], urls), config: DISCOVERY_CFG, nowMs: NOW_MS });
+    assert.equal(scan.blockNumber, 22_000_000n);
   });
 
   it("two fresh providers at N and a third 3 blocks behind: the quorum pins N, no HEAD_DIVERGENCE", async () => {
