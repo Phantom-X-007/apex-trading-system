@@ -117,7 +117,7 @@ describe("armed cycle with the scan RPC down", () => {
     return { univ4Opportunities: [{ ...o, hops, execution: route }], fluidDexSpreads: [], fluidVaultLiquidations: [], oevAuctions: [] };
   };
   const scanRpcDown = { async getLatestBlockSummary() { throw new Error("connect ECONNREFUSED 127.0.0.1:8545"); } };
-  const scanRpcUp = { async getLatestBlockSummary() { return { blockNumber: 21_500_000n, blockHash: `0x${"ab".repeat(32)}`, timestamp: 1n } } };
+  const scanRpcUp = { async getLatestBlockSummary() { return { blockNumber: 21_500_000n, blockHash: `0x${"ab".repeat(32)}`, timestamp: BigInt(NOW / 1000) } } };
 
   async function armedCycle(scanRpc) {
     const dir = tempDir();

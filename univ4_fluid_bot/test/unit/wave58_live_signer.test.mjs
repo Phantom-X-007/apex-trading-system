@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { armedEnv as harnessArmedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { RPC_URL, RPC_URL_B, armedEnv as harnessArmedEnv, createMockEvm, tempDir, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { buildUniv4FluidLivePlans, univ4FluidLiveSpec, v4PoolKey } from "../../univ4_fluid_live_plans.mjs";
 import { buildSampleOpportunities, loadRunnerConfig, main, openUniv4FluidLive, runScanOnce } from "../../univ4_fluid_runner.mjs";
 import { createSafetyBreaker } from "../../rpc_safety.mjs";
@@ -22,7 +22,11 @@ const PM = A(0x4444);
 const USDC = A(0x10);
 const WETH = A(0x20);
 // univ4Route() swaps through the hook A(0x80): the owner allow-lists it on chain 1 (an unlisted hook never reaches the signer)
-const armedEnv = (prefix, opts) => ({ ...harnessArmedEnv(prefix, opts), UNIV4_FLUID_HOOK_ALLOWLIST_1: A(0x80) });
+const armedEnv = (prefix, opts) => ({
+  ...harnessArmedEnv(prefix, opts),
+  UNIV4_FLUID_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`,
+  UNIV4_FLUID_HOOK_ALLOWLIST_1: A(0x80),
+});
 // the two pools univ4Route() swaps: every V4 hop of a candidate names its pool, and the route must touch exactly those
 const HOOKED_POOL = { currency0: USDC, currency1: WETH, fee: 8_388_608, tickSpacing: 60, hooks: A(0x80) };
 const STATIC_POOL = { currency0: USDC, currency1: WETH, fee: 500, tickSpacing: 10, hooks: `0x${"0".repeat(40)}` };
