@@ -2326,7 +2326,9 @@ export async function scanStableDepegs({
     const getChainPinPromise = (chainName, rpc) => {
       if (!hasQuorumProviders(rpc)) return null;
       if (!pinPromiseByChain.has(chainName)) {
-        const p = pinQuorumScan(rpc);
+        // the scan tip is the chain's constant, never a provider's quote (see pinQuorumScan); an unknown chain refuses
+        const meta = Object.hasOwn(SUPPORTED_CHAINS, String(chainName)) ? SUPPORTED_CHAINS[chainName] : null;
+        const p = pinQuorumScan(rpc, { priorityFeeWei: meta?.defaultPriorityFeeWei });
         p.catch(() => {}); // each pool awaits it and reports the refusal as its own skipReason
         pinPromiseByChain.set(chainName, p);
       }
