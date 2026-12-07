@@ -93,6 +93,7 @@ import {
   nativeUsdMicroFromEnv,
   openEvmLiveSession,
   parsePegKeeperPools,
+  parseSkyClippers,
   resolveLiveArming,
   scanPlaneEnv,
   weiToUsdUnits,
@@ -679,41 +680,55 @@ function parseUrlList(raw) {
 }
 
 /**
- * W69: KEEPER_PEGKEEPER_POOLS_FILE names a JSON array of PegKeeper pool rows (the committed, generated
- * keepers_evm/targets/pegkeeper_pools.json). main() inlines it into KEEPER_PEGKEEPER_POOLS_JSON before anything reads
- * the env, so the scan config and the live signer's call policy (buildEvmCallPolicy) read the very same rows. A file
- * plus a non-empty KEEPER_PEGKEEPER_POOLS_JSON (anything but blank or "[]") is refused as ambiguous; an unreadable file,
- * a symlink, a non-regular file, a file over 256 KiB or one that is not a JSON array is refused.
- * Round 2 (PR #776 review P1-1): every row, from the file OR from KEEPER_PEGKEEPER_POOLS_JSON, is validated here by
- * the shared parsePegKeeperPools (evm_live_signer) before any I/O (CONFIG_INVALID; main() exits 2). File rows are
- * inlined in that validator's normal form (lowercase addresses). Returns a new env object when a file is inlined (the
- * input is never mutated), else the input itself; idempotent.
+ * W69: target files. Each names a JSON array that main() (and loadRunnerConfig) inline into its *_JSON variable before
+ * anything reads the env, so the scan config and the live signer's call policy (buildEvmCallPolicy) read the very same
+ * rows:
+ *   KEEPER_PEGKEEPER_POOLS_FILE -> KEEPER_PEGKEEPER_POOLS_JSON  (keepers_evm/targets/pegkeeper_pools.json; validator
+ *                                  parsePegKeeperPools; PegKeeperV2.update() on chain 1)
+ *   KEEPER_SKY_CLIPPERS_FILE    -> KEEPER_SKY_CLIPPERS_JSON     (keepers_evm/targets/sky_clippers.json; validator
+ *                                  parseSkyClippers; Clipper.redo on chain 1)
+ * A file plus a non-empty *_JSON (anything but blank or "[]") is refused as ambiguous; an unreadable file, a symlink, a
+ * non-regular file, a file over 256 KiB or one that is not a JSON array is refused. Round 2 (PR #776 review P1-1): every
+ * row, from the file OR from the *_JSON variable, is validated by the shared validator (evm_live_signer) before any I/O
+ * (CONFIG_INVALID; main() exits 2). File rows are inlined in the validator's normal form (lowercase addresses). Returns a
+ * new env object when a file is inlined (the input is never mutated), else the input itself; idempotent.
  */
 export const PEGKEEPER_POOLS_FILE_MAX_BYTES = 256 * 1024;
-export function resolveKeeperTargetFiles(env = {}) {
-  const file = String(env.KEEPER_PEGKEEPER_POOLS_FILE ?? "").trim();
-  if (!file) {
-    parsePegKeeperPools(env.KEEPER_PEGKEEPER_POOLS_JSON, { source: "KEEPER_PEGKEEPER_POOLS_JSON" });
-    return env;
-  }
-  const inline = String(env.KEEPER_PEGKEEPER_POOLS_JSON ?? "").trim();
-  if (inline && inline !== "[]") throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE and a non-empty KEEPER_PEGKEEPER_POOLS_JSON are both set: keep one");
+export const KEEPER_TARGET_FILE_MAX_BYTES = PEGKEEPER_POOLS_FILE_MAX_BYTES;
+export const KEEPER_TARGET_FILES = Object.freeze([
+  Object.freeze({ envFile: "KEEPER_PEGKEEPER_POOLS_FILE", envJson: "KEEPER_PEGKEEPER_POOLS_JSON", parse: (rows, source) => parsePegKeeperPools(rows, { source }) }),
+  Object.freeze({ envFile: "KEEPER_SKY_CLIPPERS_FILE", envJson: "KEEPER_SKY_CLIPPERS_JSON", parse: (rows, source) => parseSkyClippers(rows, { source }) }),
+]);
+function readKeeperTargetFile(envFile, file) {
   const abs = path.resolve(file);
   let rows;
   try {
     const st = fs.lstatSync(abs);
-    if (st.isSymbolicLink()) throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE must not be a symlink");
-    if (!st.isFile()) throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE must be a regular file");
-    if (st.size > PEGKEEPER_POOLS_FILE_MAX_BYTES) throw new LiveSignerError("CONFIG_INVALID", `KEEPER_PEGKEEPER_POOLS_FILE is over ${PEGKEEPER_POOLS_FILE_MAX_BYTES} bytes`);
+    if (st.isSymbolicLink()) throw new LiveSignerError("CONFIG_INVALID", `${envFile} must not be a symlink`);
+    if (!st.isFile()) throw new LiveSignerError("CONFIG_INVALID", `${envFile} must be a regular file`);
+    if (st.size > KEEPER_TARGET_FILE_MAX_BYTES) throw new LiveSignerError("CONFIG_INVALID", `${envFile} is over ${KEEPER_TARGET_FILE_MAX_BYTES} bytes`);
     rows = JSON.parse(fs.readFileSync(abs, "utf8"));
   } catch (err) {
     if (err instanceof LiveSignerError) throw err;
-    throw new LiveSignerError("CONFIG_INVALID", `KEEPER_PEGKEEPER_POOLS_FILE is unreadable or not JSON: ${errText(err, 80)}`);
+    throw new LiveSignerError("CONFIG_INVALID", `${envFile} is unreadable or not JSON: ${errText(err, 80)}`);
   }
-  if (!Array.isArray(rows)) throw new LiveSignerError("CONFIG_INVALID", "KEEPER_PEGKEEPER_POOLS_FILE must contain a JSON array");
-  const valid = parsePegKeeperPools(rows, { source: "KEEPER_PEGKEEPER_POOLS_FILE" });
-  const out = { ...env, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify(valid) };
-  delete out.KEEPER_PEGKEEPER_POOLS_FILE;
+  if (!Array.isArray(rows)) throw new LiveSignerError("CONFIG_INVALID", `${envFile} must contain a JSON array`);
+  return rows;
+}
+export function resolveKeeperTargetFiles(env = {}) {
+  let out = env;
+  for (const { envFile, envJson, parse } of KEEPER_TARGET_FILES) {
+    const file = String(out[envFile] ?? "").trim();
+    if (!file) {
+      parse(out[envJson], envJson);
+      continue;
+    }
+    const inline = String(out[envJson] ?? "").trim();
+    if (inline && inline !== "[]") throw new LiveSignerError("CONFIG_INVALID", `${envFile} and a non-empty ${envJson} are both set: keep one`);
+    const valid = parse(readKeeperTargetFile(envFile, file), envFile);
+    out = { ...out, [envJson]: JSON.stringify(valid) };
+    delete out[envFile];
+  }
   return out;
 }
 
@@ -733,6 +748,8 @@ function parseJsonEnv(raw, fallback, name) {
  * the configured ilk where known. Discovery reads this set and never adds to it.
  */
 export function skyConfiguredClippers(env = {}) {
+  // W69: KEEPER_SKY_CLIPPERS_JSON rows enter the policy as chain-1 redo rules (buildEvmCallPolicy) and label their ilk
+  const rowIlk = new Map(parseSkyClippers(env.KEEPER_SKY_CLIPPERS_JSON).map((r) => [r.clipper, r.ilk]));
   const cfg = { prefix: "KEEPER", chains: new Map([[1, { chainId: 1 }]]) };
   let policy;
   try {
@@ -743,7 +760,7 @@ export function skyConfiguredClippers(env = {}) {
   const out = new Map();
   for (const key of policy.rules.keys()) {
     const [cid, to, sel] = key.split("|");
-    if (cid === "1" && sel === POLICY_SELECTORS.clipperRedo) out.set(to, null);
+    if (cid === "1" && sel === POLICY_SELECTORS.clipperRedo) out.set(to, rowIlk.get(to) ?? null);
   }
   for (const a of parseJsonEnv(env.KEEPER_SKY_AUCTIONS_JSON, [], "KEEPER_SKY_AUCTIONS_JSON")) {
     const c = String(a?.clipper ?? "").toLowerCase();
@@ -825,7 +842,11 @@ export function loadRunnerConfig(env = process.env, overrides = {}) {
       auctions: parseJsonEnv(env.KEEPER_SKY_AUCTIONS_JSON, [], "KEEPER_SKY_AUCTIONS_JSON"),
       // R-027: per-cycle Clipper.list() discovery on the configured clippers; Dog.ilks(ilk).clip is checked for these ilks.
       clippers: env.KEEPER_ENABLE_SKY !== "0" ? skyConfiguredClippers(env) : new Map(),
-      discoveryIlks: String(env.KEEPER_SKY_ILKS || "").split(",").map((x) => x.trim()).filter(Boolean),
+      // W69: the clipper rows' ilks are always checked (Dog.ilks(ilk).clip); KEEPER_SKY_ILKS adds more
+      discoveryIlks: [...new Set([
+        ...String(env.KEEPER_SKY_ILKS || "").split(",").map((x) => x.trim()).filter(Boolean),
+        ...(env.KEEPER_ENABLE_SKY !== "0" ? parseSkyClippers(env.KEEPER_SKY_CLIPPERS_JSON).map((r) => r.ilk) : []),
+      ])],
       maxDiscoveredAuctions: Math.min(Math.max(Math.floor(Number(env.KEEPER_SKY_MAX_DISCOVERED_AUCTIONS || 64)) || 64, 1), SKY_DISCOVERY_MAX_AUCTIONS),
     },
     avantis: {
@@ -3436,6 +3457,97 @@ export async function verifyPegKeeperMembership({ pools = [], probes = [], crvus
   return { verified: rows.length, clients: list.length };
 }
 
+/**
+ * W69 (Sky targets): armed-startup proof for every Sky clipper row. Each row adds a chain-1 Clipper.redo rule to the
+ * call policy, so a tampered or attacker-pointed row would otherwise let the signer pay gas to call `redo` on an
+ * arbitrary contract. Before the armed session signs anything, each chain-1 read client (chain-verified, one per
+ * configured read URL) is asked at its own pinned head, starting from the pinned Sky ChainLog address (the root of
+ * trust: never an env value):
+ *   ChainLog.getAddress("CHANGELOG") == ChainLog; Dog = getAddress("MCD_DOG"), Vat = getAddress("MCD_VAT"),
+ *   Spotter = getAddress("MCD_SPOT"); a configured KEEPER_SKY_DOG_ADDRESS / _VAT_ADDRESS / _SPOTTER_ADDRESS must equal
+ *   them; then per row: getAddress(row.chainlogKey) == clipper, Dog.ilks(ilk).clip == clipper (the Dog liquidates this
+ *   ilk through exactly this clipper), Clipper.ilk() == ilk, Clipper.dog() == Dog and Clipper.vat() == Vat.
+ * Any unreadable step, mismatch or missing read client throws SKY_CLIPPER_NOT_VERIFIED (the session closes; the runner
+ * exits 2, nothing signed). Sequential round trips per client: head, the CHANGELOG / Dog / Vat / Spotter keys, then all
+ * row reads in parallel (~3 RTTs; clients in parallel). A one-time startup cost, never on the scan or signing path.
+ */
+export const SKY_CHAINLOG_MAINNET = "0xda0ab1e0017debcd72be8599041a2aa3ba7e740f";
+const SKY_SEL = Object.freeze({
+  getAddress: functionSelector("getAddress(bytes32)"),
+  dogIlks: functionSelector("ilks(bytes32)"),
+  clipIlk: functionSelector("ilk()"),
+  clipDog: functionSelector("dog()"),
+  clipVat: functionSelector("vat()"),
+});
+/** ASCII (<= 32 bytes) -> bytes32 word, right-padded with zeros. */
+export const asciiBytes32Word = (s) => {
+  const hex = Buffer.from(String(s), "ascii").toString("hex");
+  if (hex.length > 64) throw new RangeError("longer than 32 bytes");
+  return hex.padEnd(64, "0");
+};
+
+export async function verifySkyClippers({ rows = [], probes = [], chainlog = SKY_CHAINLOG_MAINNET, env = {} }) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return { verified: 0, clients: 0 };
+  const fail = (why) => new LiveSignerError("SKY_CLIPPER_NOT_VERIFIED", why);
+  const clients = (Array.isArray(probes) ? probes : []).filter((p) => p && typeof p.call === "function");
+  if (!clients.length) throw fail("no chain-1 read client to prove the Sky clippers");
+  const root = String(chainlog).toLowerCase();
+  const configured = { MCD_DOG: env.KEEPER_SKY_DOG_ADDRESS, MCD_VAT: env.KEEPER_SKY_VAT_ADDRESS, MCD_SPOT: env.KEEPER_SKY_SPOTTER_ADDRESS };
+  const verifyOne = async (probe, idx) => {
+    let head;
+    try {
+      head = await readMaxSignerHead([probe], 1);
+    } catch (err) {
+      throw fail(`read client ${idx}: head unreadable (${errText(err, 80)})`);
+    }
+    const tag = `0x${head.toString(16)}`;
+    const word = async (to, data, what) => {
+      let ret;
+      try {
+        ret = String(await probe.call("eth_call", [{ to, data }, tag], { pinned: true }));
+      } catch (err) {
+        throw fail(`read client ${idx}: ${what} unreadable (${errText(err, 80)})`);
+      }
+      if (!/^0x[0-9a-fA-F]{64}/.test(ret)) throw fail(`read client ${idx}: ${what} answered no word`);
+      return ret.slice(0, 66).toLowerCase();
+    };
+    const addr = async (to, data, what) => {
+      const w = await word(to, data, what);
+      if (!/^0x0{24}[0-9a-f]{40}$/.test(w)) throw fail(`read client ${idx}: ${what} is not an address word`);
+      return `0x${w.slice(26)}`;
+    };
+    const key = (k) => addr(root, `${SKY_SEL.getAddress}${asciiBytes32Word(k)}`, `ChainLog.getAddress("${k}")`);
+    const [self, dog, vat, spot] = await Promise.all([key("CHANGELOG"), key("MCD_DOG"), key("MCD_VAT"), key("MCD_SPOT")]);
+    if (self !== root) throw fail(`read client ${idx}: ChainLog.getAddress("CHANGELOG") is not the pinned ChainLog`);
+    for (const [k, got] of [["MCD_DOG", dog], ["MCD_VAT", vat], ["MCD_SPOT", spot]]) {
+      if (got === ZERO_ADDRESS) throw fail(`read client ${idx}: ChainLog ${k} is the zero address`);
+      const want = String(configured[k] ?? "").trim().toLowerCase();
+      if (want && want !== got) throw fail(`read client ${idx}: the configured ${k === "MCD_SPOT" ? "KEEPER_SKY_SPOTTER_ADDRESS" : `KEEPER_SKY_${k.slice(4)}_ADDRESS`} is not the ChainLog ${k}`);
+    }
+    await Promise.all(list.map(async (r, i) => {
+      const clip = String(r.clipper).toLowerCase();
+      const ilkWord = asciiBytes32Word(r.ilk);
+      const at = `read client ${idx}: row ${i} (${r.ilk}, ${maskAddress(clip)})`;
+      // The ChainLog and the Dog (both reached from the pinned root) vouch first: a row they do not name is refused
+      // before its own address is ever called.
+      const [named, dogClip] = await Promise.all([key(r.chainlogKey), addr(dog, `${SKY_SEL.dogIlks}${ilkWord}`, `Dog.ilks(${r.ilk}).clip`)]);
+      if (named !== clip) throw fail(`${at}: ChainLog ${r.chainlogKey} is not this clipper`);
+      if (dogClip !== clip) throw fail(`${at}: Dog.ilks(ilk).clip is not this clipper`);
+      const [clipIlk, clipDog, clipVat] = await Promise.all([
+        word(clip, SKY_SEL.clipIlk, `ilk() of ${maskAddress(clip)}`),
+        addr(clip, SKY_SEL.clipDog, `dog() of ${maskAddress(clip)}`),
+        addr(clip, SKY_SEL.clipVat, `vat() of ${maskAddress(clip)}`),
+      ]);
+      if (clipIlk !== `0x${ilkWord}`) throw fail(`${at}: Clipper.ilk() is not ${r.ilk}`);
+      if (clipDog !== dog) throw fail(`${at}: Clipper.dog() is not the ChainLog MCD_DOG`);
+      if (clipVat !== vat) throw fail(`${at}: Clipper.vat() is not the ChainLog MCD_VAT`);
+    }));
+  };
+  await Promise.all(clients.map((p, i) => verifyOne(p, i)));
+  return { verified: list.length, clients: clients.length };
+}
+
 /** A plan may reach the signer only while the signer's head is at most this many blocks past the block it was priced at. */
 export const SCAN_SIGNER_MAX_HEAD_DRIFT_BLOCKS = 3n;
 /** A plan may be priced at most this many blocks past the signer's head (the propagation race: its source saw the next block first). */
@@ -3912,6 +4024,21 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
         const proof = await verifyPegKeeperMembership({ pools: pegRows, probes: headProbes.get(1) });
         try {
           appendRotatedEvent(config.eventsPath, { ts: new Date().toISOString(), event: "PEGKEEPER_MEMBERSHIP_VERIFIED", rows: proof.verified, clients: proof.clients, ms: Date.now() - t0 }, { maxBytes: config.maxLogBytes, maxFiles: config.maxLogFiles });
+        } catch {
+          // the event log never blocks the signer
+        }
+      }
+    }
+    // W69 (Sky targets): every Sky clipper row the call policy allows redo on (the same validated rows, chain 1 only)
+    // must be the ChainLog's and the Dog's clipper for its ilk on every chain-1 read client; otherwise the session
+    // closes (catch below) and the runner refuses to arm (SKY_CLIPPER_NOT_VERIFIED).
+    if (env.KEEPER_ENABLE_SKY !== "0" && headProbes.has(1)) {
+      const skyRows = parseSkyClippers(env.KEEPER_SKY_CLIPPERS_JSON, { code: "CALL_POLICY_INVALID" });
+      if (skyRows.length) {
+        const t0 = Date.now();
+        const proof = await verifySkyClippers({ rows: skyRows, probes: headProbes.get(1), env });
+        try {
+          appendRotatedEvent(config.eventsPath, { ts: new Date().toISOString(), event: "SKY_CLIPPERS_VERIFIED", rows: proof.verified, clients: proof.clients, ms: Date.now() - t0 }, { maxBytes: config.maxLogBytes, maxFiles: config.maxLogFiles });
         } catch {
           // the event log never blocks the signer
         }
