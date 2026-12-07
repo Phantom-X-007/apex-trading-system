@@ -26,7 +26,7 @@ import {
   armedUniv4FluidScanHostProblems, buildSampleOpportunities, hydrateUniV4OpportunitiesFromMulticall, loadRunnerConfig,
   main, runScanOnce, verifyScanHeadFreshness,
 } from "../../univ4_fluid_runner.mjs";
-import { STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "../../univ4_scanner.mjs";
+import { STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR, evaluateUniV4Cycle } from "../../univ4_scanner.mjs";
 
 const T0 = 1_800_000_000;
 const BLOCK_TS_S = BigInt(T0 - 4); // deliberately 4,000 ms earlier than NOW_MS so block time !== PC clock
@@ -342,5 +342,63 @@ describe("W69 univ4_fluid_bot armed two-host preflight", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// #817 review (Codex @ 82407a0e): the session admitted a provider one block behind, but the runner's downstream 15 s checks
+// still dropped the rows, and a slower third provider failed the spread check of a healthy quorum.
+describe("#817: one honest provider a block behind reaches the scanner; a slow extra provider is ignored", () => {
+  const T_HEAD = BigInt(T0 - 5); // newest head 5 s old; one block behind = 17 s old (past the flat 15 s bound)
+  const lagged = (w) => evmPersona.stale(w, { blocksBehind: 1n });
+
+  it("Fluid discovery pins the lagged block and reports the widened bound the runner's freshness gate uses", async () => {
+    const w = makeWorld({ headTimestampS: T_HEAD });
+    for (const nodes of [[evmPersona.honest(w), lagged(w)], [lagged(w), evmPersona.honest(w)]]) {
+      const scan = await discoverFluidOpportunities({ rpc: makeFailover(nodes), config: DISCOVERY_CFG, nowMs: NOW_MS });
+      assert.equal(scan.blockNumber, 22_000_000n - 1n);
+      assert.equal(scan.maxHeadAgeMs, 39_000n, "15 s + 2 blocks x 12 s on chain 1");
+      assert.ok(BigInt(NOW_MS) - scan.timestampMs <= scan.maxHeadAgeMs, "the runner's assertFresh passes");
+      await scan.verifyHead();
+    }
+  });
+
+  it("runScanOnce hydration with a lagged provider is not refused and its row is not STALE_TELEMETRY", async () => {
+    const dir = tempDir();
+    try {
+      const cfg = loadRunnerConfig({ ...DISARMED, UNIV4_FLUID_STATE_DIR: dir, UNIV4_STATE_VIEW_ADDRESS: SV });
+      const w = makeWorld({ headTimestampS: T_HEAD });
+      const out = await runScanOnce({
+        env: DISARMED, config: cfg, rpc: makeFailover([evmPersona.honest(w), lagged(w)]),
+        inputs: { univ4Opportunities: [HYDRATION_OPP], fluidDexSpreads: [], fluidVaultLiquidations: [], oevAuctions: [] },
+        now: () => NOW_MS,
+      });
+      assert.equal(out.status.rpcError ?? null, null);
+      assert.equal(out.status.multicallHydration.ok, true);
+      const r = out.univ4Summary.results[0];
+      assert.ok(!["HYDRATION_STALE_HEAD", "STALE_TELEMETRY", "SCAN_HEAD_STALE"].includes(r.skipReason ?? r.reason), JSON.stringify(r, (_, v) => (typeof v === "bigint" ? String(v) : v)));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the scanner honours a pinned row's own age bound (a 17 s-old pinned row is not STALE_TELEMETRY) and never shortens the configured one", () => {
+    const why = (r) => r.skipReason ?? r.reason;
+    const opp = buildSampleOpportunities(NOW_MS - 17_000).univ4Opportunities[0];
+    assert.equal(why(evaluateUniV4Cycle(opp, {}, NOW_MS)), "STALE_TELEMETRY");
+    assert.notEqual(why(evaluateUniV4Cycle({ ...opp, maxTelemetryAgeMs: 39_000n }, {}, NOW_MS)), "STALE_TELEMETRY");
+    assert.equal(why(evaluateUniV4Cycle({ ...opp, maxTelemetryAgeMs: 5_000n }, {}, NOW_MS)), "STALE_TELEMETRY");
+    const fresh = buildSampleOpportunities(NOW_MS - 10_000).univ4Opportunities[0];
+    assert.notEqual(why(evaluateUniV4Cycle({ ...fresh, maxTelemetryAgeMs: 5_000n }, {}, NOW_MS)), "STALE_TELEMETRY", "a smaller row bound never shortens the configured 15 s");
+    assert.equal(why(evaluateUniV4Cycle({ ...opp, maxTelemetryAgeMs: 39_000n }, {}, NOW_MS + 23_000)), "STALE_TELEMETRY", "past the row bound still refuses");
+  });
+
+  it("two fresh providers at N and a third 3 blocks behind: the quorum pins N, no HEAD_DIVERGENCE", async () => {
+    const w = makeWorld({ headTimestampS: BigInt(T0 - 2) });
+    const urls = ["https://rpc-alpha.invalid/v1", "https://rpc-beta.invalid/v1", "https://rpc-gamma.invalid/v1"];
+    const scan = await discoverFluidOpportunities({
+      rpc: makeFailover([evmPersona.honest(w), evmPersona.honest(w), evmPersona.stale(w, { blocksBehind: 3n })], urls),
+      config: DISCOVERY_CFG, nowMs: NOW_MS,
+    });
+    assert.equal(scan.blockNumber, 22_000_000n);
   });
 });

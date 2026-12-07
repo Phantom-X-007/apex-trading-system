@@ -286,7 +286,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
   }
 
   const stateById = new Map();
-  let blockTimestampMs = null; let stamp = {}; let onChainManager = null; let baseFeePerGasWei = null;
+  let blockTimestampMs = null; let stamp = {}; let onChainManager = null; let baseFeePerGasWei = null; let pinMaxAgeMs = null;
   if (uniqueIds.length > 0) {
     const session = await openPinnedQuorumSession({
       providers, rpc, chainId: effectiveChainId, quorum, maxHeadAgeMs, maxHeadSpreadBlocks, ns: "HYDRATION", nowMs,
@@ -305,6 +305,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
       throw hydrationFail("STATE_VIEW_MANAGER_MISMATCH");
     }
     blockTimestampMs = attested.timestampS * 1000n; baseFeePerGasWei = attested.baseFeePerGasWei;
+    pinMaxAgeMs = typeof session.maxPinAgeMs === "bigint" ? session.maxPinAgeMs : null; // #817: the bound the pin already met
     stamp = { blockNumber: attested.number, blockHash: session.pin.hash };
     uniqueIds.forEach((id, i) => {
       const s0 = rows[1 + i * 2]; const lq = rows[2 + i * 2];
@@ -423,7 +424,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
       ? {
           ...opp,
           ...stamp,
-          ...(allHopsFresh ? { timestampMs: blockTimestampMs } : {}),
+          ...(allHopsFresh ? { timestampMs: blockTimestampMs, ...(pinMaxAgeMs !== null ? { maxTelemetryAgeMs: pinMaxAgeMs } : {}) } : {}),
           hops,
           ...(failedHop ? { onChainHydrationError: failedHop.onChainHydrationError } : {}),
         }

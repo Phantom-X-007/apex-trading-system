@@ -413,7 +413,11 @@ export function evaluateUniV4Cycle(opportunity, configOverrides = {}, nowMs = nu
   const cfg = { ...DEFAULT_UNIV4_CONFIG, ...configOverrides };
   const minNetProfitUsdMicros = toStrictBigInt(cfg.minNetProfitUsdMicros, "minNetProfitUsdMicros", { min: 1n });
   const minProfitDeltaWad = toStrictBigInt(cfg.minProfitDeltaWad, "minProfitDeltaWad", { min: 0n });
-  const maxTelemetryAgeMs = toStrictBigInt(cfg.maxTelemetryAgeMs, "maxTelemetryAgeMs", { min: 0n });
+  // a row read at a quorum-pinned block carries the bound that session already enforced on the pin (#817); it can only
+  // widen the configured bound up to that value, never shorten the checks below
+  const cfgMaxAge = toStrictBigInt(cfg.maxTelemetryAgeMs, "maxTelemetryAgeMs", { min: 0n });
+  const rowMaxAge = typeof opportunity.maxTelemetryAgeMs === "bigint" && opportunity.maxTelemetryAgeMs > 0n ? opportunity.maxTelemetryAgeMs : null;
+  const maxTelemetryAgeMs = rowMaxAge !== null && rowMaxAge > cfgMaxAge ? rowMaxAge : cfgMaxAge;
 
   const opportunityId = String(opportunity.opportunityId || "").trim();
   const chain = String(opportunity.chain || "ethereum").trim().toLowerCase();

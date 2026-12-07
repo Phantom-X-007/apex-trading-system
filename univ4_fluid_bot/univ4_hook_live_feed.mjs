@@ -257,8 +257,11 @@ export async function openPinnedQuorumSession({
     throw fail([staleCode, wrongChainCode].find((c) => seen.has(c)) ?? quorumCode);
   }
   if (BigInt(nowMs) - good.at(-1).timestampS * 1000n > maxAge) throw fail(staleCode);
-  if (good.at(-1).number - good[0].number > BigInt(maxHeadSpreadBlocks)) throw fail(`${ns}_HEAD_DIVERGENCE`);
-  const pin = good[0]; const quorumClients = good.slice(0, q).map((h) => list[h.i]);
+  // the quorum is the q HIGHEST admitted heads and the pin is the lowest of those: a slower extra provider (admitted under
+  // the widened age bound) neither drags the pin back nor fails the spread check of a healthy quorum (#817 review)
+  const chosen = good.slice(-q);
+  if (chosen.at(-1).number - chosen[0].number > BigInt(maxHeadSpreadBlocks)) throw fail(`${ns}_HEAD_DIVERGENCE`);
+  const pin = chosen[0]; const quorumClients = chosen.map((h) => list[h.i]);
   const headMs = clock() - t0; const tag = { blockHash: pin.hash, requireCanonical: true };
   const gas = toHexQuantity(LIVE_FEED_CALL_GAS); const gasPrice = toHexQuantity(pin.baseFeePerGasWei);
 
@@ -305,7 +308,9 @@ export async function openPinnedQuorumSession({
     if (confirmed.length < q || !confirmed.some((c) => c.i !== pin.i)) throw fail(reorgCode);
   }
 
-  return { pin, quorum: q, headMs, readBatch, verifyCanonicalHead };
+  // maxPinAgeMs: the age bound this session already enforced on the pinned block; downstream freshness checks of rows
+  // read at the pin must use it, or they drop exactly the opportunities the widened bound admits (#817 review)
+  return { pin, quorum: q, headMs, readBatch, verifyCanonicalHead, maxPinAgeMs: admitAge };
 }
 
 /** Decode one pinned aggregate3 result into opportunity rows (pure). The pinned header must be attested by the batch. */
@@ -328,7 +333,7 @@ export function decodeUniV4HookLiveFeed(cfg, rows, at, head) {
   const stamp = { blockNumber: head.number, blockHash: head.hash };
   return cfg.cycles.map((c) => {
     const base = { opportunityId: `univ4-live:${cfg.chainId}:${c.id}`, chain: CHAIN_NAMES[cfg.chainId], chainId: cfg.chainId,
-      settlementToken: c.settle.sym, timestampMs: head.timestampS * 1000n, liveFeed: { source: LIVE_FEED_SOURCE, ...stamp, providers: cfg.quorum }, ...stamp };
+      settlementToken: c.settle.sym, timestampMs: head.timestampS * 1000n, ...(typeof head.maxAgeMs === "bigint" ? { maxTelemetryAgeMs: head.maxAgeMs } : {}), liveFeed: { source: LIVE_FEED_SOURCE, ...stamp, providers: cfg.quorum }, ...stamp };
     try {
       const settle = settleInfo(c.settle);
       let cap = c.maxFlashWad < settle.pmBalanceWad ? c.maxFlashWad : settle.pmBalanceWad;
@@ -371,7 +376,7 @@ export async function readUniV4HookLiveFeed({ providers, config, nowMs = Date.no
   const { calls, at } = buildCalls(cfg);
   const { rows, attested, readMs } = await session.readBatch(calls, { includeHeaderRows: true });
   const t2 = clock();
-  const out = decodeUniV4HookLiveFeed(cfg, rows, at, { number: attested.number, hash: session.pin.hash, timestampS: attested.timestampS, baseFeePerGasWei: attested.baseFeePerGasWei });
+  const out = decodeUniV4HookLiveFeed(cfg, rows, at, { number: attested.number, hash: session.pin.hash, timestampS: attested.timestampS, baseFeePerGasWei: attested.baseFeePerGasWei, maxAgeMs: session.maxPinAgeMs });
   const t3 = clock();
   return { rows: out, blockNumber: session.pin.number, blockHash: session.pin.hash, providersAgreed: cfg.quorum,
     timings: { headMs: session.headMs, readMs, decodeMs: t3 - t2, cycleMs: t3 - t0 } };
