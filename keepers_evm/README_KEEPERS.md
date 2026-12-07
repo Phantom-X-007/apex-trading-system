@@ -68,6 +68,117 @@ npm run watch:keepers
 - **URL & Credential Scrubbing:** Every RPC endpoint, error message, status output, and rotated `events.jsonl` line passes through `redactUrl()` before writing or logging.
 - **Arming (Lane B):** the live EOA signer exists since PR-B8 but stays off until the owner sets `KEEPER_LIVE_ARMED=1` with a complete live block, after a 24–48 h dry-run soak with zero unexpected simulation drift and a green `Fast Gate (Security, JS, Live & UI)`.
 
+## Operator notes (W68 engineering pass)
+
+- **Folder layout:** `keeper_runner.mjs` imports `../deploy/multichain_route_cache_engine.mjs`, so deploy `keepers_evm/` with
+  `deploy/` beside it (the repo layout, as `deploy/Dockerfile` does). `../rust/apex-napi` is optional: without it the exact
+  JS twins decide (`APEX_NAPI_DISABLE=1` forces them).
+- **RPC endpoints, three rules** (`evm_rpc.mjs`): (1) *Routing memory is across cycles, verification is per scan.*
+  Which endpoint is dead or behind is remembered, so it is not retried every cycle; nothing an endpoint said earlier is
+  trusted: every scan starts by reading the chain id of the endpoint that will serve it, in the same round trip as its
+  head block. (2) *One scan, one endpoint, one block.* Every read and simulation of a scan goes to that one endpoint and
+  is pinned to the head block's hash (EIP-1898, `requireCanonical`). There is no failover inside a scan: a read that
+  fails, or a block the endpoint no longer has, skips that pool / vault / scan for the cycle, and the next scan starts
+  on another endpoint. (3) *No unbound use.* `keeper_runner` builds its clients with the chain id (1 and 8453); a
+  client without one refuses every read, and no client of this module sends a transaction (any method that is not a
+  read is refused before a request is made).
+- **What to configure:** list at least two URLs in `KEEPER_ETH_RPC_URLS` / `KEEPER_BASE_RPC_URLS`, all on that chain,
+  best first. The first scan after start asks every URL for its head in one round trip (2 extra requests per extra URL,
+  once; a warm cycle adds none) and takes the highest. A dead endpoint costs one failed round trip (two requests), once; it is re-checked in the background
+  with one `eth_chainId` every 60 s. When the serving endpoint's head is stale or its scan failed, the next scan asks
+  every endpoint at once and takes the freshest head (the configured order wins within one block); while no endpoint
+  is healthy a dead one is therefore asked once per cycle, and a hanging one costs its timeout each cycle. An endpoint
+  on another chain is never read from: the switch event (`eth_rpc_failover` / `base_rpc_failover`) carries a reason
+  starting with `CHAIN_ID_MISMATCH`, repeated at most once a minute with `kind: "endpoint_refused"` while the URL
+  stays misconfigured. When no endpoint on the expected chain answers, the scan fails with `CHAIN_ID_MISMATCH`; when
+  the ETH/USD feed cannot be read from a verified endpoint, every keeper that needs the price idles fail-closed.
+- **Endpoint requirements:** the node must accept a block-hash parameter (`{ blockHash, requireCanonical: true }`,
+  EIP-1898) on `eth_call` and `eth_estimateGas`, and return `hash` and `baseFeePerGas` in its head block. This was
+  not checked against the real endpoints (offline fixtures only): confirm it for each URL during the dry-run soak. An
+  endpoint that rejects the parameter fails its state read or simulations (`SIMULATION_FAILED`, scan error) and the
+  next scan moves to another endpoint; if every endpoint rejects it, nothing is ever ready. `eth_gasPrice` is never
+  read (it cannot be pinned): a head without `baseFeePerGas` fails the scan with `HEAD_BASE_FEE_MISSING`.
+- **Stale head:** a head older than 30 s (or more than 15 s ahead of the clock) makes every scanner skip every item
+  with `STALE_BLOCK_TELEMETRY` / `FUTURE_BLOCK_TIMESTAMP`, PegKeeper, Sky and Avantis alike (each skips on the scan's
+  own `staleReason` before any read, so every reason below refuses all three). This PC's wall clock can refuse a head
+  but never admit one on its own (review r4): a head more than 2 blocks below the highest attested head of its chain is
+  `HEAD_REGRESSED` (any endpoint); a head more than 30 s old on the monotonic anchor (the freshest attested head's
+  `timestamp - performance.now()`, decayed 1,000 ppm) is `STALE_HEAD`; a head more than 30 s older than the `Date`
+  header of the response that carried it is `STALE_HEAD_HTTP_DATE` (refuse-only, per response).
+- **Future head (review r5):** a head more than 15 s ahead of its response's `Date` is `FUTURE_HEAD_HTTP_DATE`; one
+  leading the monotonic anchor by more than 45 s (the anchored head may itself have been up to 30 s old) is
+  `FUTURE_HEAD_ANCHOR`. Only a head the scan admits, or one ONLY the wall clock calls future (this PC's clock may be
+  slow), becomes evidence (raises the floor and the anchor); a head `Date` or the anchor puts in the future never does,
+  so a same-chain fork or a lying backup cannot idle an honest endpoint. With several URLs, a head its `Date` or the
+  anchor puts in the future is never chosen over one neither does. **Residuals:** a process with no evidence at all
+  (fresh start, one answering URL, no `Date` header) is judged by the wall clock alone: a clock as slow as that URL lags
+  admits it, and a fork 24 h ahead is attested once as a slow-clock head (round 4 behaviour). If a stale head was ever
+  admitted that way, a later honest head leads the anchor (see review r6 below for how that no longer wedges). The
+  armed boundary below still holds the signer to the plan's block.
+- **The anchor never refuses alone (review r6):** the anchor's own history is not trusted over fresh evidence. A head
+  the anchor calls future is admitted when a second chain-verified host (distinct provider, see "Provider identity"
+  below) agrees on its time within 30 s, neither future by its own `Date`, and this PC's wall clock agrees (review r7:
+  two endpoints glitching to one fork never outvote the anchor and the wall clock), or when its own response `Date`
+  says it is current AND this PC's wall clock agrees; a head the anchor calls stale is admitted when its own `Date`
+  says it is current and the wall clock agrees. Either way the anchor is RESET to that head once it is attested. On a
+  warm scan the other hosts are asked only when the anchor objects (one extra round trip, that path only). A lone host
+  with no such evidence stays refused. A refusal by the anchor alone is never silent: the status file gets
+  `healthy: false`, `unhealthyReasons: ["HEAD_ANCHOR_BLOCKED"]`, `headEvidence.anchorBlocked` (chain -> reason,
+  `sinceMs`, lead / age) and `heartbeat_ms` frozen at the moment the block began, so `deploy/fleet_supervisor`'s
+  deadman restarts the keeper after `heartbeatStaleMs` (the anchor is process memory; the restart clears it).
+  **Residual:** a lone fork whose own `Date` and this PC's wall clock are both as far off as its head is admitted at
+  the scan (on one host it is indistinguishable from a VM pause of that length); its plans still meet the armed
+  boundary (`SCAN_SIGNER_HEAD_AHEAD` when its block number is past the signer head + 1).
+- **No fork poisons the floor (review r7):** a head the wall clock calls future while the anchor's raw verdict also
+  did is never attested (no floor raise, no anchor reset), and with several URLs a head the wall clock puts in the
+  future is never chosen over another host whose own current `Date` the wall clock agrees with (cold start included).
+  A floor still poisoned (the round-4 residual above: a lone `Date`-less host at cold start) refuses every honest head
+  `HEAD_REGRESSED`; while every clock calls that head current this is reported like an anchor-only refusal
+  (`anchorBlocked` reason `HEAD_REGRESSED`, `healthy: false`, `HEAD_ANCHOR_BLOCKED`, frozen `heartbeat_ms`), so the
+  supervisor's deadman restart clears it instead of a silent wedge.
+- **Armed boundary: ONE rule for every plan (review r5):** every plan forwarded to the signer (keeper, cascade, backrun,
+  multi-hop) carries its chain id and the block it was priced at (`pricedAtBlock`, a BigInt: the keeper scan's head,
+  or the cascade / backrun source snapshot's own block, `src.pricedAtBlock` / a candidate's `pricedAtBlock`), and is
+  forwarded only if `-1 <= signerHead - pricedAtBlock <= 3`. `signerHead` is read each cycle that forwards a plan with
+  `Multicall3.aggregate3([getChainId(), getBlockNumber(), ...])` on EVERY read URL of the armed chain in parallel; a URL
+  on another chain id is refused and the highest chain-verified block wins. Refusals (per plan): `SCAN_FAILED` (this
+  cycle's scan of the plan's chain threw or its head was refused: never read as "not scanned"),
+  `SCAN_SIGNER_HEAD_UNBOUND` (no chain id or no `pricedAtBlock`: no exemptions), `SCAN_SIGNER_HEAD_AHEAD` (review r6:
+  priced past `signerHead + 1`, e.g. a forked scan URL or signer hosts lagging the plan's source; only the one-block
+  propagation race is admitted), `SCAN_SIGNER_HEAD_DRIFT`,
+  `SCAN_SIGNER_TARGET_BLOCK_STALE` / `SCAN_SIGNER_TARGET_BLOCK_AHEAD` (a backrun's `auctionContext.targetBlock` must be
+  after `pricedAtBlock`, at most `signerHead + 1` and at most 3 below it); no URL answering refuses the whole cycle
+  (`SCAN_SIGNER_HEAD_UNREADABLE`). The session still reconciles.
+- **Two read providers per armed chain (review r5):** `main()` refuses an armed start (exit 2, before any I/O) unless
+  every armed chain's `KEEPER_LIVE_RPC_URLS_<id>` (or the scan list it falls back to) names at least two DISTINCT hosts
+  (`ARMED_CHAIN_NEEDS_TWO_RPC_HOSTS`): non-expiring submit modes (sequencer, raw relay) can land a stale-priced
+  transaction on the live tip, so the signer head is never one provider's word. Review r6: every armed chain this
+  runner scans needs its SCAN list (`KEEPER_ETH_RPC_URLS` for chain 1, `KEEPER_BASE_RPC_URLS` for 8453) on two
+  distinct hosts as well (`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS`), so a head the anchor doubts can be corroborated;
+  an armed chain with no scan list has no scan plane. **Provider identity (review r7):** hosts are compared by
+  registrable domain (eTLD+1 with a small built-in multi-label suffix list: `co.uk`, `com.au`, `co.jp`, ...; no
+  network), so `a.base.quiknode.pro` + `b.base.quiknode.pro` or `eth-mainnet.g.alchemy.com` +
+  `eth-us-east.g.alchemy.com` are ONE provider; IP literals and RFC 2606 / 6761 fixture names (`.invalid`, `.test`,
+  `.example`, `localhost`) keep their full hostname. **Residual:** two registrable domains served by one provider (a
+  cross-domain CNAME, a shared load balancer, a white-label reseller) still count as two; nothing offline sees that.
+  **Residual:** one load-balanced URL per
+  provider can still answer the head read from one replica and the signer's simulation from another; the highest head
+  across providers bounds it.
+- **PegKeeper cooldown:** a pool whose `last_change` or `action_delay` cannot be read is skipped
+  (`LAST_CHANGE_UNREADABLE` / `ACTION_DELAY_UNREADABLE`); `actionDelayS` in the pool's JSON is used when the
+  `action_delay` read fails.
+- **Scan round trips (sequential RPC waits per scan):** PegKeeper 2 idle / 3 with ready pools, Avantis 1 / 2, Sky 1 to 8
+  depending on what is configured (benchmark fixture with vaults, auctions and a Spotter: 6 idle, 7 ready). **One scan
+  per chain per cycle:** the runner opens one scan for Ethereum and one for Base (chain id + head, 1 round trip); the
+  ETH/USD feed read, the Sky auction discovery and every scanner of that chain read through that same scan (one
+  endpoint, one block hash, attested in-batch), so a stale or refused head refuses the price and every item alike.
+- **Settings read by the code but not listed in `env.example`:** `KEEPER_SKY_ILKS` (comma-separated ilks whose
+  `Dog.ilks(ilk).clip` is checked by discovery), `KEEPER_SKY_MAX_DISCOVERED_AUCTIONS` (default 64, max 256),
+  `KEEPER_GAS_BUFFER_BPS` (default 12000), `KEEPER_DROP_AFTER_MS` (default 120000),
+  `APEX_TREASURY_ADDRESS` (must equal the V3 executor's `treasury()` when set) and the shared fallbacks
+  `APEX_EVM_RELAYS_<chainId>` / `APEX_EVM_SEQUENCER_URLS_<chainId>`.
+- **HALT file:** a `HALT` path that cannot be read (any error other than "not found") counts as halted.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
