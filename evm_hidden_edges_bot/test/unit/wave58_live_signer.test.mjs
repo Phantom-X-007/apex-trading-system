@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, armedEnv, createMockEvm, tempDir, word, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, armedEnv, createMockEvm as createMockEvmAt, tempDir, word, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import {
   buildEulerEvcPlans, buildEulerUnwindItems, buildMorphoPreLiqPlans, decodePreLiquidateCalldata, evcSubAccount, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
 } from "../../hidden_edges_live_plans.mjs";
@@ -19,6 +19,8 @@ import { createCircuitBreaker } from "../../rpc_and_safety.mjs";
 
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const NOW = 1_800_000_000_000;
+// W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
+const createMockEvm = (o = {}) => createMockEvmAt({ now: () => NOW, ...o });
 const EXECUTOR = A(0xe5e5);
 const EVC = A(0xec0);
 const MARKET = `0x${"ab".repeat(32)}`;
@@ -102,7 +104,7 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: "e1", vault: A(0xee), violator: A(0x77), liquidatorSubAccount: liquidator,
     expectedNetUsdMicro: 60_000_000n, steps: [{ op: "Vault.liquidate", collateral: A(0xa1) }, { op: "Vault.liquidate", collateral: A(0xa2) }], ...extra,
   });
-  const route = { chainId: 1, minYieldBps: 9_950, collaterals: [A(0xa1), A(0xa2)], items: [
+  const route = { chainId: 1, minYieldBps: 9_950, collaterals: [A(0xa1), A(0xa2)], profitToken: "0x0000000000000000000000000000000000000010", profitTokenDecimals: 6, profitTokenPriceUsd: "1", items: [
     { kind: "raw", targetContract: A(0x5a5), onBehalfOfAccount: "$LIQUIDATOR", value: "0", data: "0x12345678" },
     { kind: "verifyDebtMax", verifier: A(0x5f), vault: "$LIABILITY_VAULT", account: "$LIQUIDATOR", amountMax: "0", deadlineSecs: 60 },
   ] };
@@ -111,7 +113,7 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
     return `0x${word(collateral === A(0xa1) ? 1_000n : 2_000n)}${word(10_000n)}`;
   };
   it("builds enableController + enableCollateral + liquidate(maxRepay, maxYield x 99.5%) + unwind ending in verifyDebtMax", async () => {
-    const { plans, skipped } = await buildEulerEvcPlans({ eulerPlans: [eulerPlan()], routes: new Map([[A(0xee), route]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n });
+    const { plans, skipped } = await buildEulerEvcPlans({ scanBlock: 20_000_000n, eulerPlans: [eulerPlan()], routes: new Map([[A(0xee), route]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n });
     assert.deepEqual(skipped, []);
     const p = plans[0];
     assert.equal(p.kind, "EOA");
@@ -134,7 +136,7 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
   });
   it("fails closed: no route, no verifyDebtMax, foreign liquidator owner, no native price, nothing to liquidate, ZERO_ADDRESS on external target", async () => {
     const base = { routes: new Map([[A(0xee), route]]), evc: EVC, chainId: 1, signerAddress: signer.address, liquidatorSubAccountId: 255, ethCall, nowMs: NOW, nativeUsdMicro: 3_000_000_000n };
-    const reasons = async (over, plan = eulerPlan()) => (await buildEulerEvcPlans({ ...base, ...over, eulerPlans: [plan] })).skipped.map((s) => s.reason.split(":")[0]);
+    const reasons = async (over, plan = eulerPlan()) => (await buildEulerEvcPlans({ scanBlock: 20_000_000n, ...base, ...over, eulerPlans: [plan] })).skipped.map((s) => s.reason.split(":")[0]);
     assert.deepEqual(await reasons({ routes: new Map() }), ["NO_UNWIND_ROUTE"]);
     assert.deepEqual(await reasons({ routes: new Map([[A(0xee), { ...route, collaterals: [A(0xa1)] }]]) }), ["COLLATERAL_NOT_LISTED"]);
     assert.deepEqual(await reasons({ routes: new Map([[A(0xee), { ...route, items: route.items.slice(0, 1) }]]) }), ["ROUTES_INVALID"]);
@@ -169,10 +171,12 @@ describe("Euler V2 -> direct-EOA EVC.batch (EVC never allowlisted on V3)", () =>
   });
 });
 
+// the sample Morpho plans are forecast from head block 24,000,000; the signer never simulates them below it (W68 round 7)
+const SAMPLE_HEAD = 24_000_000n;
 describe("runCycle armed end to end (sample scanners -> live session -> private relays)", () => {
   it("READY Morpho PreLiq is probed, signed with minProfit under the probed profit and bundled; status carries gas telemetry", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000_000n }) });
+    const mock = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: v3Executor({ actual: 50_000_000n }) });
     try {
       const stateDir = path.join(dir, "state", "evm_hidden_edges_bot");
       const keyFile = writeKeyFile(dir);
@@ -206,23 +210,24 @@ describe("runCycle armed end to end (sample scanners -> live session -> private 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
-  it("Morpho V3 refuses PROFIT_WEI_UNKNOWN when HIDDEN_EDGES_NATIVE_USD is unset, and refuses negative net-after-gas live probes", async () => {
+  it("with HIDDEN_EDGES_NATIVE_USD unset the armed start is refused (the USD floor has no price), and a negative net-after-gas live probe is refused", async () => {
     const dir = tempDir();
     try {
       const keyFile = writeKeyFile(dir);
-      // (a) unset HIDDEN_EDGES_NATIVE_USD on non-native USDC loanToken
+      // (a) unset HIDDEN_EDGES_NATIVE_USD: before W68 round 5 the session opened and the USDC plan was refused
+      // PROFIT_WEI_UNKNOWN; the per-chain USD floor (MORPHO_MIN_NET_PROFIT_USD) cannot be converted without a price, so
+      // the armed start itself is now refused, before any plan or send
       const mockA = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000_000n }) });
       const envA = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), EULER_EVC: EVC };
       const cfgA = buildConfig({ ...envA, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sA") });
-      const liveA = await openHiddenEdgesLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, hiddenEdgesLiveSpec(envA)).config, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } }, now: () => NOW });
-      const docA = await runCycle({ cfg: cfgA, now: () => NOW, cycle: 1, sample: true, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), rpcFor: () => null, lastAlerts: new Map(), say: () => {}, live: liveA });
-      liveA.close();
-      assert.equal(docA.liveExecution.broadcast, 0);
-      assert.match(docA.liveExecution.results[0].reason, /^PROFIT_WEI_UNKNOWN/);
+      await assert.rejects(
+        openHiddenEdgesLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, hiddenEdgesLiveSpec(envA)).config, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } }, now: () => NOW }),
+        (err) => err.code === "CONFIG_INVALID" && /USD profit floor cannot be converted/.test(err.message),
+      );
       assert.equal(mockA.state.relayLog.length, 0);
 
       // (b) live probe $0.05 (50000 raw USDC) is negative net-after-gas even with HIDDEN_EDGES_NATIVE_USD=3000
-      const mockB = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000n }) });
+      const mockB = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: v3Executor({ actual: 50_000n }) });
       const envB = { ...envA, HIDDEN_EDGES_NATIVE_USD: "3000" };
       const cfgB = buildConfig({ ...envB, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sB") });
       const liveB = await openHiddenEdgesLive({ env: envB, cfg: cfgB, armedConfig: S.resolveLiveArming(envB, hiddenEdgesLiveSpec(envB)).config, breaker: createCircuitBreaker({ stateDir: cfgB.stateDir, ...cfgB.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockB.fetchImpl, lockDir: path.join(dir, "lB"), haltFiles: [] } }, now: () => NOW });

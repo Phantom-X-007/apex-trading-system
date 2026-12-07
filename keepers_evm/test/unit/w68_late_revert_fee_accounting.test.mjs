@@ -341,8 +341,9 @@ const PARENT_COMMIT_READS = [
 for (const chainId of [1, 42161]) {
   test(`chain ${chainId} late revert unchanged: same mark bytes, same reads, charged gasUsed x effectiveGasPrice`, () => withDir(async (dir) => {
     const breaker = recordingBreaker();
-    const mock = chainId === 1 ? createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }) }) : chain({ chainId });
-    const session = await open(dir, mock, { breaker, now: () => 1_800_000_000_000 });
+    const clock = () => 1_800_000_000_000; // W68 round 8: the mock head is stamped on the session clock
+    const mock = chainId === 1 ? createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }), now: clock }) : chain({ chainId, now: clock });
+    const session = await open(dir, mock, { breaker, now: clock });
     try {
       mock.state.readLog.length = 0;
       const r = await session.executeOne(plan(mock, { id: "first" }));

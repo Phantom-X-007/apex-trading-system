@@ -34,6 +34,8 @@ export function tempDir(prefix = "apex-w58-live-") {
 }
 
 export const word = (n) => BigInt(n).toString(16).padStart(64, "0");
+/** The mock chain's block hash for a block number (32 bytes, deterministic). */
+export const headHashOf = (n) => `0x${"b1".repeat(8)}${BigInt(n).toString(16).padStart(48, "0")}`;
 export const wordAddr = (a) => String(a).toLowerCase().replace(/^0x/, "").padStart(64, "0");
 
 /** The OP Stack GasPriceOracle predeploy (stated here, not imported: the harness must not depend on what it tests). */
@@ -69,7 +71,7 @@ const SEL = {
 };
 
 /**
- * createMockEvm({ chainId, operatorKey, executor, treasury, owner, balanceWei, baseFeeWei, headNumber, onCall, estimateGas })
+ * createMockEvm({ chainId, operatorKey, executor, treasury, owner, balanceWei, baseFeeWei, headNumber, onCall, estimateGas, now, headTimestamp })
  * onCall({ from, to, data, value }) -> { result: "0x..." } | { revert: "0x<revert data>" } | null (default "0x").
  * The OP Stack GasPriceOracle predeploy is answered before onCall: getL1FeeUpperBound -> state.l1FeeUpperBoundWei
  * (default 1 wei, so a rollup session that predates the L1 fee gate still has a fee source; set a bigint to price it,
@@ -77,6 +79,10 @@ const SEL = {
  * Multicall3 getBlockNumber() at "latest" -> state.headNumber (state.signerHeadNumber when set; a string is returned raw,
  * null makes it revert).
  * Every oracle call is logged in state.l1FeeLog as { fn, arg }.
+ * W68 round 8 (R7-2b): the head's timestamp is state.headTimestamp (seconds) when set, else the clock now() (ms; default
+ * the wall clock) at the moment of the read, so a test that never injects a clock can never age into STALE_HEAD
+ * (the old fixed 1_800_000_000 stamp became 60 s old on 2027-01-15T08:01Z). A test with a fixed session clock passes the
+ * same `now` (or a `headTimestamp`). Every head carries a 32-byte hash: state.headHash, else one derived from the number.
  */
 export function createMockEvm({
   chainId = 1,
@@ -92,6 +98,8 @@ export function createMockEvm({
   estimateGas = 250_000n,
   l1FeeUpperBoundWei = 1n,
   operatorFeeWei = 0n,
+  now = () => Date.now(),
+  headTimestamp = null,
 } = {}) {
   const signer = createSigner(operatorKey);
   const state = {
@@ -104,6 +112,8 @@ export function createMockEvm({
     balanceWei,
     baseFeeWei,
     headNumber,
+    headTimestamp: headTimestamp === null || headTimestamp === undefined ? null : BigInt(headTimestamp),
+    headHash: null,
     nonce: 0n,
     pendingNonce: null,
     receipts: new Map(),
@@ -125,7 +135,7 @@ export function createMockEvm({
       case "eth_chainId":
         return { result: toQuantity(BigInt(state.chainId)) };
       case "eth_getBlockByNumber":
-        return { result: { number: toQuantity(state.headNumber), baseFeePerGas: toQuantity(state.baseFeeWei), timestamp: toQuantity(1_800_000_000n) } };
+        return { result: { number: toQuantity(state.headNumber), hash: state.headHash ?? headHashOf(state.headNumber), baseFeePerGas: toQuantity(state.baseFeeWei), timestamp: toQuantity(state.headTimestamp ?? BigInt(Math.floor(now() / 1_000))) } };
       case "eth_getCode":
         return { result: state.executor && params[0].toLowerCase() === state.executor ? "0x6080604052" : "0x" };
       case "eth_getTransactionCount":

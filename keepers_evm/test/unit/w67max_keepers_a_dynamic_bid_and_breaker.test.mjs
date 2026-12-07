@@ -71,7 +71,9 @@ function lagFetch(mock, { hide = { lag: () => false, all: () => false }, balance
         const n = BigInt(p[0]);
         return reply(body.id, { result: { number: S.toQuantity(n), hash: hashOf(n), parentHash: hashOf(n - 1n), baseFeePerGas: S.toQuantity(mock.state.baseFeeWei) } });
       }
-      if (body.method === "eth_call" && p[1] !== "latest") {
+      // a historical reward probe (no `from`); the signer's own simulation carries `from` and, since W68 round 6, is
+      // pinned to the head block, so it is served by the mock chain like a "latest" call
+      if (body.method === "eth_call" && p[1] !== "latest" && !p[0]?.from) {
         if (lagging && lagNoHistory()) return reply(body.id, { error: { code: -32000, message: "header not found" } });
         const to = String(p[0]?.to ?? "").toLowerCase();
         const data = String(p[0]?.data ?? "");
@@ -289,7 +291,8 @@ test("KEEPERS-A-2: an unreadable realised reward neither charges nor resets the 
   const breaker = recordingBreaker();
   const failing = async (url, init) => {
     const body = JSON.parse(init.body);
-    if (body.method === "eth_call" && body.params[1] !== "latest") return reply(body.id, { error: { code: -32000, message: "header not found" } });
+    // only the historical reward probe (no `from`) fails; the signer's head-pinned simulation (W68 round 6) is served
+    if (body.method === "eth_call" && body.params[1] !== "latest" && !body.params[0]?.from) return reply(body.id, { error: { code: -32000, message: "header not found" } });
     return mock.fetchImpl(url, init);
   };
   const { session, events } = await openKeeperSession(dir, mock, { breaker, fetchImpl: failing });
@@ -624,10 +627,10 @@ test("P1 #4b: stale nonce + null receipt on the lagging primary past the bundle 
 }));
 
 test("P1 #4b: a non-expiring record past dropAfterMs -> fan-out before DROPPED_UNKNOWN", () => withDir(async (dir) => {
-  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }) });
+  let t = 1_800_000_000_000;
+  const mock = createMockEvm({ onCall: () => ({ result: `0x${word(1n)}` }), now: () => t }); // W68 round 8: head stamped on the test clock
   const breaker = recordingBreaker();
   let lag = false;
-  let t = 1_800_000_000_000;
   const fetchImpl = lagFetch(mock, { hide: { lag: () => lag, all: () => false }, staleNonce: () => (lag ? 0n : null) });
   const extra = { KEEPER_LIVE_RPC_URLS_1: `${LAG_URL},${RPC_URL}`, KEEPER_SUBMIT_MODE_1: "sequencer", KEEPER_SEQUENCER_URLS_1: SEQUENCER_URL };
   const { session, events } = await openKeeperSession(dir, mock, { breaker, fetchImpl, extra, now: () => t });
