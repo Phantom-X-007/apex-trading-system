@@ -15,6 +15,9 @@
  * matcher of redemption_par_arb_gate.mjs stay as the second and third layers.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+
 import { bindV3Route, buildStepsFromTemplate, parseRouteTable, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { LiveSignerError, parseUrlList } from "../keepers_evm/evm_live_signer.mjs";
 import { isForbiddenTokenAddress } from "./redemption_par_arb_gate.mjs";
@@ -52,6 +55,98 @@ export function isAtomicDepegRoute(route) {
 
 export function loadDepegRoutes(env) {
   return parseRouteTable(env.STABLE_DEPEG_EXECUTION_ROUTES_JSON, "STABLE_DEPEG_EXECUTION_ROUTES_JSON");
+}
+
+/**
+ * W69 routes: the scanner picks one direction per cycle (CURVE_TO_CLMM / CLMM_TO_CURVE, REDEEM_VIA_PSM / MINT_VIA_PSM)
+ * and a route encodes exactly one. A key "<opportunityId>:<DIRECTION>" (lower-cased by parseRouteTable) is tried
+ * before a plain "<opportunityId>" key, and a route that declares `direction` binds only a plan in that direction, so
+ * a plan never executes the reverse leg order. A plain key with no `direction` keeps its old any-direction meaning.
+ * Returns { route, reason }: reason NO_EXECUTION_ROUTE / ROUTE_DIRECTION_MISMATCH when route is null.
+ */
+export function resolveDepegRoute(routes, plan) {
+  const id = lc(plan?.opportunityId);
+  if (!id || typeof routes?.get !== "function") return { route: null, reason: "NO_EXECUTION_ROUTE" };
+  const dir = lc(plan?.direction);
+  const route = (dir ? routes.get(`${id}:${dir}`) : undefined) ?? routes.get(id) ?? null;
+  if (!route) return { route: null, reason: "NO_EXECUTION_ROUTE" };
+  if (route.direction !== undefined && (typeof route.direction !== "string" || lc(route.direction) !== dir)) {
+    return { route: null, reason: "ROUTE_DIRECTION_MISMATCH" };
+  }
+  return { route, reason: null };
+}
+
+/** The route for this plan's direction, or null (resolveDepegRoute). */
+export const depegRouteForPlan = (routes, plan) => resolveDepegRoute(routes, plan).route;
+
+/**
+ * This cycle's routes keyed by plain lower-case opportunityId: each plan's direction-matched route (the shape the
+ * reconcile / sizing / bind helpers read). A direction-mismatched route is left out and reported.
+ */
+export function selectDepegCycleRoutes(plans, routes) {
+  const out = new Map();
+  const skipped = [];
+  for (const p of Array.isArray(plans) ? plans : []) {
+    if (!p?.opportunityId) continue;
+    const { route, reason } = resolveDepegRoute(routes, p);
+    if (route) out.set(lc(p.opportunityId), route);
+    else if (reason === "ROUTE_DIRECTION_MISMATCH") skipped.push({ id: `stable_depeg:${p.opportunityId}`, reason: `${reason}: plan ${String(p.direction).slice(0, 24)}` });
+  }
+  return { routes: out, skipped };
+}
+
+/** A route-table predicate over (opportunityId, direction): true when that plan's route passes `ok`. */
+export function depegRoutePredicate(routes, ok) {
+  const passing = new Set([...(routes ?? new Map()).values()].filter((r) => ok(r)));
+  return (opportunityId, direction) => {
+    const route = depegRouteForPlan(routes, { opportunityId, direction });
+    return route !== null && passing.has(route);
+  };
+}
+
+/**
+ * W69: committed target files. STABLE_DEPEG_TOKEN_ALLOWLIST_FILE / STABLE_DEPEG_EXECUTION_ROUTES_FILE name a JSON file
+ * (stablecoin_depeg_bot/targets/token_allowlist.json / depeg_routes.json) that main() inlines into the matching *_JSON
+ * variable before anything reads the env, so the dry run, the sizing source and the armed session read the same table.
+ * Same strict rules as KEEPER_PEGKEEPER_POOLS_FILE (#776): a file plus a non-blank *_JSON is ambiguous and refused; a
+ * missing / unreadable file, a symlink, a non-regular file, a file over 256 KiB, invalid JSON or a table its own loader
+ * (loadDepegTokenAllowlist / loadDepegRoutes) refuses is refused (CONFIG_INVALID; main() exits 2 before any I/O).
+ * Returns a new env when a file is inlined (the input is never mutated), else the input itself; idempotent.
+ */
+export const DEPEG_TARGET_FILE_MAX_BYTES = 256 * 1024;
+const DEPEG_TARGET_FILES = Object.freeze([
+  ["STABLE_DEPEG_TOKEN_ALLOWLIST_FILE", "STABLE_DEPEG_TOKEN_ALLOWLIST_JSON", (env) => loadDepegTokenAllowlist(env)],
+  ["STABLE_DEPEG_EXECUTION_ROUTES_FILE", "STABLE_DEPEG_EXECUTION_ROUTES_JSON", (env) => loadDepegRoutes(env)],
+]);
+export function resolveDepegTargetFiles(env = {}) {
+  let out = env;
+  for (const [fileVar, jsonVar, load] of DEPEG_TARGET_FILES) {
+    const file = String(env?.[fileVar] ?? "").trim();
+    if (!file) continue;
+    const bad = (why) => new LiveSignerError("CONFIG_INVALID", `${fileVar} ${why}`);
+    if (String(env[jsonVar] ?? "").trim()) throw bad(`and a non-blank ${jsonVar} are both set: keep one`);
+    const abs = path.resolve(file);
+    let text;
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isSymbolicLink()) throw bad("must not be a symlink");
+      if (!st.isFile()) throw bad("must be a regular file");
+      if (st.size > DEPEG_TARGET_FILE_MAX_BYTES) throw bad(`is over ${DEPEG_TARGET_FILE_MAX_BYTES} bytes`);
+      text = JSON.stringify(JSON.parse(fs.readFileSync(abs, "utf8")));
+    } catch (err) {
+      if (err instanceof LiveSignerError) throw err;
+      throw bad(`is unreadable or not JSON: ${String(err?.code || err?.message || err).slice(0, 80)}`);
+    }
+    try {
+      load({ [jsonVar]: text });
+    } catch (err) {
+      throw bad(`is refused by its loader: ${String(err?.message ?? err).slice(0, 160)}`);
+    }
+    if (out === env) out = { ...env };
+    out[jsonVar] = text;
+    delete out[fileVar];
+  }
+  return out;
 }
 
 const resolveNativeUsd = (nativeUsdMicro, chainId) => (typeof nativeUsdMicro === "function" ? nativeUsdMicro(chainId) : nativeUsdMicro);
@@ -279,9 +374,9 @@ export function buildDepegLivePlans({ plans: scanPlans = [], acceptedIds = new S
   for (const p of scanPlans) {
     if (!p?.opportunityId) continue;
     const id = `stable_depeg:${p.opportunityId}`;
-    const route = routes.get(lc(p.opportunityId));
+    const { route, reason } = resolveDepegRoute(routes, p);
     if (!route) {
-      skipped.push({ id, reason: "NO_EXECUTION_ROUTE" });
+      skipped.push({ id, reason });
       continue;
     }
     if (!acceptedIds.has(p.opportunityId)) {
