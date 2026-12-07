@@ -221,3 +221,20 @@ test('Ib: a page pinned with atCheckpoint is labelled with that checkpoint; an u
   assert.equal((await client.multiGetObjects([POOL])).snapshotCheckpoint, String(HEAD));
   assert.equal((await client.multiGetObjects([POOL], { atCheckpoint: String(HEAD - 5n) })).snapshotCheckpoint, String(HEAD - 5n));
 });
+
+// #813 round-3 cross-vendor review lead: the keeper seeds its gas cache from the checkpoint head it is handed. With >= 2
+// providers configured but requireQuorum off (failover / pushed paths), one provider's header price must not ride on
+// that head, or it would bypass the gas quorum. The head carries no price; the quorum gas read decides.
+test('R3 lead: a single-provider head never carries a header gas price onward when >= 2 providers are configured', async () => {
+  // 1 GraphQL + 1 JSON-RPC, requireQuorum off: the checkpoint comes from one provider (failover), but two providers are
+  // configured, so the gas price is decided only by the quorum gas read, never by that provider's header.
+  const w = mkWorld();
+  const highHeader = createSuiNode({ view: w.canon, name: 'a-high', hooks: {
+    claim: (json) => ({ ...json, epoch: { epochId: 900, referenceGasPrice: '750000' } }),
+  } });
+  const t = createSuiStreamingTransport({ urls: [A, R], now: () => NOW_MS, fetch: legacyFetch(w, new Map([[A, highHeader]]), []) });
+  const head = await t.getLatestCheckpointHeader();
+  assert.equal(head.referenceGasPrice ?? null, null, `head carried ${head.referenceGasPrice}`);
+  const snap = await t.fetchTickSnapshot({});
+  assert.equal(snap.checkpoint.referenceGasPrice ?? null, null, `snapshot carried ${snap.checkpoint.referenceGasPrice}`);
+});

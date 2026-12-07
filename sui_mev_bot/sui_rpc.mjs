@@ -1978,6 +1978,11 @@ export function createSuiStreamingTransport({
     return { snap, pin: Object.freeze({ seq: target, pinned }) };
   }
 
+  // A checkpoint answered by ONE provider (failover or pushed stream) never carries a gas price onward when other
+  // providers are configured to be asked: the keeper seeds its gas cache from the head, which would bypass the gas
+  // quorum (#813 round-3 cross-vendor review lead). The quorum snapshot keeps a price only when >= 2 providers agree.
+  const withoutUnconfirmedGas = (cp) => (gasQuorum && cp && cp.referenceGasPrice ? Object.freeze({ ...cp, referenceGasPrice: null }) : cp);
+
   async function getLatestCheckpointHeader() {
     if (configuredQuorum) return (await fetchQuorumSnapshot(await ready())).snap.checkpoint;
     return callWithFailover('getLatestCheckpointHeader', async (ep) => {
@@ -1985,7 +1990,7 @@ export function createSuiStreamingTransport({
       latestReadEpoch = head.epoch ?? latestReadEpoch;
       // One provider's header price is cached only when no other provider is configured to be asked.
       if (head.referenceGasPrice && !gasQuorum) gasPriceCache.seed({ gasPrice: head.referenceGasPrice, epoch: head.epoch, nowMs: now() });
-      return head;
+      return withoutUnconfirmedGas(head);
     });
   }
 
@@ -1997,7 +2002,7 @@ export function createSuiStreamingTransport({
     if (pushed) {
       const balance = owner ? await callWithFailover('suix_getBalance', (ep) => ep.suix_getBalance(owner, coinType)) : null;
       const balanceRtts = owner ? 1 : 0;
-      return { checkpoint: pushed, balance, source: pushed.source, checkpointRtts: 0, balanceRtts, bundledRtts: balanceRtts };
+      return { checkpoint: withoutUnconfirmedGas(pushed), balance, source: pushed.source, checkpointRtts: 0, balanceRtts, bundledRtts: balanceRtts };
     }
     if (configuredQuorum) {
       const { snap, pin } = await fetchQuorumSnapshot(active, { owner, coinType });
@@ -2010,7 +2015,7 @@ export function createSuiStreamingTransport({
       if (snap.checkpoint.referenceGasPrice && !gasQuorum) {
         gasPriceCache.seed({ gasPrice: snap.checkpoint.referenceGasPrice, epoch: snap.checkpoint.epoch, nowMs: now() });
       }
-      return snap;
+      return gasQuorum ? { ...snap, checkpoint: withoutUnconfirmedGas(snap.checkpoint) } : snap;
     });
   }
 
