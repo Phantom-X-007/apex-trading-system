@@ -44,7 +44,9 @@
  * themselves order a slot's trades). The enricher refuses evidence whose agreed reserves the chain does not reach
  * (STREAM_TRADE_GAP): an omitted trade anywhere before that state leaves every later transition unlinked. Honest
  * out-of-order delivery is not a gap: a trade delivered before its create is buffered (bounded) and replayed when the
- * create arrives, and `whenChained` waits (bounded) for a trade delivered after the evidence reads.
+ * create arrives, and `whenChained` waits (bounded) for a trade delivered after the evidence reads. Each frame names the
+ * tip its own trade list reaches (`candidateSource.curveTip` {state, seq, slot}; null while a delivered trade is unlinked),
+ * and `frameAt(mint, state)` rebuilds a frame at exactly a tip, so evidence and trade list always describe one point.
  * Processed commitment (the default, for M1's launch-slot window) can show a create from a fork that is later dropped;
  * such a mint cannot be quoted, so the executor's own Jupiter quote refuses it. Use `confirmed` to trade latency for that.
  */
@@ -169,7 +171,9 @@ export class PumpCandidateSource {
 
   /** Chain head from slot notifications (one clock domain: slots). */
   onSlot(slot) {
-    if (isSafeUint(slot) && slot > this.headSlot) this.headSlot = slot;
+    if (!isSafeUint(slot) || slot <= this.headSlot) return;
+    this.headSlot = slot;
+    if (this.chainWaiters.size) this.#wake(); // a slot can make a waiting chain unclosable: answer it now
   }
 
   /** One logsSubscribe notification `{ signature, slot, err, logs, receivedAtMs }`. Returns `{ ok, reason?, frames }`. */
@@ -376,7 +380,7 @@ export class PumpCandidateSource {
       if (change.create) {
         market = {
           launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
-          chain: { tip: null, tipSlot: 0, linked: new Map(), pending: [] },
+          chain: { tip: null, tipSlot: 0, seq: 0, linked: new Map(), pending: [], broken: false },
         };
         this.orphans.delete(change.mint);
       } else if (!market) {
@@ -409,9 +413,7 @@ export class PumpCandidateSource {
       this.orphans.set(mint, list);
       if (this.orphans.size > ORPHAN_MINTS) this.orphans.delete(this.orphans.keys().next().value);
     }
-    for (const waiter of this.chainWaiters) {
-      if (touched.has(waiter.mint) && touched.get(waiter.mint).market.chain.linked.has(waiter.state)) waiter.done(true);
-    }
+    if (this.chainWaiters.size) this.#wake();
     const frames = [];
     for (const [, { market, triggers, maxIndex, newEvents }] of touched) {
       const frame = this.#frame(market, triggers, note, receivedAtMs, maxIndex);
@@ -451,6 +453,7 @@ export class PumpCandidateSource {
         schema: PUMP_CANDIDATE_SCHEMA, programId: this.programId, idl: PUMP_IDL_TAG, triggers, slot: note.slot,
         slotLag: this.headSlot - note.slot, launchAgeMs: receivedAtMs - market.launch.at.ms,
         curveComplete: market.completeRef !== null || market.migration !== null,
+        curveTip: this.#closed(market.chain) ? { state: market.chain.tip, seq: market.chain.seq, slot: market.chain.tipSlot } : null,
       },
     };
   }
@@ -459,10 +462,11 @@ export class PumpCandidateSource {
   #chain(chain, step) {
     const cap = Math.max(16, this.maxEventsPerMarket);
     if (step.root) {
-      Object.assign(chain, { tip: step.root, tipSlot: step.slot });
-      chain.linked.set(step.root, step.slot);
+      Object.assign(chain, { tip: step.root, tipSlot: step.slot, seq: 1 });
+      chain.linked.set(step.root, 1);
     } else if (chain.pending.push(step) > cap) {
       chain.pending.shift();
+      chain.broken = true; // that step can never link: no later trade list of this market is a linked prefix
     }
     for (;;) {
       let next = -1;
@@ -471,9 +475,9 @@ export class PumpCandidateSource {
       });
       if (next < 0) return;
       const [p] = chain.pending.splice(next, 1);
-      Object.assign(chain, { tip: p.post, tipSlot: p.slot });
+      Object.assign(chain, { tip: p.post, tipSlot: p.slot, seq: chain.seq + 1 });
       chain.linked.delete(p.post);
-      chain.linked.set(p.post, p.slot);
+      chain.linked.set(p.post, chain.seq); // linked state -> its position on the chain
       if (chain.linked.size > cap) chain.linked.delete(chain.linked.keys().next().value);
     }
   }
@@ -487,7 +491,7 @@ export class PumpCandidateSource {
     const chain = this.markets.get(mint)?.chain;
     if (!chain) return Promise.resolve(false);
     if (chain.linked.has(state)) return Promise.resolve(true);
-    if (!(waitMs > 0) || chain.pending.some((p) => p.slot + this.maxSlotLag < this.headSlot)) return Promise.resolve(false);
+    if (!(waitMs > 0) || this.#unclosable(chain)) return Promise.resolve(false);
     return new Promise((resolve) => {
       const waiter = {
         mint, state,
@@ -496,6 +500,30 @@ export class PumpCandidateSource {
       waiter.timer = setTimeout(() => waiter.done(false), waitMs);
       this.chainWaiters.add(waiter);
     });
+  }
+
+  /** True when `state` is linked strictly before chain position `seq` (a frame's tip): a read that lags that frame. */
+  isBehind(mint, state, seq) {
+    const at = this.markets.get(mint)?.chain.linked.get(state);
+    return at !== undefined && at < seq;
+  }
+
+  /** A frame rebuilt now at chain tip `state` (its trade list reaches exactly that state), or null if the tip is elsewhere. */
+  frameAt(mint, state) {
+    const market = this.markets.get(mint);
+    if (!market || !this.#closed(market.chain) || market.chain.tip !== state) return null;
+    return this.#frame(market, ['evidence_tip'], { slot: market.chain.tipSlot }, this.clock.ms, 0);
+  }
+
+  #closed = (chain) => chain.tip !== null && !chain.pending.length && !chain.broken;
+  #unclosable = (chain) => chain.broken || chain.pending.some((p) => p.slot + this.maxSlotLag < this.headSlot);
+
+  #wake() {
+    for (const waiter of this.chainWaiters) {
+      const chain = this.markets.get(waiter.mint)?.chain;
+      if (chain?.linked.has(waiter.state)) waiter.done(true);
+      else if (!chain || this.#unclosable(chain)) waiter.done(false);
+    }
   }
 
   /** Per-event decode time over the last 4096 decoded events, in microseconds. */
@@ -752,7 +780,11 @@ export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions
     const enricher = transport ? new PumpEvidenceEnricher({
       commitment: clientOptions.commitment ?? (env.MEME_JITO_PUMP_COMMITMENT || 'processed'), ...enricherOptions,
       rpc: transport, env, onFrame: emit, headSlotFn: () => source?.headSlot ?? 0,
-      streamChain: { whenChained: (mint, state, ms) => (source ? source.whenChained(mint, state, ms) : Promise.resolve(false)) },
+      streamChain: {
+        whenChained: (mint, state, ms) => (source ? source.whenChained(mint, state, ms) : Promise.resolve(false)),
+        isBehind: (mint, state, seq) => Boolean(source?.isBehind(mint, state, seq)),
+        frameAt: (mint, state) => source?.frameAt(mint, state) ?? null,
+      },
     }) : null;
     source = new PumpCandidateSource({
       ...sourceOptions, env, provider: PROVIDERS.has(provider) ? provider : 'relay',

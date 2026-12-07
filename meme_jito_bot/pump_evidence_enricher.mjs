@@ -30,12 +30,18 @@
  * slot is checked); a provider with a read below its floor, or (states differing) any read below the highest slot read,
  * is lagging: re-read at that slot at most lagRetries (2) times, the second after lagRetryMs; then a read still below
  * its floor -> STALE_READ, differing states -> EVIDENCE_PROVIDER_MISMATCH; any provider whose answer refuses -> that code.
- * Stream continuity: with `streamChain` (the source's reserve chain), every reserve transition from the create to the
- * agreed curve state must have been delivered and linked in on-chain order; a trade delivered after the reads is waited
- * for up to streamWaitMs; otherwise STREAM_TRADE_GAP.
+ * A provider answering -32016 (below minContextSlot) is lagging too, and each read is held to its own floor (the holder
+ * re-read's floor is the later of the frame floor and the list slot).
+ * Stream continuity (Round 3): a frame's `candidateSource.curveTip` is the reserve state its own trade list reaches (null
+ * when a delivered trade is unlinked). Evidence completes a frame only when the agreed curve state IS that tip, so the
+ * curve and the trade list describe one point of the chain. Agreed state earlier on the chain than the tip: the providers
+ * lag the stream, re-read (bounded) at the tip's slot, then STALE_READ. Agreed state not yet reached: wait (streamWaitMs;
+ * woken at once when the chain becomes unclosable) for the stream to link it, then emit the source's frame rebuilt at
+ * exactly that tip; else STREAM_TRADE_GAP. The decision is restamped with the live head slot at publish, and evidence
+ * older than maxSlotLag at publish is STALE_READ.
  */
 import { createHash } from 'node:crypto';
-import { assertDisarmed, jsonExact } from './meme_rpc_jito.mjs';
+import { RPC_BELOW_MIN_CONTEXT_SLOT, assertDisarmed, jsonExact } from './meme_rpc_jito.mjs';
 import { isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
 import { DEFAULT_PUBKEY, PUMP_PROGRAM_ID, WSOL_MINT, base58Decode, base58Encode, base64Strict } from './pump_event_decoder.mjs';
 import { associatedTokenAddress, findProgramAddress } from './solana_pda.mjs';
@@ -263,10 +269,12 @@ export function pumpEvidenceFromReads(frame, reads, { maxSlotLag = ENRICHER_DEFA
  */
 export function pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot, canRetry = false, retrying = [] }, limits = {}) {
   const answers = outcomes.map((o) => {
+    if (o?.behindFloor !== undefined) return { lag: o.behindFloor, floor: o.behindFloor }; // -32016: up, but below its floor
     if (!o?.reads) return o ?? null;
     try {
       const slots = [slotOf(o.reads.accounts, 'MINT'), slotOf(o.reads.largest, 'LARGEST'), slotOf(o.reads.holders, 'HOLDER')];
-      if (slots.some((slot) => slot < o.reads.floor)) return { lag: Math.max(...slots), floor: o.reads.floor };
+      const floors = o.reads.floors ?? [o.reads.floor, o.reads.floor, o.reads.floor];
+      if (slots.some((slot, k) => slot < floors[k])) return { lag: Math.max(...slots), floor: Math.max(...floors) };
       return { evidence: pumpEvidenceFromReads(frame, { ...o.reads, startMs, headSlot }, limits) };
     } catch (error) {
       if (error instanceof EvidenceRefusal) return { refusal: error.code };
@@ -286,26 +294,33 @@ export function pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot, can
   // every configured provider must answer at its floor: a missing or lagging answer is never agreement (nor outvoted)
   if (valid.length < 2 || valid.length < answers.length) refuse('EVIDENCE_QUORUM_UNMET');
   const latest = valid.reduce((a, b) => (b.maxMs > a.maxMs ? b : a)); // evidence exists once the last answer is in
-  return { ...latest, maxSlot: Math.max(...valid.map((e) => e.maxSlot)) };
+  return { ...latest, maxSlot: Math.max(...valid.map((e) => e.maxSlot)), minSlot: Math.min(...valid.map((e) => e.minSlot)) };
 }
 
 /**
  * Reads every distinct provider in parallel (nothing about a provider is cached between frames), then the quorum. Lagging
  * providers are re-read at the leader's slot at most `lagRetries` times; every re-read after the first waits `lagRetryMs`
- * (a provider one slot behind catches up within a slot). Honest providers in step: one parallel round, no retry.
+ * (a provider one slot behind catches up within a slot). `behind(state)` true: every provider agrees on a curve state the
+ * frame's own trades already passed, so all are re-read on the same budget, then STALE_READ. Honest providers in step:
+ * one parallel round, no retry.
  */
-export async function readPumpQuorum(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), headSlotFn = () => 0, limits = {} } = {}) {
+export async function readPumpQuorum(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), headSlotFn = () => 0, limits = {}, behind = null } = {}) {
   if (!(rpc?.providerCount >= 2) || typeof rpc.callProvider !== 'function') refuse('EVIDENCE_NEEDS_TWO_RPC_HOSTS');
   const { lagRetries, lagRetryMs } = { ...ENRICHER_DEFAULTS, ...limits };
   const startMs = nowFn();
-  const readOne = (i, minContextSlot) => readPumpAccounts({ call: (m, p) => rpc.callProvider(i, m, p) }, frame, { commitment, nowFn, minContextSlot })
-    .then((reads) => ({ reads }), (error) => (error instanceof EvidenceRefusal ? { refusal: error.code } : null));
+  const readOne = (i, minContextSlot = pumpReadFloor(frame)) => readPumpAccounts({ call: (m, p) => rpc.callProvider(i, m, p) }, frame, { commitment, nowFn, minContextSlot })
+    .then((reads) => ({ reads }), (error) => (error instanceof EvidenceRefusal ? { refusal: error.code }
+      : error?.code === RPC_BELOW_MIN_CONTEXT_SLOT ? { behindFloor: error.floor ?? minContextSlot } : null));
   const outcomes = await Promise.all(Array.from({ length: rpc.providerCount }, (_, i) => readOne(i)));
   let decodeNs = 0n;
   let retrying = [];
   for (let round = 0; ; round++) {
     const t0 = process.hrtime.bigint();
-    const result = pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot: headSlotFn(), canRetry: round < lagRetries, retrying }, limits);
+    let result = pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot: headSlotFn(), canRetry: round < lagRetries, retrying }, limits);
+    if (!result.retry && behind?.(curveStateKey(result.summary.curve))) {
+      if (round >= lagRetries) refuse('STALE_READ');
+      result = { retry: outcomes.map((_, i) => i), retryAt: Math.max(result.maxSlot, pumpReadFloor(frame)) };
+    }
     decodeNs += process.hrtime.bigint() - t0;
     if (!result.retry) return { ...result, startMs, decodeUs: Number(decodeNs) / 1_000 };
     if (round > 0) await new Promise((resolve) => setTimeout(resolve, lagRetryMs));
@@ -315,11 +330,14 @@ export async function readPumpQuorum(rpc, frame, { commitment = 'processed', now
   }
 }
 
+/** A frame's read floor: its trigger slot, and the slot of the last trade its own trade list reaches. */
+export const pumpReadFloor = (frame) => Math.max(frame.candidateSource?.slot ?? frame.launch.at.slot, frame.candidateSource?.curveTip?.slot ?? 0);
+
 /** The thin reader: one parallel round-trip (mint + curve + curve ATA, largest accounts), then one for the holder owners. */
 export async function readPumpAccounts(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), minContextSlot: pinned } = {}) {
   if (typeof frame.launch.bondingCurve !== 'string') refuse('CURVE_ADDRESS_MISSING');
   const { curveAta } = pumpAddresses(frame.launch); // refuses a non-canonical curve before any request
-  const minContextSlot = pinned ?? frame.candidateSource?.slot ?? frame.launch.at.slot;
+  const minContextSlot = pinned ?? pumpReadFloor(frame);
   const startMs = nowFn();
   const stamped = (promise) => promise.then((result) => ({ ...result, readMs: nowFn() }));
   const [accounts, largest] = await Promise.all([
@@ -328,9 +346,10 @@ export async function readPumpAccounts(rpc, frame, { commitment = 'processed', n
   ]);
   const addresses = Array.isArray(largest.value) ? largest.value.slice(0, ENRICHER_DEFAULTS.maxHolders).map((row) => row?.address) : [];
   if (!addresses.length || addresses.some((a) => typeof a !== 'string')) refuse('LARGEST_MALFORMED');
-  const listSlot = slotOf(largest, 'LARGEST');
-  const holders = await stamped(rpc.call('getMultipleAccounts', [addresses, { encoding: 'base64', commitment, minContextSlot: Math.max(minContextSlot, listSlot) }]));
-  return { startMs, accounts, largest, holders, floor: minContextSlot };
+  const holdersFloor = Math.max(minContextSlot, slotOf(largest, 'LARGEST'));
+  const holders = await stamped(rpc.call('getMultipleAccounts', [addresses, { encoding: 'base64', commitment, minContextSlot: holdersFloor }]))
+    .catch((error) => { throw Object.assign(error, { floor: holdersFloor }); });
+  return { startMs, accounts, largest, holders, floor: minContextSlot, floors: [minContextSlot, minContextSlot, holdersFloor] };
 }
 
 /**
@@ -342,7 +361,9 @@ export class PumpEvidenceEnricher {
     assertDisarmed(env);
     if (!rpc || (typeof rpc.call !== 'function' && typeof rpc.callProvider !== 'function')) throw new TypeError('a read-only RPC transport is required');
     if (!['processed', 'confirmed'].includes(commitment)) throw new RangeError('commitment must be processed or confirmed');
-    if (streamChain && typeof streamChain.whenChained !== 'function') throw new TypeError('streamChain needs whenChained(mint, state, ms)');
+    if (streamChain && !['whenChained', 'isBehind', 'frameAt'].every((k) => typeof streamChain[k] === 'function')) {
+      throw new TypeError('streamChain needs whenChained(mint, state, ms), isBehind(mint, state, seq) and frameAt(mint, state)');
+    }
     Object.assign(this, { rpc, commitment, headSlotFn, nowFn, env, onFrame, streamChain, limits: { ...ENRICHER_DEFAULTS, ...limits } });
     this.inFlight = new Set();
     this.waiters = [];
@@ -370,21 +391,29 @@ export class PumpEvidenceEnricher {
   async #start(mint, frame) {
     this.inFlight.add(mint);
     let result;
+    let out = frame;
     try {
       assertDisarmed(this.env);
-      result = await readPumpQuorum(this.rpc, frame, { commitment: this.commitment, nowFn: this.nowFn, headSlotFn: this.headSlotFn, limits: this.limits });
-      // every reserve transition from the create to the agreed state must be on the stream's chain; a trade the stream
-      // delivers late (after the reads) is waited for up to streamWaitMs, an omitted one never links
-      if (this.streamChain && !(await this.streamChain.whenChained(frame.launch.asset, curveStateKey(result.summary.curve), this.limits.streamWaitMs))) {
-        refuse('STREAM_TRADE_GAP');
+      const chain = this.streamChain;
+      const tip = frame.candidateSource?.curveTip ?? null;
+      const behind = chain && tip ? (state) => chain.isBehind(mint, state, tip.seq) : null;
+      result = await readPumpQuorum(this.rpc, frame, { commitment: this.commitment, nowFn: this.nowFn, headSlotFn: this.headSlotFn, limits: this.limits, behind });
+      const state = curveStateKey(result.summary.curve);
+      if (chain && state !== tip?.state) {
+        // the providers are ahead of this frame's trade list: wait (bounded) for the stream to link every transition to the
+        // agreed state, then publish the source's frame rebuilt at exactly that tip (its trade list reaches the curve read)
+        out = (await chain.whenChained(mint, state, this.limits.streamWaitMs)) ? chain.frameAt(mint, state) : null;
+        if (!out) refuse('STREAM_TRADE_GAP');
       }
+      if (this.headSlotFn() - result.minSlot > this.limits.maxSlotLag) refuse('STALE_READ'); // the wait outlived the reads
       this.#sample('decodeUs', result.decodeUs);
       this.#sample('batchMs', result.maxMs - result.startMs);
     } catch (error) {
       result = { reason: error instanceof EvidenceRefusal ? error.code : 'RPC_ERROR' };
       this.stats.refused[result.reason] = (this.stats.refused[result.reason] ?? 0) + 1;
+      out = frame;
     }
-    this.#emit(frame, result);
+    this.#emit(out, result);
     this.inFlight.delete(mint);
     for (const [next, queued] of this.pending) {
       if (this.inFlight.size >= this.limits.maxInFlight) break;
@@ -401,7 +430,8 @@ export class PumpEvidenceEnricher {
     const prev = this.clock;
     const ms = Math.max(prev.ms, this.nowFn(), d.ms, ok ? result.maxMs : 0);
     const index = Math.max(ms === prev.ms ? prev.index + 1 : 0, ms === d.ms ? d.index : 0, ok && ms === result.maxMs ? result.maxIndex : 0);
-    this.clock = { slot: Math.max(prev.slot, d.slot, ok ? result.maxSlot : 0), ms, index };
+    // the live head at publish, not the frame's or the reads' slot: a wait must never carry an old slot past a deadline
+    this.clock = { slot: Math.max(prev.slot, d.slot, ok ? result.maxSlot : 0, this.headSlotFn() || 0), ms, index };
     const out = ok
       ? { ...frame, complete: true, decision: { ...this.clock }, events: [...frame.events, ...result.events], enrichment: result.summary }
       : { ...frame, complete: false, decision: { ...this.clock }, enrichment: { schema: PUMP_EVIDENCE_SCHEMA, ok: false, reason: result.reason } };

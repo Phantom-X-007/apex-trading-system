@@ -171,7 +171,8 @@ test('a missing answer is never agreement: down, RPC error, null account, 2-of-3
   const w = world();
   const cases = [
     ['down', solPersona.down(w), 'EVIDENCE_QUORUM_UNMET'],
-    ['behind minContextSlot', createSolanaNode({ view: w.canon, name: 'behind', hooks: { head: () => C.slot - 1 } }), 'EVIDENCE_QUORUM_UNMET'],
+    // PR #821 round 3: -32016 is a typed lag, re-read on the bounded budget; still below its floor after it -> STALE_READ
+    ['behind minContextSlot', createSolanaNode({ view: w.canon, name: 'behind', hooks: { head: () => C.slot - 1 } }), 'STALE_READ'],
     ['null mint', solPersona.liar(w, { lie: (m, out) => (m === 'getMultipleAccounts' && out.value.length === 3 ? { ...out, value: [null, out.value[1], out.value[2]] } : undefined) }), 'MINT_MISSING'],
     ['empty holder list', solPersona.liar(w, { lie: (m, out) => (m === 'getTokenLargestAccounts' ? { ...out, value: [] } : undefined) }), 'LARGEST_MALFORMED'],
   ];

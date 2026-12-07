@@ -115,15 +115,24 @@ function httpsEndpoint(endpoint) {
 }
 
 /**
- * Provider identity of an RPC URL: the registrable domain, lower-cased, so two subdomains of one provider are one witness.
- * A second-level label from CC_PUBLIC_SLD under a two-letter ccTLD is a public suffix (co.uk, com.au, co.tz, com.gh, ...),
- * so rpc.provider-a.co.tz and rpc.provider-b.co.tz stay two providers. Local twin of keepers_evm's rpcProviderKey, whose
- * fixed suffix list misses suffixes such as co.tz (follow-up there; this rule covers every entry of that list). Residual:
- * a domain registered as e.g. com.io would split into two witnesses; two domains of one provider still count as two.
- * An IP literal, a reserved name (.invalid / .test / .example / localhost / example.com) keeps its full host. null: unparseable.
+ * Provider identity of an RPC URL: the registrable domain (public suffix + one label, the Public Suffix List algorithm),
+ * lower-cased, so two subdomains of one provider are one witness. Rules: a vendored, verbatim subset of the PSL ICANN
+ * section (https://publicsuffix.org/list/public_suffix_list.dat, VERSION 2026-12-06_16-51-08_UTC, COMMIT 52b56c3b) holding
+ * EVERY rule of each TLD our RPC hosts use that has multi-label rules (au gh io pro tz uk; the private section is left out:
+ * a shared host platform is not an independent witness). Any other TLD keys at TLD + 1 label. That is never finer than the
+ * true registrable domain, so a missing rule can only merge two providers (startup refuses EVIDENCE_NEEDS_TWO_RPC_HOSTS,
+ * fixed by vendoring that TLD's rules), never split one provider into two witnesses. Two domains of one provider still
+ * count as two. An IP literal or reserved name (.invalid / .test / .example / localhost) keeps its full host; null: unparseable.
  */
-const CC_PUBLIC_SLD = new Set(['ac', 'ad', 'asn', 'biz', 'co', 'com', 'ed', 'edu', 'firm', 'gen', 'go', 'gov', 'govt', 'gr',
-  'id', 'in', 'ind', 'info', 'lg', 'ltd', 'me', 'mil', 'ne', 'net', 'nom', 'or', 'org', 'plc', 're', 'sch', 'web']);
+export const PSL_ICANN_SUBSET = Object.freeze(new Set(Object.entries({
+  au: 'asn com edu gov id net org conf oz act nsw nt qld sa tas vic wa act.edu catholic.edu nsw.edu nt.edu qld.edu sa.edu tas.edu vic.edu wa.edu qld.gov sa.gov tas.gov vic.gov wa.gov',
+  gh: 'biz com edu gov mil net org',
+  io: 'co com edu gov mil net nom org',
+  pro: 'aaa aca acct avocat bar cpa eng jur law med recht',
+  tz: 'ac co go hotel info me mil mobi ne or sc tv',
+  uk: 'ac co gov ltd me net nhs org plc police *.sch',
+}).flatMap(([tld, rules]) => rules.split(' ').map((rule) => `${rule}.${tld}`))));
+export const RPC_BELOW_MIN_CONTEXT_SLOT = 'RPC_BELOW_MIN_CONTEXT_SLOT';
 const RESERVED_HOSTS = /(^|\.)(invalid|test|example|localhost|local|example\.(com|net|org))$/;
 export function rpcProviderKey(url) {
   let host;
@@ -135,8 +144,11 @@ export function rpcProviderKey(url) {
   if (!host) return null;
   if (host.startsWith('[') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || RESERVED_HOSTS.test(host)) return host;
   const labels = host.split('.');
-  const take = labels.length > 2 && labels.at(-1).length === 2 && CC_PUBLIC_SLD.has(labels.at(-2)) ? 3 : 2;
-  return labels.slice(-take).join('.');
+  let suffix = 1; // the PSL default rule "*": the TLD alone
+  for (let n = 2; n < labels.length; n++) { // the longest matching rule wins (exact, or a wildcard for the leftmost label)
+    if (PSL_ICANN_SUBSET.has(labels.slice(-n).join('.')) || PSL_ICANN_SUBSET.has(`*.${labels.slice(1 - n).join('.')}`)) suffix = n;
+  }
+  return labels.slice(-(suffix + 1)).join('.');
 }
 
 export class ReadOnlyRpc {
@@ -192,6 +204,7 @@ export class ReadOnlyRpc {
     } catch {
       throw new Error('Invalid RPC parameters');
     }
+    let behind = false;
     for (let attempt = 0, start = prefer ? this.#preferred : 0; attempt < endpoints.length; attempt++) {
       assertDisarmed(this.#env);
       const index = (start + attempt) % endpoints.length;
@@ -202,6 +215,7 @@ export class ReadOnlyRpc {
         });
         if (!reply.ok) continue;
         const data = parseWire(await reply.text());
+        if (data?.jsonrpc === '2.0' && data.id === id && data.error?.code === -32016) behind = true; // below minContextSlot
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result')) continue;
         if (prefer) this.#preferred = index;
         return data.result;
@@ -209,6 +223,8 @@ export class ReadOnlyRpc {
         // Provider errors may echo credentials or opaque request data.
       }
     }
+    // Typed, so a caller can tell a provider that is up but lagging (and re-read it) from one that is down.
+    if (behind) throw Object.assign(new Error('Read-only RPC below minContextSlot'), { code: RPC_BELOW_MIN_CONTEXT_SLOT });
     throw new Error('Read-only RPC failed on ' + endpoints.length + ' endpoints');
   }
 }

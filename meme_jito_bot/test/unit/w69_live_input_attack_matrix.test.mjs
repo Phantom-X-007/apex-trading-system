@@ -133,8 +133,9 @@ const enricherRow = {
       const w = cWorld({ rows: WHALE });
       return frameVerdict(await enrich(readOnlyRpc([solPersona.forked(w, { edit: setRows(DISPERSED) }), solPersona.honest(w)])), await enrich(readOnlyRpc([solPersona.honest(w), solPersona.honest(w)])));
     }),
-    STALE_HEAD: refused('RPC_ERROR', async () => {
-      // a lagging node answers -32016 (below minContextSlot = the trigger slot) and never serves its old state
+    STALE_HEAD: refused('STALE_READ', async () => {
+      // a lagging node answers -32016 (below minContextSlot = the trigger slot) and never serves its old state; PR #821
+      // round 3: -32016 is a typed lag, re-read on the bounded budget, then STALE_READ (was RPC_ERROR, no retry)
       const w = cWorld({ rows: DISPERSED });
       return frameVerdict(await enrich(readOnlyRpc([solPersona.stale(w), solPersona.stale(w)])));
     }),

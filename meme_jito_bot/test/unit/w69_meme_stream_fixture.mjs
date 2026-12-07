@@ -1,0 +1,160 @@
+/**
+ * Test helper (not a test file): the PR #821 stream fixtures shared by the round-2 and round-3 suites. Mint C's real
+ * mainnet create, trades rewritten from the real buy / sell logs (strict Borsh still decodes), a slot-indexed Solana world,
+ * the bot's own ReadOnlyRpc over the shared simulator, and the production relay stream factory over a fake WebSocket.
+ * Disarmed; nothing is signed or sent.
+ */
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+import { ReadOnlyRpc } from '../../meme_rpc_jito.mjs';
+import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
+import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
+import { BONDING_CURVE_DISCRIMINATOR, TOKEN_2022_PROGRAM_ID } from '../../pump_evidence_enricher.mjs';
+import { associatedTokenAddress } from '../../solana_pda.mjs';
+import { createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
+
+export const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
+export const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
+export const ACC = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_accounts.json', import.meta.url), 'utf8')).accounts;
+export const tx = (label) => EVT.transactions.find((t) => t.label === label);
+export const [C, BUY, SELL] = [tx('create_v2_c'), tx('buy'), tx('sell')];
+export const SUPPLY = 10n ** 15n;
+export const pct = (bps) => SUPPLY * BigInt(bps) / 10_000n;
+export const addr = (seed) => base58Encode(Buffer.alloc(32, seed));
+export const at = (dMs = 400) => C.blockTime * 1000 + dMs;
+export const FRAME = new PumpCandidateSource({ env: ENV0 }).ingestLogs({ signature: C.signature, slot: C.slot, err: null, logs: C.logMessages, receivedAtMs: at() }).frames[0];
+export const MINT = FRAME.launch.asset;
+export const CURVE = FRAME.launch.bondingCurve;
+export const CURVE_ATA = associatedTokenAddress(CURVE, MINT, TOKEN_2022_PROGRAM_ID);
+export const HEAD = C.slot + 2;
+export const ROWS = [[CURVE_ATA, CURVE, SUPPLY - 4n * pct(500)], ...[1, 2, 3, 4].map((i) => [addr(i), addr(40 + i), pct(500)])];
+
+/** Curve reserves on the pump curve (virtual = real + 30 SOL / 279.9 M tokens) with `rtr` tokens left to sell. */
+export const reserves = (rtr) => {
+  const vtr = rtr + 279_900_000_000_000n;
+  const vsr = 30_000_000_000n * 1_073_000_000_000_000n / vtr;
+  return { virtualTokenReserves: vtr, virtualSolReserves: vsr, realTokenReserves: rtr, realSolReserves: vsr - 30_000_000_000n };
+};
+export const curveAccount = (r) => {
+  const b = Buffer.alloc(206);
+  BONDING_CURVE_DISCRIMINATOR.copy(b, 0);
+  [r.virtualTokenReserves, r.virtualSolReserves, r.realTokenReserves, r.realSolReserves, SUPPLY].forEach((v, i) => b.writeBigUInt64LE(v, 8 + i * 8));
+  base58Decode(C.expected.events[0].fields.creator, 32).copy(b, 49);
+  return { owner: PUMP_PROGRAM_ID, data: b };
+};
+export const tokenAccount = (owner, amount) => {
+  const b = Buffer.alloc(165);
+  base58Decode(MINT, 32).copy(b, 0);
+  base58Decode(owner, 32).copy(b, 32);
+  b.writeBigUInt64LE(amount, 64);
+  b[108] = 1;
+  return { owner: TOKEN_2022_PROGRAM_ID, data: Buffer.concat([b, Buffer.from([2, 7, 0, 0, 0])]) };
+};
+/** What create_v2_c's own dev buy left on the curve. */
+export const DEV = (() => {
+  const f = C.expected.events.find((e) => e.name === 'TradeEvent').fields;
+  return { virtualSolReserves: BigInt(f.virtual_sol_reserves), virtualTokenReserves: BigInt(f.virtual_token_reserves), realSolReserves: BigInt(f.real_sol_reserves), realTokenReserves: BigInt(f.real_token_reserves) };
+})();
+export const [S1, S2, S1X, S3] = [reserves(pct(7_000)), reserves(pct(6_000)), reserves(pct(7_500)), reserves(pct(6_500))];
+
+let sigSeed = 1;
+/**
+ * A trade note for mint C taking the curve from `from` to `to` (a buy when SOL goes in): the real buy / sell logs with
+ * mint, amounts, user, timestamp and the four post-trade reserves rewritten, under a fresh signature.
+ */
+export function trade(from, to, { slot = C.slot, user = addr(70 + sigSeed), receivedAtMs = at(500 + sigSeed) } = {}) {
+  const isBuy = to.virtualSolReserves > from.virtualSolReserves;
+  const src = isBuy ? BUY : SELL;
+  const f = src.expected.events[0].fields;
+  const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+  const key = (k) => base58Decode(k, 32);
+  const abs = (v) => (v < 0n ? -v : v);
+  const swaps = [
+    [key(f.mint), key(MINT)],
+    [u64(f.sol_amount), u64(abs(to.virtualSolReserves - from.virtualSolReserves))],
+    [u64(f.token_amount), u64(abs(from.virtualTokenReserves - to.virtualTokenReserves))],
+    [key(f.user), key(user)],
+    [u64(f.timestamp), u64(C.blockTime)],
+    [u64(f.virtual_sol_reserves), u64(to.virtualSolReserves)], [u64(f.virtual_token_reserves), u64(to.virtualTokenReserves)],
+    [u64(f.real_sol_reserves), u64(to.realSolReserves)], [u64(f.real_token_reserves), u64(to.realTokenReserves)],
+  ];
+  let rewritten = 0;
+  const logs = src.logMessages.map((line) => {
+    if (!line.startsWith('Program data: ')) return line;
+    const bytes = Buffer.from(line.slice(14), 'base64');
+    let i = 0;
+    for (const [a, b] of swaps) {
+      const j = bytes.indexOf(a, i);
+      if (j < 0) return line;
+      b.copy(bytes, j);
+      i = j + a.length;
+    }
+    rewritten++;
+    return `Program data: ${bytes.toString('base64')}`;
+  });
+  assert.equal(rewritten, 1, 'exactly one TradeEvent rewritten');
+  return { signature: base58Encode(Buffer.alloc(64, sigSeed++)), slot, logs, receivedAtMs };
+}
+export const CREATE = { signature: C.signature, slot: C.slot, logs: C.logMessages, receivedAtMs: at() };
+
+export const world = (curve, headSlot = HEAD) => createSolanaWorld({
+  headSlot,
+  accounts: new Map([[MINT, ACC.mint_v2_c.account], [CURVE, curve], ...ROWS.map(([a, owner, amount]) => [a, tokenAccount(owner, amount)])]),
+});
+export const URLS = ['https://rpc.provider-a.invalid/k', 'https://rpc.provider-b.invalid/k'];
+export const rpcOver = (nodes) => {
+  const fetcher = solanaFetch(new Map(nodes.map((n, i) => [URLS[i], n])));
+  return Object.assign(new ReadOnlyRpc(URLS.slice(0, nodes.length), { env: ENV0, fetcher }), { fetcher });
+};
+
+export class FakeWS {
+  static all = [];
+  constructor(url) { Object.assign(this, { url, sent: [], listeners: {} }); FakeWS.all.push(this); }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  emit(type, event = {}) { for (const fn of this.listeners[type] ?? []) fn(event); }
+  send(data) { this.sent.push(JSON.parse(data)); }
+  close() { this.emit('close'); }
+  msg(obj) { this.emit('message', { data: JSON.stringify(obj) }); }
+}
+/** Resolves once `rpc` has answered at least `n` requests in total (both providers), then `afterMs` later. */
+export const whenReads = (rpc, n, afterMs = 0) => new Promise((resolve) => {
+  const poll = () => ([...rpc.fetcher.requests.values()].reduce((a, b) => a + b, 0) >= n ? setTimeout(resolve, afterMs) : setTimeout(poll, 1));
+  poll();
+});
+/**
+ * The production relay stream factory over FakeWS. `notes` are delivered in order; a note with `when(ctx)` is delivered
+ * by the test (ctx.deliver) instead, e.g. after the evidence reads finished (ctx.slot(s) delivers a slot notification).
+ * `curve`: reserves, or slot -> reserves for a curve that moves with the slot read.
+ */
+export async function stream({ notes, curve, nodes = null, enricherOptions = {}, headSlot = HEAD }) {
+  FakeWS.all = [];
+  const frames = [];
+  let readNow = at(300);
+  const w = world(curveAccount(typeof curve === 'function' ? curve(headSlot) : curve), headSlot);
+  if (typeof curve === 'function') w.canon.accounts.set(CURVE, (slot) => curveAccount(curve(slot)));
+  const rpc = rpcOver(nodes ? nodes(w) : [solPersona.honest(w), solPersona.honest(w)]);
+  const factory = createPumpRelayStreamFactory({
+    env: ENV0, rpc, enricherOptions: { nowFn: () => (readNow += 7), ...enricherOptions },
+    clientOptions: { WebSocketImpl: FakeWS, nowFn: () => at(2_000) },
+  });
+  const s = await factory({ endpoint: 'wss://logs.example.invalid/ws', onData: (d) => { if (d.memeFrame) frames.push(d.memeFrame); } });
+  const ws = FakeWS.all[0];
+  const slotNote = (slot) => ws.msg({ jsonrpc: '2.0', method: 'slotNotification', params: { subscription: 12, result: { slot, parent: slot - 1, root: slot - 32 } } });
+  const deliver = (n) => ws.msg({ jsonrpc: '2.0', method: 'logsNotification', params: { subscription: 11, result: { context: { slot: n.slot }, value: { signature: n.signature, err: null, logs: n.logs } } } });
+  try {
+    ws.emit('open');
+    for (const req of ws.sent) ws.msg({ jsonrpc: '2.0', id: req.id, result: req.method === 'logsSubscribe' ? 11 : 12 });
+    const later = [];
+    for (const n of notes) {
+      if (n.when) later.push(n.when({ deliver: () => deliver(n), rpc, slot: slotNote }));
+      else deliver(n);
+    }
+    await Promise.all(later);
+    await s.enricher.idle();
+    return { frames, stats: s.getStats(), rpc, source: s.source };
+  } finally {
+    s.close();
+  }
+}
+export const verdicts = (r) => r.frames.map((f) => (f.complete ? 'complete' : f.enrichment.reason));
