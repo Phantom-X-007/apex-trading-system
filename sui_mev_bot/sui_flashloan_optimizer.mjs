@@ -1572,8 +1572,11 @@ function buildCoarseGrid(lo, hi, extraHints = [], points = 32) {
   return [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGridPoints = 32, maxSearchIters = 80, stats = null } = {}) {
+// W69: `stats.converged` is false when a bracket is still wider than SEARCH_BRUTE_WIDTH after the bounded search (the
+// iteration cap, or the caller's `maxEvaluations` quote budget): the result is then NOT a proven optimum.
+function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGridPoints = 32, maxSearchIters = 80, maxEvaluations = null, stats = null } = {}) {
   const cache = new Map();
+  let converged = true;
   const evalAt = (x) => {
     const key = x.toString();
     if (cache.has(key)) return cache.get(key);
@@ -1626,7 +1629,7 @@ function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGrid
     let a = initL;
     let b = initR;
     const iterCap = Math.max(maxSearchIters, MAX_GOLDEN_ITERS);
-    for (let iter = 0; iter < iterCap && b - a > SEARCH_BRUTE_WIDTH; iter += 1) {
+    for (let iter = 0; iter < iterCap && b - a > SEARCH_BRUTE_WIDTH && (maxEvaluations === null || cache.size < maxEvaluations); iter += 1) {
       const w = b - a;
       const step = maxBig((w * GOLDEN_NUM) / GOLDEN_DEN, (w >> 1n) + 1n);
       const x1 = b - step;
@@ -1649,6 +1652,7 @@ function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGrid
     }
     // Bounded final scan: every unit of a <= SEARCH_BRUTE_WIDTH bracket, else (width > 2^138 only) its ends + middle.
     const finalPoints = [];
+    if (b - a > SEARCH_BRUTE_WIDTH) converged = false;
     if (b - a <= SEARCH_BRUTE_WIDTH) for (let x = a; x <= b; x += 1n) finalPoints.push(x);
     else finalPoints.push(a, a + ((b - a) >> 1n), b);
     for (const x of finalPoints) {
@@ -1664,7 +1668,7 @@ function optimizeBorrowOnInterval(lo, hi, scoreFn, { extraHints = [], coarseGrid
   if (hiVal.netProfitMist > bestVal.netProfitMist || (hiVal.netProfitMist === bestVal.netProfitMist && hiVal.ok && !bestVal.ok)) {
     bestVal = hiVal;
   }
-  if (stats) stats.evaluations = cache.size;
+  if (stats) Object.assign(stats, { evaluations: cache.size, converged });
 
   return bestVal;
 }
@@ -1688,6 +1692,7 @@ export function optimizeSuiFlashloan({
   requireFullFill = true,
   coarseGridPoints = 32,
   maxSearchIters = 80,
+  maxEvaluations = null,
 } = {}) {
   if (!Array.isArray(lenders) || lenders.length === 0) {
     throw new SuiFlashloanOptimizerError('NO_LENDERS', 'lenders must be a non-empty array');
@@ -1863,11 +1868,18 @@ export function optimizeSuiFlashloan({
       };
     };
 
+    const stats = {};
     const opt = optimizeBorrowOnInterval(lo, hi, scoreAt, {
       extraHints,
       coarseGridPoints,
       maxSearchIters,
+      maxEvaluations,
+      stats,
     });
+    if (!stats.converged) { // W69: an unproven optimum is never a candidate
+      rejectedLenders.push(Object.freeze({ lenderId: lender.id, source: lender.source, reason: 'NOT_CONVERGED' }));
+      continue;
+    }
 
     const profitable = opt.ok && opt.netProfitMist >= minNet;
     const candidate = Object.freeze({
@@ -1938,11 +1950,13 @@ export function optimizeSuiFlashloan({
  * whose minimum borrow exceeds what is left of the total is skipped for that total (the next lender fills it).
  * Worst case over a u64 range: <= 66 log + 32 linear + 16 hint coarse points, then 2 brackets x (2 x <= 89 golden
  * + <= 9 final) points, i.e. < 510 cycle quotes (measured <= ~430, including u128 decoded liquidity).
+ * `gasCostMist` is a constant charged to every size (same unit as the profit when no `valuation` is given);
+ * `maxEvaluations` bounds the cycle quotes of the refinement, and a search that stops early is `NOT_CONVERGED`.
  */
 export function waterFillSuiFlashloan({
   lenders, legs, minBorrow = 1n, maxBorrow = null, gasCostMist = 0n, minNetProfitMist = 1n, valuation = null,
   borrowHints = [], allowSplit = true, requireFullFill = true, coarseGridPoints = 32, maxSearchIters = 80,
-  minProfitUnits = 0n,
+  minProfitUnits = 0n, maxEvaluations = null,
 } = {}) {
   if (!Array.isArray(lenders) || lenders.length === 0 || lenders.length > 8) {
     throw new SuiFlashloanOptimizerError('NO_LENDERS', 'lenders must hold 1..8 lenders');
@@ -2015,7 +2029,9 @@ export function waterFillSuiFlashloan({
   }
   for (const raw of borrowHints) hints.push(toExactBigInt(raw, 'borrowHint', { min: 1n }));
   const stats = { evaluations: 0 };
-  const best = optimizeBorrowOnInterval(lo, hi, scoreAt, { extraHints: hints, coarseGridPoints, maxSearchIters, stats });
+  const best = optimizeBorrowOnInterval(lo, hi, scoreAt, { extraHints: hints, coarseGridPoints, maxSearchIters, maxEvaluations, stats });
+  // W69: the bounded search stopped before its optimality tolerance -> refuse, never size from an unproven point.
+  if (!stats.converged) return result(null, 'NOT_CONVERGED', stats.evaluations);
   if (!best.ok) return result(null, 'CYCLE_INFEASIBLE', stats.evaluations);
   if (best.netProfitMist < minNet) return result(null, 'NET_PROFIT_BELOW_MINIMUM', stats.evaluations);
   return result(Object.freeze({ ...best, lenderCount: best.loans.length }), null, stats.evaluations);
