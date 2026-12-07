@@ -447,3 +447,24 @@ test("W69 KLend quorum 7. the Clock is checked for consistency, not ignored: sam
   }
   assert.throws(() => K.checkProviderClocks([{ slot: SLOT, clock: acc.get(CLOCK) }, { slot: SLOT + 1n, clock: null }], 10n), { code: "PROVIDER_DISAGREEMENT" });
 });
+
+test("W69 KLend quorum 8 (#822 round 3). two different Clocks at the same slot ABOVE the lowest read are refused (third provider one slot behind)", async () => {
+  const acc = world({ obligation: scaledObligation(130n, 100n) });
+  const behind = () => mockRpc(acc);
+  const ahead = (dSec) => mockRpc(clockAhead(acc, 1n, dSec), { slot: SLOT + 1n });
+  // each ahead Clock alone is a valid +1 slot step from the lowest read; together they disagree at SLOT + 1
+  for (const order of [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]]) {
+    const mocks = [behind(), ahead(0n), ahead(1n)];
+    const rpc = quorumOf(...order.map((i) => mocks[i]));
+    await assert.rejects(K.createKlendLiquidationFeed({ rpc }).scan({ headSlot: SLOT + 1n }), { code: "PROVIDER_DISAGREEMENT" }, `order ${order}`);
+  }
+  assert.throws(
+    () => K.checkProviderClocks([{ slot: SLOT, clock: acc.get(CLOCK) }, { slot: SLOT + 1n, clock: clockAhead(acc, 1n, 0n).get(CLOCK) }, { slot: SLOT + 1n, clock: clockAhead(acc, 1n, 1n).get(CLOCK) }], 10n),
+    { code: "PROVIDER_DISAGREEMENT" },
+  );
+  // honest baseline: the same three-provider layout with ONE Clock at SLOT + 1 serves the obligation, 0 refusals
+  const out = await K.createKlendLiquidationFeed({ rpc: quorumOf(behind(), ahead(1n), ahead(1n)) }).scan({ headSlot: SLOT + 1n });
+  assert.equal(out.observedSlot, SLOT);
+  assert.equal(out.obligations.length, 1);
+  assert.deepEqual(out.stats.refused, {});
+});

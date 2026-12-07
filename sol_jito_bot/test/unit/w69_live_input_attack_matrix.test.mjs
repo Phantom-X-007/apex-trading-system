@@ -753,3 +753,30 @@ test("W69 snapshot chain time: providers that agree on an old state are refused 
   await assert.rejects(snap([solPersona.honest(w), solPersona.honest(w)], { nowMs: NOW_MS - 10_000 }), code("SNAPSHOT_FUTURE_DATED"));
   assert.equal((await snap([solPersona.honest(w), solPersona.honest(w)], { nowMs: NOW_MS + 5_000 })).slot, BigInt(HEAD), "inside the 6 s bound");
 });
+
+test("W69 snapshot quorum 7 (#822 round 3). two different Clocks at the same slot ABOVE the lowest view are refused (third provider one slot behind)", async () => {
+  const w = solWorld({ tick: DISLOCATED_TICK });
+  const clockLiar = (dt) =>
+    solPersona.forked(w, {
+      label: `clock${dt}`,
+      edit: (m) => m.set(W.SYSVAR_CLOCK_ADDRESS, (slot) => {
+        const c = clockAt(slot);
+        const data = Buffer.from(c.data);
+        data.writeBigInt64LE(data.readBigInt64LE(32) + BigInt(dt), 32);
+        return { ...c, data };
+      }),
+    });
+  const behind = () => solPersona.stale(w, { slotsBehind: 1 });
+  // each Clock at HEAD is a valid +1 slot step from the view one slot behind; the two at HEAD disagree with each other
+  for (const dt of [1, 2]) {
+    for (const nodes of [[behind(), solPersona.honest(w), clockLiar(dt)], [solPersona.honest(w), clockLiar(dt), behind()], [clockLiar(dt), behind(), solPersona.honest(w)]]) {
+      await assert.rejects(snap(nodes), code("SNAPSHOT_PROVIDER_DISAGREEMENT"), `Clock +${dt} s at HEAD, order ${nodes.map((n) => n.name).join(",")}`);
+    }
+    const r = await produce([behind(), solPersona.honest(w), clockLiar(dt)], { urls: URLS3 });
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, "SNAPSHOT_PROVIDER_DISAGREEMENT");
+    assert.equal(r.producedCount, 0);
+  }
+  // honest baseline: the same layout with one Clock at HEAD is served at the lower slot
+  assert.equal((await snap([behind(), solPersona.honest(w), solPersona.honest(w)])).slot, BigInt(HEAD - 1));
+});

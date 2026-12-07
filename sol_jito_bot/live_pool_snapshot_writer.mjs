@@ -1424,22 +1424,27 @@ const sameAccount = (a, b) =>
   a === null || b === null ? a === b : a.owner === b.owner && a.executable === b.executable && a.data.equals(b.data);
 
 /**
- * W69 #822 review fix 2: the Clock sysvars of the quorum views, as the KLend feed checks them (checkProviderClocks). Two
- * views whose Clocks sit at the same slot (the Clock's own slot or its read's context slot) carry byte-identical Clocks;
- * against the lowest Clock, slot, epoch and unix time never go back and time advances <= 1 s per slot (+1 s).
+ * W69 #822 review fix 2: the Clock sysvars of the quorum views, as the KLend feed checks them (checkProviderClocks). Every
+ * two views whose Clocks sit at the same slot (the Clock's own slot or its read's context slot) carry byte-identical Clocks,
+ * in EVERY same-slot group, not only the lowest (round 3); against the lowest Clock, slot, epoch and unix time never go
+ * back and time advances <= 1 s per slot (+1 s).
  */
 function checkViewClocks(views) {
   const clocks = views.map((v) => {
     const acc = v.accounts.get(SYSVAR_CLOCK_ADDRESS);
     return { acc, c: decodeClock(acc), ctx: v.accountSlots.get(SYSVAR_CLOCK_ADDRESS) };
   });
+  for (let i = 0; i < clocks.length; i++) {
+    for (let j = i + 1; j < clocks.length; j++) {
+      const [a, b] = [clocks[i], clocks[j]];
+      if ((a.c.slot === b.c.slot || a.ctx === b.ctx) && !sameAccount(a.acc, b.acc)) {
+        refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", `different Clock sysvars at slot ${a.c.slot === b.c.slot ? a.c.slot : a.ctx}`);
+      }
+    }
+  }
   const base = clocks.reduce((m, v) => (v.c.slot < m.c.slot ? v : m));
   for (const v of clocks) {
-    if (v === base) continue;
-    if (v.c.slot === base.c.slot || v.ctx === base.ctx) {
-      if (!sameAccount(v.acc, base.acc)) refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", `different Clock sysvars at slot ${v.c.slot}`);
-      continue;
-    }
+    if (v === base || v.c.slot === base.c.slot || v.ctx === base.ctx) continue; // same slot: byte-identical above
     const dSlot = v.c.slot - base.c.slot;
     const dTime = v.c.unixTimestamp - base.c.unixTimestamp;
     if (v.c.epoch < base.c.epoch || dTime < 0n || dTime > dSlot + 1n) {

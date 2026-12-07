@@ -335,12 +335,16 @@ export function checkProviderClocks(reads, maxSlotSpread) {
     if (c.slot > slot || slot - c.slot > maxSlotSpread) refuse("STALE_SLOT", `clock sysvar slot ${c.slot} vs read slot ${slot}`);
     return { slot, clock, c };
   });
+  // W69 #822 round 3: reads at the same context slot carry identical Clock bytes in EVERY same-slot group, not only the lowest
+  const bySlot = new Map();
+  for (const v of decoded) {
+    const first = bySlot.get(v.slot);
+    if (!first) bySlot.set(v.slot, v);
+    else if (!v.clock.data.equals(first.clock.data)) refuse("PROVIDER_DISAGREEMENT", `different clock sysvars at slot ${v.slot}`);
+  }
   const base = decoded.reduce((m, v) => (v.slot < m.slot ? v : m));
   for (const v of decoded) {
-    if (v.slot === base.slot) {
-      if (!v.clock.data.equals(base.clock.data)) refuse("PROVIDER_DISAGREEMENT", `different clock sysvars at slot ${v.slot}`);
-      continue;
-    }
+    if (v.slot === base.slot) continue; // same slot: byte-identical above
     const dSlot = v.c.slot - base.c.slot;
     const dTime = v.c.unixTimestamp - base.c.unixTimestamp;
     if (dSlot < 0n || v.c.epoch < base.c.epoch || dTime < 0n || dTime > dSlot + 1n) {
