@@ -67,7 +67,7 @@ sudo systemctl edit apex-mev-fleet      # add: [Service]  Environment=APEX_FLEET
    sudoedit /etc/apex/telegram.env   # APEX_TELEGRAM_BOT_TOKEN=... and APEX_TELEGRAM_OWNER_CHAT_ID=...
    ```
 6. Rehearse: `node deploy/soak_all_bots.mjs --run-tests` (all ten Lane A suites green and every bot disarmed), `node deploy/fleet_supervisor.mjs --dry-run-plan`, then `node deploy/fleet_supervisor.mjs --once` (every bot runs one cycle in its own one-shot mode; exit `0` all good, `1` a bot failed, `3` `GLOBAL_HALT`).
-7. Optional RPC settings go in `/etc/apex/fleet.env` (root-owned, mode 600). Put **no arming flags** in it, and keep every RPC URL inside the [HTTPS-only policy](#operator-runbook-orphaned-pending_txjson-recovery--https-only-armed-rpc-policy).
+7. Bot settings go in `/etc/apex/fleet.env` (root-owned, mode 600): it is this host's filled `deploy/env_templates/stage1_7_<host>.env.example` (`sudo install -m 600 -o root -g root deploy/env_templates/stage1_7_<host>.env.example /etc/apex/fleet.env && sudoedit /etc/apex/fleet.env`), the same file a compose host keeps as `deploy/.env`. Every target file, route, per-chain price, signer, push-bus and sidecar setting it documents reaches the supervisor, which hands each bot only what its policy admits. Keep its arming flags at **0**, put keys and credentialed RPC URLs in `/etc/apex/mev-fleet.env` (read after it, so it wins), and keep every RPC URL inside the [HTTPS-only policy](#operator-runbook-orphaned-pending_txjson-recovery--https-only-armed-rpc-policy).
 8. `sudo install -m 644 deploy/systemd/apex-mev-fleet.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now apex-mev-fleet`.
 9. Watch it: `journalctl -u apex-mev-fleet -f` (one scrubbed JSON event per line) and `state/paper/fleet_supervisor_status.json` (atomic; `supervisor.heartbeat_ms` should move every few seconds, alert if it stops). Events are in `state/paper/fleet_supervisor_events.jsonl`, rotated at 5 MiB.
 
@@ -97,7 +97,7 @@ Recover:
 
 Do not. `deploy/systemd/apex-mev-fleet.service` and `deploy/compose.yml` ship permanently disarmed (`APEX_FLEET_LIVE_ARMED=0`). Canonical arming under `deploy/fleet_supervisor.mjs` requires **all three** gates simultaneously (never edit the checked-in unit file; use a root-owned systemd drop-in and external config):
 
-1. Master supervisor switch: `APEX_FLEET_LIVE_ARMED=1` in the service environment (drop-in or root-owned `/etc/apex/fleet.env`).
+1. Master supervisor switch: set `APEX_FLEET_LIVE_ARMED=1` in the root-owned `/etc/apex/fleet.env` (or `/etc/apex/mev-fleet.env`). A systemd drop-in `Environment=APEX_FLEET_LIVE_ARMED=1` does **not** arm: the unit's `EnvironmentFile=` lines load after it, and the filled template ships `APEX_FLEET_LIVE_ARMED=0`, so the file wins and the fleet stays disarmed (fails closed).
 2. Per-bot armed flag: that bot's own key set to exactly `1` (for example `APEX_MEV_LIVE_ARMED=1` for `mev_bot`).
 3. Explicit allowlist config file: pass `--config /etc/apex/fleet.json` (`ExecStart=/usr/bin/env node deploy/fleet_supervisor.mjs --run --config /etc/apex/fleet.json`) containing `{"bots": {"mev_bot": {"allowLive": true}}}`.
 

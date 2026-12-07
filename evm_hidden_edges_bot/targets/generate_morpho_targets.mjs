@@ -13,6 +13,9 @@
  *   morpho_owner_book.markets.json       owner-book `morphoMarkets` + loan `tokens` for scripts/generate_bot_routes.mjs
  *                                        (on-chain loan / collateral tokens; the unwind fee, minProfit and router are
  *                                        the owner's: the route drafts stay needs_owner until they are added).
+ *   reviewed_public_ids.json             the exact-value list apex/security_audit.py reads (REVIEWED_PUBLIC_ID_LISTS): per
+ *                                        covered file, every 0x + 64-hex market id it holds (reviewedPublicIds). The
+ *                                        provenance holds none (all its bytes32 are bare hex), so it is not covered.
  *
  * Sources. Contract addresses per chain are the ones published in morpho-org/sdks packages/morpho-ts/src/addresses.ts
  * (`blue`, `preLiquidationFactory`, `chainlinkOracleFactory`, `adaptiveCurveIrm`); each is then checked on chain at one
@@ -54,6 +57,10 @@ import { SOURCES, TOKEN_ANCHORS, tokenListHas } from "../../stablecoin_depeg_bot
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const PROVENANCE_FILE = "morpho_targets.provenance.json";
 export const OWNER_BOOK_FILE = "morpho_owner_book.markets.json";
+export const REVIEWED_IDS_FILE = "reviewed_public_ids.json";
+export const REVIEWED_IDS_SCHEMA = "apex.reviewed_public_ids.v1";
+/** Repo path of a file this script writes (the reviewed list names repo paths, whatever --out is). */
+export const repoPathOf = (name) => `evm_hidden_edges_bot/targets/${name}`;
 export const marketsFileName = (chainId) => `morpho_markets_${chainId}.json`;
 export const REGEN_COMMAND = "node evm_hidden_edges_bot/targets/generate_morpho_targets.mjs";
 export const MORPHO_SDK_ADDRESSES = "https://raw.githubusercontent.com/morpho-org/sdks/main/packages/morpho-ts/src/addresses.ts";
@@ -234,9 +241,10 @@ export async function getLogsChunked(r, filter, from, to, { span, concurrency = 
 }
 
 /**
- * bytes32 values that are NOT a committed row (excluded market ids, transaction hashes) are written to the provenance as
- * bare hex (no 0x): the repo secret audit (apex/security_audit.py hex64_key) treats every 0x + 64-hex literal in a bot
- * folder as a possible key, and only the committed rows' market ids are on its reviewed KNOWN_PUBLIC_EVM_BYTES32 list.
+ * Every bytes32 in the provenance (market ids, excluded or kept, and transaction hashes) is written as bare hex (no 0x):
+ * the repo secret audit (apex/security_audit.py hex64_key) treats every 0x + 64-hex literal in a bot folder as a possible
+ * key. Only the files the bot reads (the markets file, the owner book) carry 0x market ids, and each is exempt only by
+ * exact value in the file that lists it, from reviewed_public_ids.json (reviewedPublicIds).
  */
 export const bareHex = (h) => String(h).toLowerCase().replace(/^0x/, "");
 const pct = (a, b) => (b === 0n ? 0n : ((a > b ? a - b : b - a) * 10_000n) / b);
@@ -392,10 +400,10 @@ export async function generateMorphoChain(r, c, { minSupplyUsd = DEFAULT_MIN_SUP
     const label = `morpho-${c.name}-${best.anchor.symbol}-${best.collSym}`.replace(/[^A-Za-z0-9_.:/-]/g, "").slice(0, 80) + `-${marketId.slice(2, 8)}`;
     rows.push({ marketId, preLiquidation: best.preLiquidation, loanPriceUsd: "1", label });
     add({
-      address: best.preLiquidation, role: "morpho-preliquidation", usedBy: [label], marketId,
+      address: best.preLiquidation, role: "morpho-preliquidation", usedBy: [label], marketId: bareHex(marketId),
       source: `PreLiquidationFactory ${c.preLiquidationFactory} CreatePreLiquidation log (block ${best.blockNumber}, tx ${bareHex(best.txHash)})`,
       checks: ["code", "factory.isPreLiquidation()=true", "MORPHO()=MORPHO_BLUE", "ID()=marketId", `preLiquidationParams()=log (preLltv ${best.params[0]}, preLCF ${best.params[1]}..${best.params[2]}, preLIF ${best.params[3]}..${best.params[4]})`, `preLltv < lltv ${best.lltv}`,
-        `market: keccak256(abi.encode(idToMarketParams))=${marketId}, irm=AdaptiveCurveIRM`, `market(id): totalSupplyAssets=${best.supplyUsd} USD, totalBorrowAssets=${best.borrowUsd} USD (${best.anchor.symbol} at 1)`, `current opt-ins (Morpho.isAuthorized)=${best.optedIn}`],
+        `market: keccak256(abi.encode(idToMarketParams))=${bareHex(marketId)}, irm=AdaptiveCurveIRM`, `market(id): totalSupplyAssets=${best.supplyUsd} USD, totalBorrowAssets=${best.borrowUsd} USD (${best.anchor.symbol} at 1)`, `current opt-ins (Morpho.isAuthorized)=${best.optedIn}`],
     });
     add({ address: best.oracle, role: "morpho-market-oracle", usedBy: [label], source: "Morpho.idToMarketParams(marketId).oracle", checks: ["code", "chainlinkOracleFactory.isMorphoChainlinkOracleV2()=true", `price()=${best.oraclePrice}`] });
     if (best.params[5] !== best.oracle) {
@@ -441,7 +449,7 @@ export function renderOutputs(perChain) {
     bot: "evm_hidden_edges_bot",
     envVar: "MORPHO_BLUE + MORPHO_TARGETS_FILE (one chain per bot instance: MORPHO_CHAIN_ID)",
     regenerate: REGEN_COMMAND,
-    bytes32Format: "committed rows' market ids are 0x-prefixed (and listed in apex/security_audit.py KNOWN_PUBLIC_EVM_BYTES32); excluded market ids and tx hashes are bare hex",
+    bytes32Format: `every market id and tx hash here is bare hex; the market ids of the files the bot reads are 0x-prefixed, each listed for its file in ${REVIEWED_IDS_FILE} (apex/security_audit.py REVIEWED_PUBLIC_ID_LISTS)`,
     sources: { addresses: MORPHO_SDK_ADDRESSES, tokenLists: [SOURCES.uniswapTokenList, "CoinGecko per-chain token list"] },
     chains: {},
     addresses: [],
@@ -469,7 +477,34 @@ export function renderOutputs(perChain) {
   provenance.counts = { chains: perChain.length, rows: perChain.reduce((n, x) => n + x.rows.length, 0), addresses: provenance.addresses.length, excluded: provenance.excluded.length };
   files.push({ name: PROVENANCE_FILE, text: stableJson(provenance) });
   files.push({ name: OWNER_BOOK_FILE, text: stableJson(book) });
+  files.push({ name: REVIEWED_IDS_FILE, text: stableJson(reviewedPublicIds(files)) });
   return files;
+}
+
+const FULL_ID_RE = /0x[0-9a-f]{64}/gi;
+const HEX64_RUN_RE = /(?:0[xX])?[0-9a-fA-F]{64,}/g;
+
+/**
+ * The reviewed exact-value id list (`reviewed_public_ids.json`, schema apex.reviewed_public_ids.v1) for rendered
+ * `files` ([{ name, text }]): per file that holds a 0x + 64-hex value, its sorted unique lowercase ids. The audit treats
+ * a covered file as closed (every 64+ hex run there must be one of its listed 0x ids), so this refuses a covered file
+ * with any other hex run, and refuses a provenance that holds a 0x id (it must stay bare hex and uncovered).
+ */
+export function reviewedPublicIds(files) {
+  const out = {};
+  for (const { name, text } of [...files].sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0))) {
+    if (name === REVIEWED_IDS_FILE) continue;
+    const ids = [...new Set((String(text).match(FULL_ID_RE) ?? []).map((h) => h.toLowerCase()))].sort();
+    if (!ids.length) continue;
+    if (name === PROVENANCE_FILE) throw new Error(`${name}: a 0x + 64-hex value; its bytes32 must be bare hex`);
+    for (const run of String(text).match(HEX64_RUN_RE) ?? []) {
+      if (!(run.length === 66 && run.startsWith("0x") && ids.includes(run.toLowerCase()))) throw new Error(`${name}: a 64+ hex run that is not a 0x id`);
+      if (run !== run.toLowerCase()) throw new Error(`${name}: an id is not lowercase`);
+    }
+    out[repoPathOf(name)] = ids;
+  }
+  if (!Object.keys(out).length) throw new Error("no file holds a 0x id: nothing to list");
+  return { schema: REVIEWED_IDS_SCHEMA, generator: repoPathOf("generate_morpho_targets.mjs"), files: out };
 }
 
 export async function runCli(argv, { log = (s) => process.stdout.write(`${s}\n`), fetchImpl = globalThis.fetch } = {}) {

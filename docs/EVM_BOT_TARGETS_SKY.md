@@ -34,8 +34,8 @@ Rows: ETH-A, ETH-B, ETH-C, WBTC-A, WBTC-C, WSTETH-A, WSTETH-B (`{ ilk, clipper, 
 `buildEvmCallPolicy` (KEEPER prefix, `KEEPER_ENABLE_SKY != 0`) adds, per clipper row, exactly one rule:
 `(chainId 1, clipper, Clipper.redo(uint256,address) = 0xd843416d) -> maxValueWei 0`. Only when chain 1 is armed; never on
 8453 or any other chain; never `take`, never `bark`; no owner (value-bearing) row. The rest of the Sky policy is unchanged:
-`Dog.bark` on `KEEPER_SKY_DOG_ADDRESS` (still granted on every armed chain, as before), `redo` on `KEEPER_SKY_AUCTIONS_JSON`
-clippers, `take` on `KEEPER_SKY_TAKES_JSON` clippers with `who` on `KEEPER_SKY_TAKE_CALLEES`, the chain-1 Multicall3
+`Dog.bark` on `KEEPER_SKY_DOG_ADDRESS`, `redo` on `KEEPER_SKY_AUCTIONS_JSON` clippers and `take` on `KEEPER_SKY_TAKES_JSON`
+clippers with `who` on `KEEPER_SKY_TAKE_CALLEES` (all chain 1 only since #795), the chain-1 Multicall3
 poke+bark shape check. Every plan is still gated exactly as before: SIMULATED_READY, `KEEPER_SKY_MIN_PROFIT_USD`, gas caps,
 the breaker, the realised-reward (vat.dai) check.
 
@@ -79,7 +79,6 @@ signer lock released; the control (real clippers) arms and logs `SKY_CLIPPERS_VE
    to watch, or ask for an indexer PR.
 3. **Take.** `KEEPER_SKY_TAKES_JSON` / `KEEPER_SKY_TAKE_CALLEES` stay empty: a take needs your exchange callee contract
    with an on-chain minProfit.
-4. **Dog.bark scope.** `Dog.bark` on `KEEPER_SKY_DOG_ADDRESS` is still granted on every armed chain (unchanged by this
-   PR, now that env.example fills the address). Sky exists on chain 1 only; restricting it like the clipper rows is a
-   one-line follow-up if you want it.
+4. **Dog.bark scope.** Done in #795: `Dog.bark` on `KEEPER_SKY_DOG_ADDRESS`, and the `KEEPER_SKY_AUCTIONS_JSON` /
+   `KEEPER_SKY_TAKES_JSON` rules, are granted on chain 1 only (Sky exists there only), like the clipper rows.
 5. **Floors.** 100,000 DAI ilk debt and the 16-clipper cap (`--min-debt-dai`).

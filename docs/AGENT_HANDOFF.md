@@ -41,48 +41,63 @@
 - **W64–W67 Hardening & Nightly Repair:** Fast Gate expanded to live signers, kill switch, bot node suites & readiness doctor (`#637`); `security_audit` git-ls-files & pinned HTML sinks (`#630`, `#662`); `GLOBAL_HALT` end-to-end across mainnet/UI/phone (`#665`, `#669`, `#670`, `#680`); R-197 certifier fix (`#656`); R-043 behaviour-exercised DR drills (`#671`); nightly full-suite 150m `-n logical -rfE` + `conftest.py` Decimal reset (`#681`, `#683`); `hl_core_exec.py` `flatten_incomplete` (`#690`); deploy role accounts & close-only stale-arm guard (`#688`).
 - **W67-MAX Extraction Upgrades (`#692`–`#712`, disarmed):** Multi-lender flashloan sizing, split-route exits, Morpho/Fluid/UniV4/Sui/Solana Jito/depeg/oracle-rebase/MEV v3 upgrades + confirmed-block competitor radar (`#711`).
 
-## W68 Latency & Hardening Pass - Live State (`2026-12-07`)
+## W68–W69 Live Data & Deploy Pass - Live State (`2026-12-07`)
 
-- **Blocker (owner only):** since about 15:44 UTC on 2026-12-06, every `Fast Gate` fails in about 2 s with "The job was not started because recent account payments have failed or your spending limit needs to be increased". That is GitHub billing, not code. Confirm with `gh api repos/Phantom-X-007/apex-trading-system/check-runs/<job-id>/annotations`. Fix it in GitHub **Settings -> Billing & plans**, then `gh run rerun <id>` each gate below. Merge only when the run is green at the exact approved SHA.
-- **Cross-vendor APPROVED, waiting only on Fast Gate (merge in this order; if a head moved, it needs a new review):**
-  - `#731` `e45980b2` (keepers_evm RPC and head-trust)
-  - `#768` `00101331` (secp256k1 comb/GLV signer, 7.35 -> 0.60 ms)
-  - `#755` `a15e98da` (hidden_edges rollups, block-based relay expiry, same-nonce candidates, 30 s chainId TTL)
-  - `#769` `d813db35` (push triggers as default, drain-before-release shutdown, pre-sign `held()` lock gate)
-  - `#734` `36df1f4b` (meme flatten)
-  - `#760` `2da84973` (eps-optimal sizer; then close `#759` as superseded)
-  - `#761` `e9fc06a0`, `#763` `978c3792`, `#765` `1c8618a6`, `#766` `c43fbc6b`, `#767` `de9d56e2`
-  - `#770` `c2aef0de` (Lane A templates)
-  - `#755`, `#768` and `#769` were checked as a 3-way merge-tree: clean, and the merged `keepers_evm` suite passes 503 of 504 with 1 skipped.
-- **Measured latency wins (offline benches):**
-  - flash sizer 4.5 -> 0.36 ms
-  - sol_jito resize 869 -> 202 ms
-  - Solana tx build 22 -> 1.5 ms
-  - EVM sign 7.35 -> 0.60 ms
-  - push wake -> cycle p50 0.043 ms, versus 450-1,500 ms polling
-  - the `held()` lock check adds p50 0.3 ms
+- **CI is running again:** the owner made the repo **public** on 2026-12-07, which cleared the Actions billing block. Every push now publishes, so never commit keys, `.env*` or `state/`. W68's merge queue (`#731`–`#770`) has landed. The verbatim W68 section is in [`docs/archive/AGENT_HANDOFF_W68_LIVE_2026-12-07.md`](archive/AGENT_HANDOFF_W68_LIVE_2026-12-07.md) (SHA-256 `4A07D80CA7A9333EF788FC6E680B7494F6E260713473CC3E35536464DDB0C785`).
+- **W69 merged (`#771`–`#795`):** every Stage 1 bot reads real on-chain inputs. There are no fixture or invented feeds in the armed path, and everything still ships DISARMED.
+  - Status truth: `#775`, `#787`.
+  - Scan-price trust: `#774` (≥2-provider canonical head, per-chain native USD).
+  - On-chain-verified target files:
+    - depeg pools and PegKeeperV2: `#776`, with routes and allowlist in `#784`;
+    - Morpho: `#792`;
+    - Sui registry: `#790`, with an exact-ID reviewed-list secret scan, a pinned package allowlist and an armed-start lineage proof;
+    - Sky: `#791`, with an armed-start ChainLog proof, plus chain-1-only bark/redo/take in `#795`.
+  - Live feeds:
+    - pump.fun candidate source: `#778`;
+    - LaserStream relay and snapshot sidecars: `#779`, `#786`;
+    - multi-hop planner chain inputs: `#788`.
+  - Push triggers by default: `#769`.
+  - The filled host template reaches every bot through `env_file`: `#793`.
+- **Env-template parity:** `deploy/test/env_template_parity.test.mjs` (`#777`) fails on any bot env read that no template documents. A Lane A template PR may land first using the `PENDING` map (`#782`). Clean `PENDING` entries once the reader merges.
+- **Measured latency (offline):**
+
+  | Path | Time |
+  |---|---|
+  | push wake → cycle | p50 0.043 ms |
+  | EVM sign | ~0.6 ms |
+  | Solana tx build | 0.44–1.5 ms |
+  | sizer | 0.36 ms |
+  | Solana push relay → bot | p50 ~0.25 ms / p99 ~0.64 ms |
+  | `held()` lock gate | ~0.3 ms |
+  | Sui armed-start proof (one-off) | ~1 s |
+
+- **In flight (verify live):**
+  - `#796`: Lane A deploy docs, plus Sky doc after `#795`.
+  - Open Lane B work:
+    - Morpho ids moving onto reviewed-ID lists (dropping the global `KNOWN_PUBLIC_EVM_BYTES32` entries);
+    - the meme shield evidence enricher;
+    - the univ4/Fluid/OEV live opportunity feed.
 - **Follow-ups (no PR yet):**
-  - Head-trust redesign for the `#731` residuals: block-number plausibility vs elapsed time, long block gaps, cold-start no-Date fork.
-  - Signer nits from `#755`:
-    - clamp backward NTP steps in the chainId TTL;
-    - add `signedAtMs` to pending status;
-    - persist `charged` before settling a late landing.
-  - Document the supervisor `gracefulStopMs` of 10 s vs the 30 s drain.
-  - Make `isDirectRun` case-insensitive in univ4 and sol.
-  - Meme bus default: `docs/pending/meme_bus_default.md`.
+  - Oracle-lag evidence supplier.
+  - Sol Jito liquidation input and encoder.
+  - Rust N-API / PyO3 rebuild.
+  - Head-trust redesign for the `#731` residuals: parked after two failed rounds; the shared bad assumption was a "safe evidence exemption".
+  - `#755` signer nits:
+    - NTP backstep clamp;
+    - `signedAtMs`;
+    - persist `charged` before late-landing settle.
+  - `runScanOnce` should use `observedChainHead` (`#787`).
+  - `isDirectRun` case-insensitive (univ4, sol).
   - Realized profit from `ProfitSwept`.
-  - EU template keys `SOL_JITO_MAX_BORROW_LAMPORTS` / `SOL_JITO_RESIZE_BUDGET_MS`.
-  - Sui sizing in the producer.
-  - EVM head reuse.
-  - Local Solana DEX instructions.
-  - Geyser ingest: `docs/pending/geyser_ingest.md`.
-  - Sizer 1:1 alternation plus 32 linear seeds.
+  - Remove the unused `everywhere` helper and wrong test selector constants (`#795` nits).
+  - Two pending specs: `docs/pending/meme_bus_default.md` and `docs/pending/geyser_ingest.md`.
+  - `mev_bot` `morpho.test.mjs:315` flake: sealed, so fixing it needs an owner OK. Rerun meanwhile.
+- **Gate practice:** a `pull_request` gate tests a merge ref that goes stale when the base moves. Close and reopen the PR, wait until the merge ref's parent equals the base, cancel the stale runs, then close and reopen again. Merge with the full head SHA. A Lane B PR needs a green gate plus a cross-vendor review at that exact SHA.
 - **Review practice:** Opus authors and Gemini reviews; a reviewer-written patch is reviewed by the other vendor. GPT reviews of Lane B signer code get cut off by its cyber filter. Everything ships DISARMED; arming, funds and deploys still need an explicit owner yes.
-- **Older W68 notes (2026-12-06):** [`docs/archive/AGENT_HANDOFF_W68_2026-12-06.md`](archive/AGENT_HANDOFF_W68_2026-12-06.md).
 
 ## Open PRs & Owner Decisions (`2026-12-07`)
 
-- **Known owner-held draft PRs (verify live via `gh pr list` / PR tools):** `#548` (W62 B14 disarmed provider wiring), `#551` (W62 B17 recorder schedule), `#684` / `#687` / `#698` / `#701` (v2.5 MEV keeper reseal candidates).
+- **Known owner-held PRs (verify live via `gh pr list` / PR tools):** `#720` (PR template), `#725` (local Fast Gate mirror), `#548` (W62 B14 disarmed provider wiring), `#551` (W62 B17 recorder schedule), `#684` / `#687` / `#698` / `#701` (v2.5 MEV keeper reseal candidates).
 - **Go-Live Blockers (Owner Action Required Before Arming):**
   1. **Sync main PC checkout & native wheel:** `git pull` root checkout before restarting any runner; run `python -m apex.rust_build` to refresh PyO3 wheel.
   2. **Stage 1 Zero-Cap Hosts & Reseal:** Provision Tokyo/EU-US role accounts (`deploy/systemd/README.md`) + `chmod 600` per-bot key envs (`docs/pending/W62_SIGNING_FOLLOWUPS.md`), fund gas floats, complete 24h dry-run soak, decide on `#684`/`#687`/`#698`/`#701` reseal, then arm explicitly per bot.
