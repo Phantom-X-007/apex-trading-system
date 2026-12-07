@@ -35,6 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NAPI_DIR = ROOT / "rust" / "apex-napi"
 INDEX_MJS = NAPI_DIR / "index.mjs"
 PARITY_MJS = NAPI_DIR / "test_napi_parity.mjs"
+W67MAX_ADVERSARIAL_MJS = NAPI_DIR / "w67max_adversarial_parity.mjs"
+W67MAX_KERNELS_RS = ROOT / "rust" / "apex-core" / "src" / "w67max_kernels.rs"
 KERNELS_RS = NAPI_DIR / "src" / "kernels.rs"
 LIB_RS = NAPI_DIR / "src" / "lib.rs"
 CORE_CARGO = ROOT / "rust" / "apex-core" / "Cargo.toml"
@@ -129,9 +131,28 @@ def test_napi_source_invariants_and_all_16_kernels_registered():
 
 @has_node
 def test_node_js_syntax_check_passes():
-    for script in (INDEX_MJS, PARITY_MJS):
+    for script in (INDEX_MJS, PARITY_MJS, W67MAX_ADVERSARIAL_MJS):
         proc = _run_node(["--check", str(script)])
         assert proc.returncode == 0, f"node --check failed on {script}: {proc.stderr}"
+
+
+def test_w67max_adversarial_sweep_is_wired_seeded_and_narrowly_tolerant():
+    """W69: the adversarial W67-Max sweep runs inside the parity script with a fixed seed; its only tolerated native/JS
+    differences are the two native limits it names, and the refusal text it matches is still the Rust kernel's."""
+    adv = W67MAX_ADVERSARIAL_MJS.read_text(encoding="utf-8")
+    parity = PARITY_MJS.read_text(encoding="utf-8")
+    assert "export const ADVERSARIAL_SEED = 0x6900_ad01;" in adv
+    assert "seed = ADVERSARIAL_SEED" in adv
+    assert "Math.random" not in adv and "Date.now" not in adv
+    assert 'import { runW67MaxAdversarialParity } from "./w67max_adversarial_parity.mjs";' in parity
+    assert "const w67adv = runW67MaxAdversarialParity(bridge);" in parity
+    assert 'assert.equal(w67adv.mismatches, 0' in parity
+    assert "w67maxAdversarial: w67adv," in parity
+    reason = "overflow: sizer value exceeds i128"
+    assert f'const I128_REASON = "{reason}";' in adv
+    assert f'"{reason}"' in W67MAX_KERNELS_RS.read_text(encoding="utf-8")
+    assert "toleratedOver4Coins" in adv and "toleratedI128" in adv
+    assert "exceedsI128(jr.sized)" in adv, "an i128 refusal is tolerated only when the JS result is out of the i128 range"
 
 
 @has_node
@@ -231,6 +252,61 @@ def test_napi_full_16_kernel_parity_and_latency_script():
     assert set(summary["latency"].keys()) == set(ALL_16_KERNELS)
     for kernel, stats in summary["latency"].items():
         assert stats["p50_us"] < 100.0, f"{kernel} p50 latency too high: {stats}"
+    assert summary["w67maxSweep"]["mismatches"] == 0
+    adv = summary["w67maxAdversarial"]
+    assert adv["mismatches"] == 0 and adv["seed"] == 0x6900AD01
+    assert adv["curve"]["cases"] == 6000 and adv["split"]["cases"] == 1200 and adv["cycles"]["cycles"] == 1440
+    assert adv["curve"]["wideD"] >= 500 and adv["curve"]["dustD"] >= 300 and adv["cycles"]["sized"] >= 40
+
+
+@has_node
+def test_real_binary_with_a_wrong_contract_text_fails_closed(tmp_path):
+    """W69: a copy of the built addon whose contract text is off by one byte (what a stale build looks like to the loader)
+    must not serve that group: a wrong W67-Max contract drops only the W67-Max kernels, a wrong core contract drops all."""
+    st = _native_status()
+    if not st or not st.get("nativeLoaded"):
+        pytest.skip("rust/apex-napi native binary is not built in this environment")
+    blob = Path(st["binaryPath"]).read_bytes()
+    paths = {}
+    for group in ("w67max_kernels", "fleet_kernels", "speed_stack"):
+        needle = group.encode() + b"/"
+        if blob.count(needle) == 0:
+            pytest.skip(f"{group}: the contract prefix is not a literal in this build")
+        paths[group] = tmp_path / f"stale_{group}.node"
+        paths[group].write_bytes(blob.replace(needle, needle[:-2] + b"z/"))
+    script = """
+import { ApexNapiUnavailableError, FAIL_INVALID_INPUT, KERNELS, STAGE_KERNELS, W67MAX_KERNELS, createBridge } from "./rust/apex-napi/index.mjs";
+const unavailable = (b, names) => names.filter((k) => {
+  try { b[k]({}); return false; } catch (e) { return e instanceof ApexNapiUnavailableError; }
+}).length;
+const out = {};
+for (const [group, file] of Object.entries(JSON.parse(process.env.STALE_BINARIES))) {
+  const b = createBridge({ binaryPath: file });
+  out[group] = {
+    nativeLoaded: b.nativeLoaded, loadReason: b.loadReason, stageLoaded: b.stageLoaded, w67maxLoaded: b.w67maxLoaded,
+    w67maxLoadReason: b.w67maxLoadReason, version: b.version(), w67maxContract: b.w67max_kernels_contract(),
+    coreUnavailable: unavailable(b, KERNELS), stageUnavailable: unavailable(b, STAGE_KERNELS), w67Unavailable: unavailable(b, W67MAX_KERNELS),
+    shieldRefuses: b.nativeLoaded ? null : b.eval_meme_shield_bitmask().fail_bitmask === FAIL_INVALID_INPUT,
+  };
+}
+console.log(JSON.stringify(out));
+"""
+    proc = _run_node(["--input-type=module", "-e", script],
+                     env={"APEX_NAPI_DISABLE": "0", "STALE_BINARIES": json.dumps({k: str(v) for k, v in paths.items()})})
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    out = json.loads(proc.stdout)
+    w67 = out["w67max_kernels"]
+    assert w67["nativeLoaded"] is True and w67["stageLoaded"] is True and w67["version"] == st["version"]
+    assert w67["w67maxLoaded"] is False and w67["w67maxContract"] is None
+    assert "contract mismatch for w67max_kernels" in w67["w67maxLoadReason"]
+    assert (w67["coreUnavailable"], w67["stageUnavailable"], w67["w67Unavailable"]) == (0, 0, 3)
+    for group in ("fleet_kernels", "speed_stack"):
+        core = out[group]
+        assert core["nativeLoaded"] is False and core["stageLoaded"] is False and core["w67maxLoaded"] is False
+        assert f"contract mismatch for {group}" in core["loadReason"]
+        # 14 of the 16 core kernels throw; the Meme Shield and Jito EV kernels return their refusal values instead.
+        assert (core["coreUnavailable"], core["stageUnavailable"], core["w67Unavailable"]) == (14, 1, 3)
+        assert core["shieldRefuses"] is True and core["version"] is None
 
 
 def _norm(v):
