@@ -174,14 +174,8 @@ Live evidence (2026-12-07):
 - `KEEPER_SKY_VAULTS_JSON` (urns) and `KEEPER_SKY_AUCTIONS_JSON` (live auction ids) are live state, not static targets.
   They should come from discovery (`Clipper.list()` is already read per cycle), not from a committed file.
 
-**4. Morpho Blue (`MORPHO_BLUE`, `MORPHO_TARGETS_FILE`).**
-- `MORPHO_BLUE` per chain: `0xBBBB…FFCb` on Ethereum and Base, to be verified on chain (code, `idToMarketParams` of a
-  known market, `owner()`), and the Arbitrum deployment by the same checks.
-- The current loader cannot take a markets-only file. `parseTargets` requires a non-empty `targets[]` where every row
-  carries a `borrower`, a `preLiquidation` and `loanPriceUsd`. So item 4 needs a small loader change first: accept
-  market rows (`marketId`, `preLiquidation`, oracle) whose borrowers come from the bot's own indexer
-  (`HIDDEN_EDGES_MORPHO_INDEX_*`).
-- After that, generate the market rows from on-chain PreLiquidationFactory `CreatePreLiquidation` logs (`eth_getLogs`,
-  read-only). Verify each with `Morpho.idToMarketParams(id)` and `market(id)`, `PreLiquidation.MARKET_ID()` and its
-  params, oracle code, and a readable `oracle.price()`.
+**4. Morpho Blue (`MORPHO_BLUE`, `MORPHO_TARGETS_FILE`).** Done (W69): see `docs/EVM_BOT_TARGETS_MORPHO.md`. The loader
+takes market-only rows (no borrower; the bot's discovery / index finds them), `MORPHO_BLUE` is verified on 7 chains, and
+`evm_hidden_edges_bot/targets/morpho_markets_1.json` holds Ethereum's PreLiquidation markets. Base / Arbitrum market files
+need an archive log RPC (owner ask).
 - Euler account discovery (`EULER_OWNERS`) is out of scope here.

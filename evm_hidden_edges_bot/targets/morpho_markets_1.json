@@ -1,0 +1,78 @@
+{
+  "chainId": 1,
+  "morphoBlue": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+  "targets": [
+    {
+      "marketId": "0x1247f1c237eceae0602eab1470a5061a6dd8f734ba88c7cdc5d6109fb0026b28",
+      "preLiquidation": "0xea1660c99b365218e9a6c86cee0e876c50d25610",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-DAI-sUSDe-1247f1"
+    },
+    {
+      "marketId": "0xbf02d6c6852fa0b8247d5514d0c91e6c1fbde9a168ac3fd2033028b5ee5ce6d0",
+      "preLiquidation": "0x34ede59541b2a53cb15dfeb6acd5c85901568e95",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-LBTC-bf02d6"
+    },
+    {
+      "marketId": "0xb8fef900b383db2dbbf4458c7f46acf5b140f26d603a6d1829963f241b82510e",
+      "preLiquidation": "0x7e2c2561a6b6cbede449fb41adfdf4d7ccfd20fe",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-OETH-b8fef9"
+    },
+    {
+      "marketId": "0xe1b65304edd8ceaea9b629df4c3c926a37d1216e27900505c04f14b2ed279f33",
+      "preLiquidation": "0x2131185a294508d724594a68ef03a75c4e0d80bd",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-RLP-e1b653"
+    },
+    {
+      "marketId": "0x8e7cc042d739a365c43d0a52d5f24160fa7ae9b7e7c9a479bd02a56041d4cf77",
+      "preLiquidation": "0x012aa7f060231f7eb595c1001361b65e88fbd1b3",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-USR-8e7cc0"
+    },
+    {
+      "marketId": "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64",
+      "preLiquidation": "0xbfa7f9c1983ae40738ea0f128e58aa704461aa3a",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-cbBTC-64d65c"
+    },
+    {
+      "marketId": "0xba3ba077d9c838696b76e29a394ae9f0d1517a372e30fd9a0fc19c516fb4c5a7",
+      "preLiquidation": "0x3ed3ebd4b87c45288e2e34813367620e9684092a",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-cbBTC-ba3ba0"
+    },
+    {
+      "marketId": "0xbbf7ce1b40d32d3e3048f5cf27eeaa6de8cb27b80194690aab191a63381d8c99",
+      "preLiquidation": "0x9ec0722a0bc021685ad3c5b895241c345a829c9a",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-siUSD-bbf7ce"
+    },
+    {
+      "marketId": "0x61765602144e91e5ac9f9e98b8584eae308f9951596fd7f5e0f59f21cd2bf664",
+      "preLiquidation": "0x6016e38424ca8651062fb75ba1ee7bf90c754872",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-weETH-617656"
+    },
+    {
+      "marketId": "0x6d2fba32b8649d92432d036c16aa80779034b7469b63abc259b17678857f31c2",
+      "preLiquidation": "0xbb34cd53a209c65d6450c4f0512ae6c390925cde",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDC-wstETH-6d2fba"
+    },
+    {
+      "marketId": "0x45671fb8d5dea1c4fbca0b8548ad742f6643300eeb8dbd34ad64a658b2b05bca",
+      "preLiquidation": "0xf2b653f65bb2ebd06a04d6c6d8b306e709d9c646",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDT-cbBTC-45671f"
+    },
+    {
+      "marketId": "0x3274643db77a064abd3bc851de77556a4ad2e2f502f4f0c80845fa8f909ecf0b",
+      "preLiquidation": "0x5aabedb7e3bfc99f23930e950c330ffa2ebfc1b0",
+      "loanPriceUsd": "1",
+      "label": "morpho-ethereum-USDT-sUSDS-327464"
+    }
+  ]
+}

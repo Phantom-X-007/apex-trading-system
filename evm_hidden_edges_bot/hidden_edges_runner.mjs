@@ -42,7 +42,7 @@ import {
   hiddenEdgesLiveSpec, isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
-import { createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
+import { checkMorphoTargetsFile, createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
 } from "./euler_evc_scanner.mjs";
@@ -629,13 +629,19 @@ export function buildConfig(env, args) {
     min: 1_000,
     max: 86_400_000,
   });
+  const morpho = morphoConfigFromEnv(env);
+  // W69: an enabled Morpho scanner's MORPHO_TARGETS_FILE is loaded and validated once here, before any I/O (a missing,
+  // symlinked, oversized or malformed file, or one for another chain / MORPHO_BLUE, is a SafetyError: exit 2). Each
+  // cycle still re-reads it, so an edited file takes effect without a restart (and an edit that breaks it fails that
+  // Morpho scan closed).
+  checkMorphoTargetsFile(morpho);
   return {
     stateDir,
     wsUrls,
     pgaAdvisoryPath,
     staticMetaTtlMs,
     firepit: firepitConfigFromEnv(env),
-    morpho: morphoConfigFromEnv(env),
+    morpho,
     euler: eulerConfigFromEnv(env),
     breaker: {
       maxRollingRevertGasUsdMicro: parseDecimalToScaled("HIDDEN_EDGES_MAX_REVERT_GAS_USD", env.HIDDEN_EDGES_MAX_REVERT_GAS_USD || "25", 6),
