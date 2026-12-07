@@ -8,8 +8,9 @@
  *     which pads with 0x06): keccak256("") = c5d24601...5d85a470.
  *   - secp256k1 ECDSA over BigInt Jacobian coordinates: RFC 6979 deterministic nonces (HMAC-SHA256), mandatory low-s
  *     (s <= n/2, flipping yParity), yParity in {0, 1}, public-key recovery, and EIP-55 addresses from
- *     keccak256(uncompressed 64-byte key)[12:]. Every signature is recovered and compared with the signer before it
- *     can leave the process.
+ *     keccak256(uncompressed 64-byte key)[12:]. Every signature is checked to recover to the signer before it can
+ *     leave the process. W68 fast path: fixed-base comb tables, GLV + Strauss recovery, one ecrecover-equivalent
+ *     check per signature (see the secp256k1 section).
  *   - RLP and EIP-1559 type-2 transactions: the signing hash is keccak256(0x02 || rlp([chainId, nonce,
  *     maxPriorityFeePerGas, maxFeePerGas, gasLimit, to, value, data, accessList])) and the transaction hash
  *     keccak256(raw) is known BEFORE anything is sent.
@@ -278,6 +279,17 @@ export function normalizeAddress(address, what = "address", { allowZero = false 
 // ---------------------------------------------------------------------------------------------------------------
 // secp256k1
 // ---------------------------------------------------------------------------------------------------------------
+//
+// Hot-path layout (W68 fast-recover): every point operation runs on Jacobian coordinates over a dedicated
+// p = 2^256 - 2^32 - 977 reduction (two folds of 2^256 = 2^32 + 977, no BigInt division). Fixed-base products use
+// signed 8-bit comb tables (33 windows x 128 affine points, mixed additions, no doublings): one table for G, built
+// on first use, and one per signer public key (built when the signer is created). ecrecover's variable-base product
+// u2 * R uses the GLV endomorphism (lambda * (x, y) = (beta * x, y)) to split u2 into two ~128-bit halves walked
+// together with width-5 wNAF (Strauss), so it needs 128 doublings instead of 256.
+// Secret scalars (the nonce k and the key d) only reach mulGSecret (one table addition per window, zero windows add
+// to a throwaway accumulator) and blindedS (k^-1 is computed as b * (k * b)^-1 for a fresh random b, so the
+// variable-time inversion never sees k). BigInt arithmetic is not constant-time in V8; this removes the
+// key-dependent operation sequence, not every timing difference.
 const SECP_P = 2n ** 256n - 2n ** 32n - 977n;
 const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const SECP_GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
@@ -302,96 +314,310 @@ function invMod(a, m) {
   let s1 = 0n;
   while (r1 !== 0n) {
     const q = r0 / r1;
-    [r0, r1] = [r1, r0 - q * r1];
-    [s0, s1] = [s1, s0 - q * s1];
+    const r2 = r0 - q * r1;
+    r0 = r1;
+    r1 = r2;
+    const s2 = s0 - q * s1;
+    s0 = s1;
+    s1 = s2;
   }
   if (r0 !== 1n) throw new LiveSignerError("NOT_INVERTIBLE", "value is not invertible");
   return ((s0 % m) + m) % m;
 }
 
-function powMod(base, exp, m) {
-  let result = 1n;
-  let b = ((base % m) + m) % m;
-  let e = exp;
-  while (e > 0n) {
-    if (e & 1n) result = (result * b) % m;
-    b = (b * b) % m;
-    e >>= 1n;
-  }
-  return result;
+// Field arithmetic mod p. Every operand is already reduced to [0, p); products are < 2^512.
+const P_MASK = (1n << 256n) - 1n;
+const P_FOLD = 0x1000003d1n; // 2^256 mod p = 2^32 + 977
+/** a mod p for 0 <= a < 2^512: after two folds a < 2^256 + 2^67 < 2p, so one conditional subtraction finishes. */
+function fRed(a) {
+  a = (a & P_MASK) + (a >> 256n) * P_FOLD;
+  a = (a & P_MASK) + (a >> 256n) * P_FOLD;
+  return a >= SECP_P ? a - SECP_P : a;
 }
+const fMul = (a, b) => fRed(a * b);
+const fSqr = (a) => fRed(a * a);
+const fAdd = (a, b) => {
+  const s = a + b;
+  return s >= SECP_P ? s - SECP_P : s;
+};
+const fSub = (a, b) => (a >= b ? a - b : a - b + SECP_P);
+function fSqrN(a, n) {
+  for (let i = 0; i < n; i++) a = fSqr(a);
+  return a;
+}
+/** a^((p + 1) / 4): the square root of a when a is a quadratic residue (p = 3 mod 4); 253 squarings + 13 products. */
+function fSqrtCandidate(a) {
+  const x2 = fMul(fSqr(a), a);
+  const x3 = fMul(fSqr(x2), a);
+  const x6 = fMul(fSqrN(x3, 3), x3);
+  const x9 = fMul(fSqrN(x6, 3), x3);
+  const x11 = fMul(fSqrN(x9, 2), x2);
+  const x22 = fMul(fSqrN(x11, 11), x11);
+  const x44 = fMul(fSqrN(x22, 22), x22);
+  const x88 = fMul(fSqrN(x44, 44), x44);
+  const x176 = fMul(fSqrN(x88, 88), x88);
+  const x220 = fMul(fSqrN(x176, 44), x44);
+  const x223 = fMul(fSqrN(x220, 3), x3);
+  let t = fMul(fSqrN(x223, 23), x22);
+  t = fMul(fSqrN(t, 6), x2);
+  return fSqrN(t, 2);
+}
+const curveRhs = (x) => fAdd(fMul(fSqr(x), x), 7n); // x^3 + 7 for a reduced x
 
 const J_INF = Object.freeze({ x: 0n, y: 1n, z: 0n });
 
+/** 2P (dbl-2009-l, a = 0). */
 function jDouble(p) {
   if (p.z === 0n || p.y === 0n) return J_INF;
-  const a = modP(p.x * p.x);
-  const b = modP(p.y * p.y);
-  const c = modP(b * b);
-  const t = p.x + b;
-  const d = modP(2n * (t * t - a - c));
-  const e = modP(3n * a);
-  const f = modP(e * e);
-  const x3 = modP(f - 2n * d);
-  const y3 = modP(e * (d - x3) - 8n * c);
-  const z3 = modP(2n * p.y * p.z);
+  const a = fSqr(p.x);
+  const b = fSqr(p.y);
+  const c = fSqr(b);
+  const t = fAdd(p.x, b);
+  let d = fSub(fSub(fSqr(t), a), c);
+  d = fAdd(d, d);
+  const e = fAdd(fAdd(a, a), a);
+  const x3 = fSub(fSqr(e), fAdd(d, d));
+  const y3 = fSub(fMul(e, fSub(d, x3)), fRed(c << 3n));
+  const z3 = fMul(fAdd(p.y, p.y), p.z);
   return { x: x3, y: y3, z: z3 };
 }
 
+/** P + Q, both Jacobian (add-2007-bl; falls back to doubling when P == Q). */
 function jAdd(p, q) {
   if (p.z === 0n) return q;
   if (q.z === 0n) return p;
-  const z1z1 = modP(p.z * p.z);
-  const z2z2 = modP(q.z * q.z);
-  const u1 = modP(p.x * z2z2);
-  const u2 = modP(q.x * z1z1);
-  const s1 = modP(p.y * q.z * z2z2);
-  const s2 = modP(q.y * p.z * z1z1);
-  const h = modP(u2 - u1);
-  const rr = modP(2n * (s2 - s1));
+  const z1z1 = fSqr(p.z);
+  const z2z2 = fSqr(q.z);
+  const u1 = fMul(p.x, z2z2);
+  const u2 = fMul(q.x, z1z1);
+  const s1 = fMul(fMul(p.y, q.z), z2z2);
+  const s2 = fMul(fMul(q.y, p.z), z1z1);
+  const h = fSub(u2, u1);
+  let rr = fSub(s2, s1);
+  rr = fAdd(rr, rr);
   if (h === 0n) return rr === 0n ? jDouble(p) : J_INF;
-  const i = modP(4n * h * h);
-  const j = modP(h * i);
-  const v = modP(u1 * i);
-  const x3 = modP(rr * rr - j - 2n * v);
-  const y3 = modP(rr * (v - x3) - 2n * s1 * j);
-  const zs = p.z + q.z;
-  const z3 = modP((zs * zs - z1z1 - z2z2) * h);
+  const i = fSqr(fAdd(h, h));
+  const j = fMul(h, i);
+  const v = fMul(u1, i);
+  const x3 = fSub(fSub(fSqr(rr), j), fAdd(v, v));
+  const y3 = fSub(fMul(rr, fSub(v, x3)), fMul(fAdd(s1, s1), j));
+  const zs = fAdd(p.z, q.z);
+  const z3 = fMul(fSub(fSub(fSqr(zs), z1z1), z2z2), h);
+  return { x: x3, y: y3, z: z3 };
+}
+
+/** P + (x2, y2) for a Jacobian P and a finite affine point (madd-2007-bl). */
+function jAddAffine(p, x2, y2) {
+  if (p.z === 0n) return { x: x2, y: y2, z: 1n };
+  const z1z1 = fSqr(p.z);
+  const u2 = fMul(x2, z1z1);
+  const s2 = fMul(fMul(y2, p.z), z1z1);
+  const h = fSub(u2, p.x);
+  let rr = fSub(s2, p.y);
+  rr = fAdd(rr, rr);
+  if (h === 0n) return rr === 0n ? jDouble(p) : J_INF;
+  const hh = fSqr(h);
+  let i = fAdd(hh, hh);
+  i = fAdd(i, i);
+  const j = fMul(h, i);
+  const v = fMul(p.x, i);
+  const x3 = fSub(fSub(fSqr(rr), j), fAdd(v, v));
+  const y3 = fSub(fMul(rr, fSub(v, x3)), fMul(fAdd(p.y, p.y), j));
+  const z3 = fSub(fSub(fSqr(fAdd(p.z, h)), z1z1), hh);
   return { x: x3, y: y3, z: z3 };
 }
 
 function jToAffine(p) {
   if (p.z === 0n) return null;
   const zi = invMod(p.z, SECP_P);
-  const zi2 = modP(zi * zi);
-  return { x: modP(p.x * zi2), y: modP(p.y * zi2 * zi) };
+  const zi2 = fSqr(zi);
+  return { x: fMul(p.x, zi2), y: fMul(fMul(p.y, zi2), zi) };
 }
 
-function windowTable(affine) {
-  const base = { x: affine.x, y: affine.y, z: 1n };
-  const table = [J_INF, base];
-  for (let i = 2; i < 16; i++) table.push(jAdd(table[i - 1], base));
-  return table;
-}
-
-let G_TABLE = null;
-
-/** k * P for an affine point P and 1 <= k < n (4-bit fixed window over Jacobian coordinates). */
-function scalarMul(affine, k, table = null) {
-  if (typeof k !== "bigint" || k <= 0n || k >= SECP_N) throw new LiveSignerError("BAD_SCALAR", "scalar out of range");
-  const t = table ?? windowTable(affine);
-  let acc = J_INF;
-  for (let shift = 252n; shift >= 0n; shift -= 4n) {
-    if (acc.z !== 0n) acc = jDouble(jDouble(jDouble(jDouble(acc))));
-    const nib = Number((k >> shift) & 0xfn);
-    if (nib) acc = jAdd(acc, t[nib]);
+/** Affine coordinates of many finite Jacobian points with a single inversion (Montgomery's trick). */
+function toAffineBatch(points) {
+  const n = points.length;
+  const prefix = new Array(n);
+  let acc = 1n;
+  for (let i = 0; i < n; i++) {
+    if (points[i].z === 0n) throw new LiveSignerError("CURVE_ERROR", "unexpected point at infinity in a table");
+    prefix[i] = acc;
+    acc = fMul(acc, points[i].z);
   }
+  let inv = invMod(acc, SECP_P);
+  const xs = new Array(n);
+  const ys = new Array(n);
+  for (let i = n - 1; i >= 0; i--) {
+    const zi = fMul(inv, prefix[i]);
+    inv = fMul(inv, points[i].z);
+    const zi2 = fSqr(zi);
+    xs[i] = fMul(points[i].x, zi2);
+    ys[i] = fMul(fMul(points[i].y, zi2), zi);
+  }
+  return { xs, ys };
+}
+
+// Signed 8-bit comb: window j holds i * 2^(8j) * P for i = 1..128; a scalar's byte digits are recoded into
+// [-127, 128] (a digit above 128 becomes digit - 256 with a carry), so 33 windows cover every k < 2^256.
+const COMB_HALF = 128;
+const COMB_WINDOWS = 33;
+
+function buildCombTable(x, y) {
+  const pts = [];
+  let bx = x;
+  let by = y;
+  for (let w = 0; w < COMB_WINDOWS; w++) {
+    let cur = { x: bx, y: by, z: 1n };
+    pts.push(cur);
+    for (let i = 2; i <= COMB_HALF; i++) {
+      cur = jAddAffine(cur, bx, by);
+      pts.push(cur);
+    }
+    const next = jToAffine(jDouble(cur));
+    bx = next.x;
+    by = next.y;
+  }
+  return Object.freeze(toAffineBatch(pts));
+}
+
+function combDigits(k) {
+  const hex = k.toString(16).padStart(64, "0");
+  const digits = new Int16Array(COMB_WINDOWS);
+  let carry = 0;
+  for (let w = 0; w < 32; w++) {
+    let d = parseInt(hex.slice(62 - 2 * w, 64 - 2 * w), 16) + carry;
+    carry = d > COMB_HALF ? 1 : 0;
+    if (carry) d -= 256;
+    digits[w] = d;
+  }
+  digits[32] = carry;
+  return digits;
+}
+
+let COMB_SINK = J_INF; // keeps the secret-mode discard additions observable (not dead code to the JIT)
+
+/** k * P from P's comb table. `secret`: every window performs exactly one table addition (zero digits feed a discard). */
+function combMul(table, k, secret) {
+  const digits = combDigits(k);
+  const { xs, ys } = table;
+  let acc = J_INF;
+  let discard = J_INF;
+  for (let w = 0; w < COMB_WINDOWS; w++) {
+    const d = digits[w];
+    const base = w * COMB_HALF;
+    if (d === 0) {
+      if (secret) discard = jAddAffine(discard, xs[base], ys[base]);
+      continue;
+    }
+    const idx = base + (d < 0 ? -d : d) - 1;
+    const y = ys[idx];
+    const ny = SECP_P - y;
+    acc = jAddAffine(acc, xs[idx], d < 0 ? ny : y);
+  }
+  if (secret) COMB_SINK = discard;
   return acc;
 }
 
-function mulG(k) {
-  if (!G_TABLE) G_TABLE = windowTable({ x: SECP_GX, y: SECP_GY });
-  return scalarMul({ x: SECP_GX, y: SECP_GY }, k, G_TABLE);
+let G_TABLE = null;
+const gTable = () => (G_TABLE ??= buildCombTable(SECP_GX, SECP_GY));
+
+function checkScalar(k) {
+  if (typeof k !== "bigint" || k <= 0n || k >= SECP_N) throw new LiveSignerError("BAD_SCALAR", "scalar out of range");
+}
+
+/** k * G for a secret 1 <= k < n (nonce or private key). */
+function mulGSecret(k) {
+  checkScalar(k);
+  return combMul(gTable(), k, true);
+}
+
+/** k * G for a public 1 <= k < n (verification / recovery). */
+function mulGPublic(k) {
+  checkScalar(k);
+  return combMul(gTable(), k, false);
+}
+
+// GLV endomorphism: lambda * (x, y) = (beta * x, y); lambda^3 = 1 mod n, beta^3 = 1 mod p.
+const SECP_BETA = 0x7ae96a2b657c07106e64479eac3434e99cf0497512f58995c1396c28719501een;
+const SECP_LAMBDA = 0x5363ad4cc05c30e0a5261c028812645a122e22ea20816678df02967c1b23bd72n;
+const GLV_A1 = 0x3086d221a7d46bcde86c90e49284eb15n;
+const GLV_B1 = -0xe4437ed6010e88286f547fa90abfe4c3n;
+const GLV_A2 = 0x114ca50f7a8e2f3f657c1108d9d44cfd8n;
+const GLV_B2 = GLV_A1;
+const POW_2_128 = 1n << 128n;
+const divNearest = (a, b) => (a + b / 2n) / b;
+
+/** k = k1 + k2 * lambda (mod n) with |k1|, |k2| < 2^128; the decomposition is re-checked (fail closed). */
+function glvSplit(k) {
+  const c1 = divNearest(GLV_B2 * k, SECP_N);
+  const c2 = divNearest(-GLV_B1 * k, SECP_N);
+  let k1 = modN(k - c1 * GLV_A1 - c2 * GLV_A2);
+  let k2 = modN(-c1 * GLV_B1 - c2 * GLV_B2);
+  const k1neg = k1 > POW_2_128;
+  const k2neg = k2 > POW_2_128;
+  if (k1neg) k1 = SECP_N - k1;
+  if (k2neg) k2 = SECP_N - k2;
+  if (k1 >= POW_2_128 || k2 >= POW_2_128 || modN((k1neg ? -k1 : k1) + (k2neg ? -k2 : k2) * SECP_LAMBDA) !== k) {
+    throw new LiveSignerError("CURVE_ERROR", "GLV scalar split failed");
+  }
+  return { k1, k1neg, k2, k2neg };
+}
+
+const WNAF_W = 5;
+
+/** Width-5 non-adjacent form of 0 <= k < 2^129, least significant digit first; digits are 0 or odd in [-15, 15]. */
+function wnafDigits(k) {
+  const bits = k.toString(2);
+  const len = bits.length;
+  const bit = (i) => (i < len ? bits.charCodeAt(len - 1 - i) - 48 : 0);
+  const full = 1 << WNAF_W;
+  const out = new Int8Array(len + WNAF_W + 1);
+  let i = 0;
+  let carry = 0;
+  while (i < len || carry) {
+    const b = bit(i) + carry;
+    if ((b & 1) === 0) {
+      carry = b >> 1;
+      i += 1;
+      continue;
+    }
+    let v = carry;
+    for (let t = 0; t < WNAF_W; t++) v += bit(i + t) << t;
+    let d = v & (full - 1);
+    if (d >= full >> 1) d -= full;
+    out[i] = d;
+    carry = (v - d) >> WNAF_W;
+    i += WNAF_W;
+  }
+  return out;
+}
+
+/** k * (x, y) for a public affine point and public 1 <= k < n: GLV split + Strauss over two wNAF digit strings. */
+function mulVarPublic(x, y, k) {
+  checkScalar(k);
+  const { k1, k1neg, k2, k2neg } = glvSplit(k);
+  const odd = [{ x, y, z: 1n }];
+  const twice = jDouble(odd[0]);
+  for (let i = 1; i < 1 << (WNAF_W - 2); i++) odd.push(jAdd(odd[i - 1], twice));
+  const { xs, ys } = toAffineBatch(odd);
+  const bxs = xs.map((v) => fMul(v, SECP_BETA));
+  const n1 = wnafDigits(k1);
+  const n2 = wnafDigits(k2);
+  let acc = J_INF;
+  for (let i = Math.max(n1.length, n2.length) - 1; i >= 0; i--) {
+    acc = jDouble(acc);
+    const d1 = i < n1.length ? n1[i] : 0;
+    if (d1) {
+      const idx = ((d1 < 0 ? -d1 : d1) - 1) >> 1;
+      acc = jAddAffine(acc, xs[idx], (d1 < 0) !== k1neg ? SECP_P - ys[idx] : ys[idx]);
+    }
+    const d2 = i < n2.length ? n2[i] : 0;
+    if (d2) {
+      const idx = ((d2 < 0 ? -d2 : d2) - 1) >> 1;
+      acc = jAddAffine(acc, bxs[idx], (d2 < 0) !== k2neg ? SECP_P - ys[idx] : ys[idx]);
+    }
+  }
+  return acc;
 }
 
 function onCurve(pt) {
@@ -400,7 +626,7 @@ function onCurve(pt) {
 
 /** The uncompressed 64-byte public key (x || y) of a private scalar. */
 export function publicKeyFromPrivate(d) {
-  const pt = jToAffine(mulG(d));
+  const pt = jToAffine(mulGSecret(d));
   if (!onCurve(pt)) throw new LiveSignerError("CURVE_ERROR", "derived point is not on secp256k1");
   return concatBytes(bigintToBytes(pt.x, 32), bigintToBytes(pt.y, 32));
 }
@@ -436,26 +662,77 @@ function* rfc6979Nonces(d, digest32) {
   }
 }
 
-/** Deterministic low-s ECDSA over a 32-byte digest: { r, s, yParity } with s <= n/2 and yParity in {0, 1}. */
-function ecdsaSignDigest(digest32, d) {
+const BLIND_BYTES = new Uint8Array(32);
+/** s = k^-1 * (z + r * d) mod n, inverting k * b for a fresh random b in [1, n - 1] (the value does not depend on b). */
+function blindedS(k, z, r, d) {
+  crypto.randomFillSync(BLIND_BYTES);
+  const b = (bytesToBigInt(BLIND_BYTES) % (SECP_N - 1n)) + 1n;
+  const kbInv = invMod(modN(k * b), SECP_N);
+  return modN(kbInv * modN(modN(b * z) + modN(modN(b * r) * d)));
+}
+
+/**
+ * Deterministic low-s ECDSA over a 32-byte digest. Returns [{ r, s, yParity }, ry] where ry is the y coordinate of
+ * the point R the signature recovers through (x = r, parity = yParity), for the signer's own verification.
+ */
+function ecdsaSignDigestWithR(digest32, d) {
   if (!(digest32 instanceof Uint8Array) || digest32.length !== 32) throw new LiveSignerError("BAD_DIGEST", "digest must be 32 bytes");
   const z = modN(bytesToBigInt(digest32));
   for (const k of rfc6979Nonces(d, digest32)) {
-    const R = jToAffine(mulG(k));
+    const R = jToAffine(mulGSecret(k));
     if (!R) continue;
     const r = modN(R.x);
     if (r === 0n) continue;
-    let s = modN(invMod(k, SECP_N) * modN(z + r * d));
+    let s = blindedS(k, z, r, d);
     if (s === 0n) continue;
     if (R.x >= SECP_N) continue; // an overflowed R.x has no Ethereum yParity encoding (probability ~2^-128)
     let yParity = Number(R.y & 1n);
+    let ry = R.y;
     if (s > SECP_HALF_N) {
       s = SECP_N - s;
       yParity ^= 1;
+      ry = SECP_P - ry;
     }
-    return { r, s, yParity };
+    return [{ r, s, yParity }, ry];
   }
   throw new LiveSignerError("SIGN_FAILED", "no valid nonce"); // unreachable
+}
+
+/**
+ * True exactly when ecrecover(digest32, sig) is the public key whose comb table is `qTable` (the signer's own
+ * pre-send check, without a variable-base multiplication). `ry` is a claimed y of the point R with x = r.
+ *
+ * Equivalence: for 1 <= r, s < n, ecrecover returns Q iff R_rec = s^-1 * (z * G + r * Q), where R_rec is the unique
+ * curve point with x = r and y parity = yParity (Q = r^-1 * (s * R_rec - z * G) rearranged; n is prime). Checking
+ * ry^2 = r^3 + 7 and parity(ry) = yParity pins (r, ry) to R_rec, and the Jacobian comparison checks R_rec equals
+ * u1 * G + u2 * Q with u1 = z / s and u2 = r / s. A wrong ry can only cause a refusal, never an acceptance.
+ */
+function verifiesForKey(qTable, digest32, { r, s, yParity }, ry) {
+  if (typeof r !== "bigint" || typeof s !== "bigint" || r <= 0n || r >= SECP_N || s <= 0n || s >= SECP_N) return false;
+  if ((yParity !== 0 && yParity !== 1) || typeof ry !== "bigint" || ry <= 0n || ry >= SECP_P) return false;
+  if (Number(ry & 1n) !== yParity || fSqr(ry) !== curveRhs(r)) return false;
+  const z = modN(bytesToBigInt(digest32));
+  const w = invMod(s, SECP_N);
+  const u1 = modN(z * w);
+  const u2 = modN(r * w);
+  const sum = jAdd(u1 === 0n ? J_INF : mulGPublic(u1), combMul(qTable, u2, false));
+  if (sum.z === 0n) return false;
+  const zz = fSqr(sum.z);
+  return sum.x === fMul(r, zz) && sum.y === fMul(ry, fMul(zz, sum.z));
+}
+
+// Comb tables of signer public keys (public data), keyed by x || y; bounded so a long-lived process cannot grow it.
+const KEY_TABLES = new Map();
+const KEY_TABLES_MAX = 16;
+function keyTable(pub64) {
+  const id = bytesToHex(pub64);
+  let t = KEY_TABLES.get(id);
+  if (!t) {
+    t = buildCombTable(bytesToBigInt(pub64.subarray(0, 32)), bytesToBigInt(pub64.subarray(32)));
+    if (KEY_TABLES.size >= KEY_TABLES_MAX) KEY_TABLES.delete(KEY_TABLES.keys().next().value);
+    KEY_TABLES.set(id, t);
+  }
+  return t;
 }
 
 /** ecrecover: the affine public key that produced `sig` over `digest32` (throws on any malformed input). */
@@ -465,16 +742,16 @@ export function recoverPublicKey(digest32, { r, s, yParity }) {
     throw new LiveSignerError("BAD_SIGNATURE", "r or s out of range");
   }
   if (yParity !== 0 && yParity !== 1) throw new LiveSignerError("BAD_SIGNATURE", "yParity must be 0 or 1");
-  const alpha = modP(r * r * r + 7n);
-  let y = powMod(alpha, (SECP_P + 1n) / 4n, SECP_P);
-  if (modP(y * y) !== alpha) throw new LiveSignerError("BAD_SIGNATURE", "r is not an x coordinate on the curve");
+  const alpha = curveRhs(r);
+  let y = fSqrtCandidate(alpha);
+  if (fSqr(y) !== alpha) throw new LiveSignerError("BAD_SIGNATURE", "r is not an x coordinate on the curve");
   if (Number(y & 1n) !== yParity) y = SECP_P - y;
   const z = modN(bytesToBigInt(digest32));
   const rInv = invMod(r, SECP_N);
   const u1 = modN(-z * rInv);
   const u2 = modN(s * rInv);
-  const a = u1 === 0n ? J_INF : mulG(u1);
-  const b = scalarMul({ x: r, y }, u2);
+  const a = u1 === 0n ? J_INF : mulGPublic(u1);
+  const b = mulVarPublic(r, y, u2);
   const q = jToAffine(jAdd(a, b));
   if (!q || !onCurve(q)) throw new LiveSignerError("BAD_SIGNATURE", "recovered point is invalid");
   return q;
@@ -642,9 +919,8 @@ export function serializeSignedEip1559(tx, sig) {
   return concatBytes(Uint8Array.of(0x02), rlpEncode(fields));
 }
 
-/** Parse a signed type-2 raw transaction back into its fields + signature + recovered sender (strict RLP). */
-export function parseSignedEip1559(raw) {
-  const bytes = typeof raw === "string" ? hexToBytes(raw) : raw;
+/** Strict decode of a signed type-2 raw transaction into its raw fields + signature (no recovery, no normalization). */
+function decodeSignedEip1559(bytes) {
   if (bytes.length < 2 || bytes[0] !== 0x02) throw new LiveSignerError("NOT_TYPE2", "not an EIP-1559 type-2 transaction");
   const f = rlpDecode(bytes.subarray(1));
   if (!Array.isArray(f) || f.length !== 12) throw new LiveSignerError("NOT_TYPE2", "type-2 payload must have 12 fields");
@@ -670,6 +946,13 @@ export function parseSignedEip1559(raw) {
   if (yp !== 0n && yp !== 1n) throw new LiveSignerError("NOT_TYPE2", "yParity must be 0 or 1");
   const sig = { yParity: Number(yp), r: int(f[10], "r"), s: int(f[11], "s") };
   if (sig.s > SECP_HALF_N) throw new LiveSignerError("HIGH_S", "signature s is above n/2");
+  return { tx, sig };
+}
+
+/** Parse a signed type-2 raw transaction back into its fields + signature + recovered sender (strict RLP). */
+export function parseSignedEip1559(raw) {
+  const bytes = typeof raw === "string" ? hexToBytes(raw) : raw;
+  const { tx, sig } = decodeSignedEip1559(bytes);
   const from = recoverAddress(eip1559SigningHash(tx), sig);
   return { tx: normalizeEip1559Tx(tx), signature: sig, from, hash: keccak256Hex(bytes) };
 }
@@ -682,6 +965,9 @@ export function hashPersonalMessage(message) {
   return keccak256(concatBytes(utf8Bytes(`\x19Ethereum Signed Message:\n${msg.length}`), msg));
 }
 
+const sameBytes = (a, b) => a.length === b.length && Buffer.from(a.buffer, a.byteOffset, a.length).equals(Buffer.from(b.buffer, b.byteOffset, b.length));
+const TYPE2_PREFIX = Uint8Array.of(0x02);
+
 export function signatureToHex({ r, s, yParity }) {
   return bytesToHex(concatBytes(bigintToBytes(r, 32), bigintToBytes(s, 32), Uint8Array.of(27 + yParity)));
 }
@@ -692,11 +978,15 @@ export function signatureToHex({ r, s, yParity }) {
  */
 export function createSigner(privateKey) {
   const d = parsePrivateKey(privateKey);
-  const address = addressFromPublicKey(publicKeyFromPrivate(d));
+  const pub = publicKeyFromPrivate(d);
+  const address = addressFromPublicKey(pub);
   const masked = maskAddress(address);
+  const qTable = keyTable(pub);
+  // Every signature must recover to this key before it leaves the process: verifiesForKey(...) is exactly
+  // "ecrecover(digest, sig) == public key" (see its proof), computed from the key's comb table instead of a recovery.
   const signDigest = (digest) => {
-    const sig = ecdsaSignDigest(digest, d);
-    if (recoverAddress(digest, sig) !== address) throw new LiveSignerError("SELF_VERIFY_FAILED", "signature does not recover to the signer");
+    const [sig, ry] = ecdsaSignDigestWithR(digest, d);
+    if (!verifiesForKey(qTable, digest, sig, ry)) throw new LiveSignerError("SELF_VERIFY_FAILED", "signature does not recover to the signer");
     return sig;
   };
   const signer = {
@@ -709,16 +999,23 @@ export function createSigner(privateKey) {
     /** Sign a type-2 transaction: { rawTx, txHash, from, signature, tx } (hash known before any send). */
     signEip1559(tx) {
       const t = normalizeEip1559Tx(tx);
-      const sig = signDigest(eip1559SigningHash(t));
-      const raw = serializeSignedEip1559(t, sig);
-      const rawTx = bytesToHex(raw);
-      const parsed = parseSignedEip1559(raw);
-      if (parsed.from !== address || parsed.tx.nonce !== t.nonce || parsed.tx.to !== t.to || parsed.tx.data !== t.data
-        || parsed.tx.chainId !== t.chainId || parsed.tx.value !== t.value || parsed.tx.gasLimit !== t.gasLimit
-        || parsed.tx.maxFeePerGas !== t.maxFeePerGas || parsed.tx.maxPriorityFeePerGas !== t.maxPriorityFeePerGas) {
+      const fields = eip1559FieldList(t);
+      const unsigned = concatBytes(TYPE2_PREFIX, rlpEncode(fields));
+      const sig = signDigest(keccak256(unsigned));
+      const raw = concatBytes(TYPE2_PREFIX, rlpEncode([...fields, bigintToBytes(BigInt(sig.yParity)), bigintToBytes(sig.r), bigintToBytes(sig.s)]));
+      // Round trip through the same strict decoder + normalizer parseSignedEip1559 uses. The sender is bound without a
+      // second ecrecover: the decoded fields re-encode to the byte-identical signing payload (so the same digest) and
+      // the decoded (r, s, yParity) equal the signature signDigest already proved recovers to `address`.
+      const back = decodeSignedEip1559(raw);
+      const bt = normalizeEip1559Tx(back.tx);
+      if (!sameBytes(concatBytes(TYPE2_PREFIX, rlpEncode(eip1559FieldList(bt))), unsigned)
+        || back.sig.r !== sig.r || back.sig.s !== sig.s || back.sig.yParity !== sig.yParity
+        || bt.nonce !== t.nonce || bt.to !== t.to || bt.data !== t.data
+        || bt.chainId !== t.chainId || bt.value !== t.value || bt.gasLimit !== t.gasLimit
+        || bt.maxFeePerGas !== t.maxFeePerGas || bt.maxPriorityFeePerGas !== t.maxPriorityFeePerGas) {
         throw new LiveSignerError("SELF_VERIFY_FAILED", "the serialized transaction does not round-trip");
       }
-      return { rawTx, txHash: keccak256Hex(raw), from: address, signature: sig, tx: t };
+      return { rawTx: bytesToHex(raw), txHash: keccak256Hex(raw), from: address, signature: sig, tx: t };
     },
     toJSON() {
       return { signer: masked };

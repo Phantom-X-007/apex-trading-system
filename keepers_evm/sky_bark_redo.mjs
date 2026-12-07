@@ -32,13 +32,18 @@ import {
   formatBigIntDecimal,
   isValidAddress,
   isValidBytes32,
+  mapLimit,
   mulDivDown,
   mulDivUp,
   normalizeAddress,
+  assertPriceOnScanBlock,
+  openScan,
   padAddress,
   padBytes32,
   padUint256,
   parseDecimalToBigInt,
+  SCAN_SIM_CONCURRENCY,
+  simulateCallAndGas,
   stringToBytes32Hex,
   weiToUsdWadCeil,
 } from "./evm_rpc.mjs";
@@ -530,7 +535,10 @@ export async function discoverClipperAuctions(
  * a clipper the Dog points to that is not configured is returned in `skipped` (CLIPPER_NOT_CONFIGURED) and never listed.
  * (2) Clipper.list() runs on configured clippers only (at most 16); auctions are capped at `maxAuctions` (<= 256).
  */
-export async function discoverSkyAuctions(rpc, { dogAddress = null, ilks = [], configuredClippers = new Map(), maxAuctions = 64, multicallAddress } = {}) {
+export async function discoverSkyAuctions(rpc, { dogAddress = null, ilks = [], configuredClippers = new Map(), maxAuctions = 64, multicallAddress, expectedChainId = 1n } = {}) {
+  // Discovery is a scan of its own: one verified endpoint, one block hash. It only proposes auction ids; the scan that
+  // follows reads each auction again on its own verified endpoint and block before anything is decided.
+  const scan = await openScan(rpc, { expectedChainId, requireBaseFee: false });
   const allowed = new Map();
   for (const [c, label] of configuredClippers) if (isValidAddress(c)) allowed.set(c.toLowerCase(), label ?? null);
   const skipped = [];
@@ -545,7 +553,7 @@ export async function discoverSkyAuctions(rpc, { dogAddress = null, ilks = [], c
   }
   if (dogAddress && ilkRows.length > 0) {
     const dog = normalizeAddress(dogAddress, "dogAddress");
-    const res = await rpc.multicall3(
+    const res = await scan.multicall3(
       ilkRows.map((r) => ({ target: dog, allowFailure: true, callData: encodeCall(SKY_SELECTORS.dogIlks, padBytes32(r.hex)) })),
       multicallAddress ? { multicallAddress } : {},
     );
@@ -564,7 +572,7 @@ export async function discoverSkyAuctions(rpc, { dogAddress = null, ilks = [], c
   const entries = [...allowed].slice(0, SKY_DISCOVERY_MAX_CLIPPERS);
   const settled = await Promise.allSettled(
     entries.map(([clipper, ilkLabel]) =>
-      discoverClipperAuctions(rpc, { clipper, ilkLabel, maxAuctions: SKY_DISCOVERY_DECODE_MAX, maxDecodeLen: SKY_DISCOVERY_DECODE_MAX }),
+      discoverClipperAuctions(scan, { clipper, ilkLabel, blockTag: scan.blockTag, maxAuctions: SKY_DISCOVERY_DECODE_MAX, maxDecodeLen: SKY_DISCOVERY_DECODE_MAX }),
     ),
   );
   const auctions = [];
@@ -590,9 +598,11 @@ export async function scanSkyBarkRedo({
   vaults = [],    // [{ ilk: "ETH-A" | bytes32, urn: address }]
   auctions = [],  // [{ ilk: "ETH-A", clipper: address, auctionId: bigint | number }]
   ethPriceUsdWad,
+  ethPriceBlockHash = null, // the block ethPriceUsdWad was read at: must be this scan's block (keeper_runner always passes it)
   stablePriceUsdWad = WAD,
   expectedChainId = 1n,
-  skipChainIdCheck = false,
+  nowS = null, // null: the rpc client's own clock decides whether the head is fresh
+  maxBlockAgeS = 30,
   minProfitUsdWad = parseDecimalToBigInt("5.00", 18),
   priorityFeeWei = 100_000_000n,
   maxBaseFeeWei = null,
@@ -605,17 +615,43 @@ export async function scanSkyBarkRedo({
   if (ethPx <= 0n) throw new RangeError("scanSkyBarkRedo requires ethPriceUsdWad > 0");
   const kprAddr = normalizeAddress(keeperAddress, "keeperAddress");
 
-  if (!skipChainIdCheck) {
-    await rpc.verifyChainId(expectedChainId);
-  }
-
-  const block = await rpc.eth_getBlockByNumber("latest", false);
-  const baseFeeWei = block.baseFeePerGas ?? (await rpc.eth_gasPrice());
+  // Round trip 1 opens the scan: the chain-id check and the head block of ONE endpoint leave together (a wrong chain
+  // is CHAIN_ID_MISMATCH whatever else is wrong: a malformed block, a bad address below). Every multicall and
+  // simulation below goes through `scan`: that endpoint only, pinned to that head's hash, never `latest`.
+  const scan = await openScan(rpc, { expectedChainId, nowS, maxHeadAgeS: maxBlockAgeS });
+  assertPriceOnScanBlock(scan, ethPriceBlockHash);
+  const block = scan.block;
+  const baseFeeWei = block.baseFeePerGas;
   const mcOpts = multicallAddress ? { multicallAddress } : {};
   const opportunities = [];
+  const hasVaults = Array.isArray(vaults) && vaults.length > 0;
+  const hasAuctions = Array.isArray(auctions) && auctions.length > 0;
+
+  // A head that is not fresh decides nothing: every configured vault and auction is skipped, nothing is read.
+  if (scan.staleReason) {
+    const skip = (row) => ({ ...row, action: "SKIP", executable: false, skipReason: scan.staleReason, blockAgeS: scan.headAgeS, zeroCollateralRequired: true, zeroFlashLoanRequired: true });
+    if (hasVaults) {
+      normalizeAddress(dogAddress, "dogAddress"); // a bad configuration is reported as on a fresh head
+      normalizeAddress(vatAddress, "vatAddress");
+      opportunities.push(...vaults.map((v, idx) => skip({
+        keeper: "sky_dog_bark",
+        ilk: String(v.ilkLabel || v.ilk || `ilk_${idx}`),
+        ilkBytes32: resolveIlkBytes32(v.ilkBytes32 || v.ilk),
+        urn: normalizeAddress(v.urn, `vaults[${idx}].urn`),
+      })));
+    }
+    if (hasAuctions) {
+      opportunities.push(...auctions.map((a, idx) => skip({
+        keeper: "sky_clipper_redo",
+        ilk: String(a.ilkLabel || a.ilk || `clip_${idx}`),
+        clipperAddress: normalizeAddress(a.clipper, `auctions[${idx}].clipper`),
+        auctionId: BigInt(a.auctionId).toString(),
+      })));
+    }
+  }
 
   // ----- Phase 1: Dog.bark() vault scans -----
-  if (Array.isArray(vaults) && vaults.length > 0) {
+  if (hasVaults && !scan.staleReason) {
     const dogAddr = normalizeAddress(dogAddress, "dogAddress");
     const vatAddr = normalizeAddress(vatAddress, "vatAddress");
     const spotterAddr = spotterAddress ? normalizeAddress(spotterAddress, "spotterAddress") : null;
@@ -624,7 +660,7 @@ export async function scanSkyBarkRedo({
     // Post-poke Vat.ilks(ilk).spot, read lazily (only for vaults safe on the stored spot); null when unreadable.
     const pokedSpot = (ilkHex) => {
       if (!pokedSpots.has(ilkHex)) {
-        pokedSpots.set(ilkHex, rpc.multicall3([
+        pokedSpots.set(ilkHex, scan.multicall3([
           { target: spotterAddr, allowFailure: true, callData: encodeSpotterPoke(ilkHex) },
           { target: vatAddr, allowFailure: true, callData: encodeCall(SKY_SELECTORS.vatIlks, padBytes32(ilkHex)) },
         ], mcOpts).then((r) => (r[0]?.success && r[1]?.success ? decodeUint256At(r[1].returnData, 2) : null), () => null));
@@ -657,7 +693,7 @@ export async function scanSkyBarkRedo({
       });
     }
 
-    const res1 = await rpc.multicall3(calls1, mcOpts);
+    const res1 = await scan.multicall3(calls1, mcOpts);
     if (!res1[0]?.success || !res1[1]?.success) {
       for (const v of normVaults) {
         opportunities.push({
@@ -713,7 +749,7 @@ export async function scanSkyBarkRedo({
           { target: c, allowFailure: true, callData: SKY_SELECTORS.clipperTip },
           { target: c, allowFailure: true, callData: SKY_SELECTORS.clipperChip },
         ]);
-        const clipRes = await rpc.multicall3(clipCalls, mcOpts);
+        const clipRes = await scan.multicall3(clipCalls, mcOpts);
         for (let i = 0; i < clipperList.length; i++) {
           const rTip = clipRes[i * 2];
           const rChip = clipRes[i * 2 + 1];
@@ -733,12 +769,12 @@ export async function scanSkyBarkRedo({
       }
 
       const urnBaseIdx = 2 + uniqueIlks.length * 2;
-      for (let i = 0; i < normVaults.length; i++) {
-        const v = normVaults[i];
+      // Vaults evaluate and simulate concurrently (bounded); results keep the configured vault order.
+      opportunities.push(...(await mapLimit(normVaults, SCAN_SIM_CONCURRENCY, async (v, i) => {
         const meta = ilkMeta.get(v.ilkHex);
         const rUrn = res1[urnBaseIdx + i];
         if (!meta || meta.error) {
-          opportunities.push({
+          return {
             keeper: "sky_dog_bark",
             ilk: v.ilkLabel,
             ilkBytes32: v.ilkHex,
@@ -748,12 +784,11 @@ export async function scanSkyBarkRedo({
             skipReason: meta?.error || "ILK_STATE_MISSING",
             zeroCollateralRequired: true,
             zeroFlashLoanRequired: true,
-          });
-          continue;
+          };
         }
         const cMeta = clipperMeta.get(meta.clip);
         if (!cMeta || cMeta.error || !rUrn?.success) {
-          opportunities.push({
+          return {
             keeper: "sky_dog_bark",
             ilk: v.ilkLabel,
             ilkBytes32: v.ilkHex,
@@ -763,8 +798,7 @@ export async function scanSkyBarkRedo({
             skipReason: cMeta?.error || "URN_STATE_UNREADABLE",
             zeroCollateralRequired: true,
             zeroFlashLoanRequired: true,
-          });
-          continue;
+          };
         }
 
         let inkWad;
@@ -773,7 +807,7 @@ export async function scanSkyBarkRedo({
           inkWad = decodeUint256At(rUrn.returnData, 0);
           artWad = decodeUint256At(rUrn.returnData, 1);
         } catch (err) {
-          opportunities.push({
+          return {
             keeper: "sky_dog_bark",
             ilk: v.ilkLabel,
             ilkBytes32: v.ilkHex,
@@ -783,8 +817,7 @@ export async function scanSkyBarkRedo({
             skipReason: `MALFORMED_URN_DATA: ${errText(err, 80)}`,
             zeroCollateralRequired: true,
             zeroFlashLoanRequired: true,
-          });
-          continue;
+          };
         }
 
         const evalArgs = {
@@ -827,10 +860,7 @@ export async function scanSkyBarkRedo({
           }
         }
 
-        if (!pre.executable) {
-          opportunities.push(pre);
-          continue;
-        }
+        if (!pre.executable) return pre;
 
         const callData = encodeDogBark(v.ilkHex, v.urn, kprAddr);
         const sendTx = poke
@@ -840,21 +870,20 @@ export async function scanSkyBarkRedo({
         let simGasRaw;
         let simAuctionId = null;
         try {
-          const simOut = await rpc.eth_call(tx, "latest");
-          const barkOut = poke ? (decodeAggregate3(simOut)[1]?.returnData ?? "0x") : simOut;
+          const sim = await simulateCallAndGas(scan, tx); // eth_call + eth_estimateGas in one round trip
+          const barkOut = poke ? (decodeAggregate3(sim.ret)[1]?.returnData ?? "0x") : sim.ret;
           if (barkOut !== "0x") simAuctionId = decodeUint256At(barkOut, 0).toString();
-          simGasRaw = await rpc.eth_estimateGas(tx, "latest");
+          simGasRaw = sim.gas;
         } catch (err) {
           const rev = err?.data ? decodeRevertReason(err.data) : errText(err, 120);
-          opportunities.push({ ...pre, action: "SKIP", executable: false, skipReason: `SIMULATION_FAILED: ${rev}`, tx: { to: dogAddr, data: callData } });
-          continue;
+          return { ...pre, action: "SKIP", executable: false, skipReason: `SIMULATION_FAILED: ${rev}`, tx: { to: dogAddr, data: callData } };
         }
 
         // With a poke, the estimate covers poke + bark, so the profit gate pays for both.
         const bufferedGas = mulDivUp(simGasRaw, BigInt(gasBufferBps), BPS);
         const post = evaluateSkyBark({ ...evalArgs, ...(poke ? { spotRay: BigInt(poke.pokedSpotRay) } : {}), gasUnits: bufferedGas });
 
-        opportunities.push({
+        return {
           ...post,
           ...(poke ?? {}),
           ...(poke ? { pokeBarkTx: sendTx } : {}),
@@ -864,13 +893,13 @@ export async function scanSkyBarkRedo({
           simRawGasUnits: simGasRaw.toString(),
           simBufferedGasUnits: bufferedGas.toString(),
           tx: { to: dogAddr, data: callData },
-        });
-      }
+        };
+      })));
     }
   }
 
   // ----- Phase 2: Clipper.redo() stale/expired auction scans -----
-  if (Array.isArray(auctions) && auctions.length > 0) {
+  if (hasAuctions && !scan.staleReason) {
     const normAuctions = auctions.map((a, idx) => ({
       ilkLabel: String(a.ilkLabel || a.ilk || `clip_${idx}`),
       clipper: normalizeAddress(a.clipper, `auctions[${idx}].clipper`),
@@ -896,7 +925,7 @@ export async function scanSkyBarkRedo({
       );
     }
 
-    const rRedo = await rpc.multicall3(redoCalls, mcOpts);
+    const rRedo = await scan.multicall3(redoCalls, mcOpts);
     const clipParams = new Map();
     const PER_CLIPPER = 6;
     for (let i = 0; i < uniqueClippers.length; i++) {
@@ -931,7 +960,7 @@ export async function scanSkyBarkRedo({
           { target: vatAddr2, allowFailure: true, callData: encodeCall(SKY_SELECTORS.vatIlks, padBytes32(clipParams.get(c).ilkHex)) },
           { target: spotterAddr, allowFailure: true, callData: encodeCall(SKY_SELECTORS.spotterIlks, padBytes32(clipParams.get(c).ilkHex)) },
         ]);
-        const rFeed = await rpc.multicall3(feedCalls, mcOpts);
+        const rFeed = await scan.multicall3(feedCalls, mcOpts);
         withIlk.forEach((c, k) => {
           const rv = rFeed[k * 2];
           const rs = rFeed[k * 2 + 1];
@@ -948,14 +977,14 @@ export async function scanSkyBarkRedo({
     }
 
     const auctionBase = uniqueClippers.length * PER_CLIPPER;
-    for (let i = 0; i < normAuctions.length; i++) {
-      const a = normAuctions[i];
+    // Auctions evaluate and simulate concurrently (bounded); results keep the scanned auction order.
+    opportunities.push(...(await mapLimit(normAuctions, SCAN_SIM_CONCURRENCY, async (a, i) => {
       const cp = clipParams.get(a.clipper);
       const rSale = rRedo[auctionBase + i * 2];
       const rStatus = rRedo[auctionBase + i * 2 + 1];
 
       if (!cp || cp.error || !rSale?.success) {
-        opportunities.push({
+        return {
           keeper: "sky_clipper_redo",
           ilk: a.ilkLabel,
           clipperAddress: a.clipper,
@@ -965,8 +994,7 @@ export async function scanSkyBarkRedo({
           skipReason: cp?.error || "CLIPPER_SALE_UNREADABLE",
           zeroCollateralRequired: true,
           zeroFlashLoanRequired: true,
-        });
-        continue;
+        };
       }
 
       let sale;
@@ -979,7 +1007,7 @@ export async function scanSkyBarkRedo({
           currentPriceRay = decodeUint256At(rStatus.returnData, 1);
         }
       } catch (err) {
-        opportunities.push({
+        return {
           keeper: "sky_clipper_redo",
           ilk: a.ilkLabel,
           clipperAddress: a.clipper,
@@ -989,8 +1017,7 @@ export async function scanSkyBarkRedo({
           skipReason: `MALFORMED_AUCTION_DATA: ${errText(err, 80)}`,
           zeroCollateralRequired: true,
           zeroFlashLoanRequired: true,
-        });
-        continue;
+        };
       }
 
       const pre = evaluateClipperRedo({
@@ -1019,21 +1046,16 @@ export async function scanSkyBarkRedo({
         minProfitUsdWad,
       });
 
-      if (!pre.executable) {
-        opportunities.push(pre);
-        continue;
-      }
+      if (!pre.executable) return pre;
 
       const callData = encodeClipperRedo(a.auctionId, kprAddr);
       const tx = { from: kprAddr, to: a.clipper, data: callData };
       let simGasRaw;
       try {
-        await rpc.eth_call(tx, "latest");
-        simGasRaw = await rpc.eth_estimateGas(tx, "latest");
+        simGasRaw = (await simulateCallAndGas(scan, tx)).gas; // eth_call + eth_estimateGas in one round trip
       } catch (err) {
         const rev = err?.data ? decodeRevertReason(err.data) : errText(err, 120);
-        opportunities.push({ ...pre, action: "SKIP", executable: false, skipReason: `SIMULATION_FAILED: ${rev}`, tx: { to: a.clipper, data: callData } });
-        continue;
+        return { ...pre, action: "SKIP", executable: false, skipReason: `SIMULATION_FAILED: ${rev}`, tx: { to: a.clipper, data: callData } };
       }
 
       const bufferedGas = mulDivUp(simGasRaw, BigInt(gasBufferBps), BPS);
@@ -1064,21 +1086,22 @@ export async function scanSkyBarkRedo({
         minProfitUsdWad,
       });
 
-      opportunities.push({
+      return {
         ...post,
         action: post.executable ? "SIMULATED_READY" : "SKIP",
         simulated: true,
         simRawGasUnits: simGasRaw.toString(),
         simBufferedGasUnits: bufferedGas.toString(),
         tx: { to: a.clipper, data: callData },
-      });
-    }
+      };
+    })));
   }
 
   return {
     keeper: "sky_bark_redo",
-    chainId: expectedChainId.toString(),
+    chainId: scan.chainId.toString(),
     blockNumber: block.number.toString(),
+    blockHash: block.hash,
     blockTimestampS: block.timestamp.toString(),
     baseFeeWei: baseFeeWei.toString(),
     scannedVaults: Array.isArray(vaults) ? vaults.length : 0,

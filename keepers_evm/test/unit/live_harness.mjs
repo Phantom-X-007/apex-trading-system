@@ -17,6 +17,8 @@ import {
 } from "../../evm_live_signer.mjs";
 
 export const RPC_URL = "https://rpc.live.invalid/v2/SECRET_TOKEN_SHOULD_NEVER_LEAK";
+/** A second read provider (another host) answering from the SAME mock chain state (the armed two-host preflight). */
+export const RPC_URL_B = "https://rpc2.live.invalid/v2/SECOND_SECRET_TOKEN";
 export const RELAY_URL = "https://relay.live.invalid";
 export const RELAY2_URL = "https://relay2.live.invalid";
 export const SEQUENCER_URL = "https://seq.live.invalid";
@@ -38,6 +40,26 @@ export const wordAddr = (a) => String(a).toLowerCase().replace(/^0x/, "").padSta
 
 /** The OP Stack GasPriceOracle predeploy (stated here, not imported: the harness must not depend on what it tests). */
 export const OP_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f";
+/** Multicall3 and its getBlockNumber() selector: the keeper runner reads the signer-side head with it before forwarding. */
+export const MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11";
+export const GET_BLOCK_NUMBER = "0x42cbb15c";
+
+/**
+ * `Multicall3.aggregate3([getChainId(), getBlockNumber(), getLastBlockHash()])`, every call on Multicall3 itself and
+ * allowFailure false: the batch the keeper runner reads the signer head with on every read URL (encoded here by hand).
+ */
+export const SIGNER_HEAD_BATCH = (() => {
+  const tuple = (sel) => `${wordAddr(MULTICALL3)}${word(0)}${word(96)}${word(4)}${sel.slice(2).padEnd(64, "0")}`;
+  const sels = ["0x3408e470", "0x42cbb15c", "0x27e86d6e"];
+  return `0x82ad56cb${word(32)}${word(3)}${word(96)}${word(96 + 160)}${word(96 + 320)}${sels.map(tuple).join("")}`;
+})();
+
+/** An aggregate3 return of all-successful one-word results. */
+export function aggregate3WordsReturn(values) {
+  const tuples = values.map((v) => `${word(1)}${word(64)}${word(32)}${word(v)}`);
+  const heads = values.map((_, i) => word(values.length * 32 + i * 128));
+  return `0x${word(32)}${word(values.length)}${heads.join("")}${tuples.join("")}`;
+}
 
 const SEL = {
   operator: functionSelector("operator()"),
@@ -54,6 +76,8 @@ const SEL = {
  * The OP Stack GasPriceOracle predeploy is answered before onCall: getL1FeeUpperBound -> state.l1FeeUpperBoundWei
  * (default 1 wei, so a rollup session that predates the L1 fee gate still has a fee source; set a bigint to price it,
  * null to make the oracle revert, or a string to return that raw result) and getOperatorFee -> state.operatorFeeWei.
+ * Multicall3 getBlockNumber() at "latest" -> state.headNumber (state.signerHeadNumber when set; a string is returned raw,
+ * null makes it revert).
  * Every oracle call is logged in state.l1FeeLog as { fn, arg }.
  * W68 round 8 (R7-2b): the head's timestamp is state.headTimestamp (seconds) when set, else the clock now() (ms; default
  * the wall clock) at the moment of the read, so a test that never injects a clock can never age into STALE_HEAD
@@ -135,6 +159,18 @@ export function createMockEvm({
           if (v === null) return { error: { code: 3, message: "execution reverted" } };
           return { result: typeof v === "bigint" ? `0x${word(v)}` : v };
         }
+        if (to === MULTICALL3 && call.data === GET_BLOCK_NUMBER) {
+          const h = state.signerHeadNumber === undefined ? state.headNumber : state.signerHeadNumber;
+          if (h === null) return { error: { code: 3, message: "execution reverted" } };
+          return { result: typeof h === "bigint" ? `0x${word(h)}` : h };
+        }
+        if (to === MULTICALL3 && String(call.data).toLowerCase() === SIGNER_HEAD_BATCH) {
+          const h = state.signerHeadNumber === undefined ? state.headNumber : state.signerHeadNumber;
+          if (h === null) return { error: { code: 3, message: "execution reverted" } };
+          if (typeof h !== "bigint") return { result: h };
+          const chain = state.signerHeadChainId === undefined ? BigInt(state.chainId) : state.signerHeadChainId;
+          return { result: aggregate3WordsReturn([chain, h, 0xabcdefn]) };
+        }
         if (state.executor && to === state.executor) {
           if (call.data === SEL.operator) return { result: `0x${wordAddr(state.signer.address)}` };
           if (call.data === SEL.paused) return { result: `0x${word(state.paused ? 1 : 0)}` };
@@ -168,7 +204,7 @@ export function createMockEvm({
     const rawBody = init.body;
     const body = JSON.parse(rawBody);
     const host = new URL(url).host;
-    if (host === "rpc.live.invalid") return reply(body.id, handleRead(body));
+    if (host === "rpc.live.invalid" || host === "rpc2.live.invalid") return reply(body.id, handleRead(body));
     if (host === "relay.live.invalid" || host === "relay2.live.invalid") return reply(body.id, handleRelay(url, body, init.headers, rawBody));
     if (host === "seq.live.invalid") return reply(body.id, handleSequencer(body));
     throw new Error(`unexpected host ${host}`);

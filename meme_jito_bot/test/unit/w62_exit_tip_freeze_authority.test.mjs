@@ -30,7 +30,7 @@ import {
   mintFreezeAuthorityPolicy,
   token2022MintPolicy,
 } from '../../meme_live_executor.mjs';
-import { stampDecisions } from './w67_live_risk_helpers.mjs';
+import { landAndAdvance, stampDecisions } from './w67_live_risk_helpers.mjs';
 import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
 import { createAtaIdempotentIx } from '../../../sol_jito_bot/sol_live_executor.mjs';
 import { FAKE_BLOCK_ENGINE_URL, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
@@ -51,7 +51,7 @@ const STATIC_TIP = 11_500n; // calibrateTip(STATIC_TIP_FLOOR_P50_LAMPORTS) = 10,
 /** 82-byte base mint; `freeze` = COption tag (0 None, 1 Some, else invalid) written at byte 46 with a non-zero key. */
 function baseMint({ freeze = 0, initialized = 1 } = {}) {
   const buf = Buffer.alloc(82);
-  buf.writeUInt32LE(1, 0); // mint authority Some (irrelevant to the freeze check)
+  // mint_authority stays None (bytes 0..4 = 0): since W69 the buy policy refuses a live mint authority as well
   buf[44] = 6; // decimals
   buf[45] = initialized; // is_initialized
   buf.writeUInt32LE(freeze, 46);
@@ -215,7 +215,7 @@ async function openPosition(net, live, held = HELD) {
   assert.equal(net.calls.sentBundles.length, 1, 'the buy went out');
   const buy = sentTx(net, 0);
   assert.equal(buy.sell, false);
-  net.land(buy.sig);
+  landAndAdvance(net, buy.sig);
   net.setTokenAccount(TOKEN_ATA, { mint: MINT, owner: PAYER, amount: held });
   net.scenario.tokenHeld = held;
   await live.tick({ force: true });

@@ -241,7 +241,7 @@ test("KEEPERS-A-2 repro: a mistyped pool that returns a positive word but pays n
   const { live, breaker } = await openKeeperRunnerLive(dir, mock, lagFetch(mock, { balanceAt: () => 7n * WAD, probeLog }));
   try {
     const keepers = { curve_pegkeeper_v2: { opportunities: [pegOpportunity] } };
-    const r1 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+    const r1 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD });
     assert.equal(r1.broadcast, 1, JSON.stringify(r1.results));
     const probe = live.session.journal(1).record().realizedProbe;
     assert.equal(probe.to, LP.toLowerCase(), "P0: the probe reads the Curve LP token resolved via PegKeeper.pool(), never the PegKeeper");
@@ -254,7 +254,7 @@ test("KEEPERS-A-2 repro: a mistyped pool that returns a positive word but pays n
     assert.ok(b.rollingGasUsdWad >= 7n * WAD, "0.00252 ETH x $3,000 = $7.56 charged");
     assert.equal(live.session.journal(1).record(), null, "the record is still settled exactly once");
     assert.ok(probeLog.length >= 2 && probeLog.every((e) => e.to === LP.toLowerCase()), "every balanceOf probe went to the LP token");
-    const r2 = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+    const r2 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD });
     assert.equal(r2.broadcast, 0);
     assert.equal(r2.results[0].outcome, "BREAKER", "nothing more is signed");
   } finally {
@@ -270,7 +270,7 @@ test("KEEPERS-A-2: a winning streak (realised reward above gas) is never charged
   try {
     const keepers = { curve_pegkeeper_v2: { opportunities: [pegOpportunity] } };
     for (let i = 0; i < 6; i++) {
-      const r = await live.execute({ keepers, ethPriceUsdWad: 3_000n * WAD });
+      const r = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD });
       assert.equal(r.broadcast, 1, `win ${i}: ${JSON.stringify(r.results)}`);
       minedBlocks.push(mock.state.headNumber + 1n);
       mock.mine(r.results[0].txHash, 1, 210_000n, 12n * GWEI);
