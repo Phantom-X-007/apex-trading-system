@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { main } from "../../keeper_runner.mjs";
 import { makeEvmRpc } from "../../evm_rpc.mjs";
+import { attestingFetch } from "./attested_multicall_fixture.mjs";
 import { delay, headFrame, makeFakeWs, readPushStatus, signalListeners, startSpam, waitFor, within } from "./push_starvation_harness.mjs";
 
 const RPC_DELAY_MS = 35;
@@ -25,11 +26,13 @@ function slowEthRpc() {
     const b = JSON.parse(init.body);
     const nowS = Math.floor(Date.now() / 1000);
     const result = b.method === "eth_chainId" ? "0x1"
-      : b.method === "eth_getBlockByNumber" ? { number: "0x100", timestamp: `0x${nowS.toString(16)}`, baseFeePerGas: "0x3b9aca00", gasLimit: "0x1c9c380" }
+      : b.method === "eth_getBlockByNumber" ? { number: "0x100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${nowS.toString(16)}`, baseFeePerGas: "0x3b9aca00", gasLimit: "0x1c9c380" }
       : "0x";
     return { status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: b.id, result }) };
   };
-  return { calls, rpc: makeEvmRpc("https://eth-rpc.example.invalid/v2/RPC_SECRET", { fetchImpl }) };
+  // PR #731: the runner refuses an injected client not bound to its chain (no fetch at all), a scan head carries its hash
+  // and every scan batch is attested in-batch; bound + attesting, every cycle really awaits the slow mock RPC again.
+  return { calls, rpc: makeEvmRpc("https://eth-rpc.example.invalid/v2/RPC_SECRET", { expectedChainId: 1, fetchImpl: attestingFetch(fetchImpl) }) };
 }
 
 async function startRun({ pollMs, maxCycles } = {}) {

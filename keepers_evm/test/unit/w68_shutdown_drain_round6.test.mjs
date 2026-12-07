@@ -19,7 +19,8 @@ import { keeperLiveSpec } from "../../keeper_live_plans.mjs";
 import { CHAINLINK_ETH_USD_MAINNET, createCoalescedLoop, main as runKeeperMain } from "../../keeper_runner.mjs";
 import { MULTICALL3_ADDRESS, encodeDynamicBytes, makeEvmRpc, padBool, padUint256 } from "../../evm_rpc.mjs";
 import * as PT from "../../push_trigger.mjs";
-import { GWEI, armedEnv, createMockEvm, tempDir, word, writeKeyFile } from "./live_harness.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm, tempDir, word, writeKeyFile } from "./live_harness.mjs";
+import { attestingFetch } from "./attested_multicall_fixture.mjs";
 
 const WAD = 10n ** 18n;
 const POOL = "0x9999999999999999999999999999999999999991";
@@ -53,14 +54,18 @@ function encodeAggregate3Output(results) {
   return `0x${padUint256(32n)}${padUint256(BigInt(tuples.length))}${heads.join("")}${tuples.join("")}`;
 }
 
-/** The read-only scan plane: one PegKeeperV2 pool that is SIMULATED_READY (same fixture as wave58_evm_live_signer). */
+/**
+ * The read-only scan plane: one PegKeeperV2 pool that is SIMULATED_READY (same fixture as wave58_evm_live_signer, kept
+ * in step with PR #731: bound to chain 1, its head carries a hash, every scan batch is attested in-batch).
+ */
 function pegKeeperScanRpc(blockTs) {
   return makeEvmRpc("https://eth.example.invalid/v2/SCAN_SECRET_TOKEN", {
-    fetchImpl: async (_url, init) => {
+    expectedChainId: 1, // as keeper_runner builds its clients
+    fetchImpl: attestingFetch(async (_url, init) => {
       const body = JSON.parse(init.body);
       const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
       if (body.method === "eth_chainId") return ok("0x1");
-      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
+      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
       if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
       if (body.method === "eth_call") {
         const tx = body.params[0];
@@ -80,7 +85,7 @@ function pegKeeperScanRpc(blockTs) {
         return ok(`0x${padUint256(50n * WAD)}`);
       }
       throw new Error(`unexpected ${body.method}`);
-    },
+    }),
   });
 }
 
@@ -156,13 +161,15 @@ test("createCoalescedLoop.idle(): resolves after the in-flight run (and its queu
 test("keeper_runner armed SIGTERM mid-cycle: the lock is held until the cycle finishes; a replacement cannot sign nonce 0 concurrently (Gemini EVM repro)", async () => {
   const dir = tempDir("w68-r6-keeper-drain-");
   const blockTs = 1_700_050_000n;
-  const mock = createMockEvm({ onCall: ({ to }) => (to === POOL ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
+  // PR #731 review r6 P1-1: the signer's head is the scan's (0x1400100): a plan priced past signer head + 1 is refused
+  const mock = createMockEvm({ headNumber: 0x1400100n, onCall: ({ to }) => (to === POOL ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
   const hold = holdFirstEstimate(mock);
   const stateDir = path.join(dir, "state", "keepers_evm");
   const lockDir = path.join(dir, "locks");
   const keyFile = writeKeyFile(dir);
   const pools = JSON.stringify([{ id: "crvusd-usdc", address: POOL }]);
-  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_PEGKEEPER_POOLS_JSON: pools, KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
+  // PR #731 review r5: an armed chain reads its signer head from two providers on distinct hosts (main()'s preflight)
+  const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: pools, KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
   const lines = [];
   const baseSignals = signalListeners();
   let replacement = null;
@@ -216,7 +223,10 @@ test("keeper_runner SIGTERM with a hung cycle: the drain is bounded (exit code 4
   const hang = deferred();
   const baseSignals = signalListeners();
   const errs = [];
-  const hungRpc = makeEvmRpc("https://eth.example.invalid/v2/HUNG", {
+  // PR #731: the runner refuses an injected client not bound to the chain it scans (at once, no read), so each chain
+  // gets its own bound client; both hang on their first read.
+  const hungRpc = (expectedChainId) => makeEvmRpc("https://eth.example.invalid/v2/HUNG", {
+    expectedChainId,
     fetchImpl: async () => {
       await hang.promise;
       throw new Error("released");
@@ -225,8 +235,8 @@ test("keeper_runner SIGTERM with a hung cycle: the drain is bounded (exit code 4
   let run = null;
   try {
     run = runKeeperMain(["--poll-ms", "60000", "--state-dir", dir], { KEEPER_LIVE_ARMED: "0" }, {
-      ethRpc: hungRpc,
-      baseRpc: hungRpc,
+      ethRpc: hungRpc(1),
+      baseRpc: hungRpc(8453),
       stdout: { write: () => {} },
       stderr: { write: (s) => errs.push(s) },
       shutdownDrainTimeoutMs: 60,
