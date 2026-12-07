@@ -3563,6 +3563,20 @@ export const KEEPER_ETH_GAS_CHAIN_IDS = Object.freeze(new Set([1, 11155111, 8453
 export function keeperNativeUsdResolver(env, armedChainIds) {
   const ids = [...new Set([...(armedChainIds ?? [])].filter((cid) => Number.isSafeInteger(cid) && cid > 0))];
   const single = ids.length === 1 ? ids[0] : null;
+  // Round 3 (review R2-1 / R2-2): a price is the divisor of every revert the breaker charges, so "0" would charge $0
+  // (the breaker could never trip) and a misspelt suffix (KEEPER_NATIVE_USD_043114, _0xa86a, _avax) would silently fall
+  // back to the global ETH price. Every set KEEPER_NATIVE_USD[_<chainId>] must be > 0 with a canonical decimal chain id.
+  for (const [key, raw] of Object.entries(env ?? {})) {
+    const m = /^KEEPER_NATIVE_USD(?:_(.*))?$/.exec(key);
+    if (!m || raw === undefined || raw === null || String(raw).trim() === "") continue;
+    if (m[1] !== undefined && !(/^[1-9]\d{0,15}$/.test(m[1]) && Number.isSafeInteger(Number(m[1])))) {
+      throw new LiveSignerError("CONFIG_INVALID", `${key}: the suffix must be a decimal chain id (e.g. KEEPER_NATIVE_USD_43114)`);
+    }
+    const micro = m[1] === undefined
+      ? nativeUsdMicroFromEnv(env, "KEEPER", null)
+      : nativeUsdMicroForChain({ ...env, KEEPER_NATIVE_USD: "" }, "KEEPER", Number(m[1]), null);
+    if (micro === null || micro <= 0n) throw new LiveSignerError("CONFIG_INVALID", `${key} must be a USD price > 0`);
+  }
   const perChainEnv = { ...env, KEEPER_NATIVE_USD: "" };
   const global = nativeUsdMicroFromEnv(env, "KEEPER", null);
   const own = new Map(ids.map((cid) => [cid, nativeUsdMicroForChain(perChainEnv, "KEEPER", cid, null)]));
@@ -3626,7 +3640,9 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
   const bridge = {
     check: () => breaker.check(),
     recordRevert: ({ chainId, gasCostWei, outcome = "REVERTED" } = {}) => {
-      const usdMicro = nativeUsdFor(chainId, state.ethUsdWad) ?? LAST_RESORT_NATIVE_USD_MICRO;
+      // a non-positive price would charge $0 and the breaker could never trip: treat it as missing (review R2-1)
+      const priced = nativeUsdFor(chainId, state.ethUsdWad);
+      const usdMicro = typeof priced === "bigint" && priced > 0n ? priced : LAST_RESORT_NATIVE_USD_MICRO;
       breaker.recordRevert({ gasUsdWad: weiToUsdUnits(gasCostWei, usdMicro, 18), reason: BREAKER_REASONS[outcome] ?? "LIVE_TX_REVERTED" });
     },
     recordSuccess: () => breaker.recordSuccess(),
