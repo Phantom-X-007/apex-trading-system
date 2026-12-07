@@ -13,6 +13,7 @@ import { FN_BALANCE_OF, USD_MICRO, callMany, defineFn, quantityToBig, toQuantity
 import { SUPPORTED_CHAINS, getPlanSizingModel } from "./psm_depeg_scanner.mjs";
 import { OP_GAS_PRICE_ORACLE, isValidAddress, l1FeeModelOf } from "../keepers_evm/evm_live_signer.mjs";
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
+import { depegRouteForPlan } from "./depeg_live_plans.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
 /** W69 round 3: a non-zero 20-byte address, lower / upper case or valid EIP-55 (a bad checksum is refused). */
@@ -159,7 +160,7 @@ export function createDepegProductionSizing({ routes, rpcByChain, nativeUsdFor, 
     return chainOk.get(chainName);
   };
   const sizeOne = async (plan) => {
-    const route = routes?.get?.(lc(plan?.opportunityId));
+    const route = depegRouteForPlan(routes, plan);
     if (!route || route.path !== "FLASH_STEPS" || route.flash?.amount !== "FROM_PLAN") return null;
     const veto = (vetoReason, extra = {}) => ({ chainId: plan.chainId, vetoReason, ...extra });
     const model = getPlanSizingModel(plan);

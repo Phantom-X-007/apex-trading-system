@@ -1610,7 +1610,12 @@ function strictFeeOnTransferBp(raw) {
 /**
  * Build hook-safety / OEV / revm gate inputs strictly from a candidate's own data. `revm` is only set when the
  * candidate carries a real simulation record (`cand.simulation` with `simReverted`, `gasUsed`, `blockNumber` and
- * out amounts); `oev` only when the candidate carries every OEV number. Never fabricates defaults.
+ * out amounts) AND the cycle observed a real chain head (`headBlockNum`, a positive safe integer read from the
+ * scan RPC); `oev` only when the candidate carries every OEV number. Never fabricates defaults.
+ *
+ * W69 head fail-closed: the revm pre-gate judges a simulation's block against the chain head. With no observed head
+ * there is nothing to judge it against, so the simulation is NOT handed to the gate (no invented block number, no
+ * `sim.blockNumber` compared against itself) and `revmProblem` is "NO_CHAIN_HEAD": the gate refuses the candidate.
  */
 export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, hookAllowlist = null, feedRow = null } = {}) {
   let hasHook = false;
@@ -1705,7 +1710,9 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
     typeof sim.expectedOutAmount === "bigint" &&
     typeof sim.simulatedOutAmount === "bigint" &&
     typeof sim.minOutAmount === "bigint";
-  const revm = simOk
+  const chainHead = observedChainHead(headBlockNum);
+  const revmProblem = simOk && chainHead === null ? "NO_CHAIN_HEAD" : null;
+  const revm = simOk && chainHead !== null
     ? {
         chain: String(cand.chain || "base").toLowerCase(),
         simEngine: sim.simEngine || "local_revm",
@@ -1721,13 +1728,19 @@ export function buildHookOevGateInputs(cand, { evalNowMs, headBlockNum = null, h
         simulatedOutAmount: sim.simulatedOutAmount,
         minOutAmount: sim.minOutAmount,
         simStateBlock: Number(sim.blockNumber),
-        headBlock: headBlockNum ?? Number(sim.blockNumber),
+        headBlock: chainHead,
         simTsMs: Number(sim.simTsMs ?? evalNowMs),
         nowMs: evalNowMs,
         feeOnTransferOrHookBp: hook.feeOnTransferBp + dynamicHookFeeBp,
       }
     : null;
-  return { hook, oev, requireOev: isOev, revm, v4Pools, hookProblem };
+  return { hook, oev, requireOev: isOev, revm, v4Pools, hookProblem, revmProblem };
+}
+
+/** The cycle's observed chain head as a positive safe integer, or null (missing, malformed or out of range). */
+function observedChainHead(headBlockNum) {
+  const n = typeof headBlockNum === "bigint" ? Number(headBlockNum) : headBlockNum;
+  return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
 export function evaluateUniv4FluidWithHookOevGate(params = {}) {
@@ -2206,7 +2219,10 @@ export async function runScanOnce({
     ];
 
     const evalNowMs = Math.max(1, Math.floor(scanAtMs));
-    const headBlockNum = headNumber !== null ? Number(headNumber) : 25_000_100;
+    // W69: the revm pre-gate's head is the head this cycle read from the scan RPC, or nothing. With no head the gate
+    // gets no simulation to judge (buildHookOevGateInputs) and every evaluation of the cycle carries NO_CHAIN_HEAD:
+    // it never gets a placeholder block number.
+    const headBlockNum = headNumber !== null ? Number(headNumber) : null;
 
     for (const cand of candidates) {
       // Wave 58: the hook / OEV / revm gate only receives facts about THIS candidate (its decoded hook flags, its
@@ -2219,7 +2235,7 @@ export async function runScanOnce({
       try {
         const feedRow = feedRowOf.get(cand) ?? cand;
         const gateChainId = strictChainId(feedRow?.execution?.chainId ?? feedRow?.chainId);
-        const { v4Pools, hookProblem, ...gateInputs } = buildHookOevGateInputs(cand, {
+        const { v4Pools, hookProblem, revmProblem, ...gateInputs } = buildHookOevGateInputs(cand, {
           evalNowMs, headBlockNum, feedRow, hookAllowlist: cfg.hookAllowlists?.get(gateChainId) ?? new Set(),
         });
         const gateRes = evaluateUniv4FluidWithHookOevGate({ ...gateInputs, env: { UNIV4_FLUID_LIVE_ARMED: "0" } });
@@ -2230,7 +2246,10 @@ export async function runScanOnce({
           oevEvPassed: gateRes.oevEvPassed,
           revmGateVerified: gateRes.revmGateVerified,
           simulationEvidence: gateInputs.revm ? "CANDIDATE_SIMULATION" : "NONE",
-          reasons: [...new Set([...(gateInputs.revm ? [] : ["NO_SIMULATION_EVIDENCE"]), ...gateRes.reasons, ...(hookProblem ? [hookProblem] : [])])],
+          reasons: [...new Set([
+            ...(gateInputs.revm ? [] : [revmProblem ?? "NO_SIMULATION_EVIDENCE"]), ...(headBlockNum === null ? ["NO_CHAIN_HEAD"] : []),
+            ...gateRes.reasons, ...(hookProblem ? [hookProblem] : []),
+          ])],
           v4Pools,
         });
       } catch (err) {

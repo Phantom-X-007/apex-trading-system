@@ -13,7 +13,9 @@ and `*_LIVE_ARMED=1`.
 | file | variable | bot loader | targets | chains |
 | --- | --- | --- | --- | --- |
 | `stablecoin_depeg_bot/targets/depeg_pools.json` | `STABLE_DEPEG_POOLS_FILE` | `buildConfig` -> `scanStableDepegs` | 5 specs (4 + 1) | 1, 42161 |
-| `stablecoin_depeg_bot/targets/token_allowlist.proposed.json` | `STABLE_DEPEG_TOKEN_ALLOWLIST_JSON` (proposal, left blank in `env.example`) | `loadDepegTokenAllowlist` | 7 tokens | 1, 42161 |
+| `stablecoin_depeg_bot/targets/token_allowlist.proposed.json` | the proposal the active allowlist below is checked against | `loadDepegTokenAllowlist` | 7 tokens | 1, 42161 |
+| `stablecoin_depeg_bot/targets/token_allowlist.json` | `STABLE_DEPEG_TOKEN_ALLOWLIST_FILE` (active, owner-approved) | `resolveDepegTargetFiles` -> `loadDepegTokenAllowlist` | 7 tokens | 1, 42161 |
+| `stablecoin_depeg_bot/targets/depeg_routes.json` | `STABLE_DEPEG_EXECUTION_ROUTES_FILE` (owner-approved) | `resolveDepegTargetFiles` -> `loadDepegRoutes` | 9 V3 routes | 1, 42161 |
 | `stablecoin_depeg_bot/targets/owner_book.tokens.json` | `scripts/generate_bot_routes.mjs --owner-book` | route generator | 7 tokens | 1, 42161 |
 | `keepers_evm/targets/pegkeeper_pools.json` | `KEEPER_PEGKEEPER_POOLS_FILE` (new; or paste into `KEEPER_PEGKEEPER_POOLS_JSON`) | `loadRunnerConfig` -> `scanPegKeepersV2` | 2 PegKeeperV2 rows | 1 |
 
@@ -40,11 +42,51 @@ the session closes and the runner exits 2 (`PEGKEEPER_NOT_VERIFIED`). Measured a
 two committed rows verify in 1.3-2.1 s per URL (40 `eth_call`s in 6 sequential stages, URLs in parallel), once per
 armed start, never on the scan or signing path.
 
+## Depeg routes and the active token allowlist (owner-approved)
+
+The owner approved routes and the token list for `stablecoin_depeg_bot`. `generate_depeg_routes.mjs` builds one V3 route
+per (pool, scan direction) from the committed pools file and owner book, keyed `"<opportunityId>:<DIRECTION>"` with a
+matching `direction`. The bot binds a plan only to the route for the direction the scanner chose (`resolveDepegRoute`;
+`ROUTE_DIRECTION_MISMATCH` otherwise), so a plan never runs the reverse leg order. A plain `"<opportunityId>"` key without
+`direction` keeps its old any-direction meaning.
+
+| pool | chain | directions | flash (primary, sized among MORPHO / BALANCER / UNIV4) | legs |
+| --- | --- | --- | --- | --- |
+| USDC/USDT Curve x UniV3 1 bp | 1 | both | USDC, FROM_PLAN | Curve `exchange(0,1)` / UniV3 via SwapRouter02, fee 100 |
+| BOLD/USDC Curve x UniV3 5 bp | 1 | both | BOLD, FROM_PLAN | Curve `exchange(0,1)` / UniV3 fee 500 |
+| USDe/USDC Curve x UniV3 1 bp | 1 | both | USDe, FROM_PLAN | Curve `exchange(0,1)` / UniV3 fee 100 |
+| DAI LitePSM x UniV3 1 bp | 1 | REDEEM_VIA_PSM only | DAI, fixed 10,000 | `buyGem(gemAmt 10,000 USDC)` at tout 0, then UniV3 USDC->DAI |
+| USDC/USDT0 Curve x UniV3 1 bp | 42161 | both | USDC, FROM_PLAN | Curve `exchange(0,1)` / UniV3 fee 100 |
+
+The LitePSM route borrows DAI (not USDC as the scanner models it) because `buyGem` takes a fixed `gemAmt` and has no
+live-amount patch: borrowing DAI makes every amount exact (`gemAmt x to18ConversionFactor x (1 + tout)` = the loan). The
+flash sizer skips fixed routes (`NOT_SIZED`). The PSM mint direction (`sellGem`) has no route; the pools file keeps
+`mintCapRemainingUsdMicro: "0"`.
+
+New addresses (each verified on chain at the pinned block; rows in `depeg_routes.provenance.json`): Uniswap SwapRouter02
+(`factory()` = the verified UniswapV3Factory, `WETH9()` = the canonical wrapped native), Morpho Blue (`DOMAIN_SEPARATOR()`
+= the EIP-712 domain of the chain id and the address), Balancer V2 Vault (`WETH()`, `getProtocolFeesCollector()` = the
+balancer-deployments value) and the Uniswap V4 PoolManager (code, `owner()`; listed in the Uniswap v4 deployments page).
+Per pool: `token0()` / `token1()`, `fee()`, `factory.getPool(token0, token1, fee)` = the scanned pool (so SwapRouter02's
+`(tokenIn, tokenOut, fee)` resolves to it), Curve `coins(i)` and both `get_dy` directions plus the `exchange(int128,
+int128,uint256,uint256)` selector in the bytecode, LitePSM `gem()` / `dai()` / `pocket()` / `tin()` / `tout()` /
+`to18ConversionFactor()`. `tests/node/w69_depeg_routes_generator_crosscheck.test.mjs` shows
+`scripts/generate_bot_routes.mjs` (unchanged) drafts the same Curve x UniV3 steps.
+
+`STABLE_DEPEG_TOKEN_ALLOWLIST_FILE` / `STABLE_DEPEG_EXECUTION_ROUTES_FILE` follow the `KEEPER_PEGKEEPER_POOLS_FILE` rules:
+`main()` inlines them into the `*_JSON` variables before anything reads the env; a file plus a non-blank `*_JSON`, a
+symlink, a non-regular or over-256 KiB file, invalid JSON or a table the loader refuses exits 2 before any I/O.
+
+Arming still needs the owner's yes, `STABLE_DEPEG_LIVE_ARMED=1` and this bot's own deployed V3 executor
+(`STABLE_DEPEG_EXECUTOR_V3_ADDRESS_<id>`; none exists) whose `allowedTargets` include the Curve pools, SwapRouter02 and
+the LitePSM. All existing gates are unchanged.
+
 ## Regenerate
 
 ```
 node stablecoin_depeg_bot/targets/generate_depeg_targets.mjs [--rpc-1 URL] [--rpc-8453 URL] [--rpc-42161 URL] [--min-tvl-usd 50000]
 node keepers_evm/targets/generate_pegkeeper_targets.mjs [--rpc-1 URL] [--action-delay 0xPegKeeper=seconds,...]
+node stablecoin_depeg_bot/targets/generate_depeg_routes.mjs [--rpc-1 URL] [--rpc-42161 URL]
 ```
 
 Both are read-only: `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber`, `eth_getCode` and `eth_call` through the
@@ -103,15 +145,14 @@ Live evidence (2026-12-07):
 ## Owner asks (defaults are conservative)
 
 1. **Trade vs watch.**
-   - Depeg specs are scan-only. Only opportunityIds you give a `STABLE_DEPEG_EXECUTION_ROUTES_JSON` route can execute
-     (draft routes with `scripts/generate_bot_routes.mjs --bot stablecoin_depeg_bot --bot-config stablecoin_depeg_bot/targets/depeg_pools.json --owner-book stablecoin_depeg_bot/targets/owner_book.tokens.json`,
-     after adding prices / floors / routers / flash providers to a copy of the owner book).
+   - Depeg specs now have owner-approved routes (`depeg_routes.json`, section above); they still execute only once armed
+     with this bot's own executor.
    - PegKeeper rows have no watch flag: armed, every row is an allowed `update()` target. Remove a row to stop acting on
      it.
 2. **Size caps.** No spec sets `minFlashUsdMicro` / `maxFlashUsdMicro`, so the scanner defaults apply
    (10k-2M / 5k-2M USD, capped by depth). `KEEPER_PEG_MIN_PROFIT_USD` and the gas breakers are unchanged.
-3. **Tokens allowed.** `token_allowlist.proposed.json` is a proposal. `STABLE_DEPEG_TOKEN_ALLOWLIST_JSON` stays blank (it
-   is needed only to arm).
+3. **Tokens allowed.** Owner-approved: `token_allowlist.json` (all 7 proposed tokens) is the active allowlist through
+   `STABLE_DEPEG_TOKEN_ALLOWLIST_FILE`.
 4. **PSM mint direction.** It is off: `mintCapRemainingUsdMicro: "0"`.
 5. **TVL floor.** 50,000 USD per leg. Lower it with `--min-tvl-usd` to watch thinner pools.
 6. **PegKeeper reward valuation.** `rewardTokenPriceUsd: "1"` slightly undervalues LP tokens with a virtual price

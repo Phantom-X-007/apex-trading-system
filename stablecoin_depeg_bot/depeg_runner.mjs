@@ -66,7 +66,10 @@ import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const DEPEG_SOAK_METRICS = new SoakMetrics();
 import { createDepegProductionSizing, parseFlashUsdMicroToRaw, rebindDepegRouteFlash } from "./depeg_lender_liquidity.mjs";
-import { buildDepegLivePlans, depegLiveSpec, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, isDryRunAtomicDepegRoute, loadDepegRoutes, loadDepegTokenAllowlist } from "./depeg_live_plans.mjs";
+import {
+  buildDepegLivePlans, depegLiveSpec, depegRoutePredicate, hasDepegTokenAllowlistFor, isBindableAtomicDepegRoute, isDryRunAtomicDepegRoute,
+  loadDepegRoutes, loadDepegTokenAllowlist, resolveDepegTargetFiles, selectDepegCycleRoutes,
+} from "./depeg_live_plans.mjs";
 import {
   SCHEMA as DEPEG_OPTIMIZER_SCHEMA,
   computeDepegGasAccounting,
@@ -713,7 +716,7 @@ export async function runCycle({
     const inferred = inferRedemptionRailForPlan(plan);
     // R-118 / KEEPERS-B-2: a plan bound to an owner atomic V3 route (ends flat, on-chain minProfit) is judged by the
     // atomic gate (hard broken-peg breaker + scanner hurdle); anything else keeps the full redemption-solvency gate.
-    const atomicRoute = atomicRouteOf !== null && atomicRouteOf(plan.opportunityId) === true;
+    const atomicRoute = atomicRouteOf !== null && atomicRouteOf(plan.opportunityId, plan.direction) === true;
     const gated = atomicRoute
       ? evaluateAtomicDepegRouteGate({
           asset: inferred.asset,
@@ -1637,26 +1640,29 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
     },
   });
   const executorByChain = new Map([...armedConfig.chains.values()].filter((c) => c.executorV3).map((c) => [c.chainId, c.executorV3]));
-  // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime).
-  const atomicRouteIds = new Set([...routes].filter(([, r]) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist })).map(([k]) => k));
+  // P2-2: only routes that bind on an armed executor count as atomic (routes are fixed for the process lifetime). W69:
+  // judged on the route for the plan's own direction (resolveDepegRoute).
+  const isAtomicRoute = depegRoutePredicate(routes, (r) => isBindableAtomicDepegRoute(r, { executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist }));
   return {
     signerAddress: session.signerAddress,
     chains: session.chains,
     session,
-    isAtomicRoute: (opportunityId) => atomicRouteIds.has(String(opportunityId ?? "").toLowerCase()),
+    isAtomicRoute,
     routes,
     nativeUsdFor,
     async execute({ plans, acceptedIds, flashSizing = null }) {
-      // route chain must be the plan's chain; with sizing, the route must execute exactly what was sized
-      const chainChecked = reconcileDepegRouteChains(plans, acceptedIds, routes);
+      // W69: each plan binds only the route for its own direction; route chain must be the plan's chain; with sizing,
+      // the route must execute exactly what was sized
+      const cycle = selectDepegCycleRoutes(plans, routes);
+      const chainChecked = reconcileDepegRouteChains(plans, acceptedIds, cycle.routes);
       const rec = flashSizing
-        ? reconcileDepegSizingWithRoutes(plans, chainChecked.acceptedIds, flashSizing, routes)
-        : { acceptedIds: chainChecked.acceptedIds, skipped: [], routes, rebound: [] };
+        ? reconcileDepegSizingWithRoutes(plans, chainChecked.acceptedIds, flashSizing, cycle.routes)
+        : { acceptedIds: chainChecked.acceptedIds, skipped: [], routes: cycle.routes, rebound: [] };
       const sizedPlans = flashSizing ? applyDepegSizedBorrow(plans, flashSizing, rec.routes) : plans;
       const built = buildDepegLivePlans({ plans: sizedPlans, acceptedIds: rec.acceptedIds, routes: rec.routes, executorByChain, nativeUsdMicro: nativeUsdFor, tokenAllowlist });
       const priced = gateDepegSignerFeeModels(flashSizing ? applyDepegSizingHints(built.plans, flashSizing) : built.plans);
       const res = await session.executePlans(priced.plans);
-      return { ...res, planSkips: [...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped], lenderRebinds: rec.rebound };
+      return { ...res, planSkips: [...cycle.skipped, ...chainChecked.skipped, ...rec.skipped, ...built.skipped, ...priced.skipped], lenderRebinds: rec.rebound };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
@@ -1664,13 +1670,20 @@ export async function openDepegLive({ env, cfg, armedConfig, breaker, deps = {},
 }
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
-  const env = deps.env ?? process.env;
+  const rawEnv = deps.env ?? process.env;
   const now = deps.now ?? (() => Date.now());
   const stdout = deps.stdout ?? process.stdout;
   const say = (line) => stdout.write(`${redactUrl(`[stable-depeg] ${line}`)}\n`);
 
   try {
-    if (deps.loadDotenv !== false && env === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), env);
+    if (deps.loadDotenv !== false && rawEnv === process.env) loadEnvFile(path.join(MODULE_DIR, ".env"), rawEnv);
+    // W69: *_FILE target tables are inlined before anything reads the env; ambiguous / bad input exits 2 before I/O
+    let env;
+    try {
+      env = resolveDepegTargetFiles(rawEnv);
+    } catch (e) {
+      throw new SafetyError("BAD_CONFIG", errText(e));
+    }
     const args = parseArgs(argv);
     // STABLE_DEPEG_LIVE_ARMED=1 needs the complete live preflight and is never honoured with --sample (LIVE_ARMED_REFUSED,
     // exit 2) BEFORE any network or disk I/O; every other non-"0" value is refused by assertDisarmed exactly as before.
@@ -1754,8 +1767,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
           say(`dry run: token allowlist unreadable, every plan stays on the solvency gate (${errText(e)})`);
         }
         if (allowlistOk) {
-          const atomicIds = new Set([...dryRunRoutes].filter(([, r]) => isDryRunAtomicDepegRoute(r, { tokenAllowlist })).map(([k]) => k));
-          dryRunIsAtomicRoute = (opportunityId) => atomicIds.has(String(opportunityId ?? "").toLowerCase());
+          dryRunIsAtomicRoute = depegRoutePredicate(dryRunRoutes, (r) => isDryRunAtomicDepegRoute(r, { tokenAllowlist }));
         }
       }
     }
