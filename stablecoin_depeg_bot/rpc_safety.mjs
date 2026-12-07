@@ -1049,28 +1049,24 @@ export function quorumAt(rpc, pin, { disagreement = "SCAN_STATE_DISAGREEMENT", u
 }
 
 /**
- * The scan's pinned head over >= 2 providers: pinQuorumBlock, then the fee data the scanner prices gas with (the agreed
- * base fee; on a chain without one, the highest eth_gasPrice any provider quotes) and the quorum read view at that block.
- * The tip stays a ranking estimate (the signer reads its own): the highest eth_maxPriorityFeePerGas quoted, read in the
- * same round as the heads. Returns { feeData, view, pin }.
+ * The scan's pinned head over >= 2 providers: pinQuorumBlock, the fee data the scanner prices gas with, and the quorum
+ * read view at that block. Returns { feeData, view, pin }. No fee input is one provider's word (W69 review round 2):
+ *   - base fee: the baseFeePerGas every confirming provider reports for the pinned hash. A header without one (or 0) is
+ *     SCAN_BASE_FEE_UNATTESTED: eth_gasPrice is one node's quote, not block data, and is never read here.
+ *   - priority fee: `priorityFeeWei`, the caller's per-chain constant (SUPPORTED_CHAINS[chain].defaultPriorityFeeWei).
+ *     eth_maxPriorityFeePerGas is a node-local estimate, not consensus data, so nothing can attest it; honest providers
+ *     routinely quote different values, so requiring agreement would refuse honest cycles; and with two providers every
+ *     aggregate (max, min, mean) moves when one of them does (max lets one provider remove opportunities, min lets it
+ *     add them). A constant is the only scan tip no provider can move. It ranks and sizes plans only: the signer still
+ *     bids its own live fee under its cap, and the executor's on-chain minProfit check still binds.
  */
-export async function pinQuorumScan(rpc) {
-  const quotes = (method) => Promise.allSettled(rpc.providers.map((p) => p.call(method, []))).then((all) => {
-    const vals = all.map((a) => (a.status === "fulfilled" ? lenientQuantity(a.value) : null)).filter((v) => v !== null && v > 0n);
-    return vals.length ? vals.reduce((a, b) => (a > b ? a : b)) : null;
-  });
-  const tipRead = quotes("eth_maxPriorityFeePerGas");
+export async function pinQuorumScan(rpc, { priorityFeeWei } = {}) {
+  if (typeof priorityFeeWei !== "bigint" || priorityFeeWei < 0n) throw new SafetyError("SCAN_PRIORITY_FEE_UNSET", "the quorum scan needs the chain's constant priority fee");
   const pin = await pinQuorumBlock(rpc);
-  let baseFeeWei = pin.baseFeePerGas;
-  let priorityFeeWei;
-  if (baseFeeWei !== null && baseFeeWei > 0n) {
-    priorityFeeWei = (await tipRead) ?? 100_000_000n; // 0.1 gwei conservative fallback tip (as getEip1559FeeWei)
-  } else {
-    baseFeeWei = await quotes("eth_gasPrice");
-    if (baseFeeWei === null) throw new SafetyError("RPC_MALFORMED", "no provider quoted a gas price");
-    priorityFeeWei = 0n;
+  if (pin.baseFeePerGas === null || pin.baseFeePerGas <= 0n) {
+    throw new SafetyError("SCAN_BASE_FEE_UNATTESTED", `block ${pin.number} ${pin.hash.slice(0, 18)}… carries no baseFeePerGas the providers agree on (${pin.baseFeePerGas ?? "absent"})`);
   }
-  const feeData = { baseFeeWei, priorityFeeWei, blockNumber: pin.number, blockHash: pin.hash, blockTimestampS: pin.timestampS };
+  const feeData = { baseFeeWei: pin.baseFeePerGas, priorityFeeWei, blockNumber: pin.number, blockHash: pin.hash, blockTimestampS: pin.timestampS };
   return { feeData, view: quorumAt(rpc, pin), pin };
 }
 
@@ -1082,9 +1078,10 @@ const canonValue = (v) => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? 
  * providers (so equivalent encodings agree, and provider A is compared with provider B, never with itself):
  *   - every answer decodes to the same value -> that value;
  *   - a decoded value against another value, or against a revert -> `disagreement` (the whole read is refused);
- *   - every answer reverts or is undecodable -> { ok: false } (the caller's own typed refusal or configured stand-in);
- *   - a decoded value against an undecodable answer (a null / empty field) -> { ok: false, error: "RPC_MALFORMED" }:
- *     the empty answer is never coerced, and never outvoted into agreement.
+ *   - a decoded value against an undecodable answer (a null / empty field) -> `disagreement` too: the empty answer is
+ *     never coerced, never outvoted into agreement, and never read as "absent" (W69 review round 2);
+ *   - every answer reverts, or every answer is undecodable -> { ok: false } (the caller's own typed refusal); a revert
+ *     against an undecodable answer is a `disagreement`.
  * A numeric `blockTag` must be the pinned block's own number (the read runs at the hash either way).
  */
 async function callManyQuorum(q, items, { blockTag = "latest", address = MULTICALL3_ADDRESS, chunkSize = 150 } = {}) {
@@ -1124,17 +1121,15 @@ async function callManyQuorum(q, items, { blockTag = "latest", address = MULTICA
           return { provider, kind: "MALFORMED", error: e?.code || "DECODE_FAILED" };
         }
       });
-      const oks = per.filter((r) => r.kind === "OK");
-      if (!oks.length) {
-        out.push({ ok: false, error: per.some((r) => r.kind === "MALFORMED") ? "RPC_MALFORMED" : "CALL_REVERTED", value: null });
-        return;
-      }
-      const v0 = canonValue(oks[0].value);
-      const other = per.find((r) => r.kind === "REVERT" || (r.kind === "OK" && canonValue(r.value) !== v0));
+      // every provider must give the same KIND of answer, and the same decoded value: a value against a revert or an
+      // empty / undecodable answer is a disagreement (W69 review round 2), never "absent" (a skipped lender) and never
+      // outvoted into the value; only when ALL agree on no value does the caller see { ok: false }
+      const key = (r) => (r.kind === "OK" ? `OK:${canonValue(r.value)}` : r.kind);
+      const other = per.find((r) => key(r) !== key(per[0]));
       if (other) {
-        throw new SafetyError(q.disagreement, `block ${q.pin.number}: providers ${String(oks[0].provider).slice(0, 48)} and ${String(other.provider).slice(0, 48)} disagree on call ${off + k} (${String(it.target).slice(0, 42)})`);
+        throw new SafetyError(q.disagreement, `block ${q.pin.number}: providers ${String(per[0].provider).slice(0, 48)} (${per[0].kind}) and ${String(other.provider).slice(0, 48)} (${other.kind}) disagree on call ${off + k} (${String(it.target).slice(0, 42)})`);
       }
-      out.push(per.some((r) => r.kind === "MALFORMED") ? { ok: false, error: "RPC_MALFORMED", value: null } : { ok: true, value: oks[0].value });
+      out.push(per[0].kind === "OK" ? { ok: true, value: per[0].value } : { ok: false, error: per[0].kind === "MALFORMED" ? "RPC_MALFORMED" : "CALL_REVERTED", value: null });
     });
   }
   return out;

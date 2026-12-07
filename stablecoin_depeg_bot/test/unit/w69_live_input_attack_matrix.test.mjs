@@ -307,8 +307,9 @@ const scanRow = {
       const world = depegWorld();
       return scanAttack(world, evmPersona.reorgBetweenReads(world, { contracts: forgedPool }));
     }),
-    NULL_FIELD_COERCION: refused("RPC_PSM_FEE_READ_FAILED", async () => {
-      // PSM tin() answers success with EMPTY data on a real discount: never read as a 0 bp fee
+    NULL_FIELD_COERCION: refused("SCAN_STATE_DISAGREEMENT", async () => {
+      // PSM tin() answers success with EMPTY data on a real discount: never read as a 0 bp fee, and (round 2) never
+      // outvoted: the honest provider's value against the empty answer is a disagreement
       const world = depegWorld({ edge: true });
       return scanAttack(world, evmPersona.emptyReturn(world, { match: (c) => c.callData.startsWith(FN_PSM_TIN.selector) }));
     }),
@@ -373,8 +374,9 @@ const lenderRow = {
       const world = lenderWorld();
       return scanAttack(world, evmPersona.reorgBetweenReads(world, { contracts: forgedMorpho }), { honest: await honestRun(world) });
     }),
-    NULL_FIELD_COERCION: refused("NO_EXECUTABLE_LENDER_LIQUIDITY", async () => {
-      // both lender balances answer success with EMPTY data: never a capacity (nor a 0 that some other path reads)
+    NULL_FIELD_COERCION: refused("LENDER_STATE_DISAGREEMENT", async () => {
+      // both lender balances answer success with EMPTY data on one provider: never a capacity (nor a 0 that some other
+      // path reads), and (round 2) never "lender absent": the other provider's value against it is a disagreement
       const world = lenderWorld();
       const lenderHolder = (c) => c.callData.startsWith(FN_BALANCE_OF.selector) && [MORPHO, AAVE_ATOKEN].map((a) => addrWord(a)).includes(c.callData.slice(10, 74));
       return scanAttack(world, evmPersona.emptyReturn(world, { match: lenderHolder }));
@@ -480,8 +482,84 @@ describe("W69 fix guards: stablecoin_depeg_bot >= 2-provider quorum reads", () =
       hooks: { head: (v) => v.block(v.head + 1n), request: (m, p) => (m === "eth_getBlockByNumber" && p[0] !== "latest" ? { result: null } : undefined) },
     });
     assert.equal((await scanClient([evmPersona.honest(world), noBlockN])()).skipReason, "SCAN_BLOCK_UNCONFIRMED");
-    // an empty (null) field from one provider is never outvoted into the other's value: the typed refusal fires
-    const emptyTin = evmPersona.emptyReturn(world, { match: (c) => c.callData.startsWith(FN_PSM_TIN.selector) });
-    assert.equal((await scanClient([evmPersona.honest(world), emptyTin])()).skipReason, "RPC_PSM_FEE_READ_FAILED");
+    // an empty (null) field from one provider is never outvoted into the other's value: it is a disagreement (round 2),
+    // and when every provider answers empty the typed refusal fires
+    const emptyTin = () => evmPersona.emptyReturn(world, { match: (c) => c.callData.startsWith(FN_PSM_TIN.selector) });
+    assert.equal((await scanClient([evmPersona.honest(world), emptyTin()])()).skipReason, "SCAN_STATE_DISAGREEMENT");
+    assert.equal((await scanClient([emptyTin(), emptyTin()])()).skipReason, "RPC_PSM_FEE_READ_FAILED");
+  });
+});
+
+// =====================================================================================================================
+// W69 review round 2 (#819, OpenAI review findings 1 and 2): no fee input and no lender "absence" is one provider's word.
+// Each test failed on the round-1 head 9ffd3b47.
+// =====================================================================================================================
+/** An honest node of `world` whose eth_maxPriorityFeePerGas / eth_gasPrice quotes are `tip` / `gasPrice` (when given). */
+const feeQuoter = (world, { tip = null, gasPrice = null, claim = null, name = "fee-quoter" } = {}) => createEvmNode({
+  view: world.canon, name,
+  hooks: {
+    request: (m) => (m === "eth_maxPriorityFeePerGas" && tip !== null ? { result: `0x${tip.toString(16)}` } : m === "eth_gasPrice" && gasPrice !== null ? { result: `0x${gasPrice.toString(16)}` } : undefined),
+    ...(claim ? { claim } : {}),
+  },
+});
+const noBaseFee = ({ baseFeePerGas: _drop, ...rest }) => rest;
+const scanView = (r) => jsonBig({ status: r.status, skipReason: r.skipReason ?? null, plan: r.plan ?? null, opp: r.opportunity ?? null });
+
+describe("W69 review round 2: the scan's fee inputs come from the quorum or from code", () => {
+  it("one provider's eth_maxPriorityFeePerGas cannot remove or add an opportunity (the scan tip is the chain constant)", async () => {
+    const world = depegWorld({ edge: true });
+    const honest = await scanClient([evmPersona.honest(world), evmPersona.honest(world)])();
+    assert.equal(honest.status, "ACTIONABLE", jsonBig(honest));
+    for (const tip of [999n * GWEI, 1n]) {
+      for (const order of [0, 1]) {
+        const nodes = [feeQuoter(world, { tip }), evmPersona.honest(world)];
+        if (order) nodes.reverse();
+        const r = await scanClient(nodes)();
+        assert.equal(scanView(r), scanView(honest), `tip quote ${tip} (provider ${order ? "second" : "first"}) changed the scan`);
+      }
+    }
+    // and the armed cycle signs the honest run's bundles byte for byte (the signer plane is honest here)
+    const live = () => [evmPersona.honest(world), evmPersona.honest(world)];
+    const base = await armedOnce({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: live() });
+    const lied = await armedOnce({ world, scan: [feeQuoter(world, { tip: 999n * GWEI }), evmPersona.honest(world)], live: live() });
+    assert.equal(base.bundles.length, 4, base.out);
+    assert.equal(jsonBig(signedTxs(lied)), jsonBig(signedTxs(base)), lied.out);
+  });
+
+  it("a header without baseFeePerGas refuses SCAN_BASE_FEE_UNATTESTED; no provider's eth_gasPrice is ever read", async () => {
+    const world = depegWorld({ edge: true });
+    const nodes = [feeQuoter(world, { gasPrice: 999n * GWEI, claim: noBaseFee, name: "liar" }), feeQuoter(world, { claim: noBaseFee, name: "honest-no-1559" })];
+    const r = await scanClient(nodes)();
+    assert.equal(r.skipReason, "SCAN_BASE_FEE_UNATTESTED", jsonBig(r));
+    assert.ok(!nodes.some((n) => n.log.some((q) => q.method === "eth_gasPrice")), "eth_gasPrice is never asked on the quorum path");
+    // the same with the fee liar second, and with a 0 base fee both providers agree on
+    const zero = (j) => ({ ...j, baseFeePerGas: "0x0" });
+    assert.equal((await scanClient([feeQuoter(world, { claim: noBaseFee }), feeQuoter(world, { gasPrice: 999n * GWEI, claim: noBaseFee })])()).skipReason, "SCAN_BASE_FEE_UNATTESTED");
+    assert.equal((await scanClient([feeQuoter(world, { claim: zero }), feeQuoter(world, { gasPrice: 999n * GWEI, claim: zero })])()).skipReason, "SCAN_BASE_FEE_UNATTESTED");
+  });
+});
+
+describe("W69 review round 2: a valid answer against an empty / undecodable one is a disagreement", () => {
+  const morphoBalance = (c) => c.callData.startsWith(FN_BALANCE_OF.selector) && c.callData.slice(10, 74) === addrWord(MORPHO);
+  it("one provider's empty Morpho balance refuses the sizing (LENDER_STATE_DISAGREEMENT), never skips Morpho for Aave", async () => {
+    // Morpho really holds 40M USDC, so the honest cycle borrows from Morpho (lender row baseline)
+    for (const order of [0, 1]) {
+      const world = depegWorld({ edge: true });
+      const scan = [evmPersona.emptyReturn(world, { match: morphoBalance }), evmPersona.honest(world)];
+      if (order) scan.reverse();
+      const r = await armedOnce({ world, scan, live: [evmPersona.honest(world), evmPersona.honest(world)] });
+      assert.equal(r.bundles.length, 0, `no bundle leaves (order ${order}): ${r.out}`);
+      const veto = r.status?.flashloanSizing?.evaluations?.find((e) => e.status === "VETOED")?.reason ?? "";
+      assert.match(veto, /^LENDER_STATE_DISAGREEMENT/, jsonBig(r.status?.flashloanSizing));
+    }
+  });
+
+  it("only when every provider gives no value does the reader see one (its own typed refusal stays)", async () => {
+    const world = lenderWorld();
+    const both = (c) => c.callData.startsWith(FN_BALANCE_OF.selector) && [MORPHO, AAVE_ATOKEN].map((a) => addrWord(a)).includes(c.callData.slice(10, 74));
+    const r = await armedOnce({ world, scan: [evmPersona.emptyReturn(world, { match: both }), evmPersona.emptyReturn(world, { match: both })] });
+    assert.equal(r.bundles.length, 0, r.out);
+    const veto = r.status?.flashloanSizing?.evaluations?.find((e) => e.status === "VETOED")?.reason ?? "";
+    assert.match(veto, /NO_EXECUTABLE_LENDER_LIQUIDITY/, jsonBig(r.status?.flashloanSizing));
   });
 });
