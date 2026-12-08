@@ -26,7 +26,7 @@
  */
 import {
   BPS, WAD, RAY, SafetyError, reqAddress, reqBig, reqBool, reqBps, reqBytes32, reqId, reqInt, reqPos, mulDivCeil, ceilDiv,
-  freshnessSkip, getHead, getGasPriceWei, callMany, defineFn, eventTopic, parseDecimalToScaled,
+  freshnessSkip, getHead, getGasPriceWei, callMany, openScanQuorum, defineFn, eventTopic, parseDecimalToScaled,
   splitList, parseFlag01, rawToUsdMicro, toQuantity, mapLimit, quantityToBig,
 } from "./rpc_and_safety.mjs";
 import fs from "node:fs";
@@ -1009,12 +1009,37 @@ export function selectMorphoTargets({ targets, staticKeys, tierMemory = null, cy
  * Borrow logs of one bounded inclusive window as block -> Set(borrower). A log without an in-window block number is
  * filed under toBlock, or refused (RPC_MALFORMED) with `strictBlocks`: the incremental scan needs every log's block.
  */
-async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock, strictBlocks = false }) {
+async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock, strictBlocks = false, quorum = false }) {
   if (toBlock < fromBlock || toBlock - fromBlock + 1n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 1..10000 blocks");
-  const logs = await rpc.call("eth_getLogs", [{ address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [BORROW_TOPIC0, marketId] }]);
+  const filter = { address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [BORROW_TOPIC0, marketId] };
+  if (quorum) return quorumSightings({ rpc, filter, fromBlock, toBlock, strictBlocks });
+  return parseSightings(await rpc.call("eth_getLogs", [filter]), { fromBlock, toBlock, strictBlocks });
+}
+/**
+ * W69 attack matrix (armed scans): the same window from EVERY distinct scan provider in parallel. Fewer than 2
+ * answers, or two answers that differ in any (block, borrower), is DISCOVERY_BEHIND: an incomplete window that is
+ * read again, never "no borrower" (a provider that drops or invents a Borrow log can only stall the window).
+ * A provider's -32005 range-limit answer is passed on as is (the caller halves the span).
+ */
+async function quorumSightings({ rpc, filter, fromBlock, toBlock, strictBlocks }) {
+  const providers = Array.isArray(rpc?.providers) ? rpc.providers : [];
+  const got = await Promise.allSettled(providers.map(async (p) => parseSightings(await p.call("eth_getLogs", [filter]), { fromBlock, toBlock, strictBlocks, morpho: filter.address })));
+  const capped = got.find((r) => r.status === "rejected" && isLogRangeLimitError(r.reason));
+  if (capped) throw capped.reason;
+  const malformed = got.find((r) => r.status === "rejected" && r.reason?.code === "RPC_MALFORMED");
+  if (malformed) throw malformed.reason;
+  const ok = got.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  if (ok.length < 2) throw new SafetyError("DISCOVERY_BEHIND", `Borrow logs [${fromBlock}, ${toBlock}]: ${ok.length} distinct scan provider(s) answered, 2 required`);
+  const sig = (m) => [...m].map(([b, set]) => `${b}:${[...set].sort().join(",")}`).sort().join("|");
+  if (ok.some((m) => sig(m) !== sig(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the Borrow logs of [${fromBlock}, ${toBlock}]`);
+  return ok[0];
+}
+function parseSightings(logs, { fromBlock, toBlock, strictBlocks, morpho = null }) {
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
   const out = new Map();
   for (const l of logs) {
+    // (quorum: a log the chain removed, or one another contract emitted, names no Morpho borrower on any provider)
+    if (morpho && (l?.removed === true || (l?.address != null && String(l.address).toLowerCase() !== String(morpho).toLowerCase()))) continue;
     const t = l?.topics;
     if (!Array.isArray(t) || t.length < 4 || !/^0x[0-9a-fA-F]{64}$/.test(t[2])) throw new SafetyError("RPC_MALFORMED", "Borrow log has no onBehalf topic");
     let at = null;
@@ -1151,7 +1176,7 @@ export const MORPHO_DISCOVERY_HOT_WINDOWS = 4;
  * `requests` and `coverage` ({ tip: [from, to] read this cycle, reread: [from, to] re-read this cycle, fin, cursor,
  * lo, hi, complete }). With no `seen` the same code is one stateless scan. Never throws.
  */
-export async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null, overlapBlocks = MORPHO_DISCOVERY_OVERLAP_BLOCKS }) {
+export async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null, overlapBlocks = MORPHO_DISCOVERY_OVERLAP_BLOCKS, quorum = false }) {
   const win = BigInt(maxBlocks);
   const start = head >= win ? head - win + 1n : 0n;
   const deep = head >= overlapBlocks ? head + 1n - overlapBlocks : 0n;
@@ -1250,7 +1275,7 @@ export async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, he
     }
     requests += wins.length;
     waves += 1;
-    const got = await Promise.allSettled(wins.map(([a, b]) => borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null })));
+    const got = await Promise.allSettled(wins.map(([a, b]) => borrowSightings({ rpc, morpho, marketId, fromBlock: a, toBlock: b, strictBlocks: seen !== null, quorum })));
     let reach = null;
     let refused = false;
     for (let i = 0; i < wins.length; i++) {
@@ -1417,14 +1442,20 @@ export async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, he
   return { borrowers: known(), error, backlog, waves, requests, coverage };
 }
 
-/** Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls. */
-export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, staticCache = null, cycle = 1, morphoState = null }) {
+/**
+ * Read market, position, opt-in and PreLiquidation params for every target in two pinned-block multicalls.
+ * `quorum` (W69, armed): the head, every pinned read and every Borrow-log window come from >= 2 distinct scan
+ * providers that must agree (openScanQuorum); the plans are pinned to that block's hash.
+ */
+export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, staticCache = null, cycle = 1, morphoState = null, quorum = false }) {
   let targets = inputTargets;
-  const [head, gasPriceWei] = await Promise.all([getHead(rpc), getGasPriceWei(rpc)]);
+  const q = quorum ? await openScanQuorum(rpc, { chainId: cfg.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS, withGasPrice: true }) : null;
+  const [head, gasPriceWei] = q ? [q.head, q.gasPriceWei] : await Promise.all([getHead(rpc), getGasPriceWei(rpc)]);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
   if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
   const blockTag = toQuantity(head.number);
+  const readMany = (items) => (q ? q.callMany(items) : callMany(rpc, items, { blockTag }));
   const gasCostUsdMicro = (cfg.gasUnits * gasPriceWei * cfg.nativePriceUsdWad) / (WAD * 10n ** 12n);
 
   // Canonical (lower-case) market:borrower keys; operator-listed targets are always scanned and always first.
@@ -1492,7 +1523,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     const found = await mapLimit([...templates], 8, async ([marketId, tmpl]) => {
       const seen = memo ? memo.get(marketId) ?? memo.set(marketId, {}).get(marketId) : null;
       const d = await discoverMarketBorrowersBounded({
-        rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen, overlapBlocks: morphoDiscoveryOverlapBlocks(cfg.blockTimeMs ?? 12_000n),
+        rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen, overlapBlocks: morphoDiscoveryOverlapBlocks(cfg.blockTimeMs ?? 12_000n), quorum,
       });
       if (d.error) discoveryErrors.push({ marketId, ...d.error });
       discoveryBacklogBlocks += d.backlog;
@@ -1536,7 +1567,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     if (readable.length) {
       let rows = null;
       try {
-        rows = await callMany(rpc, readable.map((id) => ({ target: oracles.get(id), fn: ABI.oraclePrice, args: [] })), { blockTag });
+        rows = await readMany(readable.map((id) => ({ target: oracles.get(id), fn: ABI.oraclePrice, args: [] })));
       } catch {
         rows = null; // a failed pre-read never defers anything
       }
@@ -1604,7 +1635,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     return { posIdx, authIdx };
   });
 
-  const r1 = await callMany(rpc, s1, { blockTag });
+  const r1 = await readMany(s1);
   const marketInfo = new Map();
   for (const id of markets) {
     const { mIdx, pIdx, pKey } = marketCallIdx.get(id);
@@ -1658,7 +1689,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     priceIdx.set(o, s2.length);
     s2.push({ target: o, fn: ABI.oraclePrice, args: [] });
   }
-  const r2 = await callMany(rpc, s2, { blockTag });
+  const r2 = await readMany(s2);
   const priceRow = (pl) => r2[priceIdx.get(oracleOf(pl))] ?? null;
   const recvMs = nowMs; // receipt clock
   if (morphoState) {
@@ -1764,7 +1795,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     skippedRows: skipped,
     gasPriceWei,
     meta: {
-      block: head.number, markets: markets.length, templateMarkets: templates.size, marketOnlyRows: marketRows.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
+      block: head.number, ...(q ? { blockHash: head.hash, freshBlock: q.freshHead.number } : {}), markets: markets.length, templateMarkets: templates.size, marketOnlyRows: marketRows.length, skipped: skipped.length, staticCacheHits, staticCacheMisses, discoveryErrors, discoveryBacklogBlocks,
       ...(cfg.discoveryBlocks > 0 ? { discoveryWaves, discoveryRequests, discoveryCoverage } : {}),
       ...(morphoIndex ? { morphoIndex } : {}), ...(tierMemory ? { tierDeferred, oracleInvalidated } : {}),
     },
@@ -1889,7 +1920,7 @@ function enrichMorphoScan({ cfg, positions, results, skippedRows = [], gasPriceW
   return { plans: ordered, ranking, tiers, sizedExecutable: sized.length };
 }
 
-export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readMorphoTargetsFile, staticCache = null, cycle = 1, morphoState = null }) {
+export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readFile = readMorphoTargetsFile, staticCache = null, cycle = 1, morphoState = null, quorum = false }) {
   const base = { scanner: "morpho", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -1907,7 +1938,7 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
       if (!cfg.nativePriceUsdWad) missing.push("nativePriceUsd");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
       const targets = parseTargets(readFile("MORPHO_TARGETS_FILE", cfg.targetsFile), { chainId: cfg.chainId, morpho: cfg.morpho });
-      collected = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache, cycle, morphoState });
+      collected = await collectMorpho({ cfg, rpc, nowMs, targets, staticCache, cycle, morphoState, quorum });
       ({ positions, meta } = collected);
     }
     const results = positions.map((p) => {
@@ -1918,9 +1949,13 @@ export async function scanMorpho({ cfg, rpc = null, nowMs, sample = false, readF
         return { vertical: VERTICAL, opportunityId: String(p?.opportunityId ?? "unknown"), action: ACTION_SKIP, level: null, executable: false, skipReason: `INVALID_POSITION:${e?.code || "ERROR"}` };
       }
     });
-    const { plans, ranking, tiers, sizedExecutable } = enrichMorphoScan({
+    const enriched = enrichMorphoScan({
       cfg, positions, results, skippedRows: collected.skippedRows, gasPriceWei: collected.gasPriceWei ?? null, morphoState,
     });
+    const { ranking, tiers, sizedExecutable } = enriched;
+    // W69: a quorum scan pins each plan to its block (number + hash): the armed boundary proves that block canonical
+    // on >= 2 signer providers before anything is signed. r2: freshBlock (the newest scan head) is the plan's target
+    const plans = !meta.blockHash ? enriched.plans : enriched.plans.map((pl) => ({ ...pl, pricedAtBlock: meta.block, pricedAtBlockHash: meta.blockHash, freshBlock: meta.freshBlock }));
     const ready = results.filter((r) => r.executable).length;
     const watch = results.filter((r) => r.action === ACTION_WATCH).length;
     const standardLiquidation = results.filter((r) => r.action === ACTION_STANDARD_LIQUIDATION).length;
