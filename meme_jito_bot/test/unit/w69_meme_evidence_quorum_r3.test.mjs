@@ -46,7 +46,9 @@ test('F1 inverse: providers still at the earlier state in the same slot -> re-re
   const b1 = trade(DEV, S1);
   const stuck = await stream({ notes: [CREATE, b1], curve: DEV, enricherOptions: { lagRetryMs: 5 } });
   assertCoherent(stuck.frames);
-  assert.deepEqual(verdicts(stuck), ['complete', 'STALE_READ'], 'the create frame matches DEV; the buy frame never completes on DEV');
+  // Round 5: the buy arrived before the create frame published, so the create frame (DEV) is no longer current; it is
+  // realigned to the buy's tip, never published complete without the received buy, and the buy frame never completes on DEV
+  assert.deepEqual(verdicts(stuck), ['STALE_READ']);
   // control: the providers apply the buy before the bounded re-read -> the buy frame completes on S1
   let accountsReads = 0;
   const count = { request: (method, params) => { if (isAccounts(method, params)) accountsReads++; } };
@@ -55,8 +57,9 @@ test('F1 inverse: providers still at the earlier state in the same slot -> re-re
     nodes: (w) => [createSolanaNode({ view: w.canon, hooks: count }), createSolanaNode({ view: w.canon, hooks: count })],
   });
   assertCoherent(caught.frames);
-  assert.deepEqual(verdicts(caught), ['complete', 'complete']);
-  assert.equal(accountsReads, 6, 'create frame 2 + buy frame 2 + one re-read round 2');
+  assert.deepEqual(verdicts(caught), ['complete']);
+  assert.equal(caught.frames[0].events.filter((e) => e.kind === 'buy' || e.kind === 'sell').length, 2, "published at the buy's tip");
+  assert.equal(accountsReads, 6, 'create frame 2 + realigned fresh read 2 + one re-read round 2 (one shared budget)');
 });
 
 test('F1 orphan: a next-slot buy replayed into the create frame raises its read floor to that slot; a read at the create slot is never its evidence', async () => {

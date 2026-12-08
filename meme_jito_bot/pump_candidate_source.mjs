@@ -47,9 +47,10 @@
  * out-of-order delivery is not a gap: a trade delivered before its create is buffered (bounded) and replayed when the
  * create arrives, and `whenChained` waits (bounded) for a trade delivered after the evidence reads. Each frame names the
  * tip its own trade list reaches (`candidateSource.curveTip` {state, seq, slot}; null while a delivered trade is unlinked),
- * the create's reserves (`curveRoot`) and `historyOverflow` (more trades than `maxEventsPerMarket`: the list is never
- * truncated, so such a frame can never complete). `frameNow(mint)` rebuilds a frame at the newest tip; the enricher's
- * one publish gate (frameAlignment) proves the evidence and the trade list describe one point.
+ * the create's reserves (`curveRoot`), each carried trade's post-trade reserves (`curvePosts` [[ref, state]]) and
+ * `historyOverflow` (more trades than `maxEventsPerMarket`: the list is never truncated, so such a frame can never
+ * complete). `frameNow(mint)` rebuilds a frame at the newest tip and `tradesDelivered(mint)` counts every trade received;
+ * the enricher's one publish gate (frameAlignment + freshness) proves the evidence and the trade list describe one point.
  * Processed commitment (the default, for M1's launch-slot window) can show a create from a fork that is later dropped;
  * such a mint cannot be quoted, so the executor's own Jupiter quote refuses it. Use `confirmed` to trade latency for that.
  */
@@ -384,6 +385,7 @@ export class PumpCandidateSource {
         market = {
           launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
           chain: { root: null, tip: null, tipSlot: 0, seq: 0, linked: new Map(), pending: [], broken: false }, overflow: false,
+          posts: [], delivered: 0,
         };
         this.orphans.delete(change.mint);
       } else if (!market) {
@@ -391,8 +393,11 @@ export class PumpCandidateSource {
         continue;
       }
       if (change.trade) { // never truncated: past the cap the market's frames carry historyOverflow and cannot complete
-        if (market.trades.length < this.maxEventsPerMarket) market.trades.push(change.trade);
-        else market.overflow = true;
+        market.delivered++; // every trade this market has received, for the enricher's freshness gate
+        if (market.trades.length < this.maxEventsPerMarket) {
+          market.trades.push(change.trade);
+          market.posts.push([change.trade.ref, change.curveStep?.post ?? null]); // the reserves the trade's own event left
+        } else market.overflow = true;
       }
       if (change.liquidity) market.liquidity = change.liquidity;
       if (change.curveStep) this.#chain(market.chain, change.curveStep);
@@ -457,7 +462,7 @@ export class PumpCandidateSource {
         slotLag: this.headSlot - note.slot, launchAgeMs: receivedAtMs - market.launch.at.ms,
         curveComplete: market.completeRef !== null || market.migration !== null,
         curveTip: this.#closed(market.chain) ? { state: market.chain.tip, seq: market.chain.seq, slot: market.chain.tipSlot } : null,
-        curveRoot: market.chain.root, historyOverflow: market.overflow,
+        curveRoot: market.chain.root, curvePosts: [...market.posts], historyOverflow: market.overflow,
       },
     };
   }
@@ -517,6 +522,11 @@ export class PumpCandidateSource {
     const market = this.markets.get(mint);
     if (!market || !this.#closed(market.chain)) return null;
     return this.#frame(market, ['evidence_tip'], { slot: market.chain.tipSlot }, this.clock.ms, 0);
+  }
+
+  /** How many trades the source has received for `mint` (undefined once untracked): a frame carrying fewer is not current. */
+  tradesDelivered(mint) {
+    return this.markets.get(mint)?.delivered;
   }
 
   #closed = (chain) => chain.tip !== null && !chain.pending.length && !chain.broken;
@@ -788,6 +798,7 @@ export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions
         whenChained: (mint, state, ms) => (source ? source.whenChained(mint, state, ms) : Promise.resolve(false)),
         isBehind: (mint, state, seq) => Boolean(source?.isBehind(mint, state, seq)),
         frameNow: (mint) => source?.frameNow(mint) ?? null,
+        tradesDelivered: (mint) => source?.tradesDelivered(mint),
       },
     }) : null;
     source = new PumpCandidateSource({

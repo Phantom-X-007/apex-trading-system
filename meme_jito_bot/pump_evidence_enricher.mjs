@@ -34,10 +34,13 @@
  * re-read's floor is the later of the frame floor and the list slot).
  * Publish invariant (Round 4): ONE pure check, `frameAlignment`, run in ONE place (#emit) on every frame before it can be
  * `complete: true`, whatever path built it: (a) every agreed read's context slot >= the frame's floor (launch, trigger and
- * every trade slot) else STALE_READ; (b) the agreed curve == the create's reserves (`curveRoot`) plus every trade of the
- * frame's own list, exact pump arithmetic, else STREAM_TRADE_GAP; (c) the list holds every trade since the create
- * (`historyOverflow` false: the source never truncates) else TRADE_HISTORY_OVERFLOW; and no read older than maxSlotLag
- * behind the live head at publish (STALE_READ). Realignment is only a way to reach that gate: agreed state earlier than
+ * every trade slot) else STALE_READ; (b) the frame's own trades form a CLOSED chain from the create's reserves
+ * (`curveRoot`; each pre == the previous post, pre = the trade's post minus its own amounts) that ends at the agreed
+ * curve, else STREAM_TRADE_GAP; (c) the list holds every trade since the create (`historyOverflow` false: the source
+ * never truncates) else TRADE_HISTORY_OVERFLOW; no read older than maxSlotLag behind the live head at publish
+ * (STALE_READ); and (Round 5) the frame carries every trade the source has received for the mint, checked synchronously
+ * with the publish, else STREAM_TIP_MOVED. Re-reads share ONE budget per frame: 1 + lagRetries quorum rounds in total,
+ * across lag retries and realignment. Realignment is only a way to reach that gate: agreed state earlier than
  * the frame's tip -> the providers lag, re-read (bounded) then STALE_READ; otherwise wait (streamWaitMs; woken at once
  * when the chain becomes unclosable) for the stream to link the agreed state, then take the frame at the NEWEST tip
  * (`frameNow`, never a prefix of delivered trades), reuse the reads if they align with it, else read it fresh (at most
@@ -308,9 +311,10 @@ export function pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot, can
  * frame's own trades already passed, so all are re-read on the same budget, then STALE_READ. Honest providers in step:
  * one parallel round, no retry.
  */
-export async function readPumpQuorum(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), headSlotFn = () => 0, limits = {}, behind = null } = {}) {
+export async function readPumpQuorum(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), headSlotFn = () => 0, limits = {}, behind = null, budget = null } = {}) {
   if (!(rpc?.providerCount >= 2) || typeof rpc.callProvider !== 'function') refuse('EVIDENCE_NEEDS_TWO_RPC_HOSTS');
   const { lagRetries, lagRetryMs } = { ...ENRICHER_DEFAULTS, ...limits };
+  const extra = budget ?? { left: lagRetries, used: 0 }; // re-read rounds; the enricher shares ONE budget per frame
   const startMs = nowFn();
   const readOne = (i, minContextSlot = pumpReadFloor(frame)) => readPumpAccounts({ call: (m, p) => rpc.callProvider(i, m, p) }, frame, { commitment, nowFn, minContextSlot })
     .then((reads) => ({ reads }), (error) => (error instanceof EvidenceRefusal ? { refusal: error.code }
@@ -318,16 +322,17 @@ export async function readPumpQuorum(rpc, frame, { commitment = 'processed', now
   const outcomes = await Promise.all(Array.from({ length: rpc.providerCount }, (_, i) => readOne(i)));
   let decodeNs = 0n;
   let retrying = [];
-  for (let round = 0; ; round++) {
+  for (;;) {
     const t0 = process.hrtime.bigint();
-    let result = pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot: headSlotFn(), canRetry: round < lagRetries, retrying }, limits);
+    let result = pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot: headSlotFn(), canRetry: extra.left > 0, retrying }, limits);
     if (!result.retry && behind?.(curveStateKey(result.summary.curve))) {
-      if (round >= lagRetries) refuse('STALE_READ');
+      if (extra.left <= 0) refuse('STALE_READ');
       result = { retry: outcomes.map((_, i) => i), retryAt: Math.max(result.maxSlot, pumpReadFloor(frame)) };
     }
     decodeNs += process.hrtime.bigint() - t0;
     if (!result.retry) return { ...result, startMs, decodeUs: Number(decodeNs) / 1_000 };
-    if (round > 0) await new Promise((resolve) => setTimeout(resolve, lagRetryMs));
+    if (extra.used++ > 0) await new Promise((resolve) => setTimeout(resolve, lagRetryMs));
+    extra.left--;
     const again = await Promise.all(result.retry.map((i) => readOne(i, result.retryAt)));
     result.retry.forEach((i, k) => { outcomes[i] = again[k]; });
     retrying = result.retry;
@@ -343,20 +348,68 @@ export function pumpReadFloor(frame) {
 
 /**
  * THE publish invariant (pure; see the header): null when `evidence` may complete `frame`, else the refusal code. (b) is
- * order-free (a sum), so it trusts no arrival order or link annotation, only the trades the frame itself carries.
+ * order-free (some closed order of the frame's own trades; see closedChainEnd), so it trusts no arrival order or link
+ * annotation. Fast path: the trades already chain in list order (one join per trade, no parsing).
  */
 export function frameAlignment(frame, evidence) {
   const cs = frame.candidateSource;
   if (cs?.historyOverflow !== false) return 'TRADE_HISTORY_OVERFLOW'; // (c)
-  if (typeof cs.curveRoot !== 'string') return 'STREAM_TRADE_GAP';
+  if (typeof cs.curveRoot !== 'string' || !Array.isArray(cs.curvePosts)) return 'STREAM_TRADE_GAP';
+  let posts = null; // the source lists posts in trade order; a lookup only if that ever differs
+  const steps = [];
   const r = cs.curveRoot.split(':').map(BigInt); // virtualSol : virtualToken : realSol : realToken
+  let end = cs.curveRoot; // the list-order walk's state, null once the list order is not itself a closed chain
   for (const e of frame.events) {
     if (e.kind !== 'buy' && e.kind !== 'sell') continue;
+    const row = cs.curvePosts[steps.length];
+    const post = row?.[0] === e.ref ? row[1] : (posts ??= new Map(cs.curvePosts)).get(e.ref);
+    if (typeof post !== 'string') return 'STREAM_TRADE_GAP';
     const [sol, tok] = e.kind === 'buy' ? [BigInt(e.lamports), -BigInt(e.quantity)] : [-BigInt(e.lamports), BigInt(e.quantity)];
-    r[0] += sol; r[1] += tok; r[2] += sol; r[3] += tok;
+    const slot = Number(e.at.slot);
+    if (end !== null) {
+      r[0] += sol; r[1] += tok; r[2] += sol; r[3] += tok;
+      end = (!steps.length || slot >= steps.at(-1).slot) && r.join(':') === post ? post : null;
+    }
+    steps.push({ slot, post, sol, tok });
   }
-  if (r.join(':') !== curveStateKey(evidence.summary.curve)) return 'STREAM_TRADE_GAP'; // (b)
+  end ??= closedChainEnd(cs.curveRoot, steps.map(({ slot, post, sol, tok }) => {
+    const q = post.split(':').map(BigInt); // pre = the trade's own post minus its own amounts
+    return { slot, post, pre: [q[0] - sol, q[1] - tok, q[2] - sol, q[3] - tok].join(':') };
+  }));
+  if (end !== curveStateKey(evidence.summary.curve)) return 'STREAM_TRADE_GAP'; // (b)
   return evidence.minSlot < pumpReadFloor(frame) ? 'STALE_READ' : null; // (a)
+}
+
+/**
+ * (b), Round 5: the state a CLOSED chain of `steps` ({slot, pre, post}) reaches from `root`, or null. Some order of the
+ * steps, slots non-decreasing, must have each pre == the previous post, starting at `root`; a sum alone accepts trades
+ * from a later, unconnected state that net to zero. Order-free and linear: per slot, the steps must form one Euler trail
+ * from the current tip (every state balanced except tip +1 / end -1, all steps reachable from the tip).
+ */
+export function closedChainEnd(root, steps) {
+  const bySlot = new Map();
+  for (const s of steps) (bySlot.get(s.slot) ?? bySlot.set(s.slot, []).get(s.slot)).push(s);
+  let tip = root;
+  const edge = (map, a, b) => (map.get(a) ?? map.set(a, []).get(a)).push(b);
+  for (const slot of [...bySlot.keys()].sort((a, b) => a - b)) {
+    const balance = new Map();
+    const near = new Map(); // undirected adjacency
+    for (const { pre, post } of bySlot.get(slot)) {
+      balance.set(pre, (balance.get(pre) ?? 0) + 1);
+      balance.set(post, (balance.get(post) ?? 0) - 1);
+      edge(near, pre, post);
+      edge(near, post, pre);
+    }
+    const plus = [...balance].filter(([, b]) => b > 0);
+    const minus = [...balance].filter(([, b]) => b < 0);
+    if (plus.length > 1 || minus.length > 1 || [...plus, ...minus].some(([, b]) => Math.abs(b) > 1)) return null;
+    if (plus.length && plus[0][0] !== tip) return null;
+    const seen = new Set([tip]);
+    for (let todo = [tip]; todo.length;) for (const v of near.get(todo.pop()) ?? []) if (!seen.has(v)) { seen.add(v); todo.push(v); }
+    if (![...near.keys()].every((v) => seen.has(v))) return null; // a step this slot's trail from the tip cannot reach
+    tip = minus.length ? minus[0][0] : tip;
+  }
+  return tip;
 }
 
 /** The thin reader: one parallel round-trip (mint + curve + curve ATA, largest accounts), then one for the holder owners. */
@@ -389,8 +442,8 @@ export class PumpEvidenceEnricher {
     assertDisarmed(env);
     if (!rpc || (typeof rpc.call !== 'function' && typeof rpc.callProvider !== 'function')) throw new TypeError('a read-only RPC transport is required');
     if (!['processed', 'confirmed'].includes(commitment)) throw new RangeError('commitment must be processed or confirmed');
-    if (streamChain && !['whenChained', 'isBehind', 'frameNow'].every((k) => typeof streamChain[k] === 'function')) {
-      throw new TypeError('streamChain needs whenChained(mint, state, ms), isBehind(mint, state, seq) and frameNow(mint)');
+    if (streamChain && !['whenChained', 'isBehind', 'frameNow', 'tradesDelivered'].every((k) => typeof streamChain[k] === 'function')) {
+      throw new TypeError('streamChain needs whenChained(mint, state, ms), isBehind(mint, state, seq), frameNow(mint) and tradesDelivered(mint)');
     }
     Object.assign(this, { rpc, commitment, headSlotFn, nowFn, env, onFrame, streamChain, limits: { ...ENRICHER_DEFAULTS, ...limits } });
     this.inFlight = new Set();
@@ -423,16 +476,26 @@ export class PumpEvidenceEnricher {
     try {
       assertDisarmed(this.env);
       const chain = this.streamChain;
-      for (let round = 0; ; round++) {
-        const tip = out.candidateSource?.curveTip ?? null;
+      const budget = { left: this.limits.lagRetries, used: 0 }; // ONE re-read budget per published frame (Round 5)
+      const read = (f) => {
+        const tip = f.candidateSource?.curveTip ?? null;
         const behind = chain && tip ? (state) => chain.isBehind(mint, state, tip.seq) : null;
-        result = await readPumpQuorum(this.rpc, out, { commitment: this.commitment, nowFn: this.nowFn, headSlotFn: this.headSlotFn, limits: this.limits, behind });
-        if (!chain || settled(frameAlignment(out, result)) || round >= this.limits.realignRounds) break; // #emit decides
-        const linked = await chain.whenChained(mint, curveStateKey(result.summary.curve), this.limits.streamWaitMs);
-        const next = chain.frameNow(mint);
-        if (!next || (!linked && next.candidateSource.curveTip.seq === tip?.seq)) refuse('STREAM_TRADE_GAP'); // never linked
+        return readPumpQuorum(this.rpc, f, { commitment: this.commitment, nowFn: this.nowFn, headSlotFn: this.headSlotFn, limits: this.limits, behind, budget });
+      };
+      result = await read(out);
+      for (let round = 0; chain && round < this.limits.realignRounds; round++) { // #emit decides; this only tries to pass it
+        const code = this.#align(out, result);
+        if (settled(code) && this.#current(mint, out)) break;
+        const linked = settled(code) || await chain.whenChained(mint, curveStateKey(result.summary.curve), this.limits.streamWaitMs);
+        const next = chain.frameNow(mint); // the NEWEST tip: never a prefix of trades already received
+        if (!next && settled(code)) break; // a newer trade is unlinked: #emit refuses STREAM_TIP_MOVED, its own frame follows
+        if (!next || (!linked && next.candidateSource.curveTip.seq === out.candidateSource?.curveTip?.seq)) refuse('STREAM_TRADE_GAP');
         out = next;
-        if (settled(frameAlignment(out, result))) break; // these reads already prove the newest tip: no extra round trip
+        if (settled(this.#align(out, result))) continue; // these reads already prove the newest tip: no extra round trip
+        if (budget.left <= 0) break;
+        budget.left--;
+        budget.used++;
+        result = await read(out);
       }
       this.#sample('decodeUs', result.decodeUs);
       this.#sample('batchMs', result.maxMs - result.startMs);
@@ -459,7 +522,8 @@ export class PumpEvidenceEnricher {
   #emit(frame, inResult) {
     let result = inResult;
     if (result.events) { // THE publish gate: the only path to complete: true
-      const code = frameAlignment(frame, result) ?? (this.headSlotFn() - result.minSlot > this.limits.maxSlotLag ? 'STALE_READ' : null);
+      const code = this.#align(frame, result) ?? (this.headSlotFn() - result.minSlot > this.limits.maxSlotLag ? 'STALE_READ' : null)
+        ?? (this.streamChain && !this.#current(frame.launch.asset, frame) ? 'STREAM_TIP_MOVED' : null); // a received trade is missing
       if (code) result = { reason: code };
     }
     const ok = Boolean(result.events);
@@ -475,6 +539,20 @@ export class PumpEvidenceEnricher {
       : { ...frame, complete: false, decision: { ...this.clock }, enrichment: { schema: PUMP_EVIDENCE_SCHEMA, ok: false, reason: result.reason } };
     if (ok) this.stats.enriched++;
     try { this.onFrame?.(out); } catch { this.stats.emitErrors++; }
+  }
+
+  /** frameAlignment, computed once per (frame, reads) pair: both are immutable, so a repeat is the same verdict. */
+  #align(frame, result) {
+    const memo = this.alignMemo;
+    if (memo?.frame !== frame || memo.result !== result) this.alignMemo = { frame, result, code: frameAlignment(frame, result) };
+    return this.alignMemo.code;
+  }
+
+  /** Synchronous, so nothing can arrive between this check and onFrame: the frame carries every trade the source received. */
+  #current(mint, frame) {
+    let carried = 0;
+    for (const e of frame.events) if (e.kind === 'buy' || e.kind === 'sell') carried++;
+    return this.streamChain.tradesDelivered(mint) === carried;
   }
 
   #sample(name, value) {

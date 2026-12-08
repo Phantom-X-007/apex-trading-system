@@ -141,6 +141,8 @@ export const whenReads = (rpc, n, afterMs = 0) => new Promise((resolve) => {
 export async function stream({ notes, curve, nodes = null, enricherOptions = {}, sourceOptions = {}, headSlot = HEAD }) {
   FakeWS.all = [];
   const frames = [];
+  const deliveredSigs = []; // every logs notification delivered, in order
+  const deliveredAt = []; // per published frame: how many notifications had been delivered when it was published
   let readNow = at(300);
   const w = world(curveAccount(typeof curve === 'function' ? curve(headSlot) : curve), headSlot);
   if (typeof curve === 'function') w.canon.accounts.set(CURVE, (slot) => curveAccount(curve(slot)));
@@ -149,10 +151,10 @@ export async function stream({ notes, curve, nodes = null, enricherOptions = {},
     env: ENV0, rpc, enricherOptions: { nowFn: () => (readNow += 7), ...enricherOptions }, sourceOptions,
     clientOptions: { WebSocketImpl: FakeWS, nowFn: () => at(2_000) },
   });
-  const s = await factory({ endpoint: 'wss://logs.example.invalid/ws', onData: (d) => { if (d.memeFrame) frames.push(d.memeFrame); } });
+  const s = await factory({ endpoint: 'wss://logs.example.invalid/ws', onData: (d) => { if (d.memeFrame) { frames.push(d.memeFrame); deliveredAt.push(deliveredSigs.length); } } });
   const ws = FakeWS.all[0];
   const slotNote = (slot) => ws.msg({ jsonrpc: '2.0', method: 'slotNotification', params: { subscription: 12, result: { slot, parent: slot - 1, root: slot - 32 } } });
-  const deliver = (n) => ws.msg({ jsonrpc: '2.0', method: 'logsNotification', params: { subscription: 11, result: { context: { slot: n.slot }, value: { signature: n.signature, err: null, logs: n.logs } } } });
+  const deliver = (n) => deliveredSigs.push(n.signature) && ws.msg({ jsonrpc: '2.0', method: 'logsNotification', params: { subscription: 11, result: { context: { slot: n.slot }, value: { signature: n.signature, err: null, logs: n.logs } } } });
   try {
     ws.emit('open');
     for (const req of ws.sent) ws.msg({ jsonrpc: '2.0', id: req.id, result: req.method === 'logsSubscribe' ? 11 : 12 });
@@ -163,9 +165,26 @@ export async function stream({ notes, curve, nodes = null, enricherOptions = {},
     }
     await Promise.all(later);
     await s.enricher.idle();
-    return { frames, stats: s.getStats(), rpc, source: s.source };
+    return { frames, stats: s.getStats(), rpc, source: s.source, deliveredSigs, deliveredAt };
   } finally {
     s.close();
   }
 }
+/**
+ * A `when` for `note`: delivered synchronously inside the NEXT RPC request any provider makes (e.g. while a frame's reads
+ * are in flight, before it is published); `then()` runs right after the delivery (e.g. move the providers).
+ */
+export const midRead = (note, then = () => {}) => ({
+  ...note,
+  when: (c) => new Promise((resolve) => {
+    const call = c.rpc.callProvider.bind(c.rpc);
+    c.rpc.callProvider = (...args) => {
+      c.rpc.callProvider = call;
+      c.deliver();
+      then();
+      resolve();
+      return call(...args);
+    };
+  }),
+});
 export const verdicts = (r) => r.frames.map((f) => (f.complete ? 'complete' : f.enrichment.reason));
