@@ -15,12 +15,13 @@ import { readFileSync } from 'node:fs';
 
 import { fastShield, shieldReports } from '../../fast_shield.mjs';
 import { ReadOnlyRpc } from '../../meme_rpc_jito.mjs';
-import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
+import { createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID, decodeBondingCurveAccount } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress } from '../../solana_pda.mjs';
 import { defineAttackMatrix, na, outcome, refused } from '../../../tests/node/live_input_attack_sim.mjs';
 import { createSolanaNode, createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
+import { frameTo, reserves } from './w69_meme_stream_fixture.mjs';
 
 const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -56,8 +57,10 @@ function midCurve(rtr, creator = C.expected.events[0].fields.creator) {
 }
 const MID_CURVE = midCurve(pct(4_000)); // 40 % of supply left on the curve
 
+/** PR #821 round 4: mint C's create (dev buy) plus one next-slot buy to MID_CURVE, so the frame's own trades reach the curve. */
 const sourceFrame = (tx, { receivedAtMs = tx.blockTime * 1000 + 400, bondingCurve } = {}) => {
-  const frame = new PumpCandidateSource({ env: ENV0 }).ingestLogs({ signature: tx.signature, slot: tx.slot, err: null, logs: tx.logMessages, receivedAtMs }).frames[0];
+  if (tx !== C) throw new Error('sourceFrame builds mint C frames only');
+  const frame = frameTo(reserves(pct(4_000)), { createAtMs: receivedAtMs, receivedAtMs });
   return bondingCurve ? { ...frame, launch: { ...frame.launch, bondingCurve } } : frame;
 };
 const FRAME = sourceFrame(C);
@@ -305,7 +308,7 @@ const sourceRow = {
   baseline: async () => {
     const w = cWorld({ rows: DISPERSED });
     const r = await stream({ notes: honestNotes(), rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) });
-    if (r.frames.length !== 2 || !r.frames.at(-1).complete || !fastShield(r.frames.at(-1)).allowed) throw new Error(`honest create must reach the relay with evidence: ${jsonBig(r.frames.map((f) => [f.enrichment.reason, fastShield(f)]))} ${jsonBig(r.stats.source.refused)}`);
+    if (r.frames.length !== 1 || !r.frames.at(-1).complete || !fastShield(r.frames.at(-1)).allowed) throw new Error(`honest create must reach the relay with evidence: ${jsonBig(r.frames.map((f) => [f.enrichment.reason, fastShield(f)]))} ${jsonBig(r.stats.source.refused)}`);
     const d = devWorld();
     const both = await stream({ notes: [{ tx: DEV, receivedAtMs: at(DEV) }, { tx: DEV_SELL, receivedAtMs: at(DEV, 450) }], rpc: readOnlyRpc([solPersona.honest(d.world), solPersona.honest(d.world)]) });
     const last = both.frames.at(-1);

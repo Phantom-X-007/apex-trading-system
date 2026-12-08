@@ -168,9 +168,10 @@ test('F4: distinct domains under hotel.tz (a PSL suffix) are two providers; PSL 
 // ---------------------------------------------------------------------------------------------------------------------
 test('hot path: honest in-order stream -> one read round per provider per frame, no retry, no wait; frame latency reported', async (t) => {
   const r = await stream({ notes: [CREATE, trade(DEV, S1)], curve: S1 });
-  assert.deepEqual(verdicts(r), ['complete', 'complete']);
+  // round 4: the create frame's reads already prove the newest tip (S1): published there, the queued S1 frame superseded
+  assert.deepEqual(verdicts(r), ['complete']);
   assertCoherent(r.frames);
-  assert.deepEqual([...r.rpc.fetcher.requests.values()], [6, 6]);
+  assert.deepEqual([...r.rpc.fetcher.requests.values()], [3, 3]);
   const e = r.stats.enricher;
   t.diagnostic(`enricher decodeUs p50=${e.decodeUs.p50} batchMs p50=${e.batchMs.p50} (simulated RPC)`);
 });

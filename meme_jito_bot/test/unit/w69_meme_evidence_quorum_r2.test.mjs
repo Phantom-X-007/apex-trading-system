@@ -13,7 +13,7 @@ import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_ca
 import { PumpEvidenceEnricher, curveStateKey } from '../../pump_evidence_enricher.mjs';
 import { createSolanaNode } from '../../../tests/node/live_input_attack_sim_solana.mjs';
 import {
-  C, CREATE, CURVE, DEV, ENV0, FRAME, HEAD, MINT, S1, S1X, S2, S3, addr, curveAccount, rpcOver, stream, trade, verdicts, world,
+  C, CREATE, CURVE, DEV, ENV0, FRAME, HEAD, MINT, S1, S1X, S2, S3, addr, curveAccount, frameTo, rpcOver, stream, trade, verdicts, world,
 } from './w69_meme_stream_fixture.mjs';
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -26,7 +26,8 @@ test('F1 reviewer replay: launch + two same-slot buys, chain holds the second; d
   const dropped = await stream({ notes: [CREATE, b2], ...opts });
   assert.equal(dropped.frames.at(-1).complete, false, 'the second buy alone must not complete the frame');
   assert.deepEqual(verdicts(dropped), ['STREAM_TRADE_GAP', 'STREAM_TRADE_GAP']);
-  assert.deepEqual(verdicts(await stream({ notes: [CREATE, b1], ...opts })), ['STREAM_TRADE_GAP', 'STREAM_TRADE_GAP'], 'dropping the second buy');
+  // round 4: the create frame is realigned to the newest tip (S1) and refused there; the queued S1 frame is that same tip
+  assert.deepEqual(verdicts(await stream({ notes: [CREATE, b1], ...opts })), ['STREAM_TRADE_GAP'], 'dropping the second buy');
   assert.deepEqual(verdicts(await stream({ notes: [CREATE, b1, b2], ...opts })).at(-1), 'complete', 'every transition delivered');
   assert.deepEqual(verdicts(await stream({ notes: [CREATE, b2, b1], ...opts })).at(-1), 'complete', 'control: two same-slot buys in reverse order');
 });
@@ -69,8 +70,8 @@ test('F2: a trade delivered AFTER the evidence reads finished is waited for (bou
   };
   const r = await stream({ notes: [CREATE, b1, late], curve: S2 });
   assert.ok(readsAtDelivery >= 6, 'the late trade arrived after the reads');
-  assert.deepEqual(verdicts(r), r.frames.map(() => 'complete'), 'no frame refused');
-  assert.ok(r.frames.length >= 2);
+  assert.deepEqual(verdicts(r), ['complete'], 'no frame refused; round 4: one frame per tip, published at the newest tip');
+  assert.equal(r.frames[0].events.filter((e) => e.kind === 'buy').length, 3, 'dev buy, b1 and the late b2');
 });
 
 test('F2: a chain with a step older than maxSlotLag that never linked answers at once (no wait on a dead chain)', async () => {
@@ -94,11 +95,12 @@ const movingWorld = () => {
   w.canon.accounts.set(CURVE, (slot) => curveAccount(slot > HEAD ? S2 : S1));
   return w;
 };
-async function enrichOnce(nodes, limits = {}) {
+/** Round 4: the frame's own trades reach S2 (the state both providers agree on once caught up). */
+async function enrichOnce(nodes, limits = {}, frame = frameTo(S2, { slot: C.slot })) {
   const out = [];
   let now = FRAME.decision.ms;
   const enricher = new PumpEvidenceEnricher({ rpc: rpcOver(nodes), env: ENV0, nowFn: () => (now += 7), headSlotFn: () => HEAD + 1, onFrame: (f) => out.push(f), ...limits });
-  enricher.submit(FRAME);
+  enricher.submit(frame);
   await enricher.idle();
   return out[0];
 }
@@ -179,8 +181,10 @@ test('hot path: in-order honest stream -> one parallel round per provider, no wa
   const t0 = process.hrtime.bigint();
   const r = await stream({ notes: [CREATE, b1], curve: S1 });
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-  assert.deepEqual(verdicts(r), ['complete', 'complete']);
+  // round 4: the create frame's reads already show b1's state; it is published at that (newest) tip with no extra read and
+  // the queued b1 frame, the same tip, is superseded: one frame, one parallel round
+  assert.deepEqual(verdicts(r), ['complete']);
   assert.ok(ms < 300, `no stream wait / lag backoff on the honest path (${ms.toFixed(1)} ms)`);
   const reads = [...r.rpc.fetcher.requests.values()];
-  assert.deepEqual(reads, [6, 6], 'two frames x (accounts + largest + holders), each provider once per frame');
+  assert.deepEqual(reads, [3, 3], 'one frame x (accounts + largest + holders), each provider once');
 });

@@ -11,11 +11,11 @@ import test from 'node:test';
 
 import { fastShield, shieldReports } from '../../fast_shield.mjs';
 import { createMemeBusSession } from '../../meme_jito_runner.mjs';
-import { PumpCandidateSource } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID, pumpAddresses } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress, findProgramAddress, isOnCurve, legendre, legendreLadder } from '../../solana_pda.mjs';
 import { mirroredProviders } from './w69_two_provider_mirror.mjs';
+import { frameTo, reserves } from './w69_meme_stream_fixture.mjs';
 
 const ENV0 = { MEME_JITO_LIVE_ARMED: '0' };
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -51,9 +51,10 @@ function midCurve(rtr, creator = C.expected.events[0].fields.creator) {
 }
 const MID_CURVE = midCurve(pct(4_000)); // 40 % of supply left on the curve: FDV ~70 SOL, ~17 SOL real
 
+/** Round 4: mint C's create (dev buy) plus one next-slot buy to MID_CURVE, so the frame's own trades reach the healthy curve. */
 function frameFor(tx, { receivedAtMs = tx.blockTime * 1000 + 400, bondingCurve } = {}) {
-  const src = new PumpCandidateSource({ env: ENV0 });
-  const frame = src.ingestLogs({ signature: tx.signature, slot: tx.slot, err: null, logs: tx.logMessages, receivedAtMs }).frames[0];
+  assert.equal(tx, C);
+  const frame = frameTo(reserves(pct(4_000)), { createAtMs: receivedAtMs, receivedAtMs });
   return bondingCurve ? { ...frame, launch: { ...frame.launch, bondingCurve } } : frame;
 }
 const FRAME = frameFor(C);

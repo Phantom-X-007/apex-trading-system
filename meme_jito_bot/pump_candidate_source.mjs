@@ -31,8 +31,9 @@
  *   - The source invents no evidence: `complete: false`, `metadataBps: '0'`, no authority / social / H1-H2 fields. With
  *     MEME_JITO_RPC_URLS set, the relay stream factory passes every frame through pump_evidence_enricher.mjs (real mint /
  *     curve / holder reads) before the relay, feed and runner shield; a frame it cannot prove stays without evidence.
- *   - Memory is bounded: dedup FIFO (`dedupCapacity`), market LRU (`maxMarkets`), per-market event ring
- *     (`maxEventsPerMarket`), latency ring (4096 samples), message / line caps in the transport and decoder.
+ *   - Memory is bounded: dedup FIFO (`dedupCapacity`), market LRU (`maxMarkets`), per-market trade cap
+ *     (`maxEventsPerMarket`; never a ring: past it the frames say historyOverflow), latency ring (4096 samples),
+ *     message / line caps in the transport and decoder.
  *
  * Failure modes: disconnect -> reconnect with capped exponential backoff + jitter, `gaps` counted, nothing back-filled;
  * idle socket (no message for `idleTimeoutMs`) -> forced reconnect; malformed / partial / truncated -> tx refused;
@@ -46,7 +47,9 @@
  * out-of-order delivery is not a gap: a trade delivered before its create is buffered (bounded) and replayed when the
  * create arrives, and `whenChained` waits (bounded) for a trade delivered after the evidence reads. Each frame names the
  * tip its own trade list reaches (`candidateSource.curveTip` {state, seq, slot}; null while a delivered trade is unlinked),
- * and `frameAt(mint, state)` rebuilds a frame at exactly a tip, so evidence and trade list always describe one point.
+ * the create's reserves (`curveRoot`) and `historyOverflow` (more trades than `maxEventsPerMarket`: the list is never
+ * truncated, so such a frame can never complete). `frameNow(mint)` rebuilds a frame at the newest tip; the enricher's
+ * one publish gate (frameAlignment) proves the evidence and the trade list describe one point.
  * Processed commitment (the default, for M1's launch-slot window) can show a create from a fork that is later dropped;
  * such a mint cannot be quoted, so the executor's own Jupiter quote refuses it. Use `confirmed` to trade latency for that.
  */
@@ -380,16 +383,16 @@ export class PumpCandidateSource {
       if (change.create) {
         market = {
           launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
-          chain: { tip: null, tipSlot: 0, seq: 0, linked: new Map(), pending: [], broken: false },
+          chain: { root: null, tip: null, tipSlot: 0, seq: 0, linked: new Map(), pending: [], broken: false }, overflow: false,
         };
         this.orphans.delete(change.mint);
       } else if (!market) {
         this.stats.untrackedEvents++; // evicted by a create earlier in this same tx (only with a tiny maxMarkets)
         continue;
       }
-      if (change.trade) {
-        market.trades.push(change.trade);
-        if (market.trades.length > this.maxEventsPerMarket) market.trades.shift();
+      if (change.trade) { // never truncated: past the cap the market's frames carry historyOverflow and cannot complete
+        if (market.trades.length < this.maxEventsPerMarket) market.trades.push(change.trade);
+        else market.overflow = true;
       }
       if (change.liquidity) market.liquidity = change.liquidity;
       if (change.curveStep) this.#chain(market.chain, change.curveStep);
@@ -454,6 +457,7 @@ export class PumpCandidateSource {
         slotLag: this.headSlot - note.slot, launchAgeMs: receivedAtMs - market.launch.at.ms,
         curveComplete: market.completeRef !== null || market.migration !== null,
         curveTip: this.#closed(market.chain) ? { state: market.chain.tip, seq: market.chain.seq, slot: market.chain.tipSlot } : null,
+        curveRoot: market.chain.root, historyOverflow: market.overflow,
       },
     };
   }
@@ -462,7 +466,7 @@ export class PumpCandidateSource {
   #chain(chain, step) {
     const cap = Math.max(16, this.maxEventsPerMarket);
     if (step.root) {
-      Object.assign(chain, { tip: step.root, tipSlot: step.slot, seq: 1 });
+      Object.assign(chain, { root: step.root, tip: step.root, tipSlot: step.slot, seq: 1 });
       chain.linked.set(step.root, 1);
     } else if (chain.pending.push(step) > cap) {
       chain.pending.shift();
@@ -508,10 +512,10 @@ export class PumpCandidateSource {
     return at !== undefined && at < seq;
   }
 
-  /** A frame rebuilt now at chain tip `state` (its trade list reaches exactly that state), or null if the tip is elsewhere. */
-  frameAt(mint, state) {
+  /** A frame rebuilt now at the market's NEWEST tip (every delivered trade linked), or null while a trade is unlinked. */
+  frameNow(mint) {
     const market = this.markets.get(mint);
-    if (!market || !this.#closed(market.chain) || market.chain.tip !== state) return null;
+    if (!market || !this.#closed(market.chain)) return null;
     return this.#frame(market, ['evidence_tip'], { slot: market.chain.tipSlot }, this.clock.ms, 0);
   }
 
@@ -783,7 +787,7 @@ export function createPumpRelayStreamFactory({ sourceOptions = {}, clientOptions
       streamChain: {
         whenChained: (mint, state, ms) => (source ? source.whenChained(mint, state, ms) : Promise.resolve(false)),
         isBehind: (mint, state, seq) => Boolean(source?.isBehind(mint, state, seq)),
-        frameAt: (mint, state) => source?.frameAt(mint, state) ?? null,
+        frameNow: (mint) => source?.frameNow(mint) ?? null,
       },
     }) : null;
     source = new PumpCandidateSource({

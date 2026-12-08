@@ -97,6 +97,16 @@ export function trade(from, to, { slot = C.slot, user = addr(70 + sigSeed), rece
   return { signature: base58Encode(Buffer.alloc(64, sigSeed++)), slot, logs, receivedAtMs };
 }
 export const CREATE = { signature: C.signature, slot: C.slot, logs: C.logMessages, receivedAtMs: at() };
+/**
+ * The source's own frame for mint C after its create (dev buy included) and ONE more buy taking the curve to `state`:
+ * the frame a standalone enricher test needs so its world's curve is the state the frame's own trades reach (PR #821
+ * round 4: no frame completes otherwise).
+ */
+export function frameTo(state, { slot = C.slot + 1, createAtMs = at(), receivedAtMs = Math.max(createAtMs, at(600)) } = {}) {
+  const src = new PumpCandidateSource({ env: ENV0 });
+  src.ingestLogs({ ...CREATE, receivedAtMs: createAtMs, err: null });
+  return src.ingestLogs({ ...trade(DEV, state, { slot, receivedAtMs }), err: null }).frames[0];
+}
 
 export const world = (curve, headSlot = HEAD) => createSolanaWorld({
   headSlot,
@@ -124,10 +134,11 @@ export const whenReads = (rpc, n, afterMs = 0) => new Promise((resolve) => {
 });
 /**
  * The production relay stream factory over FakeWS. `notes` are delivered in order; a note with `when(ctx)` is delivered
- * by the test (ctx.deliver) instead, e.g. after the evidence reads finished (ctx.slot(s) delivers a slot notification).
+ * by the test (ctx.deliver) instead, e.g. after the evidence reads finished (ctx.slot(s) delivers a slot notification;
+ * ctx.send(note) delivers any other note, for a burst).
  * `curve`: reserves, or slot -> reserves for a curve that moves with the slot read.
  */
-export async function stream({ notes, curve, nodes = null, enricherOptions = {}, headSlot = HEAD }) {
+export async function stream({ notes, curve, nodes = null, enricherOptions = {}, sourceOptions = {}, headSlot = HEAD }) {
   FakeWS.all = [];
   const frames = [];
   let readNow = at(300);
@@ -135,7 +146,7 @@ export async function stream({ notes, curve, nodes = null, enricherOptions = {},
   if (typeof curve === 'function') w.canon.accounts.set(CURVE, (slot) => curveAccount(curve(slot)));
   const rpc = rpcOver(nodes ? nodes(w) : [solPersona.honest(w), solPersona.honest(w)]);
   const factory = createPumpRelayStreamFactory({
-    env: ENV0, rpc, enricherOptions: { nowFn: () => (readNow += 7), ...enricherOptions },
+    env: ENV0, rpc, enricherOptions: { nowFn: () => (readNow += 7), ...enricherOptions }, sourceOptions,
     clientOptions: { WebSocketImpl: FakeWS, nowFn: () => at(2_000) },
   });
   const s = await factory({ endpoint: 'wss://logs.example.invalid/ws', onData: (d) => { if (d.memeFrame) frames.push(d.memeFrame); } });
@@ -147,7 +158,7 @@ export async function stream({ notes, curve, nodes = null, enricherOptions = {},
     for (const req of ws.sent) ws.msg({ jsonrpc: '2.0', id: req.id, result: req.method === 'logsSubscribe' ? 11 : 12 });
     const later = [];
     for (const n of notes) {
-      if (n.when) later.push(n.when({ deliver: () => deliver(n), rpc, slot: slotNote }));
+      if (n.when) later.push(n.when({ deliver: () => deliver(n), send: deliver, rpc, slot: slotNote, world: w }));
       else deliver(n);
     }
     await Promise.all(later);

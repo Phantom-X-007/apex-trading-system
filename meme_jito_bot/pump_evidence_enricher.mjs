@@ -32,13 +32,16 @@
  * its floor -> STALE_READ, differing states -> EVIDENCE_PROVIDER_MISMATCH; any provider whose answer refuses -> that code.
  * A provider answering -32016 (below minContextSlot) is lagging too, and each read is held to its own floor (the holder
  * re-read's floor is the later of the frame floor and the list slot).
- * Stream continuity (Round 3): a frame's `candidateSource.curveTip` is the reserve state its own trade list reaches (null
- * when a delivered trade is unlinked). Evidence completes a frame only when the agreed curve state IS that tip, so the
- * curve and the trade list describe one point of the chain. Agreed state earlier on the chain than the tip: the providers
- * lag the stream, re-read (bounded) at the tip's slot, then STALE_READ. Agreed state not yet reached: wait (streamWaitMs;
- * woken at once when the chain becomes unclosable) for the stream to link it, then emit the source's frame rebuilt at
- * exactly that tip; else STREAM_TRADE_GAP. The decision is restamped with the live head slot at publish, and evidence
- * older than maxSlotLag at publish is STALE_READ.
+ * Publish invariant (Round 4): ONE pure check, `frameAlignment`, run in ONE place (#emit) on every frame before it can be
+ * `complete: true`, whatever path built it: (a) every agreed read's context slot >= the frame's floor (launch, trigger and
+ * every trade slot) else STALE_READ; (b) the agreed curve == the create's reserves (`curveRoot`) plus every trade of the
+ * frame's own list, exact pump arithmetic, else STREAM_TRADE_GAP; (c) the list holds every trade since the create
+ * (`historyOverflow` false: the source never truncates) else TRADE_HISTORY_OVERFLOW; and no read older than maxSlotLag
+ * behind the live head at publish (STALE_READ). Realignment is only a way to reach that gate: agreed state earlier than
+ * the frame's tip -> the providers lag, re-read (bounded) then STALE_READ; otherwise wait (streamWaitMs; woken at once
+ * when the chain becomes unclosable) for the stream to link the agreed state, then take the frame at the NEWEST tip
+ * (`frameNow`, never a prefix of delivered trades), reuse the reads if they align with it, else read it fresh (at most
+ * realignRounds times). A queued frame of the same mint at or behind a realigned frame's tip is superseded (one per tip).
  */
 import { createHash } from 'node:crypto';
 import { RPC_BELOW_MIN_CONTEXT_SLOT, assertDisarmed, jsonExact } from './meme_rpc_jito.mjs';
@@ -55,6 +58,7 @@ export const BONDING_CURVE_DISCRIMINATOR = createHash('sha256').update('account:
 export const SAFE_MINT_EXTENSIONS = Object.freeze(new Map([[18, 'MetadataPointer'], [19, 'TokenMetadata']]));
 export const ENRICHER_DEFAULTS = Object.freeze({
   maxSlotLag: 4, maxReadMs: 2_000, maxInFlight: 8, maxQueued: 4_096, maxHolders: 20, lagRetries: 2, lagRetryMs: 150, streamWaitMs: 400,
+  realignRounds: 2,
 });
 
 export class EvidenceRefusal extends Error {
@@ -330,8 +334,30 @@ export async function readPumpQuorum(rpc, frame, { commitment = 'processed', now
   }
 }
 
-/** A frame's read floor: its trigger slot, and the slot of the last trade its own trade list reaches. */
-export const pumpReadFloor = (frame) => Math.max(frame.candidateSource?.slot ?? frame.launch.at.slot, frame.candidateSource?.curveTip?.slot ?? 0);
+/** A frame's floor (reads and the publish gate): its launch and trigger slots and the slot of every trade it carries. */
+export function pumpReadFloor(frame) {
+  let floor = Math.max(frame.launch.at.slot, frame.candidateSource?.slot ?? 0, frame.candidateSource?.curveTip?.slot ?? 0);
+  for (const e of frame.events ?? []) if (e.kind === 'buy' || e.kind === 'sell') floor = Math.max(floor, e.at.slot);
+  return floor;
+}
+
+/**
+ * THE publish invariant (pure; see the header): null when `evidence` may complete `frame`, else the refusal code. (b) is
+ * order-free (a sum), so it trusts no arrival order or link annotation, only the trades the frame itself carries.
+ */
+export function frameAlignment(frame, evidence) {
+  const cs = frame.candidateSource;
+  if (cs?.historyOverflow !== false) return 'TRADE_HISTORY_OVERFLOW'; // (c)
+  if (typeof cs.curveRoot !== 'string') return 'STREAM_TRADE_GAP';
+  const r = cs.curveRoot.split(':').map(BigInt); // virtualSol : virtualToken : realSol : realToken
+  for (const e of frame.events) {
+    if (e.kind !== 'buy' && e.kind !== 'sell') continue;
+    const [sol, tok] = e.kind === 'buy' ? [BigInt(e.lamports), -BigInt(e.quantity)] : [-BigInt(e.lamports), BigInt(e.quantity)];
+    r[0] += sol; r[1] += tok; r[2] += sol; r[3] += tok;
+  }
+  if (r.join(':') !== curveStateKey(evidence.summary.curve)) return 'STREAM_TRADE_GAP'; // (b)
+  return evidence.minSlot < pumpReadFloor(frame) ? 'STALE_READ' : null; // (a)
+}
 
 /** The thin reader: one parallel round-trip (mint + curve + curve ATA, largest accounts), then one for the holder owners. */
 export async function readPumpAccounts(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), minContextSlot: pinned } = {}) {
@@ -352,6 +378,8 @@ export async function readPumpAccounts(rpc, frame, { commitment = 'processed', n
   return { startMs, accounts, largest, holders, floor: minContextSlot, floors: [minContextSlot, minContextSlot, holdersFloor] };
 }
 
+const settled = (code) => code === null || code === 'TRADE_HISTORY_OVERFLOW'; // no further read can change the verdict
+
 /**
  * Stateful front: per-mint ordered, bounded, latest-wins; restamps decisions with one monotonic clock and hands each
  * frame (enriched or refused-without-evidence) to `onFrame`. Never relaxes a gate: a refusal only means no evidence.
@@ -361,8 +389,8 @@ export class PumpEvidenceEnricher {
     assertDisarmed(env);
     if (!rpc || (typeof rpc.call !== 'function' && typeof rpc.callProvider !== 'function')) throw new TypeError('a read-only RPC transport is required');
     if (!['processed', 'confirmed'].includes(commitment)) throw new RangeError('commitment must be processed or confirmed');
-    if (streamChain && !['whenChained', 'isBehind', 'frameAt'].every((k) => typeof streamChain[k] === 'function')) {
-      throw new TypeError('streamChain needs whenChained(mint, state, ms), isBehind(mint, state, seq) and frameAt(mint, state)');
+    if (streamChain && !['whenChained', 'isBehind', 'frameNow'].every((k) => typeof streamChain[k] === 'function')) {
+      throw new TypeError('streamChain needs whenChained(mint, state, ms), isBehind(mint, state, seq) and frameNow(mint)');
     }
     Object.assign(this, { rpc, commitment, headSlotFn, nowFn, env, onFrame, streamChain, limits: { ...ENRICHER_DEFAULTS, ...limits } });
     this.inFlight = new Set();
@@ -395,25 +423,29 @@ export class PumpEvidenceEnricher {
     try {
       assertDisarmed(this.env);
       const chain = this.streamChain;
-      const tip = frame.candidateSource?.curveTip ?? null;
-      const behind = chain && tip ? (state) => chain.isBehind(mint, state, tip.seq) : null;
-      result = await readPumpQuorum(this.rpc, frame, { commitment: this.commitment, nowFn: this.nowFn, headSlotFn: this.headSlotFn, limits: this.limits, behind });
-      const state = curveStateKey(result.summary.curve);
-      if (chain && state !== tip?.state) {
-        // the providers are ahead of this frame's trade list: wait (bounded) for the stream to link every transition to the
-        // agreed state, then publish the source's frame rebuilt at exactly that tip (its trade list reaches the curve read)
-        out = (await chain.whenChained(mint, state, this.limits.streamWaitMs)) ? chain.frameAt(mint, state) : null;
-        if (!out) refuse('STREAM_TRADE_GAP');
+      for (let round = 0; ; round++) {
+        const tip = out.candidateSource?.curveTip ?? null;
+        const behind = chain && tip ? (state) => chain.isBehind(mint, state, tip.seq) : null;
+        result = await readPumpQuorum(this.rpc, out, { commitment: this.commitment, nowFn: this.nowFn, headSlotFn: this.headSlotFn, limits: this.limits, behind });
+        if (!chain || settled(frameAlignment(out, result)) || round >= this.limits.realignRounds) break; // #emit decides
+        const linked = await chain.whenChained(mint, curveStateKey(result.summary.curve), this.limits.streamWaitMs);
+        const next = chain.frameNow(mint);
+        if (!next || (!linked && next.candidateSource.curveTip.seq === tip?.seq)) refuse('STREAM_TRADE_GAP'); // never linked
+        out = next;
+        if (settled(frameAlignment(out, result))) break; // these reads already prove the newest tip: no extra round trip
       }
-      if (this.headSlotFn() - result.minSlot > this.limits.maxSlotLag) refuse('STALE_READ'); // the wait outlived the reads
       this.#sample('decodeUs', result.decodeUs);
       this.#sample('batchMs', result.maxMs - result.startMs);
     } catch (error) {
       result = { reason: error instanceof EvidenceRefusal ? error.code : 'RPC_ERROR' };
-      this.stats.refused[result.reason] = (this.stats.refused[result.reason] ?? 0) + 1;
-      out = frame;
     }
     this.#emit(out, result);
+    const queued = this.pending.get(mint)?.candidateSource;
+    const at = out.candidateSource;
+    if (out !== frame && queued?.curveTip && queued.curveTip.seq <= at.curveTip.seq && queued.curveComplete === at.curveComplete) {
+      this.pending.delete(mint); // realigned to the newest tip: it already carries everything the queued frame does
+      this.stats.superseded++;
+    }
     this.inFlight.delete(mint);
     for (const [next, queued] of this.pending) {
       if (this.inFlight.size >= this.limits.maxInFlight) break;
@@ -424,8 +456,14 @@ export class PumpEvidenceEnricher {
     if (!this.inFlight.size && !this.pending.size) this.waiters.splice(0).forEach((resolve) => resolve());
   }
 
-  #emit(frame, result) {
+  #emit(frame, inResult) {
+    let result = inResult;
+    if (result.events) { // THE publish gate: the only path to complete: true
+      const code = frameAlignment(frame, result) ?? (this.headSlotFn() - result.minSlot > this.limits.maxSlotLag ? 'STALE_READ' : null);
+      if (code) result = { reason: code };
+    }
     const ok = Boolean(result.events);
+    if (!ok) this.stats.refused[result.reason] = (this.stats.refused[result.reason] ?? 0) + 1;
     const d = frame.decision;
     const prev = this.clock;
     const ms = Math.max(prev.ms, this.nowFn(), d.ms, ok ? result.maxMs : 0);

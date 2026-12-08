@@ -9,11 +9,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { ReadOnlyRpc } from '../../meme_rpc_jito.mjs';
-import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
+import { createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress } from '../../solana_pda.mjs';
 import { SolTransportDown, createSolanaNode, createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
+import { frameTo, reserves } from './w69_meme_stream_fixture.mjs';
 
 const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -40,7 +41,8 @@ function midCurve(rtr) {
   base58Decode(C.expected.events[0].fields.creator, 32).copy(b, 49);
   return { owner: PUMP_PROGRAM_ID, data: b };
 }
-const FRAME = new PumpCandidateSource({ env: ENV0 }).ingestLogs({ signature: C.signature, slot: C.slot, err: null, logs: C.logMessages, receivedAtMs: C.blockTime * 1000 + 400 }).frames[0];
+// round 4: a frame completes only when the curve read is the state its own trades reach -> create, dev buy, one buy to 40 %
+const FRAME = frameTo(reserves(pct(4_000)));
 const MINT = FRAME.launch.asset;
 const CURVE = FRAME.launch.bondingCurve;
 const CURVE_ATA = associatedTokenAddress(CURVE, MINT, TOKEN_2022_PROGRAM_ID);
@@ -71,7 +73,7 @@ async function enrich(rpc, { frames = [FRAME] } = {}) {
   }
   return out;
 }
-const one = async (rpc) => (await enrich(rpc))[0];
+const one = async (rpc, frame = FRAME) => (await enrich(rpc, { frames: [frame] }))[0];
 const holders = (f) => f.events.find((e) => e.kind === 'holders').balances;
 
 test('baseline: two honest providers on distinct domains -> evidence (complete: true)', async () => {
@@ -94,7 +96,7 @@ test('provider A vs provider B, never a field with itself: B alone (or A alone) 
   for (const [name, edit] of Object.entries(edits)) {
     const w = world();
     const lone = solPersona.forked(w, { edit, label: name });
-    const alone = await one(rpcOver([lone, solPersona.forked(w, { edit, label: `${name}-2` })]));
+    const alone = await one(rpcOver([lone, solPersona.forked(w, { edit, label: `${name}-2` })]), name === 'curve' ? frameTo(reserves(pct(3_900))) : FRAME);
     assert.equal(alone.complete, true, `${name}: the edited state is valid evidence on its own (${alone.enrichment.reason})`);
     for (const nodes of [[solPersona.honest(w), lone], [lone, solPersona.honest(w)]]) {
       const f = await one(rpcOver(nodes));
@@ -118,7 +120,7 @@ test('honest providers one slot apart are not refused (same state; or a change r
   let aReads = 0;
   const lagging = createSolanaNode({ view: moving.canon, name: 'lagging', hooks: { head: (v) => (aReads++ < 3 ? v.head : v.head + 1) } });
   const leader = createSolanaNode({ view: moving.canon, name: 'leader', hooks: { head: (v) => v.head + 1 } });
-  const g = await one(rpcOver([lagging, leader]));
+  const g = await one(rpcOver([lagging, leader]), frameTo(reserves(pct(3_950))));
   assert.equal(g.complete, true, g.enrichment.reason);
   const retried = lagging.log.filter((r) => r.method === 'getMultipleAccounts').map((r) => r.params[1].minContextSlot);
   assert.deepEqual(retried.slice(2), [HEAD + 1, HEAD + 1], 'the lagging provider is re-read once, pinned at the leader slot');
