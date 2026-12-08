@@ -34,7 +34,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { BPS, DRIFT_PROGRAM_ID, RATE_SCALE, errText, isBlockedProtocol, toStrictBigInt } from "./sol_rpc_safety.mjs";
+import { BPS, DRIFT_PROGRAM_ID, RATE_SCALE, errText, groupSolRpcProviders, isBlockedProtocol, toStrictBigInt } from "./sol_rpc_safety.mjs";
 import { KAMINO_FLASH_LOANS_DISABLED_SF, KAMINO_FRACTION_ONE, KAMINO_MAIN_MARKET, KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
 import { DRIFT_DSOL_MINT, SUPPORTED_LSTS, VERIFIED_CLMM_VENUES, isDriftStakedSol as isDriftLst } from "./lst_clmm_scanner.mjs";
 
@@ -78,6 +78,8 @@ export const VENUE_KINDS = Object.freeze({ orca_whirlpool: "clmm", raydium_clmm:
 export const MAX_ACCOUNTS_PER_CALL = 100;
 export const DEFAULT_MAX_SLOT_SPREAD = 2n;
 export const DEFAULT_MAX_SLOT_LAG = 10n;
+/** W69: a quorum snapshot whose Clock sysvar is further than this from the PC clock is refused (Clock has 1 s resolution). */
+export const DEFAULT_MAX_CHAIN_AGE_MS = 6_000;
 export const DEFAULT_ARRAY_RADIUS = 2;
 export const MAX_ARRAY_RADIUS = 6;
 export const MAX_SNAPSHOT_LSTS = 16;
@@ -999,7 +1001,11 @@ function parseRpcUrl(raw) {
   return u.toString();
 }
 
-/** Minimal read-only JSON-RPC client (first URL, then fallbacks). Every call is allowlisted before `fetch`. */
+/**
+ * Minimal read-only JSON-RPC client. Every call is allowlisted before `fetch`. `call` tries every URL in order; `providers`
+ * (W69) has one `{ provider, call }` per distinct provider (keepers_evm rpcProviderKey), failing over only inside it, so
+ * fetchLivePoolSnapshot can read each provider independently and compare them.
+ */
 export function createSnapshotRpcClient({ rpcUrls, fetchImpl = globalThis.fetch, timeoutMs = 4_000 } = {}) {
   const urls = (Array.isArray(rpcUrls) ? rpcUrls : String(rpcUrls ?? "").split(","))
     .map((s) => String(s).trim())
@@ -1008,34 +1014,36 @@ export function createSnapshotRpcClient({ rpcUrls, fetchImpl = globalThis.fetch,
   if (!urls.length) refuse("CONFIG_INVALID", "at least one RPC URL is required");
   if (typeof fetchImpl !== "function") refuse("CONFIG_INVALID", "fetch implementation is required");
   let id = 0;
-  return Object.freeze({
-    async call(method, params = []) {
-      assertSnapshotRpcMethod(method);
-      const errors = [];
-      for (const url of urls) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          const res = await fetchImpl(url, {
-            method: "POST",
-            headers: { "content-type": "application/json", accept: "application/json" },
-            body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
-            signal: controller.signal,
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const json = await res.json();
-          if (!json || typeof json !== "object") throw new Error("malformed JSON-RPC response");
-          if (json.error) throw new Error(`RPC error ${json.error.code ?? "?"}: ${json.error.message ?? ""}`);
-          return json.result;
-        } catch (err) {
-          errors.push(errText(err, 120));
-        } finally {
-          clearTimeout(timer);
-        }
+  async function callUrls(list, method, params = []) {
+    assertSnapshotRpcMethod(method);
+    const errors = [];
+    for (const url of list) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        if (!json || typeof json !== "object") throw new Error("malformed JSON-RPC response");
+        if (json.error) throw new Error(`RPC error ${json.error.code ?? "?"}: ${json.error.message ?? ""}`);
+        return json.result;
+      } catch (err) {
+        errors.push(errText(err, 120));
+      } finally {
+        clearTimeout(timer);
       }
-      return refuse("RPC_FAILED", `${method}: ${errors.join(" | ")}`);
-    },
-  });
+    }
+    return refuse("RPC_FAILED", `${method}: ${errors.join(" | ")}`);
+  }
+  const providers = groupSolRpcProviders(urls).map((g) =>
+    Object.freeze({ provider: g.provider, call: (method, params) => callUrls(g.indices.map((i) => urls[i]), method, params) }),
+  );
+  return Object.freeze({ providers: Object.freeze(providers), call: (method, params) => callUrls(urls, method, params) });
 }
 
 function wrapRpc(rpc) {
@@ -1362,12 +1370,10 @@ export function buildLivePoolSnapshot({ config, accounts, accountSlots = new Map
 // -----------------------------------------------------------------------------
 
 /**
- * Fetches and builds one snapshot. `rpc` is any `{ call(method, params) }` (wrapped by the allowlist) or pass `rpcUrls`
- * (+ optional `fetchImpl`). Throws `SnapshotRefusal` on skew, staleness, reserve / clock problems or Drift.
+ * One provider's view: phase A (pools), phase B (everything, pinned at or after phase A's slot) and that provider's head.
+ * Refuses skew, staleness against its own head and a Clock outside its own chunk slots.
  */
-export async function fetchLivePoolSnapshot({ config, rpc = null, rpcUrls = null, fetchImpl = globalThis.fetch, nowMs = Date.now } = {}) {
-  const cfg = config && Object.isFrozen(config) && config.reserve ? config : normalizeWriterConfig(config);
-  const call = wrapRpc(rpc ?? createSnapshotRpcClient({ rpcUrls, fetchImpl }));
+async function fetchSnapshotView(call, cfg) {
   const commitment = cfg.commitment;
   const pools = cfg.lsts.flatMap((l) => l.pools);
 
@@ -1407,17 +1413,116 @@ export async function fetchLivePoolSnapshot({ config, rpc = null, rpcUrls = null
   if (!clock) refuse("ACCOUNT_MISSING", "clock sysvar");
   const clockSlot = decodeClock(clock).slot;
   if (clockSlot < minSlot || clockSlot > maxSlot) refuse("SNAPSHOT_SLOT_SKEW", "clock sysvar outside the chunk slots");
-  const accountSlots = new Map();
   const ordered = [...new Set(wanted)];
+  const accountSlots = new Map();
   ordered.forEach((a, i) => accountSlots.set(a, phaseB.slots[Math.floor(i / MAX_ACCOUNTS_PER_CALL)]));
+  return { accounts: phaseB.accounts, accountSlots, ordered, minSlot, maxSlot, head };
+}
+
+/** Same account on two providers: both absent, or the same owner, executable flag and DECODED bytes (never the encoding). */
+const sameAccount = (a, b) =>
+  a === null || b === null ? a === b : a.owner === b.owner && a.executable === b.executable && a.data.equals(b.data);
+
+/**
+ * W69 #822 review fix 2: the Clock sysvars of the quorum views, as the KLend feed checks them (checkProviderClocks). Every
+ * two views whose Clocks sit at the same slot (the Clock's own slot or its read's context slot) carry byte-identical Clocks,
+ * in EVERY same-slot group, not only the lowest (round 3); against the lowest Clock, slot, epoch and unix time never go
+ * back and time advances <= 1 s per slot (+1 s).
+ */
+function checkViewClocks(views) {
+  const clocks = views.map((v) => {
+    const acc = v.accounts.get(SYSVAR_CLOCK_ADDRESS);
+    return { acc, c: decodeClock(acc), ctx: v.accountSlots.get(SYSVAR_CLOCK_ADDRESS) };
+  });
+  for (let i = 0; i < clocks.length; i++) {
+    for (let j = i + 1; j < clocks.length; j++) {
+      const [a, b] = [clocks[i], clocks[j]];
+      if ((a.c.slot === b.c.slot || a.ctx === b.ctx) && !sameAccount(a.acc, b.acc)) {
+        refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", `different Clock sysvars at slot ${a.c.slot === b.c.slot ? a.c.slot : a.ctx}`);
+      }
+    }
+  }
+  const base = clocks.reduce((m, v) => (v.c.slot < m.c.slot ? v : m));
+  for (const v of clocks) {
+    if (v === base || v.c.slot === base.c.slot || v.ctx === base.ctx) continue; // same slot: byte-identical above
+    const dSlot = v.c.slot - base.c.slot;
+    const dTime = v.c.unixTimestamp - base.c.unixTimestamp;
+    if (v.c.epoch < base.c.epoch || dTime < 0n || dTime > dSlot + 1n) {
+      refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", `Clock not monotonic between slots ${base.c.slot} / ${v.c.slot} (time +${dTime} s)`);
+    }
+  }
+}
+
+/**
+ * W69 quorum: every distinct provider builds its own view in parallel. Views more than maxSlotLag behind the newest head
+ * are dropped (SNAPSHOT_STALE below 2). The snapshot is the view at the LOWEST remaining slot, and every other view must
+ * list the same accounts with identical bytes (the Clock excepted: it moves every slot and is checked by checkViewClocks), so an
+ * honest provider one slot ahead confirms it whenever the priced state did not change in between. One answering provider
+ * is never a quorum: a lie is refused by the hostile view's own code, a silence as SNAPSHOT_QUORUM_UNMET.
+ */
+async function quorumSnapshotView(providers, cfg) {
+  if (providers.length < 2) refuse("SNAPSHOT_QUORUM_UNMET", `${providers.length} distinct snapshot RPC provider(s) configured`);
+  const settled = await Promise.allSettled(providers.map((p) => fetchSnapshotView(wrapRpc(p), cfg)));
+  const views = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  if (views.length < 2) {
+    const named = settled.find((r) => r.status === "rejected" && r.reason?.code !== "RPC_FAILED");
+    if (named) throw named.reason;
+    refuse("SNAPSHOT_QUORUM_UNMET", `${views.length} of ${providers.length} snapshot provider(s) answered`);
+  }
+  const head = views.reduce((m, v) => (v.head > m ? v.head : m), 0n);
+  const fresh = views.filter((v) => head - v.minSlot <= cfg.maxSlotLag);
+  if (fresh.length < 2) refuse("SNAPSHOT_STALE", `fewer than 2 provider views within ${cfg.maxSlotLag} slots of head ${head}`);
+  const base = fresh.reduce((m, v) => (v.minSlot < m.minSlot ? v : m));
+  const wanted = new Set(base.ordered);
+  for (const v of fresh) {
+    if (v === base) continue;
+    if (v.ordered.length !== wanted.size || v.ordered.some((a) => !wanted.has(a))) {
+      refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", "providers derive different account sets from their pools");
+    }
+    for (const a of base.ordered) {
+      if (a !== SYSVAR_CLOCK_ADDRESS && !sameAccount(base.accounts.get(a) ?? null, v.accounts.get(a) ?? null)) {
+        refuse("SNAPSHOT_PROVIDER_DISAGREEMENT", `account ${a} differs between providers (slots ${base.minSlot} / ${v.minSlot})`);
+      }
+    }
+  }
+  checkViewClocks(fresh);
+  return { ...base, head };
+}
+
+/**
+ * Fetches and builds one snapshot. With `rpcUrls` (or an `rpc` exposing `providers`, as createSnapshotRpcClient does) every
+ * distinct provider is read in parallel and the snapshot needs >= 2 of them to agree (quorumSnapshotView); the head is the
+ * quorum's newest head. A bare `{ call(method, params) }` (fixtures) is read as one view. Throws `SnapshotRefusal` on skew,
+ * staleness, disagreement, reserve / clock problems or Drift.
+ */
+export async function fetchLivePoolSnapshot({
+  config,
+  rpc = null,
+  rpcUrls = null,
+  fetchImpl = globalThis.fetch,
+  nowMs = Date.now,
+  maxChainAgeMs = DEFAULT_MAX_CHAIN_AGE_MS,
+} = {}) {
+  const cfg = config && Object.isFrozen(config) && config.reserve ? config : normalizeWriterConfig(config);
+  const client = rpc ?? createSnapshotRpcClient({ rpcUrls, fetchImpl });
+  const quorum = Array.isArray(client?.providers);
+  const view = quorum ? await quorumSnapshotView(client.providers, cfg) : await fetchSnapshotView(wrapRpc(client), cfg);
+  if (quorum) {
+    // The chain's own time (the Clock read with the accounts) bounds the state's age: the PC time of the fetch alone would
+    // re-stamp a lagging provider's old state as current.
+    const chainMs = Number(decodeClock(view.accounts.get(SYSVAR_CLOCK_ADDRESS)).unixTimestamp) * 1_000;
+    const ageMs = nowMs() - chainMs;
+    if (!Number.isFinite(ageMs) || ageMs > maxChainAgeMs) refuse("SNAPSHOT_STALE", `chain time ${ageMs} ms behind the PC clock > ${maxChainAgeMs} ms`);
+    if (-ageMs > maxChainAgeMs) refuse("SNAPSHOT_FUTURE_DATED", `chain time ${-ageMs} ms ahead of the PC clock`);
+  }
   return buildLivePoolSnapshot({
     config: cfg,
-    accounts: phaseB.accounts,
-    accountSlots,
-    slot: minSlot,
-    slotSpread: maxSlot - minSlot,
+    accounts: view.accounts,
+    accountSlots: view.accountSlots,
+    slot: view.minSlot,
+    slotSpread: view.maxSlot - view.minSlot,
     observedAtMs: nowMs(),
-    headSlot: head,
+    headSlot: view.head,
   });
 }
 

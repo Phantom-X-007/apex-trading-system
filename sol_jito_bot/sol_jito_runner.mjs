@@ -1813,6 +1813,8 @@ export async function runScanOnce({
     // W68 PR #748 P1-2: only a fresh live read is "live"; a live floor above the caps is clamped (bid below_floor), never a
     // refusal. Fixed / fallback floors keep their refusal semantics.
     tipFloorSource: tipFloorRead?.status?.source === "live" ? TIP_FLOOR_SOURCES.LIVE : TIP_FLOOR_SOURCES.FIXED,
+    // #822 r5: per percentile, whether the live read strictly lowered it (only those may bid below their floor)
+    liveTipFloorLowered: tipFloorRead?.status?.source === "live" ? (tipFloorRead.lowered ?? null) : null,
     currentSlot: rpcHead?.slot ?? null,
     microLamportsPerCu:
       rpcHead && rpcHead.p75MicroLamportsPerCu > 0n

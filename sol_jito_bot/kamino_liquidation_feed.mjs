@@ -13,7 +13,7 @@
  */
 import crypto from "node:crypto";
 
-import { errText, isBlockedProtocol } from "./sol_rpc_safety.mjs";
+import { errText, groupSolRpcProviders, isBlockedProtocol } from "./sol_rpc_safety.mjs";
 import { KAMINO_MAIN_MARKET } from "./lending_liq_scanner.mjs";
 import { base58Encode, SYSVAR_CLOCK_ADDRESS, decodeClock } from "./live_pool_snapshot_writer.mjs";
 import {
@@ -271,34 +271,39 @@ export function assertKlendFeedRpcMethod(method) {
   return method;
 }
 
-/** Minimal JSON-RPC transport over https (http only on localhost) with this module's 2-method read-only allowlist. */
+/**
+ * Minimal JSON-RPC transport over https (http only on localhost) with this module's 2-method read-only allowlist. `call`
+ * tries every URL in order; `providers` (W69) has one `{ provider, call }` per distinct provider, failing over only inside it.
+ */
 export function createKlendFeedRpcClient({ rpcUrls, fetchImpl = globalThis.fetch, timeoutMs = 8_000 }) {
   const urls = (Array.isArray(rpcUrls) ? rpcUrls : String(rpcUrls ?? "").split(",")).map((s) => String(s).trim()).filter(Boolean);
   for (const u of urls) if (!/^https:\/\//.test(u) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(`${u}/`)) refuse("CONFIG_INVALID", "RPC URLs must be https");
   if (!urls.length || typeof fetchImpl !== "function") refuse("CONFIG_INVALID", "rpc urls / fetch required");
   let id = 0;
-  return Object.freeze({
-    async call(method, params = []) {
-      assertKlendFeedRpcMethod(method);
-      const errs = [];
-      for (const url of urls) {
-        const ctl = new AbortController();
-        const t = setTimeout(() => ctl.abort(), timeoutMs);
-        try {
-          const res = await fetchImpl(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }), signal: ctl.signal });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const j = await res.json();
-          if (!j || j.error) throw new Error(`RPC error ${j?.error?.code ?? "malformed"}`);
-          return j.result;
-        } catch (err) {
-          errs.push(errText(err, 80));
-        } finally {
-          clearTimeout(t);
-        }
+  async function callUrls(list, method, params = []) {
+    assertKlendFeedRpcMethod(method);
+    const errs = [];
+    for (const url of list) {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }), signal: ctl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        if (!j || j.error) throw new Error(`RPC error ${j?.error?.code ?? "malformed"}`);
+        return j.result;
+      } catch (err) {
+        errs.push(errText(err, 80));
+      } finally {
+        clearTimeout(t);
       }
-      return refuse("RPC_FAILED", `${method}: ${errs.join(" | ")}`);
-    },
-  });
+    }
+    return refuse("RPC_FAILED", `${method}: ${errs.join(" | ")}`);
+  }
+  const providers = groupSolRpcProviders(urls).map((g) =>
+    Object.freeze({ provider: g.provider, call: (method, params) => callUrls(g.indices.map((i) => urls[i]), method, params) }),
+  );
+  return Object.freeze({ providers: Object.freeze(providers), call: (method, params) => callUrls(urls, method, params) });
 }
 
 /** First index i with sorted[i] >= key (sorted.length when none). */
@@ -314,32 +319,92 @@ function lowerBound(sorted, key) {
 }
 
 const toAccount = (v) => (v && Array.isArray(v.data) && v.data[1] === "base64" ? { owner: String(v.owner ?? ""), data: Buffer.from(String(v.data[0]), "base64") } : null);
+/**
+ * W69: the Clock sysvar of each provider's read (`[{ slot: context slot, clock: account }]`). Every Clock decodes, is no
+ * newer than its own read and within `maxSlotSpread` of it; reads at the same context slot carry identical Clock bytes;
+ * against the lowest read, the Clock slot, epoch and unix time never go back, and time advances <= 1 s per slot (+1 s).
+ */
+export function checkProviderClocks(reads, maxSlotSpread) {
+  const decoded = reads.map(({ slot, clock }) => {
+    let c;
+    try {
+      c = decodeClock(clock);
+    } catch (err) {
+      refuse("PROVIDER_DISAGREEMENT", `clock sysvar unreadable at slot ${slot}: ${errText(err, 80)}`);
+    }
+    if (c.slot > slot || slot - c.slot > maxSlotSpread) refuse("STALE_SLOT", `clock sysvar slot ${c.slot} vs read slot ${slot}`);
+    return { slot, clock, c };
+  });
+  // W69 #822 round 3: reads at the same context slot carry identical Clock bytes in EVERY same-slot group, not only the lowest
+  const bySlot = new Map();
+  for (const v of decoded) {
+    const first = bySlot.get(v.slot);
+    if (!first) bySlot.set(v.slot, v);
+    else if (!v.clock.data.equals(first.clock.data)) refuse("PROVIDER_DISAGREEMENT", `different clock sysvars at slot ${v.slot}`);
+  }
+  const base = decoded.reduce((m, v) => (v.slot < m.slot ? v : m));
+  for (const v of decoded) {
+    if (v.slot === base.slot) continue; // same slot: byte-identical above
+    const dSlot = v.c.slot - base.c.slot;
+    const dTime = v.c.unixTimestamp - base.c.unixTimestamp;
+    if (dSlot < 0n || v.c.epoch < base.c.epoch || dTime < 0n || dTime > dSlot + 1n) {
+      refuse("PROVIDER_DISAGREEMENT", `clock not monotonic between slots ${base.slot} / ${v.slot} (slot +${dSlot}, time +${dTime} s)`);
+    }
+  }
+}
 const ctxSlot = (res) => (Number.isSafeInteger(res?.context?.slot) && res.context.slot > 0 ? BigInt(res.context.slot) : refuse("RPC_MALFORMED", "context.slot"));
 
 export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRefreshMs = 300_000, maxSlotSpread = 10n, maxIndex = 250_000, nowFn = Date.now, swapVenue = "orca_whirlpool" }) {
   if (!rpc || typeof rpc.call !== "function") refuse("CONFIG_INVALID", "rpc.call required");
   const call = (method, params) => rpc.call(assertKlendFeedRpcMethod(method), params);
+  // W69: a client with `providers` (createKlendFeedRpcClient) is read on every distinct provider in parallel; a bare
+  // `{ call }` (fixtures) is one view. Returns each answering provider's projection (>= 2 required, a silence is not a vote).
+  const providers = Array.isArray(rpc.providers) ? rpc.providers : null;
+  const views = async (method, params, project) => {
+    if (!providers) return [project(await call(method, params))];
+    if (providers.length < 2) refuse("RPC_QUORUM_UNMET", `${providers.length} distinct provider(s) configured`);
+    const settled = await Promise.allSettled(providers.map(async (p) => project(await p.call(assertKlendFeedRpcMethod(method), params))));
+    const ok = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+    if (ok.length >= 2) return ok;
+    const named = settled.find((r) => r.status === "rejected" && r.reason?.code !== "RPC_FAILED");
+    if (named) throw named.reason;
+    return refuse("RPC_QUORUM_UNMET", `${ok.length} of ${providers.length} provider(s) answered ${method}`);
+  };
+  const sameAcc = (a, b) => (a === null || b === null ? a === b : a.owner === b.owner && a.data.equals(b.data));
   let index = [];
   let indexAtMs = -Infinity;
   let cursor = 0;
   // F3: the next unread pubkey survives an index refresh, so a full pass resumes instead of restarting at the head.
   let resumeKey = null;
   const multiple = async (keys, minContextSlot) => {
-    const res = await call("getMultipleAccounts", [keys, { encoding: "base64", commitment: "confirmed", ...(minContextSlot ? { minContextSlot: Number(minContextSlot) } : {}) }]);
-    if (!Array.isArray(res?.value) || res.value.length !== keys.length) refuse("RPC_MALFORMED", "getMultipleAccounts");
-    return { slot: ctxSlot(res), accounts: res.value.map(toAccount) };
+    const got = await views("getMultipleAccounts", [keys, { encoding: "base64", commitment: "confirmed", ...(minContextSlot ? { minContextSlot: Number(minContextSlot) } : {}) }], (res) => {
+      if (!Array.isArray(res?.value) || res.value.length !== keys.length) refuse("RPC_MALFORMED", "getMultipleAccounts");
+      return { slot: ctxSlot(res), accounts: res.value.map(toAccount) };
+    });
+    // the lowest slot's view, confirmed byte for byte (decoded, never the encoding) by every other provider. The Clock sysvar
+    // is the exception (it changes every slot): it must be identical at the same context slot and otherwise consistent.
+    const base = got.reduce((m, v) => (v.slot < m.slot ? v : m));
+    const ci = keys.indexOf(SYSVAR_CLOCK_ADDRESS);
+    for (const v of got) if (v.accounts.some((a, i) => i !== ci && !sameAcc(a, base.accounts[i]))) refuse("PROVIDER_DISAGREEMENT", `getMultipleAccounts slots ${base.slot} / ${v.slot}`);
+    if (ci >= 0 && got.length > 1) checkProviderClocks(got.map((v) => ({ slot: v.slot, clock: v.accounts[ci] })), maxSlotSpread);
+    return base;
   };
   async function scan({ headSlot }) {
     const t0 = process.hrtime.bigint();
     const refused = {};
     const bump = (code) => (refused[code] = (refused[code] ?? 0) + 1);
     if (nowFn() - indexAtMs >= indexRefreshMs) {
-      const res = await call("getProgramAccounts", [KLEND_PROGRAM_ID, { encoding: "base64", commitment: "confirmed", withContext: true, dataSlice: { offset: 0, length: 0 },
-        filters: [{ dataSize: KLEND_LEN.obligation }, { memcmp: { offset: 0, bytes: base58Encode(KLEND_DISC.obligation) } }, { memcmp: { offset: 32, bytes: KAMINO_MAIN_MARKET } }, { memcmp: { offset: 2287, bytes: "2" } }] }]);
-      if (!Array.isArray(res?.value) || res.value.length > maxIndex) refuse("RPC_MALFORMED", "getProgramAccounts index");
-      ctxSlot(res);
-      // Sorted (a total order independent of the RPC's own ordering) and de-duplicated, so the round robin is stable.
-      index = [...new Set(res.value.map((v) => String(v?.pubkey ?? "")).filter((k) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(k)))].sort();
+      const lists = await views("getProgramAccounts", [KLEND_PROGRAM_ID, { encoding: "base64", commitment: "confirmed", withContext: true, dataSlice: { offset: 0, length: 0 },
+        filters: [{ dataSize: KLEND_LEN.obligation }, { memcmp: { offset: 0, bytes: base58Encode(KLEND_DISC.obligation) } }, { memcmp: { offset: 32, bytes: KAMINO_MAIN_MARKET } }, { memcmp: { offset: 2287, bytes: "2" } }] }], (res) => {
+        if (!Array.isArray(res?.value) || res.value.length > maxIndex) refuse("RPC_MALFORMED", "getProgramAccounts index");
+        ctxSlot(res);
+        // Sorted (a total order independent of the RPC's own ordering) and de-duplicated, so the round robin is stable.
+        return [...new Set(res.value.map((v) => String(v?.pubkey ?? "")).filter((k) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(k)))].sort();
+      });
+      // W69: a list that differs between providers is INCOMPLETE (the cycle refuses and keeps the previous index), never a
+      // reason to treat the obligations one provider omits as absent.
+      if (lists.some((l) => l.length !== lists[0].length || l.some((k, i) => k !== lists[0][i]))) refuse("INDEX_INCOMPLETE", "providers list different obligation sets");
+      index = lists[0];
       indexAtMs = nowFn();
       cursor = resumeKey === null ? 0 : lowerBound(index, resumeKey) % (index.length || 1);
     }
