@@ -47,6 +47,7 @@ import {
   LiveArmViolationError,
   SOL_MAX_TX_COMPUTE_UNITS,
   checkSlotFreshness,
+  distinctSolRpcHosts,
   errText,
   isBlockedProtocol,
   isBlockedUnreferencedTableEntry,
@@ -3483,6 +3484,14 @@ export async function createSolLiveRuntime({
   try {
     rpcUrls = armedRpcUrls(env);
     if (!rpcUrls.length) problems.push("SOL_RPC_URL_REQUIRED: set SOL_RPC_PRIMARY_URL (https) for armed mode");
+    else {
+      const hosts = distinctSolRpcHosts(rpcUrls);
+      if (hosts.size < 2) {
+        problems.push(
+          `ARMED_SOL_NEEDS_TWO_RPC_HOSTS: ${hosts.size} distinct Solana RPC host(s); set SOL_RPC_URLS (or SOL_RPC_PRIMARY_URL + SOL_RPC_FALLBACK_URL) to at least two distinct providers`,
+        );
+      }
+    }
   } catch (err) {
     problems.push(`SOL_RPC_URL_INVALID (${errText(err, 120)})`);
   }

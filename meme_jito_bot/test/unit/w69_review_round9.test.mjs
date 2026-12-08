@@ -113,7 +113,7 @@ test('R9 signer: a self TransferChecked of the payer\'s own token account is all
 
 test('R9 every sell carries exactly one balance assertion: its own token account, the balance it was sized from; the guard refuses a sell without it', async (t) => {
   const w = world();
-  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 1), 'r9-assert-every-sell');
+  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 2), 'r9-assert-every-sell');
   live.ledger.patch(pos.positionId, { exitRequested: { fraction: 'half', reason: 'take_profit', atMs: clock.now } });
   clock.now += 1_000;
   await live.tick({ force: true });
@@ -138,7 +138,7 @@ test('R9 every sell carries exactly one balance assertion: its own token account
 
 test('R9 by construction: a half take-profit WRONGLY judged failed while it is still in flight: the replacement reuses 200B / 100B and the chain refuses it; 50% sold, never 100%', async (t) => {
   const w = world();
-  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 1), 'r9-wrong-failed-inflight');
+  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 2), 'r9-wrong-failed-inflight');
   live.ledger.patch(pos.positionId, { exitRequested: { fraction: 'half', reason: 'take_profit', atMs: clock.now } });
   clock.now += 1_000;
   await live.tick({ force: true });
@@ -166,7 +166,7 @@ test('R9 by construction: a half take-profit WRONGLY judged failed while it is s
 
 test('R9 by construction: a half take-profit that LANDED but is judged failed: the next attempt sees less than its base and ends the request (never sells half of the rest)', async (t) => {
   const w = world();
-  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 1), 'r9-wrong-failed-landed');
+  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 2), 'r9-wrong-failed-landed');
   live.ledger.patch(pos.positionId, { exitRequested: { fraction: 'half', reason: 'take_profit', atMs: clock.now } });
   clock.now += 1_000;
   await live.tick({ force: true });
@@ -184,7 +184,7 @@ test('R9 by construction: a half take-profit that LANDED but is judged failed: t
 
 test('R9 by construction: a full exit judged failed while in flight: a fresh-sized replacement can never sell what the first one sold', async (t) => {
   const w = world();
-  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 1), 'r9-wrong-failed-all');
+  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 2), 'r9-wrong-failed-all');
   await live.flatten('stop_loss');
   const sell1 = live.ledger.get(pos.positionId).exitTxSignature;
   live.journal.markFailedOnchain(sell1, { injected: 'r9 test' });
@@ -199,7 +199,7 @@ test('R9 by construction: a full exit judged failed while in flight: a fresh-siz
 
 test('R9: a standing half request is never replaced by another half (that would re-size it); a full exit replaces it', async (t) => {
   const w = world();
-  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 1), 'r9-half-standing');
+  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 2), 'r9-half-standing');
   const market = { chain: 'solana', venue: 'pump.fun', asset: mint };
   await live.onRecords([{ market, actions: [{ kind: 'exit_fill', strategy: 'M1', closed: false, reason: 'tp1' }] }]);
   const first = live.ledger.get(pos.positionId).exitRequested;
@@ -216,7 +216,7 @@ test('R9: one live position per mint (positions of one mint share one token acco
   const w = world();
   const clock = { now: T0 };
   const mint = w.addMint('r9-one-per-mint');
-  const live = await liveRuntime(t, w, { ...multiRpc(w, 1), clock });
+  const live = await liveRuntime(t, w, { ...multiRpc(w, 2), clock });
   await live.onRecords([entryRecord(mint, clock, { strategy: 'M1', ref: 'a' }), entryRecord(mint, clock, { strategy: 'M3', ref: 'b' })]);
   assert.deepEqual(swaps(w), ['BUY:200000000000']);
   assert.equal(live.statusFields().live.stats.skipped.LIVE_MINT_ALREADY_HELD, 1);
@@ -508,7 +508,8 @@ test('R9 hedged fan-out: a healthy primary answers alone; a primary known down c
 test('R9 mainnet-verified: an endpoint whose genesis could not be read is never asked until it verifies', async (t) => {
   const w = world();
   let genesisDown = true;
-  const net = multiRpc(w, 2, { 1: (req) => (genesisDown && req.method === 'getGenesisHash' ? down() : null) });
+  // W69 (#818): endpoints 0 and 2 are two verified providers, so the entry head quorum holds while endpoint 1 is unverified
+  const net = multiRpc(w, 3, { 1: (req) => (genesisDown && req.method === 'getGenesisHash' ? down() : null) });
   const clock = { now: T0 };
   const live = await liveRuntime(t, w, { ...net, clock });
   assert.equal(live.statusFields().live.rpcTrust.endpoints[1].verified, null);

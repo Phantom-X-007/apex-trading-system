@@ -21,7 +21,7 @@ import {
 import { stampDecisions } from './w67_live_risk_helpers.mjs';
 import { calibrateTip } from '../../meme_rpc_jito.mjs';
 import * as S from '../../../sol_jito_bot/sol_live_tx_signer.mjs';
-import { FAKE_BLOCK_ENGINE_URL, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
+import { FAKE_BLOCK_ENGINE_URL, FAKE_FALLBACK_RPC_URL, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from '../../../sol_jito_bot/test/helpers/fake_solana_network.mjs';
 
 const SIGNER = S.solanaSignerFromSeed(seedFor('w62-meme-operator'));
 
@@ -105,7 +105,7 @@ async function runtime(t, net) {
   const stateDir = mkdtempSync(join(tmpdir(), 'apex-w62-meme-c4-'));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const rt = await createMemeLiveRuntime({
-    env: { MEME_JITO_LIVE_ARMED: '1', MEME_JITO_RPC_URLS: FAKE_RPC_URL, MEME_JITO_BLOCK_ENGINE_URLS: FAKE_BLOCK_ENGINE_URL },
+    env: { MEME_JITO_LIVE_ARMED: '1', MEME_JITO_RPC_URLS: `${FAKE_RPC_URL},${FAKE_FALLBACK_RPC_URL}`, MEME_JITO_BLOCK_ENGINE_URLS: FAKE_BLOCK_ENGINE_URL },
     stateDir,
     limits: { maxConcurrent: 3, maxTipLamports: 20_000_000n },
     fetchImpl: net.fetch,

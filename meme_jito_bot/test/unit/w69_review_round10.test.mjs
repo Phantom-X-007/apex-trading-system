@@ -316,7 +316,7 @@ test('R10 A-R9-1 v: the primary\'s FIRST answer never restarts PRIMARY_STALL_MS;
 
 test('R10 A-R9-1 1C/iii: a dropped stop-loss is replaced after MEME_JITO_EXIT_REPLACE_MS with a fresh blockhash and an escalated tip; only one executes', async (t) => {
   const w = world();
-  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 1), 'r10-dropped-sl');
+  const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 2), 'r10-dropped-sl');
   const trigger = clock.now;
   await live.flatten('stop_loss');
   const [sl1] = sellBundles(w);
@@ -345,7 +345,7 @@ test('R10 A-R9-1 1C/iii: a dropped stop-loss is replaced after MEME_JITO_EXIT_RE
 // six attempts (the cap itself is exercised in w69_review_round11.test.mjs).
 test('R10 A-R9-1 iii (R11 schedule): replacements every 3 s for six attempts, then every 6 s; the tip escalates x2 per attempt to at most x4 (and the cap)', async (t) => {
   const w = world();
-  const net = multiRpc(w, 1);
+  const net = multiRpc(w, 2);
   const { clock, mint, live } = await opened(t, w, net, 'r10-cap');
   await live.flatten('stop_loss');
   for (let i = 1; i <= 40; i++) {
@@ -367,7 +367,7 @@ test('R10 A-R9-1 iii (R11 schedule): replacements every 3 s for six attempts, th
 test('R10 A-R9-1 i: a send the Block Engine REJECTED keeps the position OPEN: the next tick sends again at once (never PENDING_EXIT on a bundle never delivered)', async (t) => {
   const w = world();
   let reject = 0;
-  const net = multiRpc(w, 1, {}, {
+  const net = multiRpc(w, 2, {}, {
     blockEngine: (req) => {
       if (req?.method === 'getTipAccounts') return json(req.id, [S.JITO_TIP_ACCOUNTS[0]]);
       return req?.method === 'sendBundle' && reject > 0 && reject-- ? rpcErr(req.id, -32602, 'bundle rejected: rate limited') : null;
@@ -396,7 +396,7 @@ test('R10 A-R9-1 i: a send the Block Engine REJECTED keeps the position OPEN: th
 test('R10 A-R9-1 ii: a dropped half take-profit then a stop-loss: the stop-loss call itself sends the full sell; whichever lands, nothing is over-sold and the rest is sold', async (t) => {
   for (const halfLands of [false, true]) {
     const w = world();
-    const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 1), `r10-half-then-sl-${halfLands}`);
+    const { clock, mint, live, pos } = await opened(t, w, multiRpc(w, 2), `r10-half-then-sl-${halfLands}`);
     live.ledger.patch(pos.positionId, { exitRequested: { fraction: 'half', reason: 'tp1', atMs: clock.now } });
     clock.now += 1_000;
     await live.tick({ force: true });
@@ -433,8 +433,11 @@ test('R10 A-R9-2: the shared client (account reads, unpinned simulation) and the
   let genesis = 'down';
   let blip = false;
   const askedRpc1 = [];
-  const net = multiRpc(w, 2, {
-    0: (req) => (blip && ['getMultipleAccounts', 'getTransaction', 'simulateTransaction'].includes(req?.method) ? down() : null),
+  // W69 (#818): endpoints 0 and 2 are two verified providers (the entry head quorum); both blip together
+  const verifiedBlips = (req) => (blip && ['getMultipleAccounts', 'getTransaction', 'simulateTransaction'].includes(req?.method) ? down() : null);
+  const net = multiRpc(w, 3, {
+    0: verifiedBlips,
+    2: verifiedBlips,
     1: (req) => {
       if (req?.method === 'getGenesisHash') return genesis === 'down' ? down() : json(req.id, DEVNET);
       askedRpc1.push(`${genesis}:${req?.method}`);
@@ -476,7 +479,7 @@ test('R10 A-R9-2: the shared client (account reads, unpinned simulation) and the
 
 test('R10: a half plan the journal cannot give back (EXIT_PLAN_UNREADABLE) is a recorded refusal, never a thrown tick; nothing re-sized', async (t) => {
   const w = world();
-  const { clock, live, pos } = await opened(t, w, multiRpc(w, 1), 'r10-plan-unreadable');
+  const { clock, live, pos } = await opened(t, w, multiRpc(w, 2), 'r10-plan-unreadable');
   live.ledger.patch(pos.positionId, { exitRequested: { fraction: 'half', reason: 'tp1', atMs: clock.now } });
   clock.now += 1_000;
   await live.tick({ force: true });

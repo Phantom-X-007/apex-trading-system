@@ -13,6 +13,7 @@ import {
 import { SOLANA_MAINNET_GENESIS_HASH } from "../../jito_bundle_broadcaster.mjs";
 
 export const FAKE_RPC_URL = "https://rpc.fake-solana.test/";
+export const FAKE_FALLBACK_RPC_URL = "https://rpc-backup.fake-solana-b.test/";
 export const FAKE_BLOCK_ENGINE_URL = "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles";
 export const FAKE_JUPITER_BASE = "https://jupiter.fake.test/swap/v1";
 export const TIP_FLOOR_URL = "https://bundles.jito.wtf/api/v1/bundles/tip_floor";
@@ -91,7 +92,7 @@ export function createFakeSolanaNetwork({
   // `accounts`, so a test that never sets one sees one chain state at every commitment.
   const confirmedAccounts = new Map();
   const signatureStatuses = new Map(); // txSignature -> status
-  const calls = { rpc: [], blockEngine: [], jupiter: [], tipFloor: 0, sentBundles: [] };
+  const calls = { rpc: [], fallbackRpc: [], blockEngine: [], jupiter: [], tipFloor: 0, sentBundles: [] };
   const state = { slot, blockHeight, finalizedBlockHeight: finalizedBlockHeight ?? blockHeight, lastValidBlockHeight, blockhash };
 
   const accountJson = (a) =>
@@ -163,8 +164,8 @@ export function createFakeSolanaNetwork({
     const u = new URL(String(url));
     const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
     const headers = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
-    if (u.href === FAKE_RPC_URL) {
-      calls.rpc.push({ method: body.method, params: body.params });
+    if (u.href === FAKE_RPC_URL || u.href === FAKE_FALLBACK_RPC_URL) {
+      (u.href === FAKE_RPC_URL ? calls.rpc : calls.fallbackRpc).push({ method: body.method, params: body.params });
       try {
         return respond({ jsonrpc: "2.0", id: body.id, result: handleRpc(body.method, body.params) });
       } catch (err) {

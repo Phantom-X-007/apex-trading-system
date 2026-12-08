@@ -1194,7 +1194,10 @@ test("runScanOnce --live-catalog stays disarmed + read-only, reports pools/graph
     const world = makeWorld({ slot: 310_000_200n });
     const methods = [];
     const rpcClient = createSolanaReadOnlyRpcClient({
-      rpcUrls: ["https://rpc.example.invalid/?api-key=PLACEHOLDER_KEY_LIVE"],
+      rpcUrls: [
+        "https://rpc.example.invalid/?api-key=PLACEHOLDER_KEY_LIVE",
+        "https://rpc-b.example-b.invalid/?api-key=PLACEHOLDER_KEY_LIVE",
+      ],
       fetchImpl: makeJsonRpcFetch(world, methods),
       env: ENV0,
     });
@@ -1262,7 +1265,7 @@ test("runScanOnce --live-catalog degrades safely: catalog outage and hydration e
   try {
     const world = makeWorld({ slot: 310_000_200n });
     const rpcClient = createSolanaReadOnlyRpcClient({
-      rpcUrls: ["https://rpc.example.invalid/"],
+      rpcUrls: ["https://rpc.example.invalid/", "https://rpc-b.example-b.invalid/"],
       fetchImpl: makeJsonRpcFetch(world, []),
       env: ENV0,
     });
@@ -1282,7 +1285,12 @@ test("runScanOnce --live-catalog degrades safely: catalog outage and hydration e
       if (body.method === "getMultipleAccounts") throw new Error(`boom ${url}`);
       return makeJsonRpcFetch(flakyWorld, [])(url, init);
     };
-    const flakyRpc = createSolanaReadOnlyRpcClient({ rpcUrls: ["https://rpc.example.invalid/?api-key=PLACEHOLDER_X"], fetchImpl: flakyFetch, env: ENV0, timeoutMs: 500 });
+    const flakyRpc = createSolanaReadOnlyRpcClient({
+      rpcUrls: ["https://rpc.example.invalid/?api-key=PLACEHOLDER_X", "https://rpc-b.example-b.invalid/?api-key=PLACEHOLDER_X"],
+      fetchImpl: flakyFetch,
+      env: ENV0,
+      timeoutMs: 500,
+    });
     const dir2 = makeTempDir();
     try {
       const cfg2 = loadRunnerConfig(ENV0, { stateDir: dir2, liveCatalog: true });
@@ -1307,10 +1315,15 @@ test("runScanOnce --live-catalog degrades safely: catalog outage and hydration e
     let slotCalls = 0;
     const baseFetch = makeJsonRpcFetch(throwWorld, []);
     const slotFlaky = async (url, init) => {
-      if (JSON.parse(init.body).method === "getSlot" && ++slotCalls >= 2) throw new Error(`getSlot down ${url}?api-key=PLACEHOLDER_SLOT_7`);
+      if (JSON.parse(init.body).method === "getSlot" && ++slotCalls >= 3) throw new Error(`getSlot down ${url}?api-key=PLACEHOLDER_SLOT_7`);
       return baseFetch(url, init);
     };
-    const slotRpc = createSolanaReadOnlyRpcClient({ rpcUrls: ["https://rpc.example.invalid/"], fetchImpl: slotFlaky, env: ENV0, timeoutMs: 500 });
+    const slotRpc = createSolanaReadOnlyRpcClient({
+      rpcUrls: ["https://rpc.example.invalid/", "https://rpc-b.example-b.invalid/"],
+      fetchImpl: slotFlaky,
+      env: ENV0,
+      timeoutMs: 500,
+    });
     const dir3 = makeTempDir();
     try {
       const cfg3 = loadRunnerConfig(ENV0, { stateDir: dir3, liveCatalog: true });

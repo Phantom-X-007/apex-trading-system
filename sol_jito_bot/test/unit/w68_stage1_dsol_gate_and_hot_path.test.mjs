@@ -31,7 +31,7 @@ import {
 import { SAMPLE_LENDING_OBLIGATIONS, evaluateLendingLiquidation } from "../../lending_liq_scanner.mjs";
 import { isDriftLst } from "../../live_pool_snapshot_writer.mjs";
 import { loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
-import { FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from "../helpers/fake_solana_network.mjs";
+import { FAKE_FALLBACK_RPC_URL, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, seedFor } from "../helpers/fake_solana_network.mjs";
 
 const SCAN_CFG = Object.freeze({
   solPriceUsdMicros: 150_000_000n,
@@ -157,6 +157,7 @@ function armedEnv() {
     SOL_JITO_LIVE_ARMED: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...seedFor("sol-operator"), ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_KLEND_FLASH_FEE_BPS: "0",
   };
@@ -214,7 +215,7 @@ async function armedScan(t, lstOpportunities) {
   const runtime = await X.createSolLiveRuntime({ env: armedEnv(), cfg, fetchImpl: net.fetch, signerLockDir: tmp(t, "w68-dsol-lock-"), haltPaths: [] });
   t.after(() => runtime.release());
   const scannerEnv = B.deriveScannerEnv(armedEnv());
-  const rpcClient = createSolanaReadOnlyRpcClient({ rpcUrls: [FAKE_RPC_URL], env: scannerEnv, fetchImpl: net.fetch });
+  const rpcClient = createSolanaReadOnlyRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], env: scannerEnv, fetchImpl: net.fetch });
   const res = await runScanOnce({ env: scannerEnv, config: cfg, rpcClient, live: runtime, obligations: [], lstOpportunities });
   return { res, net };
 }

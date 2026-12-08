@@ -511,6 +511,7 @@ export function evaluateLendingLiquidation(obligation, jitoConfig = {}) {
     maxSlotLag: slotCheck.maxSlotLag,
     tipAccountSeed: slotCheck.currentSlot,
     tipFloorSource: jitoConfig.tipFloorSource ?? TIP_FLOOR_SOURCES.FIXED,
+    liveTipFloorLowered: jitoConfig.liveTipFloorLowered ?? null,
   });
 
   if (!calibrated.executable) {

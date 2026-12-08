@@ -38,6 +38,7 @@ import { createBlockhashLeaderCache } from "../../blockhash_leader_cache.mjs";
 import { loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
 import {
   FAKE_BLOCK_ENGINE_URL,
+  FAKE_FALLBACK_RPC_URL,
   FAKE_RPC_URL,
   createFakeSolanaNetwork,
   lookupTableData,
@@ -117,6 +118,7 @@ function armedEnv(extra = {}) {
     SOL_JITO_LIVE_ARMED: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...seedFor("sol-operator"), ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_KLEND_FLASH_FEE_BPS: "0",
     ...extra,
@@ -201,7 +203,7 @@ function referencing(instructions, pubkey) {
 async function countingExecutor(t, net) {
   const signs = { count: 0 };
   const signer = Object.create(SIGNER, { sign: { value: (...args) => ((signs.count += 1), SIGNER.sign(...args)) } });
-  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl: net.fetch });
   const lock = B.acquireSolSignerLock({ pubkey: PAYER, dir: tmp(t, "w68-r2-l-") });
   t.after(() => lock.release());
   const journalDir = tmp(t, "w68-r2-j-");
@@ -244,7 +246,7 @@ async function armedScan(t, net, lstOpportunities) {
   const env = armedEnv();
   const { rt, cfg } = await liveRuntime(t, net, env);
   const scannerEnv = B.deriveScannerEnv(env);
-  const rpcClient = createSolanaReadOnlyRpcClient({ rpcUrls: [FAKE_RPC_URL], env: scannerEnv, fetchImpl: net.fetch });
+  const rpcClient = createSolanaReadOnlyRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], env: scannerEnv, fetchImpl: net.fetch });
   return runScanOnce({ env: scannerEnv, config: cfg, rpcClient, live: rt, obligations: [], lstOpportunities });
 }
 
@@ -501,7 +503,7 @@ test("P2: the lookup-table decoder serves a shared table that lists the dSOL min
   const net = makeNet();
   net.setAccount(SHARED_TABLE, { lamports: 5_000_000n, owner: ADDRESS_LOOKUP_TABLE_PROGRAM_ID, data: lookupTableData([...SHARED_ENTRIES]) });
   net.setAccount(pubkeyFor("drift-alt"), { lamports: 5_000_000n, owner: ADDRESS_LOOKUP_TABLE_PROGRAM_ID, data: lookupTableData([JITOSOL_MINT, DRIFT_PROGRAM_ID]) });
-  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl: net.fetch });
   assert.deepEqual(await X.fetchLookupTables(rpc, [SHARED_TABLE]), [{ key: SHARED_TABLE, addresses: [...SHARED_ENTRIES] }]);
   await assert.rejects(X.fetchLookupTables(rpc, [pubkeyFor("drift-alt")]), (err) => err.code === "BLOCKED_PROTOCOL_DRIFT");
 });

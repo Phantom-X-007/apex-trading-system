@@ -116,7 +116,13 @@ async function runStarvationCase({ armed }) {
   let k = 0;
   const nowFn = () => Date.now() + (k += 3_000); // every read is >2 s after the previous one: the bus never stays "fresh"
   const env = armed
-    ? { SOL_JITO_LIVE_ARMED: "1", APEX_SOL_PRIVATE_KEY: "never-read-by-the-stub-runtime", SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/", SOL_JITO_EVENT_BUS_PORT: String(bus.port) }
+    ? {
+        SOL_JITO_LIVE_ARMED: "1",
+        APEX_SOL_PRIVATE_KEY: "never-read-by-the-stub-runtime",
+        SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+        SOL_RPC_FALLBACK_URL: "https://rpc-backup.fake-solana-b.test/",
+        SOL_JITO_EVENT_BUS_PORT: String(bus.port),
+      }
     : { SOL_JITO_LIVE_ARMED: "0", SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/", SOL_JITO_EVENT_BUS_PORT: String(bus.port) };
   const deps = armed
     ? {

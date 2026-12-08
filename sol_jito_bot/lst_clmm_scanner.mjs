@@ -522,6 +522,7 @@ export function evaluateLstClmmArb(opportunity, jitoConfig = {}) {
     maxSlotLag: sanctumSlotCheck.maxSlotLag,
     tipAccountSeed: sanctumSlotCheck.currentSlot + BigInt(lstSymbol.length),
     tipFloorSource: jitoConfig.tipFloorSource ?? TIP_FLOOR_SOURCES.FIXED,
+    liveTipFloorLowered: jitoConfig.liveTipFloorLowered ?? null,
   });
 
   if (!calibrated.executable) {

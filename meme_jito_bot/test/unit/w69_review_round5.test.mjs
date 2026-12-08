@@ -123,7 +123,8 @@ test('R5 A-R5-1: after a half take-profit, a full exit reading a failover behind
   assert.deepEqual(waiting.exitWaitingForSlot, [p1.positionId]);
   const wait = waiting.slotWaits[0];
   assert.deepEqual([wait.status, wait.phase, wait.waitingForSlot, wait.positionStatus], ['EXIT_WAITING_FOR_SLOT', 'PRE_SIGN_READ', halfSlot.toString(), 'OPEN']);
-  assert.deepEqual(wait.laggingEndpoints.map((l) => [l.slot, l.reason]), [[(halfSlot - 1n).toString(), 'BEHIND']]);
+  // both providers (W69 #818 two-provider fixture) serve the lagging read
+  assert.deepEqual(wait.laggingEndpoints.map((l) => [l.slot, l.reason]), [[(halfSlot - 1n).toString(), 'BEHIND'], [(halfSlot - 1n).toString(), 'BEHIND']]);
   assert.equal(live.statusFields().live.lastRefusals.at(-1).reason, 'EXIT_WAITING_FOR_SLOT');
   assert.equal(live.ledger.list()[0].status, 'OPEN', 'nothing in flight: the next tick can still sell');
 

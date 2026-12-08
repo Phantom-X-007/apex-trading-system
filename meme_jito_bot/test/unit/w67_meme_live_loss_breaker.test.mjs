@@ -106,7 +106,7 @@ function world() {
 
 const liveEnv = (extra = {}) => ({
   MEME_JITO_PRIVATE_KEY: JSON.stringify([...F.seedFor('w67-meme-loss-breaker'), ...SIGNER.publicKeyBytes]),
-  MEME_JITO_RPC_URLS: F.FAKE_RPC_URL,
+  MEME_JITO_RPC_URLS: `${F.FAKE_RPC_URL},${F.FAKE_FALLBACK_RPC_URL}`, // two providers serving the same chain (W69 head quorum)
   MEME_JITO_BLOCK_ENGINE_URLS: F.FAKE_BLOCK_ENGINE_URL,
   ...extra,
 });
