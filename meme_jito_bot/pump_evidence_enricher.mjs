@@ -409,6 +409,8 @@ export function frameAlignment(frame, evidence) {
 }
 
 const sig20 = (ref) => (typeof ref === 'string' ? ref.split(':')[2] : undefined); // pf:<slot>:<signature[0..20)>:<index>
+/** Round 9: a TransactionError is null (success), a string or a non-array object; anything else (false, 0, []) is malformed. */
+const txErrShape = (err) => err === null || (typeof err === 'string' && err !== '') || (typeof err === 'object' && !Array.isArray(err));
 
 /**
  * Round 8, pure: null when one provider's curve history `{ entries, complete, curveSlot }` (getSignaturesForAddress pages,
@@ -426,7 +428,7 @@ export function chainHistoryRefusal(frame, history) {
   let earliest = null;
   for (const row of entries) {
     if (typeof row?.signature !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(row.signature) || !Number.isSafeInteger(row.slot) ||
-        row.err === undefined) return 'CHAIN_HISTORY_MALFORMED';
+        !txErrShape(row.err)) return 'CHAIN_HISTORY_MALFORMED';
     if (row.err !== null) continue;
     earliest = row;
     if (row.slot > curveSlot) continue; // after the evidence point
@@ -443,25 +445,30 @@ async function readCurveHistory(rpc, curve, minContextSlot, limits) {
   const { historyPage, historyPages, confirmWaitMs, confirmPollMs } = { ...ENRICHER_DEFAULTS, ...limits };
   const entries = [];
   let polls = Math.ceil(confirmWaitMs / confirmPollMs);
-  for (let page = 0, before = null; page < historyPages; page++) {
-    const config = { commitment: 'confirmed', minContextSlot, limit: historyPage, ...(before ? { before } : {}) };
-    let rows;
+  const page = async (limit, before) => {
+    const config = { commitment: 'confirmed', minContextSlot, limit, ...(before ? { before } : {}) };
     for (;;) {
       try {
-        rows = await rpc.call('getSignaturesForAddress', [curve, config]);
-        break;
+        const rows = await rpc.call('getSignaturesForAddress', [curve, config]);
+        if (!Array.isArray(rows) || rows.length > limit) refuse('CHAIN_HISTORY_MALFORMED');
+        return rows;
       } catch (error) {
         if (error?.code !== RPC_BELOW_MIN_CONTEXT_SLOT) throw error;
         if (polls-- <= 0) refuse('CHAIN_HISTORY_UNCONFIRMED');
         await new Promise((resolve) => setTimeout(resolve, confirmPollMs));
       }
     }
-    if (!Array.isArray(rows) || rows.length > historyPage) refuse('CHAIN_HISTORY_MALFORMED');
+  };
+  let before = null;
+  for (let n = 0; n < historyPages; n++) {
+    const rows = await page(historyPage, before);
     entries.push(...rows);
     if (rows.length < historyPage) return { entries, complete: true };
     before = rows.at(-1)?.signature;
   }
-  return { entries, complete: false };
+  // Round 9: every page came back full. A 1-row probe past the last one tells a history of exactly the cap (empty) from
+  // a longer one; only that rare case pays the extra read.
+  return { entries, complete: (await page(1, before)).length === 0 };
 }
 
 /**

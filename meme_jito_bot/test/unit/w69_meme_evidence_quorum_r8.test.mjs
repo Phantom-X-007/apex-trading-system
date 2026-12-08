@@ -186,7 +186,9 @@ test('paging: a history longer than one page is paged (bounded); past historyPag
   w.history = [...failed, ...onChain([CREATE])]; // five failed txs after the create, then the create
   const paged = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 4 }); // 6 rows: 2 + 2 + 2, then an empty page ends it
   assert.equal(paged.frame.complete, true, paged.frame.enrichment.reason);
-  const tooLong = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 3 });
+  const exact = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 3 }); // 6 = the cap (round 9)
+  assert.equal(exact.frame.complete, true, exact.frame.enrichment.reason);
+  const tooLong = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 2 });
   assert.equal(tooLong.frame.enrichment.reason, 'CHAIN_HISTORY_TOO_LONG');
 });
 
@@ -263,4 +265,45 @@ test('property: no partial frame is ever published complete (96 seeded mixes)', 
   t.diagnostic(`property tally ${JSON.stringify(tally)}`);
   assert.ok(tally.complete > 0, 'not vacuous: honest mixes still complete');
   assert.ok(tally.stale > 0 && tally.replays > 0 && tally.evictions > 0, 'every drop path is generated');
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Round 9 (OpenAI re-review of 4445745c): a malformed `err` is never a failed transaction; a history of exactly the cap
+// completes (1-row probe), one past it refuses.
+// ---------------------------------------------------------------------------------------------------------------------
+test('round 9: a provider row whose err is not null / string / object -> CHAIN_HISTORY_MALFORMED, never dropped as failed', async () => {
+  const w = world(curveAccount(DEV));
+  const frame = devFrame();
+  const [create] = onChain([CREATE]);
+  w.history = [create];
+  for (const err of [false, 0, '', [], true]) {
+    const rows = [{ ...create, signature: key(64), err }, create];
+    const r = await enrich([solPersona.honest(w), historyNode(w, rows)], frame);
+    assert.equal(r.frame.complete, false, `err ${JSON.stringify(err)} published complete`);
+    assert.equal(r.frame.enrichment.reason, 'CHAIN_HISTORY_MALFORMED', `err ${JSON.stringify(err)}`);
+  }
+  for (const err of ['AccountInUse', { InstructionError: [0, { Custom: 6001 }] }]) { // real failed-tx shapes: ignored
+    w.history = [{ ...create, signature: key(64), err }, create];
+    assert.equal((await enrich([solPersona.honest(w), solPersona.honest(w)], frame)).frame.complete, true, JSON.stringify(err));
+  }
+});
+
+test('round 9: history of exactly historyPages x historyPage rows completes; one more refuses CHAIN_HISTORY_TOO_LONG', async () => {
+  const w = world(curveAccount(DEV));
+  const frame = devFrame();
+  const [create] = onChain([CREATE]);
+  const got = {};
+  for (const count of [1_999, 2_000, 2_001]) {
+    w.history = [...Array.from({ length: count - 1 }, () => ({ ...create, signature: key(64), err: 'AccountInUse' })), create];
+    const r = await enrich([solPersona.honest(w), solPersona.honest(w)], frame);
+    got[count] = r.frame.complete ? 'complete' : r.frame.enrichment.reason;
+  }
+  assert.deepEqual(got, { 1999: 'complete', 2000: 'complete', 2001: 'CHAIN_HISTORY_TOO_LONG' });
+  const small = {}; // the same boundary at a small page: 2 pages of 2
+  for (const count of [4, 5]) {
+    w.history = [...Array.from({ length: count - 1 }, () => ({ ...create, signature: key(64), err: 'AccountInUse' })), create];
+    const r = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2 });
+    small[count] = r.frame.complete ? 'complete' : r.frame.enrichment.reason;
+  }
+  assert.deepEqual(small, { 4: 'complete', 5: 'CHAIN_HISTORY_TOO_LONG' });
 });
