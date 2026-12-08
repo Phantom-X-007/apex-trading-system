@@ -3728,8 +3728,13 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         if (target !== undefined || budgetLeft() <= 0) break; // never launch a read after the deadline
         const have = new Set(valid.map((e) => e.idx));
         const again = all.filter((idx) => !wrongChain.has(idx) && !have.has(idx) && !inflight.has(idx));
-        for (const idx of again) launch(idx);
-        if (again.length) polls += 1;
+        let launched = 0;
+        for (const idx of again) {
+          if (budgetLeft() <= 0) break; // checked per launch: a stall while sending one read never starts another late
+          launch(idx);
+          launched += 1;
+        }
+        if (launched) polls += 1;
       } else if (!inflight.size) break;
       // collect answers as they land for one poll window (the last window ends exactly at the cycle budget)
       const until = monoNow() + Math.max(0, Math.min(HEAD_CATCH_UP_POLL_MS, budgetLeft()));
