@@ -10,15 +10,21 @@
  * around fixed, a 20x refresh-to-refresh step) used the live floors for 63 of 152 reads; these rules use them for all.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
   DEFAULT_LIVE_TIP_FLOOR_MAX_AGE_MS,
   DEFAULT_LIVE_TIP_FLOOR_MAX_ROW_AGE_MS,
+  DEFAULT_MAX_LIVE_TIP_FLOOR_RAISE_RATIO,
   DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO,
   createLiveTipFloorFeed,
   parseJitoTipFloorBody,
 } from "../../jito_tip_floor_feed.mjs";
+import { SAMPLE_LST_CLMM_OPPORTUNITIES } from "../../lst_clmm_scanner.mjs";
+import { buildRunnerTipFloorFeed, loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
 
 /** sol_jito_runner's default fixed floors (SOL_JITO_TIP_FLOOR_P50/P75/P95_LAMPORTS unset). */
 const FIXED = Object.freeze({ tipFloorP50Lamports: 15_000n, tipFloorP75Lamports: 60_000n, tipFloorP95Lamports: 250_000n });
@@ -110,12 +116,14 @@ function replayFeed(opts = {}) {
 }
 const rowOf = ([, body]) => parseJitoTipFloorBody(body);
 const ageAtRead = ([at, body]) => Date.parse(at) - rowOf([at, body]).rowTimeMs;
+const capAtFixed = (row) => Object.fromEntries(KEYS.map((k) => [k, row[k] > FIXED[k] ? FIXED[k] : row[k]]));
 const ratio = (a, b) => Number(a > b ? a : b) / Number(a > b ? b : a);
 
 test("W69 tip floor thresholds: the defaults are the measured ones (row age 120 s, cache age 60 s, 200x above fixed, no step bound)", () => {
   assert.equal(DEFAULT_LIVE_TIP_FLOOR_MAX_ROW_AGE_MS, 120_000);
   assert.equal(DEFAULT_LIVE_TIP_FLOOR_MAX_AGE_MS, 60_000);
   assert.equal(DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO, 200n);
+  assert.equal(DEFAULT_MAX_LIVE_TIP_FLOOR_RAISE_RATIO, 1n, "#822 r4: a live floor is used up to the fixed one, never above");
 });
 
 test("W69 tip floor real rows: every genuine row, read when it was really read, resolves LIVE (never the fixed fallback)", async () => {
@@ -132,7 +140,8 @@ test("W69 tip floor real rows: every genuine row, read when it was really read, 
   for (const r of REAL) {
     const got = await read(...r);
     assert.equal(got.status.source, "live", `${r[0]}: ${got.status.reason} (row ${Math.round(ageAtRead(r) / 1000)} s old)`);
-    assert.deepEqual(got.floors, { ...rowOf(r) });
+    // #822 r4: each percentile as published, capped at the owner's fixed floor
+    assert.deepEqual(got.floors, capAtFixed(rowOf(r)));
     // still live until the next 10 s refresh
     clock.mono += 10_000;
     assert.equal(feed.resolve(FIXED).status.source, "live", `${r[0]} held one refresh interval`);
@@ -179,4 +188,58 @@ test("W69 tip floor real rows: the bounds still refuse past the measured cadence
   const spike = await h.read(at(rowMs + 60_000), body("0.5", "0.6", "0.9"));
   assert.equal(spike.status.reason, "LIVE_TIP_FLOOR_JUMP");
   assert.deepEqual(spike.floors, FIXED);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// #822 round 4 (Codex): Jito publishes one tip-floor API, so a live floor is never independently confirmed. It may only
+// LOWER a bid (each percentile up to the owner's fixed floor); it can never raise one.
+// ---------------------------------------------------------------------------------------------------------------------
+const nowBody = (p50, p75, p95) =>
+  `[{"time":${JSON.stringify(new Date().toISOString())},"landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
+
+test("#822 r4 feed: one endpoint inflating inside the 200x band never raises a floor above the fixed one", async () => {
+  const at = (ms) => new Date(ms).toISOString();
+  const t0 = Date.parse("2026-12-07T19:00:00Z");
+  const body = (p50, p75, p95) => `[{"time":${JSON.stringify(at(t0))},"landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
+  // 10x / 100x / 150x the fixed floors (0.00015 / 0.006 / 0.0375 SOL): inside the band, so the old feed bid them
+  for (const [p50, p75, p95] of [["0.00015", "0.006", "0.0375"], ["0.000015", "0.006", "0.006"], ["0.000001", "0.000002", "0.05"]]) {
+    const got = await replayFeed().read(at(t0 + 40_000), body(p50, p75, p95));
+    assert.equal(got.status.source, "live");
+    for (const k of KEYS) assert.ok(got.floors[k] <= FIXED[k], `${k} ${got.floors[k]} > fixed ${FIXED[k]} (${p50}/${p75}/${p95})`);
+  }
+  // honest lower floors are used exactly as published (the savings the live feed exists for)
+  const low = await replayFeed().read(at(t0 + 40_000), body("0.000002", "0.00001", "0.0001"));
+  assert.deepEqual(low.floors, { tipFloorP50Lamports: 2_000n, tipFloorP75Lamports: 10_000n, tipFloorP95Lamports: 100_000n });
+  assert.equal(low.status.reason, "FRESH");
+  // a fixed floor that is not an exact integer is no ceiling: fail closed to the fixed floors
+  const h = replayFeed();
+  await h.read(at(t0 + 40_000), body("0.000002", "0.00001", "0.0001"));
+  assert.equal(h.feed.resolve({ ...FIXED, tipFloorP75Lamports: 60_000 }).status.reason, "FIXED_TIP_FLOOR_INVALID");
+});
+
+test("#822 r4 runner: the production feed never lets one endpoint raise the bid; honest lower floors still lower it", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r4-tip-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { SOL_JITO_LIVE_ARMED: "0", SOL_JITO_LIVE_TIP_FLOOR: "1" };
+  const cfg = loadRunnerConfig(env, { stateDir: dir, useSample: true });
+  const scan = async (tipFloorFeed) =>
+    (await runScanOnce({ env, config: cfg, ...(tipFloorFeed ? { tipFloorFeed } : {}), lstOpportunities: [SAMPLE_LST_CLMM_OPPORTUNITIES[0]], obligations: [] })).lstSummary.results[0];
+  const feedOf = async (text) => {
+    const feed = buildRunnerTipFloorFeed(loadRunnerConfig(env), {}, async () => ({ ok: true, status: 200, text: async () => text }));
+    await feed.refresh();
+    return feed;
+  };
+  const fixed = await scan(null);
+  assert.equal(fixed.executable, true, fixed.reason);
+  // a single endpoint reports P75 = 0.006 SOL (100x the fixed 60,000): the bid is the fixed-floor bid, not raised
+  const inflated = await scan(await feedOf(nowBody("0.00015", "0.006", "0.0375")));
+  assert.equal(inflated.executable, true, inflated.reason);
+  assert.equal(inflated.jito.tipFloorAnchorLamports, fixed.jito.tipFloorAnchorLamports);
+  assert.equal(inflated.jito.optimalTipLamports, fixed.jito.optimalTipLamports);
+  assert.equal(inflated.netProfitLamports, fixed.netProfitLamports);
+  // honest baseline: a quiet market's real P75 (10,000 lamports) is used, so the bid never exceeds the fixed one
+  const quiet = await scan(await feedOf(nowBody("0.000002", "0.00001", "0.0001")));
+  assert.equal(quiet.executable, true, quiet.reason);
+  assert.equal(quiet.jito.tipFloorAnchorLamports, 10_000n);
+  assert.ok(quiet.jito.optimalTipLamports <= fixed.jito.optimalTipLamports);
 });

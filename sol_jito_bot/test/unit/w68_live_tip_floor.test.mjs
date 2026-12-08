@@ -28,11 +28,13 @@ const JITO_BODY =
   '"landed_tips_75th_percentile":3.6196500000000005e-05,"landed_tips_95th_percentile":0.0014479055000000002,' +
   '"landed_tips_99th_percentile":0.010007999,"ema_landed_tips_50th_percentile":1.0752e-05}]';
 const LIVE = Object.freeze({ tipFloorP50Lamports: 10_000n, tipFloorP75Lamports: 36_197n, tipFloorP95Lamports: 1_447_906n });
+// #822 r4: an unconfirmed live floor never raises a bid above the fixed floor: P95 1,447,906 is used as the fixed 250,000
+const LIVE_USED = Object.freeze({ ...LIVE, tipFloorP95Lamports: 250_000n });
 const NOW_ISO = "2026-12-06T00:00:00Z";
 const body = (p50, p75, p95, time = NOW_ISO) =>
   `[{"time":${JSON.stringify(time)},"landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
 
-function harness({ responses = [JITO_BODY], maxAgeMs = 60_000, nowMs = () => Date.parse(NOW_ISO), maxJumpRatio } = {}) {
+function harness({ responses = [JITO_BODY], maxAgeMs = 60_000, nowMs = () => Date.parse(NOW_ISO), maxJumpRatio, maxRaiseRatio } = {}) {
   const clock = { mono: 1_000 };
   const calls = [];
   const timers = [];
@@ -50,6 +52,7 @@ function harness({ responses = [JITO_BODY], maxAgeMs = 60_000, nowMs = () => Dat
     monoNowMs: () => clock.mono,
     nowMs,
     ...(maxJumpRatio !== undefined ? { maxJumpRatio } : {}),
+    ...(maxRaiseRatio !== undefined ? { maxRaiseRatio } : {}),
     setIntervalFn: (fn, ms) => {
       const t = { fn, ms, cleared: false };
       timers.push(t);
@@ -131,7 +134,8 @@ test("feed: a fresh live read is used; it ages out to fixed after maxAgeMs on th
   assert.equal(h.calls[0].init.redirect, "error");
   let r = h.feed.resolve(FIXED);
   assert.equal(r.status.source, "live");
-  assert.deepEqual(r.floors, LIVE);
+  assert.equal(r.status.reason, "FRESH_CAPPED_AT_FIXED");
+  assert.deepEqual(r.floors, LIVE_USED);
   h.clock.mono += 60_000;
   r = h.feed.resolve(FIXED);
   assert.equal(r.status.source, "live", "exactly maxAgeMs old is still fresh");
@@ -208,7 +212,9 @@ test("feed: disabled feed never fetches; start() refreshes on the injected timer
 // =============================================================================
 
 test("caps: a live floor far above the caps is still capped by SOL_JITO_MAX_TIP_LAMPORTS, the share cap and the profit floor", async () => {
-  const h = harness({ responses: [body("0.9", "0.95", "1")], maxJumpRatio: null }); // 0.9 / 0.95 / 1 SOL floors: sane but huge
+  // 0.9 / 0.95 / 1 SOL floors: sane but huge. Both live-floor bounds are off here (maxJumpRatio / maxRaiseRatio null) so the
+  // downstream caps are what is tested; with the defaults the same read never reaches them (see the #822 r4 tests).
+  const h = harness({ responses: [body("0.9", "0.95", "1")], maxJumpRatio: null, maxRaiseRatio: null });
   await h.feed.refresh();
   const { floors, status } = h.feed.resolve(FIXED);
   assert.equal(status.source, "live");
@@ -275,14 +281,16 @@ test("hot path: the scan never awaits or triggers the fetch; fixed floors until 
   assert.equal(h.calls.length, 1, "still no fetch from the scan");
   assert.equal(second.status.jitoEconomics.tipFloorSource.source, "live");
   assert.equal(second.status.jitoEconomics.tipFloorP50Lamports, "10000");
-  assert.equal(second.status.jitoEconomics.tipFloorP95Lamports, "1447906");
-  assert.equal(captured.at(-1).tipFloorP95Lamports, 1_447_906n, "the live floors are what the executor calibrates with");
+  assert.equal(second.status.jitoEconomics.tipFloorP75Lamports, "36197");
+  assert.equal(second.status.jitoEconomics.tipFloorP95Lamports, "250000", "#822 r4: capped at the fixed P95");
+  assert.equal(captured.at(-1).tipFloorP75Lamports, 36_197n, "the live floors are what the executor calibrates with");
+  assert.equal(captured.at(-1).tipFloorP95Lamports, 250_000n);
   assert.equal(cfg.jitoConfig.tipFloorP95Lamports, 250_000n, "the fixed config is not mutated");
 
   h.clock.mono += 60_001;
   const third = await runScanOnce({ env: { SOL_JITO_LIVE_ARMED: "0" }, config: cfg, tipFloorFeed: h.feed });
   assert.equal(third.status.jitoEconomics.tipFloorSource.reason, "LIVE_READ_STALE");
-  assert.equal(third.status.jitoEconomics.tipFloorP95Lamports, "250000");
+  assert.equal(third.status.jitoEconomics.tipFloorP75Lamports, "60000");
   h.feed.stop();
 });
 
@@ -326,7 +334,8 @@ test("W69 trust: stale or future row.time refuses as LIVE_READ_STALE; a floor > 
   assert.equal(stepJump.feed.resolve(FIXED).status.source, "live");
   await stepJump.feed.refresh(); // 120x step in P75 (5_000 -> 600_000, 10x above FIXED 60_000)
   assert.equal(stepJump.feed.resolve(FIXED).status.source, "live");
-  assert.equal(stepJump.feed.resolve(FIXED).floors.tipFloorP75Lamports, 600_000n);
+  assert.equal(stepJump.feed.resolve(FIXED).floors.tipFloorP75Lamports, 60_000n, "#822 r4: never above the fixed P75");
+  assert.equal(stepJump.feed.resolve(FIXED).floors.tipFloorP50Lamports, 15_000n);
   await stepJump.feed.refresh(); // P95 60_000_000 > 200 x 250_000
   assert.equal(stepJump.feed.resolve(FIXED).status.reason, "LIVE_TIP_FLOOR_JUMP");
   assert.deepEqual(stepJump.feed.resolve(FIXED).floors, FIXED);

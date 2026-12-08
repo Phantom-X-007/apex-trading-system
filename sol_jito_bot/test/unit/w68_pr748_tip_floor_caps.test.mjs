@@ -32,7 +32,10 @@ async function readyFeed(jsonBody) {
     fetchImpl: async () => ({ ok: true, status: 200, text: async () => jsonBody }),
     monoNowMs: () => 1_000,
     nowMs: () => Date.parse(NOW_ISO),
+    // both live-floor bounds off: these tests pin the downstream caps (with the defaults, #822 r4 caps each live floor at
+    // the fixed one, so a live floor above the caps cannot reach them)
     maxJumpRatio: null,
+    maxRaiseRatio: null,
     setIntervalFn: () => ({ unref() {} }),
     clearIntervalFn: () => {},
   });

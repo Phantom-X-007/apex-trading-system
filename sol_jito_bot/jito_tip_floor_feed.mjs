@@ -31,6 +31,16 @@ export const DEFAULT_LIVE_TIP_FLOOR_MAX_ROW_AGE_MS = 120_000;
  * two consecutive rows. A lower floor only lowers the bid, and the tip engine never bids below Jito's 1000-lamport minimum.
  */
 export const DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO = 200n;
+/**
+ * W69 #822 review 4. Jito publishes one tip-floor API, so a live floor is never confirmed by a second, independent source.
+ * One unconfirmed source may therefore only LOWER a bid: each live percentile is used up to `fixed * ratio` (default 1: the
+ * owner's fixed floor itself) and capped there. Below, it is bounded by Jito's 1000-lamport minimum tip, which the tip engine
+ * never bids under; a floor that is too low only costs a bundle that does not land (zero revert burn). Raising a bid above
+ * the owner's floor would pay a lie out of profit, so that is the owner's call (raise SOL_JITO_TIP_FLOOR_P*_LAMPORTS), never
+ * one endpoint's. In the 57 real fixture reads, live P50 / P75 sat below the default fixed floors in 55 (the savings stay) and
+ * P95 above the fixed P95 in 19 (those bids are now the fixed P95, as with the feed off).
+ */
+export const DEFAULT_MAX_LIVE_TIP_FLOOR_RAISE_RATIO = 1n;
 const MAX_FUTURE_ROW_SKEW_MS = 5_000;
 const ISO_UTC_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const MAX_BODY_CHARS = 65_536;
@@ -158,6 +168,7 @@ export function createLiveTipFloorFeed({
   timeoutMs = DEFAULT_LIVE_TIP_FLOOR_TIMEOUT_MS,
   maxRowAgeMs = DEFAULT_LIVE_TIP_FLOOR_MAX_ROW_AGE_MS,
   maxJumpRatio = DEFAULT_MAX_TIP_FLOOR_JUMP_RATIO,
+  maxRaiseRatio = DEFAULT_MAX_LIVE_TIP_FLOOR_RAISE_RATIO,
   nowMs = () => Date.now(),
   monoNowMs = () => performance.now(),
   setIntervalFn = setInterval,
@@ -170,6 +181,9 @@ export function createLiveTipFloorFeed({
   positiveInt(maxRowAgeMs, "maxRowAgeMs");
   if (maxJumpRatio !== null && (typeof maxJumpRatio !== "bigint" || maxJumpRatio < 1n)) {
     throw new RangeError("maxJumpRatio must be a positive BigInt or null");
+  }
+  if (maxRaiseRatio !== null && (typeof maxRaiseRatio !== "bigint" || maxRaiseRatio < 1n)) {
+    throw new RangeError("maxRaiseRatio must be a positive BigInt or null");
   }
   let floors = null;
   let fetchedAtMono = null;
@@ -236,7 +250,19 @@ export function createLiveTipFloorFeed({
     if (exceedsTipFloorJump(floors, fixedFloors, maxJumpRatio)) {
       return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_TIP_FLOOR_JUMP", ageMs, ...base } };
     }
-    return { floors: { ...floors }, status: { source: "live", reason: "FRESH", ageMs, ...base } };
+    if (maxRaiseRatio === null) return { floors: { ...floors }, status: { source: "live", reason: "FRESH", ageMs, ...base } };
+    // #822 r4: an unconfirmed live floor never raises a bid above the owner's fixed floor (x maxRaiseRatio)
+    const used = {};
+    let capped = false;
+    for (const [key] of FIELDS) {
+      if (typeof fixedFloors[key] !== "bigint" || fixedFloors[key] < 0n) {
+        return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "FIXED_TIP_FLOOR_INVALID", ageMs, ...base } };
+      }
+      const cap = fixedFloors[key] * maxRaiseRatio;
+      used[key] = floors[key] > cap ? cap : floors[key];
+      capped ||= floors[key] > cap;
+    }
+    return { floors: used, status: { source: "live", reason: capped ? "FRESH_CAPPED_AT_FIXED" : "FRESH", ageMs, ...base } };
   }
 
   return {
