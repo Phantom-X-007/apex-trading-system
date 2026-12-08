@@ -160,10 +160,11 @@ async function armedCycle({ world, scan, live = null, urls = {}, multihop = fals
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-keepers-"));
   // a third (fourth, ...) scan node gets its own provider's URL
   const scanUrls = urls.scan ?? [...SCAN, ...scan.slice(2).map((_, i) => `https://scan-${i + 3}.invalid/scan`)];
-  const liveUrls = urls.live ?? LIVE;
-  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world)];
+  // a third (fourth, ...) signer node gets its own provider's URL too
+  const liveUrls = urls.live ?? [...LIVE, ...(live ?? []).slice(2).map((_, i) => `https://live-${i + 3}.invalid/live`)];
+  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world), ...(live ?? []).slice(2)];
   const relay = relayStub();
-  const routed = evmFetch(new Map([[RELAY, relay], ...scanUrls.map((u, i) => [u, scan[i] ?? scan[0]]), [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
+  const routed = evmFetch(new Map([[RELAY, relay], ...scanUrls.map((u, i) => [u, scan[i] ?? scan[0]]), ...liveUrls.map((u, i) => [u, liveNodes[i] ?? liveNodes[0]])]));
   const fetchImpl = delayMs > 0 ? async (url, init) => { if (!String(url).startsWith(RELAY)) await new Promise((r) => setTimeout(r, delayMs)); return routed(url, init); } : routed;
   const realFetch = globalThis.fetch;
   globalThis.fetch = fetchImpl; // nothing in this process may reach a real network
@@ -701,6 +702,23 @@ const upperHex = (h) => (typeof h === "string" && /^0x[0-9a-fA-F]*$/.test(h) ? `
 const zeroPad = (q) => (typeof q === "string" && /^0x[0-9a-fA-F]+$/.test(q) ? `0x00${q.slice(2)}` : q);
 
 describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base fee and the pre-send probe", () => {
+  it("signer plane: a base fee one signer provider forges on its head is refused (HEAD_BASE_FEE_MISMATCH), not signed", async () => {
+    // scan plane honest (the plan's own base fee is right); only KEEPER_LIVE_RPC_URLS_1[0] lies about latest.baseFeePerGas
+    const world = keeperWorld({ lp: 150n * WAD });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [feeLiar(world), evmPersona.honest(world)] });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "HEAD_BASE_FEE_MISMATCH"), jsonBig(refusalsOf(res)));
+  });
+
+  it("mistake 1 (comparing a field with itself): provider A's probe is compared with provider B's, so their disagreement refuses", async () => {
+    // A executes executeFlashSteps on a sibling where the executor pays 2x what the canonical block pays; pools identical
+    const world = keeperWorld({ edge: true });
+    const richer = evmPersona.reorgBetweenReads(world, { contracts: (m) => m.set(EXECUTOR, flashExecutor(2n * 10n ** 21n)) });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [richer, evmPersona.honest(world)], multihop: true });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "PROBE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
   it("mistake 1 (comparing a field with itself): the scan's bytes are compared with another provider's, one flipped byte refuses", async () => {
     const world = keeperWorld({ lp: 150n * WAD });
     // B answers every Multicall3 batch with its last byte changed (one subcall's return data differs)
@@ -755,6 +773,15 @@ describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base
     assert.ok(hasRefusal(r1, "SCAN_STATE_UNCONFIRMED"), jsonBig(refusalsOf(r1)));
   });
 
+  it("mistake 5 (a missing answer counted as agreement): no pre-send probe answer from provider B refuses (PROBE_QUORUM_UNMET)", async () => {
+    // B answers the state batches but says "header not found" for the executor probe: 1 provider confirmed the probe
+    const w2 = keeperWorld({ edge: true });
+    const noProbe = honestWith(w2, { request: (m, p) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === EXECUTOR ? { error: { code: -32000, message: "header not found" } } : undefined) });
+    const r2 = await armedCycle({ world: w2, scan: [evmPersona.honest(w2), evmPersona.honest(w2)], live: [evmPersona.honest(w2), noProbe], multihop: true });
+    assert.equal(r2.bundles.length, 0, jsonBig(r2.c?.liveExecution));
+    assert.ok(hasRefusal(r2, "PROBE_QUORUM_UNMET"), jsonBig(refusalsOf(r2)));
+  });
+
   // ---- W69 round 2 (OpenAI review of #826 at edd60f73): each repro broadcast or over-refused on that head -------------
   /** An honest node whose eth_estimateGas for the PegKeeper's update() answers `gas` (everything else honest). */
   const pegEstimate = (world, gas) => honestWith(world, { request: (m, p) => (m === "eth_estimateGas" && String(p?.[0]?.to).toLowerCase() === PEGKEEPER ? { result: quantity(gas) } : undefined) }, `estimate-${gas}`);
@@ -796,6 +823,50 @@ describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base
       const res = await armedCycle({ world, scan: [ahead, evmPersona.honest(world), evmPersona.honest(world)], live: [evmPersona.honest(world), evmPersona.honest(world)], multihop });
       assert.equal(res.bundles.length, 1, `${multihop ? "multihop" : "pegkeeper"}: ${jsonBig(refusalsOf(res))} ${jsonBig(res.c?.backrunMultihop?.error ?? res.c?.keepers?.curve_pegkeeper_v2?.error ?? null)}`);
     }
+  });
+
+  // ---- W69 round 2 (OpenAI review of #827 at 4a412ebd): the signer's quorum reads; each repro broadcast on that head --
+  it("round 2 #827-1: two signer providers' eth_estimateGas 20% apart refuse (ESTIMATE_PROVIDER_DISAGREEMENT); 1.2% apart sign the higher", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const scan = () => [evmPersona.honest(world), evmPersona.honest(world)];
+    const far = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), pegEstimate(world, 300_000n)] }); // 250,000 vs 300,000
+    assert.equal(far.bundles.length, 0, jsonBig(far.c?.liveExecution));
+    assert.ok(hasRefusal(far, "ESTIMATE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(far)));
+    // inside the 2% tolerance (geth's estimate search stops within 1.5%): signed, at the HIGHER estimate x 1.2
+    const near = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), pegEstimate(world, 253_000n)] });
+    assert.equal(near.bundles.length, 1, jsonBig(refusalsOf(near)));
+    assert.equal(S.parseSignedEip1559(near.bundles[0].params[0].txs[0]).tx.gasLimit, 303_600n);
+  });
+
+  it("round 2 #827-2: a null final simulation on both signer providers is no answer (SIMULATION_QUORUM_UNMET), never agreement", async () => {
+    const world = keeperWorld({ edge: true });
+    // the pre-send probe (minProfit = 2^256 - 1) still reverts InsufficientProfit; the final executeFlashSteps call answers null
+    const MAX_WORD = "f".repeat(64);
+    const nullSim = () => honestWith(world, { request: (m, p) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === EXECUTOR && String(p[0].data).startsWith(E.V3_SELECTORS.executeFlashSteps) && String(p[0].data).slice(10 + 64 * 6, 10 + 64 * 7) !== MAX_WORD ? { result: null } : undefined) }, "null-sim");
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [nullSim(), nullSim()], multihop: true });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "SIMULATION_QUORUM_UNMET"), jsonBig(refusalsOf(res)));
+  });
+
+  it("round 2 #827-3: a nonce one signer provider alone reports refuses (NONCE_PROVIDER_DISAGREEMENT), never signed", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const nonceOne = honestWith(world, { request: (m) => (m === "eth_getTransactionCount" ? { result: "0x1" } : undefined) }, "nonce-1");
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [nonceOne, evmPersona.honest(world)] });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "NONCE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
+  // ---- W69 round 3 (OpenAI review of #827 at d9a38e82) ---------------------------------------------------------------
+  it("round 3 #827-1: a malformed nonce from a THIRD signer provider is its non-answer; two valid matching pairs still sign", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const scan = () => [evmPersona.honest(world), evmPersona.honest(world)];
+    const badNonce = honestWith(world, { request: (m) => (m === "eth_getTransactionCount" ? { result: "not-a-quantity" } : undefined) }, "nonce-malformed");
+    const res = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), evmPersona.honest(world), badNonce] });
+    assert.equal(res.bundles.length, 1, jsonBig(refusalsOf(res)));
+    // with only two signer providers, one malformed nonce leaves one answer: refused, never signed on one provider's word
+    const two = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), badNonce] });
+    assert.equal(two.bundles.length, 0, jsonBig(two.c?.liveExecution));
+    assert.ok(hasRefusal(two, "NONCE_QUORUM_UNMET"), jsonBig(refusalsOf(two)));
   });
 
   // ---- W69 round 3 (OpenAI review of #826 at ce0558cf) ---------------------------------------------------------------

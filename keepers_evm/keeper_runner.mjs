@@ -4043,6 +4043,9 @@ export async function openKeeperLive({ env, config, armedConfig, breaker, deps =
     stateDir: config.stateDir,
     deps: {
       ...(deps.live ?? {}),
+      // W69 keepers trust: the signer's head, probe and simulation agree on 2 distinct providers (the armed preflight
+      // guarantees 2 hosts per chain); a test's single injected read client (readRpcFactory) keeps the 1-provider path
+      ...(deps.live?.readRpcFactory ? {} : { quorumProviders: deps.live?.quorumProviders ?? 2, providerKeyOf: rpcProviderKey }),
       haltFiles,
       now: deps.now,
       breaker: bridge,
