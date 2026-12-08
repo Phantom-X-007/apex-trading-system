@@ -194,7 +194,7 @@ describe("#816 round 6: one provider can neither veto nor pass; >= 2 agreeing we
       const r = await simulate([probe("a.example"), shaped("c.example", "gas", () => g)]);
       assert.notEqual(r.refusedReason, undefined, `gas ${g} attested`);
     }
-    const ok = await simulate([probe("a.example"), shaped("c.example", "gas", () => "0x5208")]); // exactly 21,000
+    const ok = await simulate([shaped("a.example", "gas", () => "0x5208"), shaped("c.example", "gas", () => "0x5208")]); // exactly 21,000
     assert.equal(ok.refusedReason, undefined, RS.safeJson(ok));
   });
 
@@ -277,6 +277,26 @@ describe("#816 round 6: one provider can neither veto nor pass; >= 2 agreeing we
       ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: "0x1" }),
     }) });
     assert.equal(await plain.call("eth_blockNumber", []), "0x1");
+  });
+
+  // Codex review of c41bfbf0 (round 9): eth_estimateGas cannot prove its block, so attesting estimates must AGREE
+  it("R9-1: a provider honouring the eth_call pin but estimating gas elsewhere cannot supply the deciding vote with a different estimate", async () => {
+    const at = (g) => () => q(g);
+    for (const g of [250_000n, 22_000n, 60_000_000n]) {
+      const two = await simulate([probe("a.example"), shaped("c.example", "gas", at(g))]);
+      assert.equal(two.refusedReason, "SIM_PROVIDER_DISAGREE", `${g}: ${RS.safeJson(two)}`);
+      const three = await simulate([probe("a.example"), probe("b.example"), shaped("c.example", "gas", at(g))]);
+      assert.equal(three.refusedReason, "SIM_PROVIDER_DISAGREE", `${g} (3 providers): never recorded as the gas`);
+    }
+  });
+
+  it("R9-2: estimates within 2 % agree (honest clients' search ratio) and the highest is recorded; just past 2 % refuses", async () => {
+    const within = await simulate([probe("a.example"), shaped("c.example", "gas", () => q(306_000n))]); // +2.0 %
+    assert.equal(within.refusedReason, undefined, RS.safeJson(within));
+    assert.equal(within.simulation.gasUsed, 306_000n);
+    const past = await simulate([probe("a.example"), shaped("c.example", "gas", () => q(306_001n))]);
+    assert.equal(past.refusedReason, "SIM_PROVIDER_DISAGREE");
+    assert.equal(S.GAS_ESTIMATE_TOLERANCE_BPS, 200n);
   });
 
   it("scan path: makeRpc keeps retry/failover for provider-fault HTTP answers (round-5 regression)", async () => {

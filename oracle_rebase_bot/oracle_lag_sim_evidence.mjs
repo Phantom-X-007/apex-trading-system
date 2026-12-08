@@ -136,6 +136,9 @@ function checkGas(built, gas) {
   }
 }
 
+/** Attesting providers' eth_estimateGas answers must agree within this many bps of the lowest (#816 round 9). */
+export const GAS_ESTIMATE_TOLERANCE_BPS = 200n;
+
 /**
  * Simulate one built V3 plan ({ to, data, v3: binding }) at block { number, hash } on every probe ([{ provider,
  * call(method, params) }]). `fromHint`: the operator a previous attested simulation read; the simulation is then sent
@@ -221,6 +224,16 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
   }
   const a = answered[0];
   if (!answered.every((r) => r.actual === a.actual && r.from === a.from && r.baseFee === a.baseFee)) return guardSimulationResult(refuse("SIM_PROVIDER_DISAGREE"));
+  // #816 round 9 (Codex @ c41bfbf0): no standard JSON-RPC answer proves WHICH block eth_estimateGas ran at (the
+  // Multicall3 pin check proves it for eth_call only), so the estimates are bound by AGREEMENT instead: every attesting
+  // provider's estimate must sit within GAS_ESTIMATE_TOLERANCE_BPS of the lowest, else the plan is refused. 2 % admits
+  // geth's own estimate search ratio (1.5 %, estimateGasErrorRatio) between honest clients, the same bound the keepers
+  // signer quorum uses (#827). Inside it, the highest estimate is recorded.
+  const gasLow = answered.reduce((m, r) => (r.gasUsed < m ? r.gasUsed : m), a.gasUsed);
+  const gasHigh = maxBig(answered.map((r) => r.gasUsed));
+  if ((gasHigh - gasLow) * 10_000n > gasLow * GAS_ESTIMATE_TOLERANCE_BPS) {
+    return guardSimulationResult(refuse("SIM_PROVIDER_DISAGREE", `gas estimates ${gasLow} and ${gasHigh} are more than ${GAS_ESTIMATE_TOLERANCE_BPS} bps apart`));
+  }
   // staleness uses the HIGHEST head any attesting provider reports (maxBlockLag 0 is never relaxed): one honest provider
   // already on a newer block must refuse a stale simulation. The trade-off, accepted on purpose: one attesting provider
   // can force this refusal by inflating its head (a liveness cost only: it can never make a plan pass).

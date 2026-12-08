@@ -136,12 +136,12 @@ const gateOf = (plan, res, nowMs = NOW_MS) => {
 
 describe("W69 simulation supplier: a real eth_call of the exact plan at the attested block", () => {
   it("the exact V3 plan, from the on-chain operator, pinned by block hash on 2 providers; stamped; the latency gate passes on it", async () => {
-    const { res, probes, world } = await simulate({ probes: [simProbe("a.example", { gas: 300_000n }), simProbe("b.example", { gas: 310_000n })] });
+    const { res, probes, world } = await simulate({ probes: [simProbe("a.example", { gas: 300_000n }), simProbe("b.example", { gas: 305_000n })] });
     const built = R.oracleLagSimPlanBuilder(ENV)({ scanner: "oracle_lag", chainId: 1, plan: world.plan }).plan;
     assert.equal(built.to, EXECUTOR);
     assert.deepEqual(res.simulation, {
       schema: S.SIM_EVIDENCE_SCHEMA, simEngine: "local_eth_call", simReverted: false,
-      gasUsed: 310_000n, gasPriceWei: 1_125_000_000n, baseFeePerGasWei: GWEI,
+      gasUsed: 305_000n, gasPriceWei: 1_125_000_000n, baseFeePerGasWei: GWEI,
       grossProfitWei: PROFIT_WEI, profitRaw: PROFIT, profitToken: USDC, minProfitFloorRaw: 250_000n,
       blockNumber: BLOCK, blockHash: HASH, headBlock: BLOCK, simTsMs: NOW_MS, providers: ["a.example", "b.example"], from: OPERATOR, to: EXECUTOR,
     });
@@ -151,7 +151,7 @@ describe("W69 simulation supplier: a real eth_call of the exact plan at the atte
     }
     const { missingEvidence, gated } = gateOf(world.plan, res);
     assert.deepEqual([missingEvidence, gated.accepted, gated.oraclePassed, gated.revmGateVerified, gated.reasons], [[], true, true, true, []]);
-    assert.equal(gated.revmGate.netProfitWei, PROFIT_WEI - 310_000n * 1_125_000_000n, "exact BigInt: probed profit less gas at the carried base fee");
+    assert.equal(gated.revmGate.netProfitWei, PROFIT_WEI - 305_000n * 1_125_000_000n, "exact BigInt: probed profit less gas at the carried base fee");
     assert.equal(gated.broadcastsAttempted, 0);
   });
 
