@@ -145,7 +145,7 @@ test("F1 breaker escape: after an honest $3,000 broadcast reverts, a stale canon
   const charges = [];
   await withSession({ charges }, async ({ live, mock }) => {
     const head = mock.state.headNumber;
-    const a = await live.execute({ scanHeads: new Map([[1, head]]), keepers: { curve_pegkeeper_v2: { opportunities: [pegOpp] } }, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: at(head) });
+    const a = await live.execute({ scanHeads: new Map([[1, head]]), keepers: { curve_pegkeeper_v2: { baseFeeWei: String(mock.state.baseFeeWei), opportunities: [pegOpp] } }, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: at(head) });
     assert.equal(a.broadcast, 1, jsonBig(a.results));
     mock.mine(lastTxHash(mock), 0);
     await live.execute({ scanHeads: new Map([[1, head]]), keepers: { curve_pegkeeper_v2: { opportunities: [pegOpp] } }, ethPriceUsdWad: 200n * WAD, ethPriceAt: at(head - 1_000n) });

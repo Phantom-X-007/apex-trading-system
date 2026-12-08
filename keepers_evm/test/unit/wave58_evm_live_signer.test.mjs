@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as S from "../../evm_live_signer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import { buildKeeperLivePlans, keeperLiveSpec, parseSkyTakes, resolveKeeperBeneficiary } from "../../keeper_live_plans.mjs";
-import { attestingFetch } from "./attested_multicall_fixture.mjs";
+import { attestingFetch, signerSeesScan } from "./attested_multicall_fixture.mjs";
 import { CHAINLINK_ETH_USD_MAINNET, LIVE_BROADCAST_CAPABLE, loadRunnerConfig, main as runKeeperMain, openKeeperLive, runKeeperCycle } from "../../keeper_runner.mjs";
 import { MULTICALL3_ADDRESS, createKeeperBreaker, encodeDynamicBytes, makeEvmRpc, padBool, padUint256 } from "../../evm_rpc.mjs";
 import { GWEI, RELAY_URL, RELAY2_URL, RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm, headHashOf, tempDir, testKey, word, writeKeyFile } from "./live_harness.mjs";
@@ -796,34 +796,34 @@ function encodeAggregate3Output(results) {
 }
 
 function pegKeeperScanRpc(blockTs) {
-  return makeEvmRpc("https://eth.example.invalid/v2/SCAN_SECRET_TOKEN", {
-    expectedChainId: 1, // as keeper_runner builds its clients
-    fetchImpl: attestingFetch(async (_url, init) => {
-      const body = JSON.parse(init.body);
-      const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
-      if (body.method === "eth_chainId") return ok("0x1");
-      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
-      if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
-      if (body.method === "eth_call") {
-        const tx = body.params[0];
-        const to = String(tx.to).toLowerCase();
-        if (to === CHAINLINK_ETH_USD_MAINNET) {
-          if (tx.data === "0x313ce567") return ok(`0x${padUint256(8n)}`);
-          return ok(`0x${padUint256(77n)}${padUint256(3_000_00000000n)}${padUint256(blockTs - 60n)}${padUint256(blockTs - 60n)}${padUint256(77n)}`);
-        }
-        if (to === MULTICALL3_ADDRESS.toLowerCase()) {
-          return ok(encodeAggregate3Output([
-            { success: true, returnData: `0x${padUint256(50n * WAD)}` },
-            { success: true, returnData: `0x${padUint256(blockTs - 1200n)}` },
-            { success: true, returnData: `0x${padUint256(900n)}` },
-            { success: true, returnData: `0x${padUint256(100_000n * WAD)}` },
-          ]));
-        }
-        return ok(`0x${padUint256(50n * WAD)}`);
+  const url = "https://eth.example.invalid/v2/SCAN_SECRET_TOKEN";
+  // W69 keepers trust: `fixture` is this scan node, for signerSeesScan (the signer hosts are on ITS chain)
+  const fetchImpl = attestingFetch(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
+    if (body.method === "eth_chainId") return ok("0x1");
+    if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
+    if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
+    if (body.method === "eth_call") {
+      const tx = body.params[0];
+      const to = String(tx.to).toLowerCase();
+      if (to === CHAINLINK_ETH_USD_MAINNET) {
+        if (tx.data === "0x313ce567") return ok(`0x${padUint256(8n)}`);
+        return ok(`0x${padUint256(77n)}${padUint256(3_000_00000000n)}${padUint256(blockTs - 60n)}${padUint256(blockTs - 60n)}${padUint256(77n)}`);
       }
-      throw new Error(`unexpected ${body.method}`);
-    }),
+      if (to === MULTICALL3_ADDRESS.toLowerCase()) {
+        return ok(encodeAggregate3Output([
+          { success: true, returnData: `0x${padUint256(50n * WAD)}` },
+          { success: true, returnData: `0x${padUint256(blockTs - 1200n)}` },
+          { success: true, returnData: `0x${padUint256(900n)}` },
+          { success: true, returnData: `0x${padUint256(100_000n * WAD)}` },
+        ]));
+      }
+      return ok(`0x${padUint256(50n * WAD)}`);
+    }
+    throw new Error(`unexpected ${body.method}`);
   });
+  return Object.assign(makeEvmRpc(url, { expectedChainId: 1, fetchImpl }), { fixture: { fetchImpl, url } }); // chain 1, as keeper_runner builds its clients
 }
 
 test("keepers_evm main(): KEEPER_LIVE_ARMED=1 without a complete preflight exits 2 (LIVE_ARMED_REFUSED) before any I/O", async () => {
@@ -850,16 +850,19 @@ test("keepers_evm main() armed end to end: PegKeeperV2.update(beneficiary) SIMUL
   const pool = "0x9999999999999999999999999999999999999991";
   // review r6 P1-1: the signer's head is the scan's (0x1400100): a plan priced past signer head + 1 is refused
   // W68 round 8: the signer head is stamped on main()'s clock
-  const mock = createMockEvm({ headNumber: 0x1400100n, onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
-  mock.state.headHash = `0x${"ab".repeat(32)}`; // W68 scan price trust: the signer hosts and the scan are on ONE chain
+  const mock = createMockEvm({ headNumber: 0x1400100n, baseFeeWei: 8n * GWEI, onCall: ({ to }) => (to === pool ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
+  mock.state.headHash = `0x${"ab".repeat(32)}`; // W68 scan price trust: the signer hosts and the scan are on ONE chain (same base fee, same state)
   const stateDir = path.join(dir, "state", "keepers_evm");
   const keyFile = writeKeyFile(dir);
   // review r5: an armed chain reads its signer head from two providers on distinct hosts (main()'s preflight)
   const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(pool, { id: "crvusd-usdc" })]), KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" } });
-  const deps = () => ({
-    ethRpc: pegKeeperScanRpc(blockTs), now: () => Number(blockTs) * 1000, stdout: { write: () => {} }, stderr: { write: () => {} },
-    live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] },
-  });
+  const deps = () => {
+    const ethRpc = pegKeeperScanRpc(blockTs);
+    return {
+      ethRpc, now: () => Number(blockTs) * 1000, stdout: { write: () => {} }, stderr: { write: () => {} },
+      live: { fetchImpl: signerSeesScan(mock.fetchImpl, ethRpc.fixture), lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] },
+    };
+  };
   try {
     assert.equal(await runKeeperMain(["--once"], env, deps()), 0);
     const status = JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8"));
@@ -886,6 +889,9 @@ test("keepers_evm main() armed end to end: PegKeeperV2.update(beneficiary) SIMUL
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** The cycle's scan block as runKeeperCycle hands it to execute (W69 round 2: the gate proves its base fee too). */
+const scanBlocksOf = (mock) => new Map([[1, { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber), baseFeePerGas: mock.state.baseFeeWei }]]);
 
 test("keepers live plans: Sky Dog.bark / Clipper.redo re-encoded with the live beneficiary, owner takes validated, profit in wei", async () => {
   const beneficiary = A(0xbeef);
@@ -922,7 +928,7 @@ test("keepers live plans: Sky Dog.bark / Clipper.redo re-encoded with the live b
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     const live = await openKeeperLive({ env, config, armedConfig: S.resolveLiveArming(env, keeperLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } } });
-    const out = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) } });
+    const out = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) }, scanBlocks: scanBlocksOf(mock) });
     assert.equal(out.broadcast, 1, "one in flight per chain");
     assert.equal(out.results[0].source, "sky_dog_bark", "highest expected profit first");
     assert.deepEqual(out.results.slice(1).map((r) => r.outcome), ["DEFERRED", "DEFERRED"]);
@@ -1028,7 +1034,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
     try {
       // 1 wei live return -> converts to 0 ETH wei -> refused BEFORE signing despite stale $50 scan estimate!
       liveReturnRaw = 1n;
-      const r1 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) } });
+      const r1 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) }, scanBlocks: scanBlocksOf(mock) });
       assert.equal(r1.broadcast, 0);
       assert.equal(r1.results[0].outcome, "UNPROFITABLE");
       assert.equal(r1.results[0].reason, "LIVE_RETURN_PROFIT_ZERO");
@@ -1036,7 +1042,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
 
       // Sub-gas $2 live return (0.000667 ETH < ~0.0038 ETH base gas) -> refused BEFORE signing!
       liveReturnRaw = 2n * WAD;
-      const r2 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) } });
+      const r2 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) }, scanBlocks: scanBlocksOf(mock) });
       assert.equal(r2.broadcast, 0);
       assert.equal(r2.results[0].outcome, "UNPROFITABLE");
       assert.match(r2.results[0].reason, /^NET_BELOW_MIN/);
@@ -1044,7 +1050,7 @@ test("PegKeeperV2.update live return regression: 1 wei or sub-gas eth_call retur
 
       // Dropped-but-profitable $13.50 live return (0.0045 ETH) -> signs with scaled-down priority bid (< 2 gwei cap)
       liveReturnRaw = (135n * WAD) / 10n;
-      const r3 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) } });
+      const r3 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: headHashOf(mock.state.headNumber) }, scanBlocks: scanBlocksOf(mock) });
       assert.equal(r3.broadcast, 1, JSON.stringify(r3.results));
       const sent = S.parseSignedEip1559(mock.bundleTxs()[0]);
       assert.ok(sent.tx.maxPriorityFeePerGas > 0n && sent.tx.maxPriorityFeePerGas < 1_500_000_000n, `expected scaled bid < 1.5 gwei, got ${sent.tx.maxPriorityFeePerGas}`);
@@ -1064,7 +1070,8 @@ test("custom KEEPER_HALT_FILE outside stateDir is enforced fail-closed at h1/h2 
   try {
     const keyFile = writeKeyFile(dir);
     const stateDir = path.join(dir, "state");
-    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_HALT_FILE: customHalt, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(pool)]) } });
+    // W69 keepers trust: two signer hosts, as main()'s armed preflight requires (the signer head is a 2-provider quorum)
+    const env = armedEnv("KEEPER", { keyFile, extra: { KEEPER_STATE_DIR: stateDir, KEEPER_HALT_FILE: customHalt, KEEPER_PEGKEEPER_POOLS_JSON: JSON.stringify([pegKeeperRow(pool)]), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     // Note: do NOT pass deps.live.haltFiles — exercise openKeeperLive's real haltFiles assembly (with repoRoot isolated to dir)

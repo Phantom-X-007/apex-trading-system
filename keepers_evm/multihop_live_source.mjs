@@ -247,6 +247,7 @@ export function createMultihopLiveSource({ registry, executor }) {
       auctionContext: { chainId: reg.chainId, baseFeeWei: baseFeePerGas, l1DataFeeWei: 0n },
       pricedAtBlock: number,
       pricedAtBlockHash: hash,
+      pricedAtBaseFeeWei: baseFeePerGas,
       liveInputs: { pricedAtBlock: number, pools: pools.length, lenders: lenders.length, rejected },
     };
   };

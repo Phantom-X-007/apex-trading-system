@@ -20,7 +20,7 @@ import { CHAINLINK_ETH_USD_MAINNET, createCoalescedLoop, main as runKeeperMain }
 import { MULTICALL3_ADDRESS, encodeDynamicBytes, makeEvmRpc, padBool, padUint256 } from "../../evm_rpc.mjs";
 import * as PT from "../../push_trigger.mjs";
 import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm, tempDir, word, writeKeyFile } from "./live_harness.mjs";
-import { attestingFetch } from "./attested_multicall_fixture.mjs";
+import { attestingFetch, signerSeesScan } from "./attested_multicall_fixture.mjs";
 import { pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
 const WAD = 10n ** 18n;
@@ -60,34 +60,34 @@ function encodeAggregate3Output(results) {
  * in step with PR #731: bound to chain 1, its head carries a hash, every scan batch is attested in-batch).
  */
 function pegKeeperScanRpc(blockTs) {
-  return makeEvmRpc("https://eth.example.invalid/v2/SCAN_SECRET_TOKEN", {
-    expectedChainId: 1, // as keeper_runner builds its clients
-    fetchImpl: attestingFetch(async (_url, init) => {
-      const body = JSON.parse(init.body);
-      const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
-      if (body.method === "eth_chainId") return ok("0x1");
-      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
-      if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
-      if (body.method === "eth_call") {
-        const tx = body.params[0];
-        const to = String(tx.to).toLowerCase();
-        if (to === CHAINLINK_ETH_USD_MAINNET) {
-          if (tx.data === "0x313ce567") return ok(`0x${padUint256(8n)}`);
-          return ok(`0x${padUint256(77n)}${padUint256(3_000_00000000n)}${padUint256(blockTs - 60n)}${padUint256(blockTs - 60n)}${padUint256(77n)}`);
-        }
-        if (to === MULTICALL3_ADDRESS.toLowerCase()) {
-          return ok(encodeAggregate3Output([
-            { success: true, returnData: `0x${padUint256(50n * WAD)}` },
-            { success: true, returnData: `0x${padUint256(blockTs - 1200n)}` },
-            { success: true, returnData: `0x${padUint256(900n)}` },
-            { success: true, returnData: `0x${padUint256(100_000n * WAD)}` },
-          ]));
-        }
-        return ok(`0x${padUint256(50n * WAD)}`);
+  const url = "https://eth.example.invalid/v2/SCAN_SECRET_TOKEN";
+  // W69 keepers trust: `fixture` is this scan node, for signerSeesScan (the signer hosts are on ITS chain)
+  const fetchImpl = attestingFetch(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
+    if (body.method === "eth_chainId") return ok("0x1");
+    if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${blockTs.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
+    if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
+    if (body.method === "eth_call") {
+      const tx = body.params[0];
+      const to = String(tx.to).toLowerCase();
+      if (to === CHAINLINK_ETH_USD_MAINNET) {
+        if (tx.data === "0x313ce567") return ok(`0x${padUint256(8n)}`);
+        return ok(`0x${padUint256(77n)}${padUint256(3_000_00000000n)}${padUint256(blockTs - 60n)}${padUint256(blockTs - 60n)}${padUint256(77n)}`);
       }
-      throw new Error(`unexpected ${body.method}`);
-    }),
+      if (to === MULTICALL3_ADDRESS.toLowerCase()) {
+        return ok(encodeAggregate3Output([
+          { success: true, returnData: `0x${padUint256(50n * WAD)}` },
+          { success: true, returnData: `0x${padUint256(blockTs - 1200n)}` },
+          { success: true, returnData: `0x${padUint256(900n)}` },
+          { success: true, returnData: `0x${padUint256(100_000n * WAD)}` },
+        ]));
+      }
+      return ok(`0x${padUint256(50n * WAD)}`);
+    }
+    throw new Error(`unexpected ${body.method}`);
   });
+  return Object.assign(makeEvmRpc(url, { expectedChainId: 1, fetchImpl }), { fixture: { fetchImpl, url } }); // chain 1, as keeper_runner builds its clients
 }
 
 /**
@@ -163,9 +163,11 @@ test("keeper_runner armed SIGTERM mid-cycle: the lock is held until the cycle fi
   const dir = tempDir("w68-r6-keeper-drain-");
   const blockTs = 1_700_050_000n;
   // PR #731 review r6 P1-1: the signer's head is the scan's (0x1400100): a plan priced past signer head + 1 is refused
-  const mock = createMockEvm({ headNumber: 0x1400100n, onCall: ({ to }) => (to === POOL ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
-  mock.state.headHash = `0x${"ab".repeat(32)}`; // W68 scan price trust (#774): the signer hosts and the scan are on ONE chain
+  const mock = createMockEvm({ headNumber: 0x1400100n, baseFeeWei: 8n * GWEI, onCall: ({ to }) => (to === POOL ? { result: `0x${word(50n * WAD)}` } : null), now: () => Number(blockTs) * 1000 });
+  mock.state.headHash = `0x${"ab".repeat(32)}`; // W68 scan price trust (#774): the signer hosts and the scan are on ONE chain (same base fee, same state)
   const hold = holdFirstEstimate(mock);
+  const scanRpc = pegKeeperScanRpc(blockTs);
+  const signerFetch = signerSeesScan(hold.fetchImpl, scanRpc.fixture);
   const stateDir = path.join(dir, "state", "keepers_evm");
   const lockDir = path.join(dir, "locks");
   const keyFile = writeKeyFile(dir);
@@ -180,11 +182,11 @@ test("keeper_runner armed SIGTERM mid-cycle: the lock is held until the cycle fi
   let run = null;
   try {
     run = runKeeperMain(["--poll-ms", "60000"], env, {
-      ethRpc: pegKeeperScanRpc(blockTs),
+      ethRpc: scanRpc,
       now: () => Number(blockTs) * 1000,
       stdout: { write: (s) => lines.push(s) },
       stderr: { write: () => {} },
-      live: { fetchImpl: hold.fetchImpl, lockDir, haltFiles: [path.join(dir, "GLOBAL_HALT")] },
+      live: { fetchImpl: signerFetch, lockDir, haltFiles: [path.join(dir, "GLOBAL_HALT")] },
     });
     assert.equal(await settlesWithin(hold.started, 10_000), true, "the armed cycle reached eth_estimateGas"); // between its scan and its sign
     const lockFile = S.signerLockPath(1, mock.signer.address, lockDir);
