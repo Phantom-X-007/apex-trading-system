@@ -1960,11 +1960,13 @@ export function createSuiStreamingTransport({
    * by number. Resolves once >= 2 headers are in or nothing left can make 2. When the reads in flight can no longer make 2
    * (one failed), or one is unanswered after `stallMs`, the providers without a known head (`others`: late or failed
    * head read, not marked down) are asked as well. Past `stallMs` only those fallback reads are awaited: a stalled read
-   * never holds the step-down (its provider stays a candidate lower down until a timeout marks it down).
+   * never holds the step-down (its provider stays a candidate lower down until a timeout marks it down). A head reply that
+   * lands while this runs (`late.onHead`) is a witness when it reports `seq` itself; headers are kept per provider, so a
+   * provider counts once whichever of its replies lands first.
    */
-  function confirmAt(seq, witnesses, others, stallMs) {
+  function confirmAt(seq, witnesses, others, stallMs, late) {
     return new Promise((resolve) => {
-      const headers = witnesses.filter((a) => a.seq === seq).map((a) => a.value.checkpoint);
+      const headers = new Map(witnesses.filter((a) => a.seq === seq).map((a) => [a.bucket, a.value.checkpoint]));
       let inflight = 0;
       let fallbackInflight = 0;
       let reads = 0;
@@ -1972,32 +1974,41 @@ export function createSuiStreamingTransport({
       let stalled = false;
       let done = false;
       let stallTimer = null;
+      let unsubscribe = () => {};
       const finish = () => {
         if (done) return;
         done = true;
         clearTimeout(stallTimer);
-        resolve({ headers: [...headers], waves: reads ? 1 + (fellBack ? 1 : 0) : 0 });
+        unsubscribe();
+        resolve({ headers: [...headers.values()], waves: reads ? 1 + (fellBack ? 1 : 0) : 0 });
       };
       const check = () => {
         if (done) return;
-        if (headers.length >= 2) return finish();
-        if (headers.length + inflight < 2) fallBack();
+        if (headers.size >= 2) return finish();
+        if (headers.size + inflight < 2) fallBack();
         if (stalled ? !fallbackInflight : !inflight) finish();
       };
+      const add = (bucket, cp) => { if (!done && !headers.has(bucket)) headers.set(bucket, cp); };
       function ask(bucket, ep, fallback) {
         inflight += 1;
         if (fallback) fallbackInflight += 1;
         reads += 1;
         readCheckpointAt(bucket, ep, seq)
-          .then((cp) => { if (!done) headers.push(cp); }, () => {}) // a transport failure marked it down in callBucket
+          .then((cp) => add(bucket, cp), () => {}) // a transport failure marked it down in callBucket
           .finally(() => { inflight -= 1; if (fallback) fallbackInflight -= 1; check(); });
       }
       function fallBack() {
         if (fellBack || !others.length) return;
         fellBack = true;
-        for (const bucket of others) ask(bucket, bucket.endpoints[0], true);
+        // A provider whose head has landed since is asked only when that head is ahead of `seq` (one at it is already a
+        // witness; one below cannot serve it).
+        for (const bucket of others) {
+          const head = late.headOf(bucket);
+          if (!headers.has(bucket) && (!head || head.seq > seq)) ask(bucket, bucket.endpoints[0], true);
+        }
       }
-      if (headers.length < 2) {
+      if (headers.size < 2) {
+        unsubscribe = late.onHead((a) => { if (a.seq === seq && late.isUp(a.bucket)) { add(a.bucket, a.value.checkpoint); check(); } });
         for (const a of witnesses) if (a.seq > seq) ask(a.bucket, a.ep, false);
         if (inflight) stallTimer = setTimeout(() => { if (!done) { stalled = true; fallBack(); check(); } }, stallMs);
       }
@@ -2045,18 +2056,22 @@ export function createSuiStreamingTransport({
     // witnesses and step-down candidates like any other.
     const heads = new Map(answered.map((a) => [a.bucket, a]));
     const pending = new Set();
+    const headListeners = new Set();
     headTasks.forEach((task, idx) => {
       if (settled[idx] !== undefined) return;
-      const p = task.then((a) => { heads.set(a.bucket, a); }, () => {}).finally(() => pending.delete(p));
+      const p = task.then((a) => { heads.set(a.bucket, a); for (const fn of headListeners) fn(a); }, () => {}).finally(() => pending.delete(p));
       pending.add(p);
     });
     // Every provider not marked down is a candidate at every step (a failed by-number read refuses only that checkpoint).
     const isUp = (bucket) => bucket.endpoints.some((ep) => health.get(ep)?.up === true);
     const canServe = (bucket, seq) => isUp(bucket) && (!heads.has(bucket) || heads.get(bucket).seq >= seq);
-    // Next checkpoint to try below `seq`: the highest head reported this tick that >= 2 candidates can serve; while none
-    // is, a head still in flight may add one. null = no 2 providers can confirm any checkpoint left in range.
+    const late = { isUp, headOf: (bucket) => heads.get(bucket), onHead: (fn) => { headListeners.add(fn); return () => headListeners.delete(fn); } };
+    // Next checkpoint to try after `seq` failed: `seq` again once >= 2 providers' heads report it (late replies that landed
+    // after its round; never a higher one), else the highest lower head reported this tick that >= 2 candidates can serve;
+    // while none is, a head still in flight may add one. null = no 2 providers can confirm any checkpoint left in range.
     async function nextBelow(seq) {
       for (;;) {
+        if ([...heads.values()].filter((a) => a.seq === seq && isUp(a.bucket)).length >= 2) return seq;
         const lower = [...new Set([...heads.values()].map((a) => a.seq).filter((s) => s < seq))].sort(desc);
         const s = lower.find((x) => buckets.filter((b) => canServe(b, x)).length >= 2);
         if (s !== undefined) return s;
@@ -2070,7 +2085,7 @@ export function createSuiStreamingTransport({
     for (let seq = answered.map((a) => a.seq).sort(desc)[1]; seq !== null; seq = await nextBelow(seq)) {
       const witnesses = [...heads.values()].filter((a) => a.seq >= seq && isUp(a.bucket));
       const others = buckets.filter((b) => !heads.has(b) && isUp(b));
-      const round = await confirmAt(seq, witnesses, others, quorumGraceMs + (headRttMs ?? 0));
+      const round = await confirmAt(seq, witnesses, others, quorumGraceMs + (headRttMs ?? 0), late);
       waves += round.waves;
       const ref = round.headers[0];
       if (round.headers.some((cp) => !cp.digest || cp.digest !== ref.digest || cp.timestampNum !== ref.timestampNum ||
