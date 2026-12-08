@@ -737,6 +737,8 @@ export function appendRotatedEvent(
 
 /** A blockhash is valid for this many blocks after its own (lastValidBlockHeight = its block height + 150). */
 const BLOCKHASH_VALIDITY_BLOCKS = 150n;
+/** getBlockHeight is a separate call: its bank may be this many slots off the blockhash context slot, per read. */
+const HEAD_HEIGHT_READ_SKEW = 4n; // 2 slots per read, the getSlot skew tolerance, for each of the two providers compared
 const cmpBig = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const headRefuse = (code, detail) => {
   throw new SolRpcHeadRefusal(code, detail);
@@ -861,7 +863,11 @@ export async function fetchQuorumSolHead(
     ]);
     const latest = parseLatestBlockhashPayload(latestRaw);
     if (latest.contextSlot === null || latest.contextSlot < 1n) headRefuse("HEAD_CONTEXT_SLOT_MISSING", "getLatestBlockhash without context.slot");
-    const height = toStrictBigInt(heightRaw, "blockHeight", { min: 0n });
+    // getBlockHeight is a separate call that may be answered from an older bank: it is floored at the height this
+    // provider's own blockhash response implies, so a lagging height read is harmless and only an inflated one can differ.
+    const implied = latest.lastValidBlockHeight > BLOCKHASH_VALIDITY_BLOCKS ? latest.lastValidBlockHeight - BLOCKHASH_VALIDITY_BLOCKS : 0n;
+    const readHeight = toStrictBigInt(heightRaw, "blockHeight", { min: 0n });
+    const height = readHeight > implied ? readHeight : implied;
     if (withSlot) {
       const slot = toStrictBigInt(slotRaw, "slot", { min: 1n });
       const skew = slot > latest.contextSlot ? slot - latest.contextSlot : latest.contextSlot - slot;
@@ -880,6 +886,27 @@ export async function fetchQuorumSolHead(
       headRefuse("HEAD_PROVIDER_DISAGREEMENT", `blockhash conflict at slot ${contextSlot}`);
     }
   }
+  // isBlockhashValid confirms the blockhash, not the head metadata. Both are corroborated by chain arithmetic instead: block
+  // height grows by at most one per slot and never shrinks, so a provider d slots ahead of the confirmed slot reports a
+  // lastValidBlockHeight in [base, base + d], and two providers' block heights differ by at most their slot spread plus
+  // the read skew of the separate getBlockHeight call. Anything outside those bands is HEAD_PROVIDER_DISAGREEMENT.
+  let corroboratedExpiry = lastValidBlockHeight;
+  let [minHeight, maxHeight, maxSlot] = [base.height, base.height, contextSlot];
+  for (const v of fresh) {
+    const [d, lv] = [v.latest.contextSlot - contextSlot, v.latest.lastValidBlockHeight];
+    if (lv < lastValidBlockHeight || lv > lastValidBlockHeight + d) headRefuse("HEAD_PROVIDER_DISAGREEMENT", `lastValidBlockHeight ${lv} at slot ${contextSlot}+${d} vs ${lastValidBlockHeight}`);
+    if (lv > corroboratedExpiry) corroboratedExpiry = lv;
+    if (v.height < minHeight) minHeight = v.height;
+    if (v.height > maxHeight) maxHeight = v.height;
+    if (v.latest.contextSlot > maxSlot) maxSlot = v.latest.contextSlot;
+  }
+  if (maxHeight - minHeight > maxSlot - contextSlot + HEAD_HEIGHT_READ_SKEW) headRefuse("HEAD_PROVIDER_DISAGREEMENT", `block heights ${minHeight}..${maxHeight} across slots ${contextSlot}..${maxSlot}`);
+  // Two providers at the confirmed slot agree on its exact expiry. With one, its value is bounded by the band and the HIGHEST
+  // value in it is used: with at most one faulty provider that is never below the true expiry, so the journal never marks a
+  // still-landable transaction EXPIRED early (a retry would then double-execute). It is at most d blocks late, which only
+  // lets a bundle be signed that cannot land (no fee, no revert burn). The block height is the highest seen (fewest blocks
+  // left); one provider can raise it only inside the band, which only refuses sooner.
+  if (fresh.filter((v) => v.latest.contextSlot === contextSlot).length >= 2) corroboratedExpiry = lastValidBlockHeight;
   const ahead = fresh.filter((v) => v.latest.contextSlot > contextSlot);
   const verdicts = await Promise.allSettled(
     ahead.map((v) => v.p.call("isBlockhashValid", [blockhash, { commitment, minContextSlot: Number(contextSlot) }])),
@@ -897,19 +924,13 @@ export async function fetchQuorumSolHead(
     if (answeredAt === null || answeredAt < contextSlot) headRefuse("HEAD_QUORUM_UNMET", `isBlockhashValid answered without a context slot >= ${contextSlot}`);
     if (r.value.value !== true) headRefuse("HEAD_PROVIDER_DISAGREEMENT", `blockhash of slot ${contextSlot} is not valid on a provider ahead of it`);
   }
-  const blockHeight = fresh.reduce((m, v) => (v.height > m ? v.height : m), 0n);
-  if (blockHeight > lastValidBlockHeight) headRefuse("BLOCKHASH_EXPIRED", `block height ${blockHeight} > lastValidBlockHeight ${lastValidBlockHeight}`);
-  // isBlockhashValid confirms the blockhash, not its lastValidBlockHeight: one provider's alone is bounded by the heights seen.
-  const atBase = fresh.filter((v) => v.latest.contextSlot === contextSlot).length;
-  if (atBase < 2 && lastValidBlockHeight > blockHeight + BLOCKHASH_VALIDITY_BLOCKS + maxSlotLag) {
-    headRefuse("HEAD_PROVIDER_DISAGREEMENT", `unconfirmed lastValidBlockHeight ${lastValidBlockHeight} beyond block height ${blockHeight} + 150`);
-  }
+  if (maxHeight > lastValidBlockHeight) headRefuse("BLOCKHASH_EXPIRED", `block height ${maxHeight} > lastValidBlockHeight ${lastValidBlockHeight}`);
   return {
     slot: contextSlot,
     contextSlot,
-    blockHeight,
+    blockHeight: maxHeight,
     blockhash,
-    lastValidBlockHeight,
+    lastValidBlockHeight: corroboratedExpiry,
     ...(withFees ? quorumFees(fresh.map((v) => v.fees), maxSlotLag) : {}),
   };
 }
