@@ -37,7 +37,9 @@
  * every trade slot) else STALE_READ; (b) the frame's own trades form a CLOSED chain from the create's reserves
  * (`curveRoot`; each pre == the previous post, pre = the trade's post minus its own amounts) that ends at the agreed
  * curve, else STREAM_TRADE_GAP; (c) the list holds every trade since the create (`historyOverflow` false: the source
- * never truncates) else TRADE_HISTORY_OVERFLOW; no read older than maxSlotLag behind the live head at publish
+ * never truncates) else TRADE_HISTORY_OVERFLOW, and (Round 6) no delivered trade was dropped by a bounded buffer,
+ * eviction or refusal (`historyGap` false; the source counts it as delivered) else STREAM_HISTORY_DROPPED; no read
+ * older than maxSlotLag behind the live head at publish
  * (STALE_READ); and (Round 5) the frame carries every trade the source has received for the mint, checked synchronously
  * with the publish, else STREAM_TIP_MOVED. Re-reads share ONE budget per frame: 1 + lagRetries quorum rounds in total,
  * across lag retries and realignment. Realignment is only a way to reach that gate: agreed state earlier than
@@ -354,6 +356,7 @@ export function pumpReadFloor(frame) {
 export function frameAlignment(frame, evidence) {
   const cs = frame.candidateSource;
   if (cs?.historyOverflow !== false) return 'TRADE_HISTORY_OVERFLOW'; // (c)
+  if (cs.historyGap !== false) return 'STREAM_HISTORY_DROPPED'; // (c), round 6: the source dropped a delivered trade
   if (typeof cs.curveRoot !== 'string' || !Array.isArray(cs.curvePosts)) return 'STREAM_TRADE_GAP';
   let posts = null; // the source lists posts in trade order; a lookup only if that ever differs
   const steps = [];
@@ -431,7 +434,7 @@ export async function readPumpAccounts(rpc, frame, { commitment = 'processed', n
   return { startMs, accounts, largest, holders, floor: minContextSlot, floors: [minContextSlot, minContextSlot, holdersFloor] };
 }
 
-const settled = (code) => code === null || code === 'TRADE_HISTORY_OVERFLOW'; // no further read can change the verdict
+const settled = (code) => code === null || code === 'TRADE_HISTORY_OVERFLOW' || code === 'STREAM_HISTORY_DROPPED'; // no read can change it
 
 /**
  * Stateful front: per-mint ordered, bounded, latest-wins; restamps decisions with one monotonic clock and hands each

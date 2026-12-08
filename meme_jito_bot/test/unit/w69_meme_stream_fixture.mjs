@@ -63,7 +63,7 @@ let sigSeed = 1;
  * A trade note for mint C taking the curve from `from` to `to` (a buy when SOL goes in): the real buy / sell logs with
  * mint, amounts, user, timestamp and the four post-trade reserves rewritten, under a fresh signature.
  */
-export function trade(from, to, { slot = C.slot, user = addr(70 + sigSeed), receivedAtMs = at(500 + sigSeed) } = {}) {
+export function trade(from, to, { slot = C.slot, user = addr(70 + sigSeed), receivedAtMs = at(500 + sigSeed), mint = MINT } = {}) {
   const isBuy = to.virtualSolReserves > from.virtualSolReserves;
   const src = isBuy ? BUY : SELL;
   const f = src.expected.events[0].fields;
@@ -71,7 +71,7 @@ export function trade(from, to, { slot = C.slot, user = addr(70 + sigSeed), rece
   const key = (k) => base58Decode(k, 32);
   const abs = (v) => (v < 0n ? -v : v);
   const swaps = [
-    [key(f.mint), key(MINT)],
+    [key(f.mint), key(mint)],
     [u64(f.sol_amount), u64(abs(to.virtualSolReserves - from.virtualSolReserves))],
     [u64(f.token_amount), u64(abs(from.virtualTokenReserves - to.virtualTokenReserves))],
     [key(f.user), key(user)],

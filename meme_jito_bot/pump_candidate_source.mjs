@@ -32,7 +32,8 @@
  *     MEME_JITO_RPC_URLS set, the relay stream factory passes every frame through pump_evidence_enricher.mjs (real mint /
  *     curve / holder reads) before the relay, feed and runner shield; a frame it cannot prove stays without evidence.
  *   - Memory is bounded: dedup FIFO (`dedupCapacity`), market LRU (`maxMarkets`), per-market trade cap
- *     (`maxEventsPerMarket`; never a ring: past it the frames say historyOverflow), latency ring (4096 samples),
+ *     (`maxEventsPerMarket`; never a ring: past it the frames say historyOverflow), pre-create buffer and lost-trade
+ *     tombstones (a delivered trade any bound drops counts as delivered and sets historyGap; see #lost), latency ring (4096 samples),
  *     message / line caps in the transport and decoder.
  *
  * Failure modes: disconnect -> reconnect with capped exponential backoff + jitter, `gaps` counted, nothing back-filled;
@@ -75,6 +76,10 @@ const PROVIDERS = new Set(['yellowstone', 'helius-laserstream', 'relay']);
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const LATENCY_SAMPLES = 4_096;
 const [ORPHAN_MINTS, ORPHAN_TXS] = [1_024, 8]; // trades seen before their create: bounded FIFO by mint, txs per mint
+const LOST_MINTS = 8_192; // tombstones of untracked mints with a lost trade (pruned once no create could replay them)
+/** Trades among decoded events (a zero-quantity trade moves nothing and is never carried). */
+const tradeCount = (events) => events.reduce((k, { name, fields: f }) =>
+  k + ((name === 'TradeEvent' && f.token_amount !== 0n) || (name === 'PostCompleteBuyEvent' && f.base_out !== 0n) ? 1 : 0), 0);
 
 const isSafeUint = (v) => Number.isSafeInteger(v) && v >= 0;
 
@@ -161,6 +166,8 @@ export class PumpCandidateSource {
     this.onFrame = typeof onFrame === 'function' ? onFrame : null;
     this.seen = new BoundedSet(boundedInt(dedupCapacity, 'dedupCapacity', 16, 10_000_000));
     this.orphans = new Map(); // mint -> [{ note, receivedAtMs, events }] delivered before the mint's create
+    this.lostBefore = new Map(); // mint -> { trades, slot }: delivered before its create, then dropped (see #lost)
+    this.lostFloor = -1; // a tombstone evicted while live: every create at or before this slot opens with a gap
     this.chainWaiters = new Set();
     this.markets = new Map(); // mint -> market (insertion order = LRU order)
     this.headSlot = 0;
@@ -169,7 +176,7 @@ export class PumpCandidateSource {
     this.latencyCount = 0;
     this.stats = {
       notifications: 0, txAccepted: 0, txWithoutPumpEvents: 0, framesEmitted: 0, onFrameErrors: 0, untrackedEvents: 0,
-      zeroQuantityTrades: 0, marketsEvicted: 0, orphansReplayed: 0, eventsDecoded: {}, refused: {},
+      zeroQuantityTrades: 0, marketsEvicted: 0, orphansReplayed: 0, lostTrades: 0, eventsDecoded: {}, refused: {},
     };
   }
 
@@ -224,6 +231,11 @@ export class PumpCandidateSource {
     try {
       plan = this.#plan(events, note, receivedAtMs);
     } catch (error) {
+      const byMint = new Map(); // a received trade refused here is lost to its mint's history, never silently
+      for (const e of events) {
+        if (e.name !== 'CreateEvent' && typeof e.fields?.mint === 'string') byMint.set(e.fields.mint, (byMint.get(e.fields.mint) ?? 0) + tradeCount([e]));
+      }
+      for (const [mint, trades] of byMint) this.#lost(mint, trades, note.slot);
       return this.#refuse(error instanceof Refusal ? error.code : 'INTERNAL_ERROR'); // never thrown into the socket listener
     }
     this.stats.txAccepted++;
@@ -242,12 +254,15 @@ export class PumpCandidateSource {
     const changes = this.#planEvents(events, note, receivedAtMs, created);
     for (const mint of created.keys()) { // trades delivered before this create (later on chain): replayed after it
       for (const orphan of this.orphans.get(mint) ?? []) {
-        if (orphan.note.slot < note.slot) continue; // cannot follow this create on-chain
-        try {
-          changes.push(...this.#planEvents(orphan.events, orphan.note, orphan.receivedAtMs, created).map((c) => ({ ...c, replayed: true })));
-        } catch (error) {
-          this.stats.refused[error.code ?? 'INTERNAL_ERROR'] = (this.stats.refused[error.code ?? 'INTERNAL_ERROR'] ?? 0) + 1; // that tx alone
+        let replay = null; // null: lost (before this create on-chain, or refused), and the history says so
+        if (orphan.note.slot >= note.slot) {
+          try {
+            replay = this.#planEvents(orphan.events, orphan.note, orphan.receivedAtMs, created).map((c) => ({ ...c, replayed: true }));
+          } catch (error) {
+            this.stats.refused[error.code ?? 'INTERNAL_ERROR'] = (this.stats.refused[error.code ?? 'INTERNAL_ERROR'] ?? 0) + 1; // that tx alone
+          }
         }
+        changes.push(...(replay ?? [{ mint, lost: tradeCount(orphan.events) }]));
       }
     }
     return changes;
@@ -375,6 +390,10 @@ export class PumpCandidateSource {
         if (change.orphan) orphaned.set(change.mint, [...(orphaned.get(change.mint) ?? []), change.orphan]);
         continue;
       }
+      if (change.lost !== undefined) {
+        this.#lost(change.mint, change.lost, note.slot);
+        continue;
+      }
       if (change.replayed && change.trade) this.stats.orphansReplayed++;
       if (change.zeroTrade) {
         this.stats.zeroQuantityTrades++;
@@ -382,12 +401,14 @@ export class PumpCandidateSource {
       }
       let market = this.markets.get(change.mint);
       if (change.create) {
+        const lost = this.lostBefore.get(change.mint);
         market = {
           launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
           chain: { root: null, tip: null, tipSlot: 0, seq: 0, linked: new Map(), pending: [], broken: false }, overflow: false,
-          posts: [], delivered: 0,
+          posts: [], delivered: lost?.trades ?? 0, gap: Boolean(lost) || change.create.at.slot <= this.lostFloor,
         };
         this.orphans.delete(change.mint);
+        this.lostBefore.delete(change.mint);
       } else if (!market) {
         this.stats.untrackedEvents++; // evicted by a create earlier in this same tx (only with a tiny maxMarkets)
         continue;
@@ -416,10 +437,18 @@ export class PumpCandidateSource {
     }
     for (const [mint, events] of orphaned) {
       const list = this.orphans.get(mint) ?? [];
-      if (list.length < ORPHAN_TXS) list.push({ note: { signature: note.signature, slot: note.slot }, receivedAtMs, events });
+      if (this.markets.has(mint) || list.length >= ORPHAN_TXS) { // before its create in this tx, or over the per-mint cap
+        this.#lost(mint, tradeCount(events), note.slot);
+        continue;
+      }
+      list.push({ note: { signature: note.signature, slot: note.slot }, receivedAtMs, events });
       this.orphans.delete(mint);
       this.orphans.set(mint, list);
-      if (this.orphans.size > ORPHAN_MINTS) this.orphans.delete(this.orphans.keys().next().value);
+      if (this.orphans.size > ORPHAN_MINTS) {
+        const [old, txs] = this.orphans.entries().next().value;
+        this.orphans.delete(old);
+        this.#lost(old, txs.reduce((k, o) => k + tradeCount(o.events), 0), Math.max(...txs.map((o) => o.note.slot)));
+      }
     }
     if (this.chainWaiters.size) this.#wake();
     const frames = [];
@@ -462,7 +491,7 @@ export class PumpCandidateSource {
         slotLag: this.headSlot - note.slot, launchAgeMs: receivedAtMs - market.launch.at.ms,
         curveComplete: market.completeRef !== null || market.migration !== null,
         curveTip: this.#closed(market.chain) ? { state: market.chain.tip, seq: market.chain.seq, slot: market.chain.tipSlot } : null,
-        curveRoot: market.chain.root, curvePosts: [...market.posts], historyOverflow: market.overflow,
+        curveRoot: market.chain.root, curvePosts: [...market.posts], historyOverflow: market.overflow, historyGap: market.gap,
       },
     };
   }
@@ -529,6 +558,32 @@ export class PumpCandidateSource {
     return this.markets.get(mint)?.delivered;
   }
 
+  /**
+   * Round 6: a delivered trade (or any event) for `mint` that the source cannot carry: over a bounded buffer, evicted,
+   * before its create, or refused. It counts as delivered, and the mint's history is incomplete for good (historyGap:
+   * frameAlignment refuses STREAM_HISTORY_DROPPED). Untracked: a tombstone, kept while a create could still replay it
+   * (a create is at or before its trades' slot, so past slot + maxSlotLag it is STALE_SLOT); evicting a live one past
+   * LOST_MINTS raises lostFloor, so every create at or before its slot opens with a gap (fail closed, O(1)).
+   */
+  #lost(mint, trades, slot) {
+    this.stats.lostTrades += trades;
+    const market = this.markets.get(mint);
+    if (market) {
+      market.delivered += trades;
+      market.gap = true;
+      return;
+    }
+    const prev = this.lostBefore.get(mint);
+    this.lostBefore.delete(mint);
+    this.lostBefore.set(mint, { trades: (prev?.trades ?? 0) + trades, slot: Math.max(prev?.slot ?? 0, slot) });
+    for (const [old, t] of this.lostBefore) {
+      const live = t.slot + this.maxSlotLag >= this.headSlot;
+      if (live && this.lostBefore.size <= LOST_MINTS) break;
+      this.lostBefore.delete(old);
+      if (live) this.lostFloor = Math.max(this.lostFloor, t.slot);
+    }
+  }
+
   #closed = (chain) => chain.tip !== null && !chain.pending.length && !chain.broken;
   #unclosable = (chain) => chain.broken || chain.pending.some((p) => p.slot + this.maxSlotLag < this.headSlot);
 
@@ -553,6 +608,7 @@ export class PumpCandidateSource {
     return {
       ...this.stats, eventsDecoded: { ...this.stats.eventsDecoded }, refused: { ...this.stats.refused },
       headSlot: this.headSlot, marketsTracked: this.markets.size, dedupSize: this.seen.size, dedupEvicted: this.seen.evicted,
+      lostTombstones: this.lostBefore.size, lostFloor: this.lostFloor,
       latency: this.latency(), liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
     };
   }

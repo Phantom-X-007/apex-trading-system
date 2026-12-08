@@ -178,30 +178,40 @@ function randomChain(rand, length, cycle = false) {
 
 test('property: random chains (bursts, out-of-order, drops, provider lag / lead, over the cap) never publish a complete frame violating (a), (b) or (c)', async (t) => {
   const rand = prng(0x821_04);
-  const tally = { cases: 0, cycleCases: 0, midReadCases: 0, frames: 0, complete: 0, livenessCases: 0, livenessComplete: 0, refused: {} };
-  for (let c = 0; c < 48; c++) {
-    const cap = [3, 5, 64][Math.floor(rand() * 3)];
-    const cycle = rand() < 0.15; // round 5 finding 1: a disconnected net-zero pair
-    const length = Math.max(cycle ? 3 : 1, 1 + Math.floor(rand() * (cap + 2)));
+  const tally = { cases: 0, cycleCases: 0, midReadCases: 0, preCreateCases: 0, overBufferCases: 0, frames: 0, complete: 0, livenessCases: 0, livenessComplete: 0, refused: {} };
+  for (let c = 0; c < 64; c++) {
+    // round 6: cases 48+ deliver a burst of 1..12 trades BEFORE the create (the pre-create buffer holds 8 txs per mint);
+    // the chain is 8 trades plus one or two net-zero buy / sell pairs, so a dropped tail leaves the carried trades at the
+    // providers' reserves. Cases 0..47 draw exactly the numbers they drew before round 6.
+    const preBurst = c >= 48;
+    const cap = preBurst ? 64 : [3, 5, 64][Math.floor(rand() * 3)];
+    const cycle = !preBurst && rand() < 0.15; // round 5 finding 1: a disconnected net-zero pair
+    const length = preBurst ? 8 : Math.max(cycle ? 3 : 1, 1 + Math.floor(rand() * (cap + 2)));
     const { states, slots } = randomChain(rand, length, cycle);
+    for (let p = preBurst ? 1 + Math.floor(rand() * 2) : 0; p > 0; p--) { // honest net-zero tail: s8 -> x -> s8
+      states.push(step(states[8], BigInt(p * 3) * 1_000_000_000_000n), states[8]);
+      slots.push(slots.at(-1), slots.at(-1));
+    }
+    const chainLength = states.length - 1;
     // unique signatures (the fixture's repeated-byte signatures share base58 prefixes every 58 seeds)
     const sig = () => base58Encode(Buffer.from(Array.from({ length: 64 }, (_, k) => (k ? Math.floor(rand() * 256) : 1 + Math.floor(rand() * 255)))));
     const notes = states.slice(1).map((s, i) => ({ ...trade(states[i], s, { slot: slots[i + 1], user: addr(120 + i), receivedAtMs: at(600) }), signature: sig() }));
     const sig20 = new Map([[C.signature.slice(0, 20), 0], ...notes.map((n, i) => [n.signature.slice(0, 20), i + 1])]);
     // delivery: a random cut into an early part (delivered at once) and a late burst (after the first frame's reads)
-    const drop = cycle ? 1 : rand() < 0.15 ? 1 + Math.floor(rand() * length) : 0; // a trade the stream never delivers
+    const drop = cycle ? 1 : !preBurst && rand() < 0.15 ? 1 + Math.floor(rand() * length) : 0; // a trade never delivered
     const delivered = notes.filter((_, i) => i + 1 !== drop);
-    const cut = Math.floor(rand() * (delivered.length + 1));
+    const pre = preBurst ? Math.min(delivered.length, 1 + Math.floor(rand() * 12)) : 0; // round 6: delivered before the create
+    const cut = pre + Math.floor(rand() * (delivered.length - pre + 1));
     const early = delivered.slice(0, cut);
     const late = delivered.slice(cut);
-    if (rand() < 0.3 && early.length > 1) early.reverse(); // out of order (same-slot ones link by reserves; others pend)
-    const orphanFirst = rand() < 0.2 && early.length && early[0].slot >= L; // a trade delivered before its create
+    if (!preBurst && rand() < 0.3 && early.length > 1) early.reverse(); // out of order (same-slot ones link by reserves; others pend)
+    const orphanFirst = !preBurst && rand() < 0.2 && early.length && early[0].slot >= L; // a trade delivered before its create
     // providers: at the delivered prefix, one transition behind, or already at the end of the chain (ahead of the stream)
     const mode = ['with', 'behind', 'ahead'][Math.floor(rand() * 3)];
     const headSlot = L + Math.floor(rand() * 5); // provider context slot: sometimes below the newest trade slot
     let shown = 0; // index into states the providers show
-    const show = (n) => { shown = mode === 'ahead' ? length : Math.max(0, Math.min(length, mode === 'behind' ? n - 1 : n)); };
-    const prefixEnd = (list) => { let k = 0; const got = new Set(list.map((n) => sig20.get(n.signature.slice(0, 20)))); while (k < length && got.has(k + 1)) k++; return k; };
+    const show = (n) => { shown = mode === 'ahead' ? chainLength : Math.max(0, Math.min(chainLength, mode === 'behind' ? n - 1 : n)); };
+    const prefixEnd = (list) => { let k = 0; const got = new Set(list.map((n) => sig20.get(n.signature.slice(0, 20)))); while (k < chainLength && got.has(k + 1)) k++; return k; };
     show(prefixEnd(early));
     const lateDelay = Math.floor(rand() * 10);
     // round 5 finding 2: the burst lands while the first frame's reads are in flight (before it publishes), or after them
@@ -213,7 +223,8 @@ test('property: random chains (bursts, out-of-order, drops, provider lag / lead,
         for (const n of late) ctx.send(n); // one synchronous burst
         show(prefixEnd(delivered));
       } }];
-    const ordered = orphanFirst ? [early[0], CREATE, ...early.slice(1)] : [CREATE, ...early];
+    const before = orphanFirst ? 1 : pre;
+    const ordered = [...early.slice(0, before), CREATE, ...early.slice(before)];
     const r = await stream({
       notes: [...ordered, ...lateNote], curve: () => states[shown], headSlot, sourceOptions: { maxEventsPerMarket: cap },
       enricherOptions: { lagRetryMs: 2, streamWaitMs: 25 },
@@ -221,13 +232,17 @@ test('property: random chains (bursts, out-of-order, drops, provider lag / lead,
     tally.cases++;
     if (cycle) tally.cycleCases++;
     if (midReads && late.length) tally.midReadCases++;
-    const honestCase = !drop && mode === 'with' && headSlot >= slots.at(-1) && length + 1 <= cap;
+    if (preBurst) tally.preCreateCases++;
+    if (pre > 8) tally.overBufferCases++;
+    const honestCase = !drop && mode === 'with' && headSlot >= slots.at(-1) && chainLength + 1 <= cap && pre <= 8; // over 8: refused
     if (honestCase) tally.livenessCases++;
     r.frames.forEach((f, k) => { // (d), round 5: a complete frame carries every trade the stream delivered before it published
       if (!f.complete) return;
       const carried = new Set(tradesOf(f).map((e) => e.ref.split(':')[2]));
       const received = r.deliveredSigs.slice(0, r.deliveredAt[k]).map((s) => s.slice(0, 20)).filter((s) => s !== C.signature.slice(0, 20));
       assert.deepEqual(received.filter((s) => !carried.has(s)), [], `(d) case ${c}: a received trade is missing from a complete frame`);
+      // (d), round 6: never complete while the source has received more trades than the frame carries (dropped ones too)
+      assert.ok(received.length + 1 <= carried.size, `(d) case ${c}: pre ${pre}, received ${received.length + 1}, carried ${carried.size}`);
     });
     for (const f of r.frames) {
       tally.frames++;
@@ -235,7 +250,7 @@ test('property: random chains (bursts, out-of-order, drops, provider lag / lead,
       tally.complete++;
       const idx = tradesOf(f).map((e) => sig20.get(e.ref.split(':')[2]));
       const m = idx.length;
-      const why = `case ${c}: cap ${cap} length ${length} cycle ${cycle} drop ${drop} mode ${mode} mid ${midReads} head ${headSlot - L} idx ${idx}`;
+      const why = `case ${c}: cap ${cap} length ${chainLength} pre ${pre} cycle ${cycle} drop ${drop} mode ${mode} mid ${midReads} head ${headSlot - L} idx ${idx}`;
       // (c) the frame carries EVERY trade since the create: exactly the chain's first m transitions, at most cap of them
       assert.deepEqual([...idx].sort((x, y) => x - y), Array.from({ length: m }, (_, i) => i), `(c) ${why}`);
       assert.ok(m <= cap, `(c) cap ${why}`);
@@ -251,5 +266,6 @@ test('property: random chains (bursts, out-of-order, drops, provider lag / lead,
   t.diagnostic(`property tally ${JSON.stringify(tally)}`);
   assert.ok(tally.complete > 0, 'the generator reaches complete frames (the property is not vacuous)');
   assert.ok(tally.cycleCases > 0 && tally.midReadCases > 0, 'the round-5 cases are generated');
+  assert.ok(tally.overBufferCases > 0 && tally.preCreateCases > tally.overBufferCases, 'round 6: bursts over and at / under the buffer cap');
   assert.equal(tally.livenessComplete, tally.livenessCases, 'every honest in-step case under the cap publishes a complete frame');
 });
