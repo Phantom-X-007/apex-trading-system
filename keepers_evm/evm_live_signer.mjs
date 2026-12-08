@@ -3710,22 +3710,32 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         .then((value) => ({ status: "fulfilled", value }), (reason) => ({ status: "rejected", reason }))
         .then((r) => { inflight.delete(idx); landed.push({ r, idx }); wake?.(); });
     };
-    while (target === undefined && (behindIdx.size || inflight.size) && budgetLeft() >= HEAD_CATCH_UP_POLL_MS) {
-      await new Promise((r) => setTimeout(r, HEAD_CATCH_UP_POLL_MS)); // pace: give a lagging provider time to advance
+    // a new poll starts only while a full HEAD_CATCH_UP_POLL_MS remains; answers already landed are always taken first,
+    // and reads already in flight are collected right up to the deadline (Codex @ 216a7ee9: an answer due just before
+    // the cap must not be abandoned)
+    while (target === undefined && budgetLeft() > 0) {
       take(landed.splice(0));
       target = quorumTop();
-      if (target !== undefined) break;
-      const have = new Set(valid.map((e) => e.idx));
-      const again = all.filter((idx) => !wrongChain.has(idx) && !have.has(idx) && !inflight.has(idx));
-      for (const idx of again) launch(idx);
-      if (again.length) polls += 1;
-      // collect answers as they land until this poll's window (and never the cycle budget) ends
-      const until = monoNow() + Math.max(0, Math.min(HEAD_CATCH_UP_POLL_MS, budgetLeft()));
-      while (target === undefined && monoNow() < until && inflight.size) {
-        await new Promise((r) => { const t = setTimeout(r, until - monoNow()); wake = () => { clearTimeout(t); r(); }; });
-        wake = null;
+      if (target !== undefined || (!behindIdx.size && !inflight.size)) break;
+      if (budgetLeft() >= HEAD_CATCH_UP_POLL_MS && behindIdx.size) {
+        await new Promise((r) => setTimeout(r, HEAD_CATCH_UP_POLL_MS)); // pace: give a lagging provider time to advance
         take(landed.splice(0));
         target = quorumTop();
+        if (target !== undefined) break;
+        const have = new Set(valid.map((e) => e.idx));
+        const again = all.filter((idx) => !wrongChain.has(idx) && !have.has(idx) && !inflight.has(idx));
+        for (const idx of again) launch(idx);
+        if (again.length) polls += 1;
+      } else if (!inflight.size) break;
+      // collect answers as they land for one poll window (the last window ends exactly at the cycle budget)
+      const until = monoNow() + Math.max(0, Math.min(HEAD_CATCH_UP_POLL_MS, budgetLeft()));
+      if (inflight.size) {
+        do { // at least one await per pass: never a synchronous spin near the deadline
+          await new Promise((r) => { const t = setTimeout(r, Math.max(0, until - monoNow())); wake = () => { clearTimeout(t); r(); }; });
+          wake = null;
+          take(landed.splice(0));
+          target = quorumTop();
+        } while (target === undefined && monoNow() < until && inflight.size);
       }
     }
     wake = null;

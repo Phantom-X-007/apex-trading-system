@@ -220,6 +220,35 @@ test("r3 review: a silent third provider never discards another provider's lande
   });
 });
 
+// Codex review of 216a7ee9: a new poll needs a full HEAD_CATCH_UP_POLL_MS, but a read already in flight must still be
+// collected right up to the deadline. B is at the floor; A's first catch-up read answers N + 1 just before the cap.
+test("r3 review 2: a catch-up answer landing just before the cap is still taken (sent), and one landing after it is not", async () => {
+  const CAP = 270;
+  const landAt = (offsetMs) => {
+    let first = null;
+    return (host, body, node, ctl) => {
+      if (host !== HOST_A || !isLatest(body)) return null;
+      if (ctl.latest[host] === 1) { first = performance.now(); return null; }
+      const due = first + offsetMs - performance.now();
+      return new Promise((r) => setTimeout(() => { node.state.headNumber = N + 1n; r(null); }, Math.max(0, due)));
+    };
+  };
+  await withQuorumSession({ heads: { a: N, b: N + 1n }, hook: landAt(CAP - 18), deps: { headCatchUpMs: CAP } }, async ({ session, a, sent }) => {
+    const t0 = performance.now();
+    const r = await session.executeOne(plan(a));
+    assert.equal(r.outcome, "BROADCAST", `${JSON.stringify(r)} after ${performance.now() - t0} ms`);
+    assert.equal(sent(), 1);
+  });
+  await withQuorumSession({ heads: { a: N, b: N + 1n }, hook: landAt(CAP + 150), deps: { headCatchUpMs: CAP } }, async ({ session, a, sent }) => {
+    const t0 = performance.now();
+    const r = await session.executeOne(plan(a));
+    const ms = performance.now() - t0;
+    assert.equal(r.outcome, "STALE_HEAD", JSON.stringify(r));
+    assert.equal(sent(), 0);
+    assert.ok(ms < CAP + 100, `still refused within the cap: ${ms} ms`);
+  });
+});
+
 test("r3 headCatchUpMs is validated (an integer in 0..2000)", async () => {
   for (const bad of [-1, 2_001, 1.5, "300"]) {
     await assert.rejects(withQuorumSession({ heads: { a: N, b: N }, deps: { headCatchUpMs: bad } }, async () => {}), /headCatchUpMs must be an integer in 0\.\.2000/);
