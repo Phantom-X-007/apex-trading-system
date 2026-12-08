@@ -87,7 +87,7 @@ async function produce(reg, objects, options = {}) {
   const requested = [];
   const rpc = { multiGetObjects: async (ids) => { requested.push(...ids); return ids.map((id) => structuredClone(objects.get(id) ?? null)); } };
   const producer = createSuiLiveCandidateProducer({ registry: reg, operator: OPERATOR, ...options });
-  const entries = await producer.produce({ rpc, checkpoint: 42n, checkpointMs: SAMPLE_NOW_MS - 10 });
+  const entries = await producer.produce({ rpc, checkpoint: 42n, checkpointMs: SAMPLE_NOW_MS - 10, gas: { referenceGasPrice: '750', gasBudgetMist: '50000000' } }); // W69: gas read
   return { entries, describe: producer.describe(), requested };
 }
 const build = (entry) => buildDeepBookLstArbPtb({ ...entry.plan, treasury: TREASURY });

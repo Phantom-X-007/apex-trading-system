@@ -28,7 +28,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { epochMs, exactUint, suiGasMist } from './ptb_builder.mjs';
-import { DEFAULT_RPC_URL, isGraphqlUrl, redactUrl, validateArmedSuiRpcUrl } from './sui_rpc.mjs';
+import { DEFAULT_RPC_URL, distinctSuiProviders, isGraphqlUrl, redactUrl, validateArmedSuiRpcUrl } from './sui_rpc.mjs';
 import {
   commandArguments, decodeTransactionData, decodeTransactionKind, encodeTransactionData, fromBase64Strict, normalizeSuiAddress,
   sameTypeTag,
@@ -130,16 +130,23 @@ export function enforceLiveArmingPreflight(env = process.env) {
   const graphqlUrls = envUrls(env.APEX_SUI_GRAPHQL_URLS?.trim() ? env.APEX_SUI_GRAPHQL_URLS : env.APEX_SUI_GRAPHQL_URL);
   // With no URL configured the keeper uses the public Sui GraphQL mainnet endpoint (HTTPS).
   const allUrls = rpcUrls.length || graphqlUrls.length ? [...rpcUrls, ...graphqlUrls] : [DEFAULT_RPC_URL];
+  const validUrls = [];
   for (const url of allUrls) {
     const verdict = validateArmedSuiRpcUrl(url, { allowLoopbackHttp: false });
     if (!verdict.ok) problems.push(`RPC_URL_${verdict.reason}`);
+    else validUrls.push(url);
   }
   const grpc = String(env.APEX_SUI_GRPC_URL ?? '').trim();
   if (grpc) {
     const verdict = validateArmedSuiRpcUrl(grpc, { allowLoopbackHttp: false, allowGrpc: true });
     if (!verdict.ok) problems.push(`GRPC_URL_${verdict.reason}`);
   }
-  if (!allUrls.some(isGraphqlUrl) && env.APEX_SUI_ALLOW_LEGACY_JSONRPC !== '1') problems.push('GRAPHQL_EXECUTION_ENDPOINT_REQUIRED');
+  const allowLegacy = env.APEX_SUI_ALLOW_LEGACY_JSONRPC === '1';
+  if (!validUrls.some(isGraphqlUrl) && !allowLegacy) {
+    problems.push('GRAPHQL_EXECUTION_ENDPOINT_REQUIRED');
+  } else if (distinctSuiProviders(validUrls, { graphqlOnly: !allowLegacy }).size < 2) {
+    problems.push(allowLegacy ? 'ARMED_NEEDS_TWO_RPC_HOSTS' : 'ARMED_NEEDS_TWO_GRAPHQL_HOSTS');
+  }
   const registry = String(env.SUI_MEV_REGISTRY_FILE ?? '').trim();
   if (!registry && !String(env.SUI_MEV_CANDIDATES_FILE ?? '').trim()) problems.push('CANDIDATE_SOURCE_REQUIRED');
   let allowed = new Set();

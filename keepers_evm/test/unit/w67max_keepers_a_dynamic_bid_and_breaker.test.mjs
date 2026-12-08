@@ -244,7 +244,7 @@ test("KEEPERS-A-2 repro: a mistyped pool that returns a positive word but pays n
   const probeLog = [];
   const { live, breaker } = await openKeeperRunnerLive(dir, mock, lagFetch(mock, { balanceAt: () => 7n * WAD, probeLog }));
   try {
-    const keepers = { curve_pegkeeper_v2: { opportunities: [pegOpportunity] } };
+    const keepers = { curve_pegkeeper_v2: { baseFeeWei: String(mock.state.baseFeeWei), opportunities: [pegOpportunity] } }; // the scan block's base fee, as the scan reports it
     const r1 = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: blockHashOf(mock.state.headNumber) } });
     assert.equal(r1.broadcast, 1, JSON.stringify(r1.results));
     const probe = live.session.journal(1).record().realizedProbe;
@@ -272,7 +272,7 @@ test("KEEPERS-A-2: a winning streak (realised reward above gas) is never charged
   const balanceAt = (n) => 50n * WAD * BigInt(minedBlocks.filter((b) => b <= n).length);
   const { live, breaker } = await openKeeperRunnerLive(dir, mock, lagFetch(mock, { balanceAt }));
   try {
-    const keepers = { curve_pegkeeper_v2: { opportunities: [pegOpportunity] } };
+    const keepers = { curve_pegkeeper_v2: { baseFeeWei: String(mock.state.baseFeeWei), opportunities: [pegOpportunity] } }; // the scan block's base fee, as the scan reports it
     for (let i = 0; i < 6; i++) {
       const r = await live.execute({ scanHeads: new Map([[1, mock.state.headNumber]]), keepers, ethPriceUsdWad: 3_000n * WAD, ethPriceAt: { number: mock.state.headNumber, hash: blockHashOf(mock.state.headNumber) } });
       assert.equal(r.broadcast, 1, `win ${i}: ${JSON.stringify(r.results)}`);

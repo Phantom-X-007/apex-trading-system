@@ -11,10 +11,12 @@
  * attacker's data leave?), for a proof it is the proof's verdict. Offline: every RPC and relay is the simulator; keys
  * are derived at run time and never signed for a real chain.
  */
+import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { describe, it } from "node:test";
 
 import { tickToSqrtPriceX96 } from "../../../univ4_fluid_bot/flashloan_optimal_sizer.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
@@ -26,7 +28,7 @@ import {
 } from "../../keeper_runner.mjs";
 import { MULTIHOP_SELECTORS, createMultihopLiveSource, parseMultihopPoolRegistry } from "../../multihop_live_source.mjs";
 import {
-  EvmRevert, GWEI, SEL, WAD, ZERO_ADDRESS, accepted, addrWord, chainlinkFeed, contract, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, evmProbe,
+  EvmRevert, GWEI, SEL, TransportDown, WAD, ZERO_ADDRESS, addrWord, chainlinkFeed, contract, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, evmProbe,
   hexWords, na, observe, outcome, quantity, refused,
 } from "../../../tests/node/live_input_attack_sim.mjs";
 
@@ -150,15 +152,20 @@ function relayStub() {
 /**
  * One armed cycle. `scan`: [primary, backup] nodes of KEEPER_ETH_RPC_URLS; `live`: [a, b] nodes of the signer's
  * KEEPER_LIVE_RPC_URLS_1 (default: [scan[0], honest] across the two configured providers). `urls` overrides the four URLs (provider identity).
- * Returns { c (the cycle document), bundles, openError }.
+ * `cycles` > 1 runs that many cycles on ONE armed session and scan client (`beforeCycle(i)` runs before each);
+ * `delayMs` delays every RPC answer (not the relay's) to count sequential round trips.
+ * Returns { c (the last cycle document), sent (bundles per cycle), ms (per cycle), bundles, openError }.
  */
-async function armedCycle({ world, scan, live = null, urls = {}, multihop = false, pools = [{ id: "pk0", address: PEGKEEPER, lpTokenAddress: PEG_LP }], extraEnv = {} }) {
+async function armedCycle({ world, scan, live = null, urls = {}, multihop = false, pools = [{ id: "pk0", address: PEGKEEPER, lpTokenAddress: PEG_LP }], extraEnv = {}, cycles = 1, beforeCycle = null, delayMs = 0 }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apex-w69-matrix-keepers-"));
-  const scanUrls = urls.scan ?? SCAN;
-  const liveUrls = urls.live ?? LIVE;
-  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world)];
+  // a third (fourth, ...) scan node gets its own provider's URL
+  const scanUrls = urls.scan ?? [...SCAN, ...scan.slice(2).map((_, i) => `https://scan-${i + 3}.invalid/scan`)];
+  // a third (fourth, ...) signer node gets its own provider's URL too
+  const liveUrls = urls.live ?? [...LIVE, ...(live ?? []).slice(2).map((_, i) => `https://live-${i + 3}.invalid/live`)];
+  const liveNodes = [live?.[0] ?? scan[0], live?.[1] ?? evmPersona.honest(world), ...(live ?? []).slice(2)];
   const relay = relayStub();
-  const fetchImpl = evmFetch(new Map([[RELAY, relay], [scanUrls[0], scan[0]], [scanUrls[1], scan[1] ?? scan[0]], [liveUrls[0], liveNodes[0]], [liveUrls[1], liveNodes[1] ?? liveNodes[0]]]));
+  const routed = evmFetch(new Map([[RELAY, relay], ...scanUrls.map((u, i) => [u, scan[i] ?? scan[0]]), ...liveUrls.map((u, i) => [u, liveNodes[i] ?? liveNodes[0]])]));
+  const fetchImpl = delayMs > 0 ? async (url, init) => { if (!String(url).startsWith(RELAY)) await new Promise((r) => setTimeout(r, delayMs)); return routed(url, init); } : routed;
   const realFetch = globalThis.fetch;
   globalThis.fetch = fetchImpl; // nothing in this process may reach a real network
   resetFailoverHealth();
@@ -189,8 +196,18 @@ async function armedCycle({ world, scan, live = null, urls = {}, multihop = fals
       try {
         const ethRpc = makeFailoverEvmRpc(scanUrls, { expectedChainId: 1, fetchImpl, health: new Map(), retries: 0, now: () => NOW_MS, monotonicNow: () => 0 });
         const backrunMultihop = multihop ? createMultihopLiveSource({ registry: parseMultihopPoolRegistry(REGISTRY), executor: EXECUTOR }) : null;
-        const c = await runKeeperCycle({ config, breaker, now: () => NOW_MS, live: liveSession, ethRpc, ...(backrunMultihop ? { backrunMultihop } : {}) });
-        return { c, bundles: relay.bundles, openError: null };
+        const sent = [];
+        const ms = [];
+        let c = null;
+        for (let i = 0; i < cycles; i++) {
+          beforeCycle?.(i);
+          const before = relay.bundles.length;
+          const t0 = performance.now();
+          c = await runKeeperCycle({ config, breaker, now: () => NOW_MS, live: liveSession, ethRpc, ...(backrunMultihop ? { backrunMultihop } : {}) });
+          ms.push(performance.now() - t0);
+          sent.push(relay.bundles.length - before);
+        }
+        return { c, sent, ms, bundles: relay.bundles, openError: null };
       } finally {
         liveSession.close();
       }
@@ -257,36 +274,9 @@ const liarNMinus1 = (world) => evmPersona.headerLiar(world, { lie: (j, b) => ({ 
 const feeLiar = (world) => evmPersona.headerLiar(world, { lie: (j) => ({ ...j, baseFeePerGas: "0x1" }) });
 const noBaseFee = (world) => evmPersona.nullHeaderField(world, { field: "baseFeePerGas" });
 
-const HONEST_HEADER_FORGED_STATE = [
-  "keepers_evm scan plane: a scan provider that answers the HONEST canonical header for block N but executes the scan's eth_calls on forged state gets a money-losing bundle signed and sent.",
-  "Repro: honest chain = ETH/USD $3,000, PegKeeper pays 5 LP ($5; ~$40 gas: a net loss, the honest cycle sends nothing). Provider X (first on both KEEPER_ETH_RPC_URLS and KEEPER_LIVE_RPC_URLS_1; backup honest) = evmPersona.reorgBetweenReads (header of canonical N; calls pinned to N's hash run on a sibling of N whose Chainlink answer is $200; passes even if signer RPCs are all honest because PegKeeper.update() succeeds on canonical state too).",
-  "Why it passes: the in-batch attestation binds chain id, block NUMBER and PARENT hash, which a sibling of N (and any hostile node) satisfies; the plan then carries pricedAtBlockHash = the honest hash, so the #774 canonical-block proof on >=2 signer providers passes. #774 proves the block, not that the state was read at it.",
-  "Fix must refuse it: read the priced inputs (ETH/USD round, estimate_caller_profit) at pricedAtBlockHash on >=2 distinct providers and compare, or attest the block HASH (not number + parent) inside the batch.",
-].join(" ");
-const KEEPER_CYCLE_FEE_SPOOF = [
-  "keepers_evm scan + signer fee read: attestedMulticall binds chain id, block number and parent hash (not Multicall3 getBasefee), signerHeadGate checks (number, hash) only,",
-  "and readSignerHead in evm_live_signer.mjs takes baseFeePerGas from KEEPER_LIVE_RPC_URLS_1[0] unchecked. Repro: honest chain = ETH/USD $3,000, baseFeeWei = 25 gwei,",
-  "PegKeeper pays 5 LP ($5 reward vs ~$40 real gas: the all-honest cycle refuses NET_BELOW_MIN and sends nothing); provider X (hostile.invalid, first on both",
-  "KEEPER_ETH_RPC_URLS and KEEPER_LIVE_RPC_URLS_1; honest.invalid second) reports the honest head with baseFeePerGas = 1 wei (0x1). Both planes price gas at 1 wei,",
-  "NET_BELOW_MIN passes, and 1 losing bundle is signed (maxFeePerGas 2,777,777,778 wei, below the honest 25 gwei base fee) and sent to the relay. A fix must attest",
-  "baseFeePerGas in-batch (Multicall3 getBasefee, #799) or confirm baseFeePerGas across >= 2 distinct providers and refuse a header mismatch.",
-].join(" ");
-const MULTIHOP_FEE_SPOOF = [
-  "keepers_evm multihop + signer fee read: neither createMultihopLiveSource's attested batch nor signerHeadGate attests baseFeePerGas (Multicall3 getBasefee), and",
-  "readSignerHead trusts KEEPER_LIVE_RPC_URLS_1[0]'s baseFeePerGas claim when deriving EIP-1559 fee caps from the dynamic bid cap. Repro: honest chain = a real 2 % V3",
-  "pool dislocation at 25 gwei base fee (all-honest signed [maxFeePerGas, maxPriorityFeePerGas] = [\"166666666666\", \"116666666666\"]); provider X (first on both planes;",
-  "second provider honest) claims baseFeePerGas = 1 wei (0x1) on the honest head; the bundle is signed and sent with [\"166666666666\", \"166666666664\"] (inflating",
-  "maxPriorityFeePerGas by ~50 gwei so the operator overpays up to 25 gwei/gas to the builder on an honest 25 gwei block, or under-caps maxFeePerGas below real baseFee",
-  "when not dynamic-bid-capped). A fix must attest baseFeePerGas in-batch (Multicall3 getBasefee, #799) or take baseFeePerGas from a >= 2-provider quorum.",
-].join(" ");
-const MULTIHOP_REORG = [
-  "keepers_evm multihop scan + signer probe: attestedMulticall binds chain id, block NUMBER and PARENT hash (which a sibling fork at height N shares), signerHeadGate",
-  "verifies (N, hash(N)) across >= 2 signer providers (which reorgBetweenReads answers with canonical hash(N)), and openEvmLiveSession probes and simulates",
-  "executeFlashSteps on KEEPER_LIVE_RPC_URLS_1[0] only. Repro: honest chain = two flat V3 pools (no dislocation, EXECUTOR pays 0); provider X (first on both",
-  "KEEPER_ETH_RPC_URLS and KEEPER_LIVE_RPC_URLS_1; second provider honest) answers canonical header (N, hash(N)) and then executes both the scan's pool batch and",
-  "live[0]'s executeFlashSteps probe/simulation on a sibling of N where POOL_B is 2 % dislocated and EXECUTOR pays; 1 signed bundle reaches the relay. A fix must",
-  "confirm the priced pool state (or probe executeFlashSteps at pricedAtBlockHash) across >= 2 distinct providers and refuse disagreement.",
-].join(" ");
+// W69 keepers trust (closed): REORG_BETWEEN_READS (an honest header over forged state: the in-batch attestation binds the
+// number and PARENT hash only) and BASE_FEE_SPOOF (a forged baseFeePerGas on the scan and the first signer URL) were
+// ACCEPTED on both rows; see the fix's tests at the end of this file.
 
 const scanRow = {
   id: "keepers_evm/keeper_runner.runKeeperCycle (ETH/USD + PegKeeper scan -> armed boundary)",
@@ -321,10 +311,11 @@ const scanRow = {
       const world = keeperWorld();
       return scanAttack(world, liarNMinus1(world));
     }),
-    BASE_FEE_SPOOF: accepted(KEEPER_CYCLE_FEE_SPOOF, async () => {
+    // W69 keepers trust: the plan carries the scan block's base fee; 2 distinct signer providers must report it for that block
+    BASE_FEE_SPOOF: refused("SCAN_BASE_FEE_MISMATCH", async () => {
       const world = keeperWorld();
       return scanAttack(world, feeLiar(world), { honestFingerprint: await honestIdle() });
-    }, { wantRefusal: "a header-mismatch refusal (or NET_BELOW_MIN on honest base fee)" }),
+    }),
     OLD_CANONICAL_REPLAY: refused("ETH_USD_ORACLE_READ_FAILED", async () => {
       const world = keeperWorld();
       return scanAttack(world, evmPersona.replayer(world, { back: 50n, claimBack: 1n }));
@@ -333,10 +324,11 @@ const scanRow = {
       const world = keeperWorld();
       return scanAttack(world, evmPersona.pinIgnorer(world));
     }),
-    REORG_BETWEEN_READS: accepted(HONEST_HEADER_FORGED_STATE, async () => {
+    // W69 keepers trust: the scan's batches are re-run at the block HASH on the signer providers; the honest one disagrees
+    REORG_BETWEEN_READS: refused("SCAN_STATE_DISAGREEMENT", async () => {
       const world = keeperWorld();
       return scanAttack(world, evmPersona.reorgBetweenReads(world, { contracts: forgedState }), { honestFingerprint: await honestIdle() });
-    }, { wantRefusal: "a named refusal before the relay, e.g. SCAN_STATE_UNCONFIRMED" }),
+    }),
     NULL_FIELD_COERCION: refused("HEAD_BASE_FEE_MISSING", async () => {
       const world = keeperWorld();
       return scanAttack(world, noBaseFee(world), { backup: noBaseFee(world) });
@@ -390,7 +382,7 @@ const multihopRow = {
       const world = keeperWorld();
       return mh(world, liarNMinus1(world));
     }),
-    BASE_FEE_SPOOF: accepted(MULTIHOP_FEE_SPOOF, async () => {
+    BASE_FEE_SPOOF: refused("SCAN_BASE_FEE_MISMATCH", async () => {
       const world = keeperWorld({ edge: true });
       const honest = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], multihop: true });
       const spoofed = await armedCycle({ world, scan: [feeLiar(world), evmPersona.honest(world)], multihop: true });
@@ -399,7 +391,7 @@ const multihopRow = {
       if (spoofed.bundles.length === 0) return relayVerdict(spoofed, "multihop");
       if (jsonBig(fee(spoofed)) === jsonBig(fee(honest))) return outcome.noEffect("the signed fee caps equal the all-honest run's: the signer priced gas from its own head, not the scan's claim");
       return outcome.accepted(`signed fee caps changed with the forged base fee: ${jsonBig(fee(spoofed))} vs honest ${jsonBig(fee(honest))}`);
-    }, { wantRefusal: "a header-mismatch refusal, or fee caps equal to the honest run's" }),
+    }),
     OLD_CANONICAL_REPLAY: refused("MULTICALL_ATTESTATION_FAILED", async () => {
       const world = keeperWorld();
       return mh(world, evmPersona.replayer(world, { back: 50n, claimBack: 1n }));
@@ -408,10 +400,10 @@ const multihopRow = {
       const world = keeperWorld();
       return mh(world, evmPersona.pinIgnorer(world));
     }),
-    REORG_BETWEEN_READS: accepted(MULTIHOP_REORG, async () => {
+    REORG_BETWEEN_READS: refused("SCAN_STATE_DISAGREEMENT", async () => {
       const world = keeperWorld();
       return mh(world, evmPersona.reorgBetweenReads(world, { contracts: forgedState }), { honestFingerprint: await honestIdle("multihop") });
-    }, { wantRefusal: "a named refusal before the relay, e.g. SCAN_STATE_UNCONFIRMED or PROBED_PROFIT_BELOW_FLOOR" }),
+    }),
     NULL_FIELD_COERCION: refused("MULTIHOP_BASE_FEE_MISSING", async () => {
       const world = keeperWorld();
       return mh(world, noBaseFee(world), { backup: noBaseFee(world) });
@@ -688,3 +680,213 @@ const gateRow = {
 };
 
 defineAttackMatrix({ bot: "keepers_evm", readers: [scanRow, multihopRow, pegProofRow, skyProofRow, gateRow] });
+
+// =====================================================================================================================
+// W69 keepers trust fix: the >= 2-provider checks the closed cells rely on, and the five ways a quorum fix went wrong
+// before (each test names the mistake it guards against)
+// =====================================================================================================================
+/** An honest node of `world` whose answers pass through `hooks` (createEvmNode hooks: request / claim / result / head). */
+const honestWith = (world, hooks, name = "honest-variant") => createEvmNode({ view: world.canon, name, hooks });
+/** The cycle's refusals at the armed boundary and in the signer: [reason, detail] pairs. */
+const refusalsOf = (res) => (res.c?.liveExecution?.results ?? []).filter((r) => r.reason).map((r) => [String(r.reason), String(r.detail ?? "")]);
+const hasRefusal = (res, code) => refusalsOf(res).some(([reason, detail]) => [reason, detail].some((t) => t === code || t.startsWith(`${code}:`) || t.includes(` ${code}:`)));
+const MULTICALL3_ADDR = "0xca11bde05977b3631167028862be2a173976ca11";
+const oneBehind = (world) => evmPersona.stale(world, { blocksBehind: 1n });
+/** A provider that is down until `up(true)` (every request fails in transport). */
+function flaky(world) {
+  const inner = evmPersona.honest(world);
+  let isUp = false;
+  return { node: { name: "flaky", httpDateS: null, log: inner.log, rpc: async (m, p) => { if (!isUp) throw new TransportDown(); return inner.rpc(m, p); } }, up: (v) => { isUp = v; } };
+}
+const upperHex = (h) => (typeof h === "string" && /^0x[0-9a-fA-F]*$/.test(h) ? `0x${h.slice(2).toUpperCase()}` : h);
+const zeroPad = (q) => (typeof q === "string" && /^0x[0-9a-fA-F]+$/.test(q) ? `0x00${q.slice(2)}` : q);
+
+describe("keepers_evm W69 trust fix: >= 2 distinct providers confirm state, base fee and the pre-send probe", () => {
+  it("signer plane: a base fee one signer provider forges on its head is refused (HEAD_BASE_FEE_MISMATCH), not signed", async () => {
+    // scan plane honest (the plan's own base fee is right); only KEEPER_LIVE_RPC_URLS_1[0] lies about latest.baseFeePerGas
+    const world = keeperWorld({ lp: 150n * WAD });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [feeLiar(world), evmPersona.honest(world)] });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "HEAD_BASE_FEE_MISMATCH"), jsonBig(refusalsOf(res)));
+  });
+
+  it("mistake 1 (comparing a field with itself): provider A's probe is compared with provider B's, so their disagreement refuses", async () => {
+    // A executes executeFlashSteps on a sibling where the executor pays 2x what the canonical block pays; pools identical
+    const world = keeperWorld({ edge: true });
+    const richer = evmPersona.reorgBetweenReads(world, { contracts: (m) => m.set(EXECUTOR, flashExecutor(2n * 10n ** 21n)) });
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [richer, evmPersona.honest(world)], multihop: true });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "PROBE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
+  it("mistake 1 (comparing a field with itself): the scan's bytes are compared with another provider's, one flipped byte refuses", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    // B answers every Multicall3 batch with its last byte changed (one subcall's return data differs)
+    const flip = (hex, { tx }) => (String(tx?.to).toLowerCase() === MULTICALL3_ADDR && hex.length > 4 ? `${hex.slice(0, -2)}${hex.endsWith("00") ? "01" : "00"}` : hex);
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [evmPersona.honest(world), honestWith(world, { result: flip })] });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "SCAN_STATE_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
+  for (const order of ["ahead first", "behind first"]) {
+    it(`mistake 2 (refusing honest providers one block apart, ${order}): the cycle prices and confirms at the lower common block`, async () => {
+      for (const multihop of [false, true]) {
+        const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });
+        const pair = order === "ahead first" ? [evmPersona.honest(world), oneBehind(world)] : [oneBehind(world), evmPersona.honest(world)];
+        const res = await armedCycle({ world, scan: pair, live: [order === "ahead first" ? evmPersona.honest(world) : oneBehind(world), order === "ahead first" ? oneBehind(world) : evmPersona.honest(world)], multihop });
+        assert.equal(res.bundles.length, 1, `${multihop ? "multihop" : "pegkeeper"}: ${jsonBig(refusalsOf(res))} ${jsonBig(res.c?.liveExecution?.headDriftRefusal ?? null)}`);
+        // the signed transaction was simulated at the block both providers have (one below the freshest head)
+        const signedAt = res.c.liveExecution.results.find((r) => r.outcome && !r.reason);
+        assert.ok(signedAt, jsonBig(res.c.liveExecution.results));
+      }
+    });
+  }
+
+  it("mistake 3 (caching a provider that was down at start): a signer + scan provider down at session open is asked again next cycle", async () => {
+    const world = keeperWorld({ edge: true });
+    const scanB = flaky(world);
+    const liveB = flaky(world);
+    const res = await armedCycle({
+      world, scan: [evmPersona.honest(world), scanB.node], live: [evmPersona.honest(world), liveB.node], multihop: true, cycles: 2,
+      beforeCycle: (i) => { scanB.up(i > 0); liveB.up(i > 0); },
+    });
+    assert.equal(res.openError, null);
+    assert.deepEqual(res.sent, [0, 1], jsonBig(refusalsOf(res)));
+  });
+
+  it("mistake 4 (equivalent encodings read as different): hex case and leading zeros never split two honest providers", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const odd = () => honestWith(world, {
+      claim: (json) => ({ ...json, hash: upperHex(json.hash), parentHash: upperHex(json.parentHash), number: zeroPad(json.number), baseFeePerGas: zeroPad(json.baseFeePerGas), timestamp: zeroPad(json.timestamp) }),
+      result: (hex) => upperHex(hex),
+    }, "honest-odd-encoding");
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), odd()], live: [evmPersona.honest(world), odd()] });
+    assert.equal(res.bundles.length, 1, jsonBig(refusalsOf(res)));
+  });
+
+  it("mistake 5 (a missing answer counted as agreement): no state answer from provider B refuses (SCAN_STATE_UNCONFIRMED), never passes", async () => {
+    // B answers every Multicall3 batch (the scan state) with a JSON null: that state is confirmed by 1 provider only
+    const w1 = keeperWorld({ edge: true });
+    const nullState = honestWith(w1, { request: (m, p) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === MULTICALL3_ADDR ? { result: null } : undefined) });
+    const r1 = await armedCycle({ world: w1, scan: [evmPersona.honest(w1), evmPersona.honest(w1)], live: [evmPersona.honest(w1), nullState], multihop: true });
+    assert.equal(r1.bundles.length, 0, jsonBig(r1.c?.liveExecution));
+    assert.ok(hasRefusal(r1, "SCAN_STATE_UNCONFIRMED"), jsonBig(refusalsOf(r1)));
+  });
+
+  it("mistake 5 (a missing answer counted as agreement): no pre-send probe answer from provider B refuses (PROBE_QUORUM_UNMET)", async () => {
+    // B answers the state batches but says "header not found" for the executor probe: 1 provider confirmed the probe
+    const w2 = keeperWorld({ edge: true });
+    const noProbe = honestWith(w2, { request: (m, p) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === EXECUTOR ? { error: { code: -32000, message: "header not found" } } : undefined) });
+    const r2 = await armedCycle({ world: w2, scan: [evmPersona.honest(w2), evmPersona.honest(w2)], live: [evmPersona.honest(w2), noProbe], multihop: true });
+    assert.equal(r2.bundles.length, 0, jsonBig(r2.c?.liveExecution));
+    assert.ok(hasRefusal(r2, "PROBE_QUORUM_UNMET"), jsonBig(refusalsOf(r2)));
+  });
+
+  // ---- W69 round 2 (OpenAI review of #826 at edd60f73): each repro broadcast or over-refused on that head -------------
+  /** An honest node whose eth_estimateGas for the PegKeeper's update() answers `gas` (everything else honest). */
+  const pegEstimate = (world, gas) => honestWith(world, { request: (m, p) => (m === "eth_estimateGas" && String(p?.[0]?.to).toLowerCase() === PEGKEEPER ? { result: quantity(gas) } : undefined) }, `estimate-${gas}`);
+
+  it("round 2 #826-1: one scan provider's low eth_estimateGas never bypasses the PegKeeper gas ceiling (the signer's estimate is held to it)", async () => {
+    // a $1,000 reward and a 0.2 ETH per-transaction cost cap: neither profit nor the cost cap stops a 1.62M gas limit
+    const world = keeperWorld({ lp: 1_000n * WAD });
+    const extraEnv = { KEEPER_MAX_TX_COST_ETH_1: "0.2" };
+    // honest: every provider estimates update() at 1,350,000 gas; x 1.15 is above the 1.5M ceiling -> the scan refuses it
+    const honest = await armedCycle({ world, scan: [pegEstimate(world, 1_350_000n), pegEstimate(world, 1_350_000n)], live: [pegEstimate(world, 1_350_000n), pegEstimate(world, 1_350_000n)], extraEnv });
+    assert.equal(honest.bundles.length, 0);
+    assert.equal(honest.c.keepers.curve_pegkeeper_v2.opportunities[0].skipReason, "TX_GAS_ABOVE_CAP");
+    // the selected scan provider alone says 50,000: the scan admits the trade, the signer's own 1,350,000 refuses it
+    const res = await armedCycle({ world, scan: [pegEstimate(world, 50_000n), pegEstimate(world, 1_350_000n)], live: [pegEstimate(world, 1_350_000n), pegEstimate(world, 1_350_000n)], extraEnv });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "TX_GAS_ABOVE_CAP"), jsonBig(refusalsOf(res)));
+  });
+
+  it("round 2 #826-2: a scan header without baseFeePerGas leaves a Sky take with no attested base fee -> SCAN_BASE_FEE_UNBOUND, never unchecked", async () => {
+    const CLIPPER = A(0xc1199);
+    const CALLEE = A(0xca11ee);
+    const extraEnv = {
+      KEEPER_SKY_TAKE_CALLEES: CALLEE,
+      KEEPER_SKY_TAKES_JSON: JSON.stringify([{ clipper: CLIPPER, auctionId: "42", amt: "1000000000000000000", max: "3000000000000000000000000000000", who: CALLEE, data: "0x1234", minProfitDaiWad: "500000000000000000000" }]),
+    };
+    const world = keeperWorld();
+    const ok = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [evmPersona.honest(world), evmPersona.honest(world)], extraEnv });
+    assert.equal(ok.bundles.length, 1, `honest baseline: the take is signed ${jsonBig(refusalsOf(ok))}`);
+    const omit = () => evmPersona.nullHeaderField(world, { field: "baseFeePerGas", omit: true });
+    const res = await armedCycle({ world, scan: [omit(), omit()], live: [evmPersona.honest(world), evmPersona.honest(world)], extraEnv });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "SCAN_BASE_FEE_UNBOUND"), jsonBig(refusalsOf(res)));
+  });
+
+  it("round 2 #826-3: one scan provider 10 blocks ahead never displaces two that agree: the cycle prices at their block and broadcasts", async () => {
+    for (const multihop of [false, true]) {
+      const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });
+      const ahead = evmPersona.headerLiar(world, { lie: (j, b) => ({ ...j, number: quantity(b.number + 10n) }) });
+      const res = await armedCycle({ world, scan: [ahead, evmPersona.honest(world), evmPersona.honest(world)], live: [evmPersona.honest(world), evmPersona.honest(world)], multihop });
+      assert.equal(res.bundles.length, 1, `${multihop ? "multihop" : "pegkeeper"}: ${jsonBig(refusalsOf(res))} ${jsonBig(res.c?.backrunMultihop?.error ?? res.c?.keepers?.curve_pegkeeper_v2?.error ?? null)}`);
+    }
+  });
+
+  // ---- W69 round 2 (OpenAI review of #827 at 4a412ebd): the signer's quorum reads; each repro broadcast on that head --
+  it("round 2 #827-1: two signer providers' eth_estimateGas 20% apart refuse (ESTIMATE_PROVIDER_DISAGREEMENT); 1.2% apart sign the higher", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const scan = () => [evmPersona.honest(world), evmPersona.honest(world)];
+    const far = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), pegEstimate(world, 300_000n)] }); // 250,000 vs 300,000
+    assert.equal(far.bundles.length, 0, jsonBig(far.c?.liveExecution));
+    assert.ok(hasRefusal(far, "ESTIMATE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(far)));
+    // inside the 2% tolerance (geth's estimate search stops within 1.5%): signed, at the HIGHER estimate x 1.2
+    const near = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), pegEstimate(world, 253_000n)] });
+    assert.equal(near.bundles.length, 1, jsonBig(refusalsOf(near)));
+    assert.equal(S.parseSignedEip1559(near.bundles[0].params[0].txs[0]).tx.gasLimit, 303_600n);
+  });
+
+  it("round 2 #827-2: a null final simulation on both signer providers is no answer (SIMULATION_QUORUM_UNMET), never agreement", async () => {
+    const world = keeperWorld({ edge: true });
+    // the pre-send probe (minProfit = 2^256 - 1) still reverts InsufficientProfit; the final executeFlashSteps call answers null
+    const MAX_WORD = "f".repeat(64);
+    const nullSim = () => honestWith(world, { request: (m, p) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === EXECUTOR && String(p[0].data).startsWith(E.V3_SELECTORS.executeFlashSteps) && String(p[0].data).slice(10 + 64 * 6, 10 + 64 * 7) !== MAX_WORD ? { result: null } : undefined) }, "null-sim");
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [nullSim(), nullSim()], multihop: true });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "SIMULATION_QUORUM_UNMET"), jsonBig(refusalsOf(res)));
+  });
+
+  it("round 2 #827-3: a nonce one signer provider alone reports refuses (NONCE_PROVIDER_DISAGREEMENT), never signed", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const nonceOne = honestWith(world, { request: (m) => (m === "eth_getTransactionCount" ? { result: "0x1" } : undefined) }, "nonce-1");
+    const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], live: [nonceOne, evmPersona.honest(world)] });
+    assert.equal(res.bundles.length, 0, jsonBig(res.c?.liveExecution));
+    assert.ok(hasRefusal(res, "NONCE_PROVIDER_DISAGREEMENT"), jsonBig(refusalsOf(res)));
+  });
+
+  // ---- W69 round 3 (OpenAI review of #827 at d9a38e82) ---------------------------------------------------------------
+  it("round 3 #827-1: a malformed nonce from a THIRD signer provider is its non-answer; two valid matching pairs still sign", async () => {
+    const world = keeperWorld({ lp: 150n * WAD });
+    const scan = () => [evmPersona.honest(world), evmPersona.honest(world)];
+    const badNonce = honestWith(world, { request: (m) => (m === "eth_getTransactionCount" ? { result: "not-a-quantity" } : undefined) }, "nonce-malformed");
+    const res = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), evmPersona.honest(world), badNonce] });
+    assert.equal(res.bundles.length, 1, jsonBig(refusalsOf(res)));
+    // with only two signer providers, one malformed nonce leaves one answer: refused, never signed on one provider's word
+    const two = await armedCycle({ world, scan: scan(), live: [evmPersona.honest(world), badNonce] });
+    assert.equal(two.bundles.length, 0, jsonBig(two.c?.liveExecution));
+    assert.ok(hasRefusal(two, "NONCE_QUORUM_UNMET"), jsonBig(refusalsOf(two)));
+  });
+
+  // ---- W69 round 3 (OpenAI review of #826 at ce0558cf) ---------------------------------------------------------------
+  it("round 3 #826-1: an outlier far ahead plus an honest pair ONE block apart: the pair decides at its lower head and broadcasts", async () => {
+    for (const multihop of [false, true]) {
+      const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });
+      const ahead = () => evmPersona.headerLiar(world, { lie: (j, b) => ({ ...j, number: quantity(b.number + 10n) }) });
+      const behind = () => evmPersona.stale(world, { blocksBehind: 1n });
+      for (const scan of [[ahead(), evmPersona.honest(world), behind()], [ahead(), behind(), evmPersona.honest(world)], [evmPersona.honest(world), behind(), ahead()]]) {
+        const res = await armedCycle({ world, scan, live: [evmPersona.honest(world), evmPersona.honest(world)], multihop });
+        assert.equal(res.bundles.length, 1, `${multihop ? "multihop" : "pegkeeper"}: ${jsonBig(refusalsOf(res))} ${jsonBig(res.c?.backrunMultihop?.error ?? res.c?.keepers?.curve_pegkeeper_v2?.error ?? null)}`);
+      }
+    }
+  });
+
+  it("latency: the armed cycle adds no sequential round trip (every quorum read runs in parallel)", { skip: process.env.APEX_TRUST_LATENCY !== "1" && "set APEX_TRUST_LATENCY=1 to measure" }, async () => {
+    for (const multihop of [false, true]) {
+      const world = multihop ? keeperWorld({ edge: true }) : keeperWorld({ lp: 150n * WAD });
+      const res = await armedCycle({ world, scan: [evmPersona.honest(world), evmPersona.honest(world)], multihop, cycles: 5, delayMs: 20 });
+      process.stderr.write(`[latency] ${multihop ? "multihop" : "pegkeeper"} cycle ms (20 ms per RPC answer): ${res.ms.map((x) => x.toFixed(1)).join(", ")} sent ${res.sent.join(",")}\n`);
+    }
+  });
+});

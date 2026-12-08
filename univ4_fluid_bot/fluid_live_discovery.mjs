@@ -914,7 +914,7 @@ export async function discoverFluidOpportunities({ rpc = null, providers = null,
     }
   }
   return {
-    chainId: cfg.chainId, blockHash, blockNumber, timestampMs, baseFeePerGasWei, maxHeadAgeMs: cfg.maxHeadAgeMs,
+    chainId: cfg.chainId, blockHash, blockNumber, timestampMs, baseFeePerGasWei, maxHeadAgeMs: session.maxPinAgeMs ?? cfg.maxHeadAgeMs,
     failures, liquidations: rankedLiquidations, spreads, legs, sources,
     async verifyHead() {
       await session.verifyCanonicalHead("DISCOVERY_HEAD_REORGED");
