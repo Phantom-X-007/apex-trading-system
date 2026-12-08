@@ -3698,7 +3698,10 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const spent = cycle ?? new Map();
     let polls = 0;
     const t0 = monoNow();
-    const budgetLeft = () => catchUpMs - (spent.get(ch.cfg.chainId) ?? 0) - (monoNow() - t0);
+    // the deadline is fixed once; an answer counts only if it was OBSERVED at or before it (Codex @ 1b93d723: a timer
+    // or wake that fires late must never admit a reply that arrived after the cap)
+    const deadline = t0 + catchUpMs - (spent.get(ch.cfg.chainId) ?? 0);
+    const budgetLeft = () => deadline - monoNow();
     // #824 round-3 review: each re-read counts the moment it lands, so one silent endpoint never discards another's
     // answer. An endpoint is asked again only once its previous read landed, at most once per HEAD_CATCH_UP_POLL_MS.
     const inflight = new Set();
@@ -3708,20 +3711,21 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       inflight.add(idx);
       rpc.callAt(idx, "eth_getBlockByNumber", ["latest", false])
         .then((value) => ({ status: "fulfilled", value }), (reason) => ({ status: "rejected", reason }))
-        .then((r) => { inflight.delete(idx); landed.push({ r, idx }); wake?.(); });
+        .then((r) => { inflight.delete(idx); landed.push({ r, idx, at: monoNow() }); wake?.(); });
     };
+    const takeLanded = () => take(landed.splice(0).filter((a) => a.at <= deadline));
     // a new poll starts only while a full HEAD_CATCH_UP_POLL_MS remains; answers already landed are always taken first,
     // and reads already in flight are collected right up to the deadline (Codex @ 216a7ee9: an answer due just before
     // the cap must not be abandoned)
     while (target === undefined && budgetLeft() > 0) {
-      take(landed.splice(0));
+      takeLanded();
       target = quorumTop();
       if (target !== undefined || (!behindIdx.size && !inflight.size)) break;
       if (budgetLeft() >= HEAD_CATCH_UP_POLL_MS && behindIdx.size) {
         await new Promise((r) => setTimeout(r, HEAD_CATCH_UP_POLL_MS)); // pace: give a lagging provider time to advance
-        take(landed.splice(0));
+        takeLanded();
         target = quorumTop();
-        if (target !== undefined) break;
+        if (target !== undefined || budgetLeft() <= 0) break; // never launch a read after the deadline
         const have = new Set(valid.map((e) => e.idx));
         const again = all.filter((idx) => !wrongChain.has(idx) && !have.has(idx) && !inflight.has(idx));
         for (const idx of again) launch(idx);
@@ -3733,7 +3737,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         do { // at least one await per pass: never a synchronous spin near the deadline
           await new Promise((r) => { const t = setTimeout(r, Math.max(0, until - monoNow())); wake = () => { clearTimeout(t); r(); }; });
           wake = null;
-          take(landed.splice(0));
+          takeLanded();
           target = quorumTop();
         } while (target === undefined && monoNow() < until && inflight.size);
       }

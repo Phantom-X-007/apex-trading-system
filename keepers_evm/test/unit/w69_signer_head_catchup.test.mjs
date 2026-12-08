@@ -249,6 +249,32 @@ test("r3 review 2: a catch-up answer landing just before the cap is still taken 
   });
 });
 
+// Codex review of 1b93d723: a reply OBSERVED after the catch-up deadline (a late timer, an event-loop stall) must
+// never be accepted. Deterministic: the injected monotonic clock jumps past the deadline just before A's caught-up
+// reply is delivered; on 1b93d723 the wake handler accepted it and signed.
+test("r3 review 3: a catch-up reply observed after the deadline is never accepted (deterministic clock), nothing signed", async () => {
+  const CAP = 200;
+  let skew = 0;
+  const monoNow = () => performance.now() + skew;
+  const hook = (host, body, node, ctl) => {
+    if (host !== HOST_A || !isLatest(body) || ctl.latest[host] < 2) return null;
+    return new Promise((r) => setTimeout(() => { node.state.headNumber = N + 1n; skew += CAP + 50; r(null); }, 5));
+  };
+  await withQuorumSession({ heads: { a: N, b: N + 1n }, hook, deps: { headCatchUpMs: CAP, monoNow } }, async ({ session, a, sent }) => {
+    const r = await session.executeOne(plan(a));
+    assert.equal(r.outcome, "STALE_HEAD", JSON.stringify(r));
+    assert.match(r.reason, /^HEAD_BEHIND_PLAN: /);
+    assert.equal(sent(), 0);
+  });
+  // control: the same reply observed before the deadline (no clock jump) is accepted
+  const onTime = (host, body, node, ctl) => (host === HOST_A && isLatest(body) && ctl.latest[host] >= 2 ? new Promise((r) => setTimeout(() => { node.state.headNumber = N + 1n; r(null); }, 5)) : null);
+  await withQuorumSession({ heads: { a: N, b: N + 1n }, hook: onTime, deps: { headCatchUpMs: CAP } }, async ({ session, a, sent }) => {
+    const r = await session.executeOne(plan(a));
+    assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
+    assert.equal(sent(), 1);
+  });
+});
+
 test("r3 headCatchUpMs is validated (an integer in 0..2000)", async () => {
   for (const bad of [-1, 2_001, 1.5, "300"]) {
     await assert.rejects(withQuorumSession({ heads: { a: N, b: N }, deps: { headCatchUpMs: bad } }, async () => {}), /headCatchUpMs must be an integer in 0\.\.2000/);
