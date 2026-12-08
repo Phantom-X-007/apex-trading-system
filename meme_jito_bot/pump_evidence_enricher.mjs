@@ -422,7 +422,25 @@ export function frameAlignment(frame, evidence) {
 const sig20 = (ref) => (typeof ref === 'string' ? ref.split(':')[2] : undefined); // pf:<slot>:<signature[0..20)>:<index>
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 /** Round 9: a TransactionError is null (success), a string or a non-array object; anything else (false, 0, []) is malformed. */
-const txErrShape = (err) => err === null || (typeof err === 'string' && err !== '') || (typeof err === 'object' && !Array.isArray(err));
+// Round 12: a TransactionError is exactly one known variant (solana-sdk transaction-error/src/lib.rs): a unit variant as
+// its name, a data variant as a one-key object. Anything else ({}, an unknown name, false, []) is malformed, not "failed".
+const TX_ERR_UNIT = new Set(['AccountInUse', 'AccountLoadedTwice', 'AccountNotFound', 'ProgramAccountNotFound',
+  'InsufficientFundsForFee', 'InvalidAccountForFee', 'AlreadyProcessed', 'BlockhashNotFound', 'CallChainTooDeep',
+  'MissingSignatureForFee', 'InvalidAccountIndex', 'SignatureFailure', 'InvalidProgramForExecution', 'SanitizeFailure',
+  'ClusterMaintenance', 'AccountBorrowOutstanding', 'WouldExceedMaxBlockCostLimit', 'UnsupportedVersion',
+  'InvalidWritableAccount', 'WouldExceedMaxAccountCostLimit', 'WouldExceedAccountDataBlockLimit', 'TooManyAccountLocks',
+  'AddressLookupTableNotFound', 'InvalidAddressLookupTableOwner', 'InvalidAddressLookupTableData',
+  'InvalidAddressLookupTableIndex', 'InvalidRentPayingAccount', 'WouldExceedMaxVoteCostLimit',
+  'WouldExceedAccountDataTotalLimit', 'MaxLoadedAccountsDataSizeExceeded', 'InvalidLoadedAccountsDataSizeLimit',
+  'ResanitizationNeeded', 'UnbalancedTransaction', 'ProgramCacheHitMaxLimit', 'CommitCancelled', 'BailOut']);
+const TX_ERR_DATA = new Set(['InstructionError', 'DuplicateInstruction', 'InsufficientFundsForRent', 'ProgramExecutionTemporarilyRestricted']);
+const txErrShape = (err) => {
+  if (err === null) return true;
+  if (typeof err === 'string') return TX_ERR_UNIT.has(err);
+  if (typeof err !== 'object' || Array.isArray(err)) return false;
+  const keys = Object.keys(err);
+  return keys.length === 1 && TX_ERR_DATA.has(keys[0]) && err[keys[0]] !== null && err[keys[0]] !== undefined;
+};
 
 /**
  * Round 11, pure: null when one provider's history `{ through, curveSlot, blocks: [[slot, signatures]] }` (every produced
@@ -507,7 +525,6 @@ const BLOCK_CONFIG = Object.freeze({ commitment: 'confirmed', encoding: 'json', 
 async function readChainHistories(rpc, frame, curveSlots, limits, cache) {
   const { confirmWaitMs, confirmPollMs, maxHistorySlots } = limits;
   const [from, through, curve] = [frame.launch.at.slot, Math.max(...curveSlots), frame.launch.bondingCurve];
-  if (through - from >= 2 * maxHistorySlots) refuse('CHAIN_HISTORY_TOO_LONG'); // more slots than N produced ones can span
   const deadline = performance.now() + confirmWaitMs;
   const later = async () => {
     if (performance.now() >= deadline) refuse('CHAIN_HISTORY_UNCONFIRMED');

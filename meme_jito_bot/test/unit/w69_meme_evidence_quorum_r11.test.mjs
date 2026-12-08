@@ -119,7 +119,16 @@ test('span bound: more than maxHistorySlots produced slots -> CHAIN_HISTORY_TOO_
   assert.equal(verdict((await enrich(honest2(w), devFrame(), { maxHistorySlots: 2 })).frame), 'complete', '2 produced of 3 slots');
   const far = honest2(chainWorld(rows, L + 4));
   assert.equal(verdict((await enrich(far, devFrame(), { maxHistorySlots: 2 }, L + 4)).frame), 'CHAIN_HISTORY_TOO_LONG');
-  assert.equal(far[0].count('getBlocks') + far[0].count('getBlock'), 0, 'a span of 2 x N slots or more refuses before any block read');
+  assert.equal(far[0].count('getBlock'), 0, 'too many produced slots refuses after getBlocks, before any block read');
+  // Round 12 (OpenAI re-review of dcf950e3): the bound is on PRODUCED slots only; a wide range of mostly skipped slots
+  // with exactly N produced completes (a numeric-distance preflight refused it).
+  const wide = chainWorld(rows, L + 128);
+  wide.skippedSlots = new Set(); // the fixture ledger reads this set
+  const wideNodes = honest2(wide);
+  for (let s = L + 1; s <= L + 65; s++) wide.skippedSlots.add(s); // 129 slots, 65 skipped -> 64 produced
+  assert.equal(verdict((await enrich(wideNodes, devFrame(), {}, L + 128)).frame), 'complete', '64 produced of 129 slots');
+  wide.skippedSlots.delete(L + 1); // 65 produced
+  assert.equal(verdict((await enrich(wideNodes, devFrame(), {}, L + 128)).frame), 'CHAIN_HISTORY_TOO_LONG');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -140,7 +149,9 @@ test('malformed block answers on one provider -> CHAIN_HISTORY_MALFORMED, never 
     'err missing': (b) => (delete tx0(b).meta.err, b),
     'transaction twice': (b) => ({ ...b, transactions: [tx0(b), tx0(b)] }),
   };
-  for (const err of [false, 0, '', [], true]) blockEdits[`err ${JSON.stringify(err)}`] = (b) => ((tx0(b).meta.err = err), b);
+  // Round 12 (OpenAI re-review of dcf950e3): an object or name that is not a known TransactionError variant is malformed
+  const notVariants = [{}, { IndisputablyNotAnAgaveError: true }, 'NotAVariant', { InstructionError: null }, { InstructionError: [0, 'x'], AccountInUse: 1 }];
+  for (const err of [false, 0, '', [], true, ...notVariants]) blockEdits[`err ${JSON.stringify(err)}`] = (b) => ((tx0(b).meta.err = err), b);
   const got = {};
   for (const [name, edit] of Object.entries(blockEdits)) {
     const node = createSolanaNode({ view: w.canon, hooks: { result: (m, out, p) => (m === 'getBlock' && p[0] === L ? edit(structuredClone(out)) : undefined) } });
@@ -239,4 +250,20 @@ test('latency: honest frames (create + up to 3 trades, 3-6 slots) p50 / p99 per 
   const p = (q) => ms[Math.min(ms.length - 1, Math.floor(ms.length * q))].toFixed(2);
   t.diagnostic(`round 11 sim: ${ms.length} honest frames, p50 ${p(0.5)} ms, p99 ${p(0.99)} ms per frame, refused ${JSON.stringify(refused)}`);
   assert.deepEqual(refused, {}, 'no honest frame refused');
+});
+
+test('round 12: real TransactionError shapes (unit name, one-key data variant) are failed transactions, not malformed', async () => {
+  const w = chainWorld(onChain([CREATE]));
+  for (const err of ['AccountInUse', 'BlockhashNotFound', { InstructionError: [0, { Custom: 6001 }] }, { DuplicateInstruction: 1 }, { InsufficientFundsForRent: { account_index: 2 } }]) {
+    const node = createSolanaNode({ view: w.canon, hooks: { result: (m, out, p) => {
+      if (m !== 'getBlock' || p[0] !== L) return undefined;
+      const b = structuredClone(out);
+      const extra = structuredClone(b.transactions[0]);
+      extra.transaction.signatures = [key(64)];
+      extra.meta.err = err; // a failed transaction writing the curve: ignored
+      b.transactions.push(extra);
+      return b;
+    } } });
+    assert.equal(verdict((await enrich([node, solPersona.honest(w)], devFrame())).frame), 'complete', JSON.stringify(err));
+  }
 });
