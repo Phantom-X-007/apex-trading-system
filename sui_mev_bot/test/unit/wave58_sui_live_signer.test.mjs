@@ -384,7 +384,7 @@ function armedEnv(overrides = {}) {
     APEX_SUI_PRIVATE_KEY: OPERATOR_SUIPRIVKEY,
     SUI_MEV_OPERATOR: OPERATOR,
     SUI_MEV_TREASURY: TREASURY,
-    APEX_SUI_RPC_URL: 'https://sui-gql.test/graphql',
+    APEX_SUI_RPC_URLS: 'https://sui-gql-a.test/graphql,https://sui-gql-b.test/graphql',
     SUI_MEV_REGISTRY_FILE: '/registry/routes.json',
     SUI_MEV_ALLOWED_PACKAGES: PINNED_PACKAGES,
     ...overrides,
@@ -405,11 +405,12 @@ test('disarmed by default: static posture false, preflight dry-runs "0"/unset an
   refused(armedEnv({ APEX_SUI_PRIVATE_KEY_FILE: '/keys/op.key' }), /SUI_KEY_SOURCE_AMBIGUOUS/);
   refused(armedEnv({ SUI_MEV_OPERATOR: '' }), /OPERATOR_AND_TREASURY_REQUIRED/);
   refused(armedEnv({ SUI_MEV_TREASURY: OPERATOR }), /TREASURY_MUST_BE_DISTINCT/);
-  refused(armedEnv({ APEX_SUI_RPC_URL: 'http://rpc.example.com/graphql' }), /RPC_URL_HTTP_NOT_LOOPBACK/);
-  refused(armedEnv({ APEX_SUI_RPC_URL: 'http://127.0.0.1:9000/graphql' }), /RPC_URL_HTTP_NOT_LOOPBACK/);
-  refused(armedEnv({ APEX_SUI_RPC_URL: 'https://user:s3cret@rpc.example.com/graphql' }), /RPC_URL_CREDENTIALS_IN_URL/);
-  refused(armedEnv({ APEX_SUI_RPC_URL: 'https://private-fullnode.example.com' }), /GRAPHQL_EXECUTION_ENDPOINT_REQUIRED/);
-  assert.equal(enforceLiveArmingPreflight(armedEnv({ APEX_SUI_RPC_URL: 'https://private-fullnode.example.com', APEX_SUI_ALLOW_LEGACY_JSONRPC: '1' })).armed, true);
+  refused(armedEnv({ APEX_SUI_RPC_URLS: '', APEX_SUI_RPC_URL: 'http://rpc.example.com/graphql' }), /RPC_URL_HTTP_NOT_LOOPBACK/);
+  refused(armedEnv({ APEX_SUI_RPC_URLS: '', APEX_SUI_RPC_URL: 'http://127.0.0.1:9000/graphql' }), /RPC_URL_HTTP_NOT_LOOPBACK/);
+  refused(armedEnv({ APEX_SUI_RPC_URLS: '', APEX_SUI_RPC_URL: 'https://user:s3cret@rpc.example.com/graphql' }), /RPC_URL_CREDENTIALS_IN_URL/);
+  refused(armedEnv({ APEX_SUI_RPC_URLS: '', APEX_SUI_RPC_URL: 'https://private-fullnode.example.com' }), /GRAPHQL_EXECUTION_ENDPOINT_REQUIRED/);
+  refused(armedEnv({ APEX_SUI_RPC_URLS: '', APEX_SUI_RPC_URL: 'https://sui-gql.test/graphql' }), /ARMED_NEEDS_TWO_GRAPHQL_HOSTS/);
+  assert.equal(enforceLiveArmingPreflight(armedEnv({ APEX_SUI_RPC_URLS: 'https://private-a.test,https://private-b.test', APEX_SUI_ALLOW_LEGACY_JSONRPC: '1' })).armed, true);
   refused(armedEnv({ SUI_MEV_REGISTRY_FILE: '' }), /CANDIDATE_SOURCE_REQUIRED/);
   refused(armedEnv({ SUI_MEV_REGISTRY_FILE: '', SUI_MEV_CANDIDATES_FILE: '/feed.json', SUI_MEV_ALLOWED_PACKAGES: '' }), /PACKAGE_ALLOWLIST_REQUIRED/);
   // W69 round 2: a registry no longer stands in for the pin.
@@ -1132,6 +1133,8 @@ function armedRegistryDoc() {
   return doc;
 }
 
+const CLI_GQL_URLS = ['https://sui-gql-a.test/graphql', 'https://sui-gql-b.test/graphql'];
+
 function cliFixture(t, { registry = armedRegistryDoc() } = {}) {
   const dir = temp(t, 'sui-b7-cli-');
   const stateDir = join(dir, 'state', 'paper', 'sui_mev_bot');
@@ -1142,7 +1145,7 @@ function cliFixture(t, { registry = armedRegistryDoc() } = {}) {
     APEX_SUI_PRIVATE_KEY: OPERATOR_SUIPRIVKEY,
     SUI_MEV_OPERATOR: OPERATOR,
     SUI_MEV_TREASURY: TREASURY,
-    APEX_SUI_RPC_URL: 'https://sui-gql.test/graphql',
+    APEX_SUI_RPC_URLS: CLI_GQL_URLS.join(','),
     SUI_MEV_STATE_DIR: stateDir,
     SUI_MEV_SIGNER_LOCK_DIR: join(dir, 'locks'),
     SUI_MEV_REGISTRY_FILE: registryFile,
@@ -1157,7 +1160,7 @@ async function runArmedOnce(fx, mock, extraDeps = {}) {
   const err = [];
   const code = await runCli(['--once'], {
     env: fx.env,
-    rpc: createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch: mock.fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n }),
+    rpc: createSuiStreamingTransport({ urls: CLI_GQL_URLS, fetch: mock.fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n }),
     fetch: mock.fetch,
     now: () => NOW,
     haltFiles: fx.haltFiles,
@@ -1181,9 +1184,9 @@ test('E2E armed: producer builds the PTB from mocked GraphQL state, journals the
   assert.equal(report.submitted, 1);
   assert.equal(report.candidates, 3);
   assert.equal(report.simulated, 3);
-  // One page for the armed-start on-chain registry proof, one for the tick.
-  assert.equal(mock.ops('ApexMultiGetObjects').length, 2);
-  assert.equal(mock.ops('ApexPackageVersions').length, 4, 'one lineage read per pinned package, once at startup');
+  // One page for the armed-start on-chain registry proof, one for the tick, across each of the 2 quorum providers.
+  assert.equal(mock.ops('ApexMultiGetObjects').length, 4);
+  assert.equal(mock.ops('ApexPackageVersions').length, 8, 'one lineage read per pinned package per quorum provider, once at startup');
   assert.equal(mock.ops('ApexSimulateExactTransaction').length, 1, 'exact dry run of the bytes that get signed');
 
   assert.equal(mock.ops('ApexTransactionEffects').length, 0);
@@ -1243,7 +1246,7 @@ test('E2E: ambiguous broadcast keeps the journal; restart reconciles by the jour
     return restart.fetch(url, init);
   };
   const second = await runArmedOnce(fx, restart, {
-    rpc: createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n }),
+    rpc: createSuiStreamingTransport({ urls: CLI_GQL_URLS, fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n }),
     fetch,
     candidates: async () => [],
   });
@@ -1264,7 +1267,7 @@ test('E2E disarmed: full producer scan + simulation + paper telemetry with zero 
   const out = [];
   const code = await runCli(['--once'], {
     env: { ...fx.env, SUI_MEV_LIVE_ARMED: '0' },
-    rpc: createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch: mock.fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n }),
+    rpc: createSuiStreamingTransport({ urls: CLI_GQL_URLS, fetch: mock.fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n }),
     now: () => NOW,
     stdout: (line) => out.push(line),
     stderr: () => {},
@@ -1659,7 +1662,7 @@ test('E2E armed: a dry run that cannot prove its balance changes is never signed
     const { report } = await runArmedOnce(fx, mock);
     assert.equal(report.reason, 'LIVE_SIMULATION_UNAVAILABLE', label);
     assert.equal(report.submitted, 0, label);
-    assert.equal(mock.ops('ApexSimulateExactTransaction').length, 1, label);
+    assert.equal(mock.ops('ApexSimulateExactTransaction').length, CLI_GQL_URLS.length, label);
     assert.equal(mock.ops('ApexExecuteTransaction').length, 0, `${label}: nothing is signed or broadcast`);
     assert.equal(existsSync(join(fx.stateDir, 'submission_pending')), false, `${label}: no pre-send journal is left behind`);
   }
@@ -1670,7 +1673,7 @@ test('E2E armed: a dry run showing operator principal loss is refused through th
   // The dry run shows the operator losing 3 SUI of principal on top of gas (budget: 0.005 SUI).
   const drain = (_b64, honest) => ({ ...honest, nodes: [{ ...honest.nodes[0], amount: '-3000000000' }, ...honest.nodes.slice(1)] });
   const mock = makeChainMock({ stateDir: fx.stateDir, simBalanceChanges: drain });
-  const transport = createSuiStreamingTransport({ urls: ['https://sui-gql.test/graphql'], fetch: mock.fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n });
+  const transport = createSuiStreamingTransport({ urls: CLI_GQL_URLS, fetch: mock.fetch, now: () => NOW, simulationGasBudgetMist: 5_000_000n });
   const handedToSigner = [];
   const rpc = {
     ...transport,

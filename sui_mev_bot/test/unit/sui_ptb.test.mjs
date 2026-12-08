@@ -74,7 +74,7 @@ test('verifies chain before use and drops incompatible and unreachable endpoints
   assert.equal(await rpc.sui_getLatestCheckpointSequenceNumber(), '42');
   assert.equal(await rpc.sui_getReferenceGasPrice(), '42');
   assert.equal(await rpc.sui_getChainIdentifier(), '35834a8a');
-  assert.deepEqual(fixture.seen.filter(({ request }) => request.method === 'sui_getReferenceGasPrice')
+  assert.deepEqual(fixture.seen.filter(({ request }) => request.method === 'suix_getReferenceGasPrice')
     .map(({ url }) => new URL(url).hostname), ['secondary.test']);
   assert.equal(fixture.seen.filter(({ url }) => /wrong|down/.test(url)).length, 2);
 });

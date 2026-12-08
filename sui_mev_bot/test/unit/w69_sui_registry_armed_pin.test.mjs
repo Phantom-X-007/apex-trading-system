@@ -54,22 +54,26 @@ function chainStub({ lineage = {}, rows = {} } = {}) {
     original: p.original,
     versions: [...new Set([p.original, p.address])].map((address, i) => ({ address, version: i + 1 })),
   }]));
+  const packageLineage = async (pkg) => {
+    calls.packageLineage += 1;
+    const id = normalizeSuiAddress(pkg);
+    const l = lineage[id] ?? lineages[id] ?? { original: id, versions: [{ address: id, version: 1 }] };
+    return structuredClone(l);
+  };
+  const multiGetObjects = async (ids) => {
+    calls.multiGetObjects += 1;
+    return ids.map((id) => {
+      const key = normalizeSuiAddress(id);
+      const row = Object.hasOwn(rows, key) ? rows[key] : fixture.rows[key];
+      return row ? structuredClone(row) : null;
+    });
+  };
+  const provider = (providerKey) => ({ providerKey, packageLineage, multiGetObjects });
   return {
     calls,
-    packageLineage: async (pkg) => {
-      calls.packageLineage += 1;
-      const id = normalizeSuiAddress(pkg);
-      const l = lineage[id] ?? lineages[id] ?? { original: id, versions: [{ address: id, version: 1 }] };
-      return structuredClone(l);
-    },
-    multiGetObjects: async (ids) => {
-      calls.multiGetObjects += 1;
-      return ids.map((id) => {
-        const key = normalizeSuiAddress(id);
-        const row = Object.hasOwn(rows, key) ? rows[key] : fixture.rows[key];
-        return row ? structuredClone(row) : null;
-      });
-    },
+    providers: [provider('stub-a.test'), provider('stub-b.test')],
+    packageLineage,
+    multiGetObjects,
     executeTransaction: async () => { calls.executeTransaction += 1; throw new Error('never'); },
   };
 }
@@ -84,7 +88,7 @@ function cli(t, { registry = raw, pin = PIN, inlineKey = true, extraEnv = {} } =
     ...(inlineKey ? { APEX_SUI_PRIVATE_KEY: encodeSuiPrivateKey(SEED()) } : { APEX_SUI_PRIVATE_KEY_FILE: join(dir, 'missing.key') }),
     SUI_MEV_OPERATOR: OPERATOR,
     SUI_MEV_TREASURY: TREASURY,
-    APEX_SUI_RPC_URL: 'https://sui-gql.test/graphql',
+    APEX_SUI_RPC_URLS: 'https://sui-gql-a.test/graphql,https://sui-gql-b.test/graphql',
     SUI_MEV_STATE_DIR: join(dir, 'state'),
     SUI_MEV_SIGNER_LOCK_DIR: join(dir, 'locks'),
     SUI_MEV_REGISTRY_FILE: registryFile,
@@ -192,8 +196,8 @@ test('on-chain proof: the committed registry passes against the recorded rows in
   assert.equal(proof.ok, true, JSON.stringify(proof.problems));
   assert.equal(proof.packages, 5);
   assert.equal(proof.objects, Object.keys(fixture.rows).length);
-  assert.equal(proof.calls, 6);
-  assert.deepEqual(rpc.calls, { packageLineage: 5, multiGetObjects: 1, executeTransaction: 0 });
+  assert.equal(proof.calls, 12);
+  assert.deepEqual(rpc.calls, { packageLineage: 10, multiGetObjects: 2, executeTransaction: 0 });
   assert.deepEqual(new Set(provenance.packages.map((p) => p.original)), new Set(Object.values(SUI_REGISTRY_LINEAGE_ORIGINALS)));
 });
 
@@ -236,7 +240,7 @@ test('armed CLI: a fake package lineage is refused at start after the lock, whic
   assert.match(res.stderr, /REGISTRY_ONCHAIN_PROOF_FAILED \(PACKAGE_LINEAGE_NOT_PINNED/);
   assert.equal(proofs.length, 1);
   assert.equal(res.rpc.calls.executeTransaction, 0, '0 sends');
-  assert.equal(res.rpc.calls.packageLineage, 5, 'the proof ran after the key and lock, through the keeper rpc');
+  assert.equal(res.rpc.calls.packageLineage, 10, 'the proof ran after the key and lock, across 2 distinct providers');
   assert.equal(existsSync(fx.lockFile), false, 'the lock taken before the proof is released');
   assert.equal(res.stdout, '', 'no keeper tick ran');
 });
