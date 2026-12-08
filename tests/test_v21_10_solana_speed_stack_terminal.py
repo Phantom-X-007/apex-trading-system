@@ -826,14 +826,15 @@ def _allowlist_members() -> set[str]:
 
 def test_sol_rpc_allowlist_adds_only_get_genesis_hash_and_stays_read_only():
     members = _allowlist_members()
+    # W69 adds isBlockhashValid (pure read) for the cross-provider head quorum; nothing that signs or sends.
     assert members == {
         "getSlot", "getBlockHeight", "getLatestBlockhash", "getAccountInfo", "getMultipleAccounts",
-        "getRecentPrioritizationFees", "getGenesisHash", "simulateTransaction",
+        "getRecentPrioritizationFees", "getGenesisHash", "simulateTransaction", "isBlockhashValid",
     }
     assert not any(re.match(r"(?:send|sign|request|set|create|transfer|add|submit|broadcast)", m, re.I) for m in members)
     text = (SOL_BOT / "sol_rpc_safety.mjs").read_text(encoding="utf-8")
     assert MAINNET_GENESIS in text  # the comment names the hash a runner must verify
-    assert "8-method read-only allowlist" in text
+    assert "9-method read-only allowlist" in text
 
     node = shutil.which("node")
     if node:

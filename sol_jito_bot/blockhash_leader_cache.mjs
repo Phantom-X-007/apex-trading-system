@@ -7,7 +7,7 @@
  * slot without a known leader is refused with a reason, never guessed.
  *
  * Read-only by construction:
- *   - blockhash + fees go through `sol_rpc_safety.mjs::createSolanaReadOnlyRpcClient` (its pinned 8-method allowlist, which
+ *   - blockhash + fees go through `sol_rpc_safety.mjs::createSolanaReadOnlyRpcClient` (its pinned 9-method allowlist, which
  *     this module does not touch);
  *   - the leader schedule uses `createLeaderScheduleReader`, a separate 2-method read-only allowlist (`getEpochInfo`,
  *     `getLeaderSchedule`: pure reads of cluster schedule data), with the same disarmed check before every request,
@@ -138,6 +138,8 @@ export function createLeaderScheduleReader({ rpcUrls, timeoutMs = 4_000, fetchIm
   };
 }
 
+const namedRefusal = (err) => typeof err?.code === "string" && /^[A-Z][A-Z0-9_]{2,63}$/.test(err.code);
+
 /**
  * Background chain-head cache. `rpc` is a read-only client (needs `getLatestBlockhash(commitment)`, optionally
  * `getRecentPrioritizationFees()`); `leaderReader` is optional (`getEpochInfo`, `getLeaderSchedule`). When a
@@ -178,8 +180,10 @@ export function createBlockhashLeaderCache({
 
   const state = {
     blockhash: null, // { blockhash, lastValidBlockHeight, contextSlot, fetchedAtMs }
+    blockhashRefusalReason: null,
     currentBlockHeight: null,
     fees: null, // { samples, p50, p75, fetchedAtMs }
+    feeRefusalReason: null,
     leaders: new Map(), // slot (BigInt) -> leader identity
     leaderEpoch: null,
     leaderWindow: null, // { fromSlot, toSlot, fetchedAtMs }
@@ -233,6 +237,32 @@ export function createBlockhashLeaderCache({
   async function refreshBlockhash() {
     return coalesce("blockhash", async () => {
       enforceDisarmedMode(env);
+      // W69: a client that can ask >= 2 distinct providers serves only a head they confirm (sol_rpc_safety.fetchQuorumSolHead).
+      // A named refusal is kept as the hot-path reason; a lie (anything but "too few providers answered") also drops the
+      // previous head, so a refused provider set never keeps serving it until maxAge.
+      if (typeof rpc.fetchQuorumBlockhash === "function") {
+        let q;
+        try {
+          q = await rpc.fetchQuorumBlockhash(commitment);
+        } catch (err) {
+          if (namedRefusal(err)) {
+            state.blockhashRefusalReason = err.code;
+            if (err.code !== "HEAD_QUORUM_UNMET") state.blockhash = null;
+          }
+          throw err;
+        }
+        const prev = state.blockhash;
+        if (prev && prev.contextSlot !== null && q.contextSlot < prev.contextSlot) {
+          stats.blockhashRegressionsIgnored += 1;
+          return { ok: true, ignored: true };
+        }
+        state.blockhashRefusalReason = null;
+        if (state.currentBlockHeight === null || q.blockHeight > state.currentBlockHeight) state.currentBlockHeight = q.blockHeight;
+        state.blockhash = Object.freeze({ blockhash: q.blockhash, lastValidBlockHeight: q.lastValidBlockHeight, contextSlot: q.contextSlot, fetchedAtMs: nowFn() });
+        if (state.lastKnownSlot === null || q.contextSlot > state.lastKnownSlot) state.lastKnownSlot = q.contextSlot;
+        stats.blockhashRefreshes += 1;
+        return { ok: true };
+      }
       // One round trip, not two: the block height is requested alongside the blockhash unless this client proved it returns
       // the height inline. Both reads are started through `started()` and awaited with `allSettled`, so a client that
       // throws synchronously, or one read failing while the other is still in flight, never leaves an unobserved promise.
@@ -283,12 +313,29 @@ export function createBlockhashLeaderCache({
   async function refreshFees() {
     return coalesce("fees", async () => {
       enforceDisarmedMode(env);
+      if (typeof rpc.fetchQuorumPrioritizationFees === "function") {
+        let q;
+        try {
+          q = await rpc.fetchQuorumPrioritizationFees();
+        } catch (err) {
+          if (namedRefusal(err)) {
+            state.feeRefusalReason = err.code;
+            state.fees = null;
+          }
+          throw err;
+        }
+        state.feeRefusalReason = null;
+        state.fees = Object.freeze({ samples: q.recentFeeSamples, p50: q.p50MicroLamportsPerCu, p75: q.p75MicroLamportsPerCu, fetchedAtMs: nowFn() });
+        stats.feeRefreshes += 1;
+        return { ok: true };
+      }
       if (typeof rpc.getRecentPrioritizationFees !== "function") return { ok: false, skipped: true };
       const rows = await rpc.getRecentPrioritizationFees([]);
       const sorted = (Array.isArray(rows) ? rows : [])
         .map((r) => toStrictBigInt(r?.prioritizationFee, "prioritizationFee", { min: 0n }))
         .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       const pick = (num, den) => (sorted.length ? sorted[Math.floor(((sorted.length - 1) * num) / den)] : 0n);
+      state.feeRefusalReason = null;
       state.fees = Object.freeze({ samples: sorted.length, p50: pick(1, 2), p75: pick(3, 4), fetchedAtMs: nowFn() });
       stats.feeRefreshes += 1;
       return { ok: true };
@@ -386,7 +433,7 @@ export function createBlockhashLeaderCache({
       const bh = state.blockhash;
       if (!bh) {
         stats.hotPathRefusals += 1;
-        return { ok: false, reason: "BLOCKHASH_UNAVAILABLE" };
+        return { ok: false, reason: state.blockhashRefusalReason ?? "BLOCKHASH_UNAVAILABLE" };
       }
       const ageMs = nowMs - bh.fetchedAtMs;
       if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > maxAgeMs) {
@@ -426,19 +473,36 @@ export function createBlockhashLeaderCache({
       }
       return out;
     },
-    /** Chain head in `runScanOnce`'s `rpcHead` shape, from cache (null when the blockhash is unavailable / stale). */
-    getChainHead({ nowMs = nowFn() } = {}) {
+    /** Zero-RTT synchronous fee-status lookup. */
+    getFees() {
+      if (state.feeRefusalReason) return { ok: false, reason: state.feeRefusalReason };
+      if (!state.fees) return { ok: false, reason: "FEES_UNAVAILABLE" };
+      return { ok: true, reason: "OK", ...state.fees };
+    },
+    /**
+     * Why the priced head is (not) served: the blockhash refusal, the fee refusal, or FEE_QUORUM_NOT_READY while no fee
+     * read has succeeded yet (W69 #818 round 3: a confirmed blockhash alone is never a priced head).
+     */
+    chainHeadStatus({ nowMs = nowFn() } = {}) {
       const bh = this.getBlockhash({ nowMs });
-      if (!bh.ok) return null;
-      const fees = state.fees;
+      if (!bh.ok) return { ok: false, reason: bh.reason };
+      if (state.feeRefusalReason !== null) return { ok: false, reason: state.feeRefusalReason };
+      if (!state.fees) return { ok: false, reason: "FEE_QUORUM_NOT_READY" };
+      return { ok: true, reason: "OK", bh, fees: state.fees };
+    },
+    /** Chain head in `runScanOnce`'s `rpcHead` shape, from cache (null unless chainHeadStatus is ok). */
+    getChainHead({ nowMs = nowFn() } = {}) {
+      const st = this.chainHeadStatus({ nowMs });
+      if (!st.ok) return null;
+      const { bh, fees } = st;
       return {
         slot: bh.contextSlot ?? state.lastKnownSlot ?? 0n,
         blockhash: bh.blockhash,
         blockHeight: bh.currentBlockHeight,
         lastValidBlockHeight: bh.lastValidBlockHeight,
-        recentFeeSamples: fees ? fees.samples : 0,
-        p50MicroLamportsPerCu: fees ? fees.p50 : 0n,
-        p75MicroLamportsPerCu: fees ? fees.p75 : 0n,
+        recentFeeSamples: fees.samples,
+        p50MicroLamportsPerCu: fees.p50,
+        p75MicroLamportsPerCu: fees.p75,
         cached: true,
         blockhashAgeMs: bh.ageMs,
       };

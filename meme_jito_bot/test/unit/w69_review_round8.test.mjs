@@ -304,12 +304,19 @@ test('R8 A-R7-3: a lone confirmation that rpc1 contradicts (null at the claimed 
 test('R8 A-R7-3: a far-future status slot is never taken or persisted; a restart on rpc1 alone is not wedged and the exit completes', async (t) => {
   const w = world();
   let poison = null;
-  const net = twoRpc(w, {
+  const two = twoRpc(w, {
     rpc2: (req) => (poison && req.method === 'getSignatureStatuses'
       ? json(req.id, { context: { slot: 999_999_999_999 }, value: req.params[0].map((s) => (s === poison ? { slot: 999_999_999_999, confirmations: null, err: null, confirmationStatus: 'confirmed' } : null)) })
       : new Response('down', { status: 503 })),
   });
+  // W69 (#818): the entry needs a head two providers confirm; a third honest provider serves it and is down once it is open
+  let thirdUp = true;
+  const net = {
+    env: liveEnv({ MEME_JITO_RPC_URLS: `${F.FAKE_RPC_URL},${RPC2},${F.FAKE_FALLBACK_RPC_URL}` }),
+    fetchImpl: async (url, init) => (String(url) === F.FAKE_FALLBACK_RPC_URL && !thirdUp ? new Response('down', { status: 503 }) : two.fetchImpl(url, init)),
+  };
   const { clock, dir, mint, live } = await opened(t, w, net, 'r8-durable-wedge');
+  thirdUp = false;
   await live.flatten('runner_stopped');
   poison = live.ledger.list()[0].exitTxSignature;
   const lastValid = BigInt(live.journal.get(poison).lastValidBlockHeight);
@@ -324,7 +331,9 @@ test('R8 A-R7-3: a far-future status slot is never taken or persisted; a restart
   // W69 round 10: the replacements sent meanwhile were signed on the blockhash the chain now passes: never land
   for (const b of w.net.calls.sentBundles.slice(1)) w.drop(b.sigs[0]);
 
-  const live2 = await liveRuntime(t, w, { fetchImpl: net.fetchImpl, env: liveEnv(), clock, dir });
+  // one provider: the restart comes up reduce-only (MEME_JITO_NEEDS_TWO_RPC_HOSTS, HEAD_QUORUM_UNMET) and still exits
+  const live2 = await liveRuntime(t, w, { fetchImpl: net.fetchImpl, env: liveEnv({ MEME_JITO_RPC_URLS: F.FAKE_RPC_URL }), clock, dir });
+  assert.ok(live2.reduceOnlyStart);
   w.net.state.blockHeight = lastValid + 5n;
   w.net.state.finalizedBlockHeight = lastValid + 1n;
   w.net.state.lastValidBlockHeight = lastValid + 155n;
@@ -343,6 +352,7 @@ test('R8 A-R7-3: one rpc1 502 + rpc2\'s far-future blockhash slot: the floor nev
   const w = world();
   const RPC1 = 'https://rpc1-primary.fake-solana.test/';
   let blip = false;
+  let hostile = false; // W69 (#818): rpc2 is honest while the position opens (the entry head quorum), then serves the fork
   const net = twoRpc(w, {
     rpc1Url: RPC1,
     rpc1: (req) => {
@@ -354,13 +364,16 @@ test('R8 A-R7-3: one rpc1 502 + rpc2\'s far-future blockhash slot: the floor nev
       if (minSlot !== null && BigInt(minSlot) > w.net.state.slot) return rpcErr(req.id, -32016, 'Minimum context slot has not been reached');
       return null;
     },
-    rpc2: (req) => (req.method === 'getLatestBlockhash'
+    rpc2: (req) => (!hostile ? null : req.method === 'getLatestBlockhash'
       ? json(req.id, { context: { slot: 999_999_999_999 }, value: { blockhash: F.pubkeyFor('r8-fork-blockhash'), lastValidBlockHeight: Number(w.net.state.lastValidBlockHeight) } })
       : new Response('down', { status: 503 })),
   });
   const { clock, live } = await opened(t, w, net, 'r8-floor');
+  hostile = true;
   blip = true;
-  await live.cache.refreshBlockhash();
+  // the cache now refreshes through the two-provider head quorum, which refuses this pair; the floor is the exit reader's
+  assert.equal((await live.cache.refreshBlockhash()).ok, false, 'the fork head is never cached');
+  await live.rpc.getLatestBlockhash();
   assert.ok(live.rpc.blockhashFloor() <= w.net.state.slot, 'old code: the floor jumped to 999,999,999,999');
   clock.now += 6_000;
   for (let i = 0; i < 2; i++) {

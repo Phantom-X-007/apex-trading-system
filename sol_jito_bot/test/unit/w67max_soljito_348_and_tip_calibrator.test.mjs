@@ -18,6 +18,7 @@ import { createBlockhashLeaderCache } from "../../blockhash_leader_cache.mjs";
 import { loadRunnerConfig } from "../../sol_jito_runner.mjs";
 import {
   FAKE_BLOCK_ENGINE_URL,
+  FAKE_FALLBACK_RPC_URL,
   FAKE_JUPITER_BASE,
   FAKE_RPC_URL,
   createFakeSolanaNetwork,
@@ -110,6 +111,7 @@ function armedEnv(extra = {}) {
     SOL_JITO_LIVE_ARMED: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...SEED, ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_KLEND_FLASH_FEE_BPS: "0",
     ...extra,
@@ -200,7 +202,7 @@ function makeConfirmedTxResponse({
 
 function wrapFetchWithRpcOverrides(net, { onGetMultipleAccounts = null, onSimulateTransaction = null, onGetTransaction = null } = {}) {
   return async (url, init = {}) => {
-    if (String(url) === FAKE_RPC_URL && typeof init.body === "string") {
+    if ((String(url) === FAKE_RPC_URL || String(url) === FAKE_FALLBACK_RPC_URL) && typeof init.body === "string") {
       const body = JSON.parse(init.body);
       if (body.method === "getTransaction" && onGetTransaction) {
         const result = await onGetTransaction(body.params, body);
@@ -229,7 +231,7 @@ function wrapFetchWithRpcOverrides(net, { onGetMultipleAccounts = null, onSimula
 async function makeBareExecutor(t, net, { fetchImpl = net.fetch, requireContextSlot = true, maxSimSlotLag = 2n, checkRiskGate = null, onLanded = null, onFailedOnchain = null } = {}) {
   const dir = tmp(t, "w67max-j-");
   const lockDir = tmp(t, "w67max-l-");
-  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl });
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl });
   const blockEngine = B.createJitoBlockEngineClient({ urls: [FAKE_BLOCK_ENGINE_URL], fetchImpl, ourSigner: PAYER });
   const gas = B.createSolGasTelemetry({ rpc, pubkey: PAYER });
   const cache = createBlockhashLeaderCache({ rpc, env: { SOL_JITO_LIVE_ARMED: "0" }, commitment: "confirmed" });

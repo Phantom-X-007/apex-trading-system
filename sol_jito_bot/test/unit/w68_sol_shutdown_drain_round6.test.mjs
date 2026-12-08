@@ -20,7 +20,7 @@ import * as B from "../../jito_bundle_broadcaster.mjs";
 import * as X from "../../sol_live_executor.mjs";
 import * as PT from "../../../keepers_evm/push_trigger.mjs";
 import { main as solMain } from "../../sol_jito_runner.mjs";
-import { FAKE_BLOCK_ENGINE_URL, FAKE_RPC_URL, createFakeSolanaNetwork, lookupTableData, pubkeyFor, seedFor } from "../helpers/fake_solana_network.mjs";
+import { FAKE_BLOCK_ENGINE_URL, FAKE_FALLBACK_RPC_URL, FAKE_RPC_URL, createFakeSolanaNetwork, lookupTableData, pubkeyFor, seedFor } from "../helpers/fake_solana_network.mjs";
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 function deferred() {
@@ -84,7 +84,12 @@ function okFetch() {
 async function startArmed({ hold, extraDeps = {} }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "w68-r6-sol-drain-"));
   const live = heldLive(hold);
-  const env = { SOL_JITO_LIVE_ARMED: "1", APEX_SOL_PRIVATE_KEY: "never-read-by-the-stub-runtime", SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/" };
+  const env = {
+    SOL_JITO_LIVE_ARMED: "1",
+    APEX_SOL_PRIVATE_KEY: "never-read-by-the-stub-runtime",
+    SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+    SOL_RPC_FALLBACK_URL: "https://rpc-backup.fake-solana-b.test/",
+  };
   const handle = await solMain(["--state-dir", dir, "--poll-ms", "250"], env, {
     createRuntime: async () => live,
     opportunityProducer: null,
@@ -251,7 +256,7 @@ function holdFirstSimulate(net) {
 }
 
 async function makeExecutor({ fetchImpl, journalDir, lockDir }) {
-  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl });
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl });
   const blockEngine = B.createJitoBlockEngineClient({ urls: [FAKE_BLOCK_ENGINE_URL], fetchImpl });
   const gas = B.createSolGasTelemetry({ rpc, pubkey: SIGNER.publicKey });
   const cache = (await import("../../blockhash_leader_cache.mjs")).createBlockhashLeaderCache({ rpc, env: { SOL_JITO_LIVE_ARMED: "0" }, commitment: "confirmed" });
