@@ -174,7 +174,7 @@ test('hot path: honest in-order stream -> one read round per provider per frame,
   // round 4: the create frame's reads already prove the newest tip (S1): published there, the queued S1 frame superseded
   assert.deepEqual(verdicts(r), ['complete']);
   assertCoherent(r.frames);
-  assert.deepEqual([...r.rpc.fetcher.requests.values()], [3, 3]);
+  assert.deepEqual([...r.rpc.fetcher.requests.values()], [4, 4]); // accounts + largest + holders + curve history (round 8)
   const e = r.stats.enricher;
   t.diagnostic(`enricher decodeUs p50=${e.decodeUs.p50} batchMs p50=${e.batchMs.p50} (simulated RPC)`);
 });

@@ -49,6 +49,12 @@
  * when the chain becomes unclosable) for the stream to link the agreed state, then take the frame at the NEWEST tip
  * (`frameNow`, never a prefix of delivered trades), reuse the reads if they align with it, else read it fresh (at most
  * realignRounds times). A queued frame of the same mint at or behind a realigned frame's tip is superseded (one per tip).
+ * Round 8 (chain history, the completeness proof): the gate never trusts the relay's bounded memory. Each provider's
+ * getSignaturesForAddress on the bonding curve (confirmed, minContextSlot = that provider's curve read slot, paged at most
+ * historyPages x historyPage back to the create) must list exactly the frame's transactions up to that slot: the
+ * successful set equals the create + every carried trade (by signature, at the same slot), and the earliest successful
+ * one is the create at the frame's create slot. Else CHAIN_HISTORY_MISMATCH (or _MISSING / _MALFORMED / _TOO_LONG;
+ * _UNCONFIRMED when the provider's confirmed slot has not reached the curve read within confirmWaitMs).
  */
 import { createHash } from 'node:crypto';
 import { RPC_BELOW_MIN_CONTEXT_SLOT, assertDisarmed, jsonExact } from './meme_rpc_jito.mjs';
@@ -65,7 +71,7 @@ export const BONDING_CURVE_DISCRIMINATOR = createHash('sha256').update('account:
 export const SAFE_MINT_EXTENSIONS = Object.freeze(new Map([[18, 'MetadataPointer'], [19, 'TokenMetadata']]));
 export const ENRICHER_DEFAULTS = Object.freeze({
   maxSlotLag: 4, maxReadMs: 2_000, maxInFlight: 8, maxQueued: 4_096, maxHolders: 20, lagRetries: 2, lagRetryMs: 150, streamWaitMs: 400,
-  realignRounds: 2,
+  realignRounds: 2, historyPage: 1_000, historyPages: 2, confirmWaitMs: 1_200, confirmPollMs: 100,
 });
 
 export class EvidenceRefusal extends Error {
@@ -286,7 +292,7 @@ export function pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot, can
       const slots = [slotOf(o.reads.accounts, 'MINT'), slotOf(o.reads.largest, 'LARGEST'), slotOf(o.reads.holders, 'HOLDER')];
       const floors = o.reads.floors ?? [o.reads.floor, o.reads.floor, o.reads.floor];
       if (slots.some((slot, k) => slot < floors[k])) return { lag: Math.max(...slots), floor: Math.max(...floors) };
-      return { evidence: pumpEvidenceFromReads(frame, { ...o.reads, startMs, headSlot }, limits) };
+      return { evidence: { ...pumpEvidenceFromReads(frame, { ...o.reads, startMs, headSlot }, limits), history: o.reads.history } };
     } catch (error) {
       if (error instanceof EvidenceRefusal) return { refusal: error.code };
       throw error;
@@ -305,7 +311,10 @@ export function pumpEvidenceFromQuorum(frame, outcomes, { startMs, headSlot, can
   // every configured provider must answer at its floor: a missing or lagging answer is never agreement (nor outvoted)
   if (valid.length < 2 || valid.length < answers.length) refuse('EVIDENCE_QUORUM_UNMET');
   const latest = valid.reduce((a, b) => (b.maxMs > a.maxMs ? b : a)); // evidence exists once the last answer is in
-  return { ...latest, maxSlot: Math.max(...valid.map((e) => e.maxSlot)), minSlot: Math.min(...valid.map((e) => e.minSlot)) };
+  return {
+    ...latest, maxSlot: Math.max(...valid.map((e) => e.maxSlot)), minSlot: Math.min(...valid.map((e) => e.minSlot)),
+    histories: valid.map((e) => e.history), // every provider's own, each checked against the published frame (frameAlignment)
+  };
 }
 
 /**
@@ -320,7 +329,7 @@ export async function readPumpQuorum(rpc, frame, { commitment = 'processed', now
   const { lagRetries, lagRetryMs } = { ...ENRICHER_DEFAULTS, ...limits };
   const extra = budget ?? { left: lagRetries, used: 0 }; // re-read rounds; the enricher shares ONE budget per frame
   const startMs = nowFn();
-  const readOne = (i, minContextSlot = pumpReadFloor(frame)) => readPumpAccounts({ call: (m, p) => rpc.callProvider(i, m, p) }, frame, { commitment, nowFn, minContextSlot })
+  const readOne = (i, minContextSlot = pumpReadFloor(frame)) => readPumpAccounts({ call: (m, p) => rpc.callProvider(i, m, p) }, frame, { commitment, nowFn, minContextSlot, limits })
     .then((reads) => ({ reads }), (error) => (error instanceof EvidenceRefusal ? { refusal: error.code }
       : error?.code === RPC_BELOW_MIN_CONTEXT_SLOT ? { behindFloor: error.floor ?? minContextSlot } : null));
   const outcomes = await Promise.all(Array.from({ length: rpc.providerCount }, (_, i) => readOne(i)));
@@ -389,7 +398,70 @@ export function frameAlignment(frame, evidence) {
     return { slot, post, pre: [q[0] - sol, q[1] - tok, q[2] - sol, q[3] - tok].join(':') };
   }));
   if (end !== curveStateKey(evidence.summary.curve)) return 'STREAM_TRADE_GAP'; // (b)
-  return evidence.minSlot < pumpReadFloor(frame) ? 'STALE_READ' : null; // (a)
+  if (evidence.minSlot < pumpReadFloor(frame)) return 'STALE_READ'; // (a)
+  const histories = evidence.histories;
+  if (!Array.isArray(histories) || histories.length < 2) return 'CHAIN_HISTORY_MISSING';
+  for (const h of histories) {
+    const code = chainHistoryRefusal(frame, h);
+    if (code) return code;
+  }
+  return null;
+}
+
+const sig20 = (ref) => (typeof ref === 'string' ? ref.split(':')[2] : undefined); // pf:<slot>:<signature[0..20)>:<index>
+
+/**
+ * Round 8, pure: null when one provider's curve history `{ entries, complete, curveSlot }` (getSignaturesForAddress pages,
+ * newest first) lists exactly the frame's transactions up to `curveSlot`, its curve read's slot: the successful entries
+ * there are the create and every carried trade (20-char signature prefix and slot), and the earliest successful entry
+ * of the whole history is the create at the create slot. Failed transactions change no state and are ignored.
+ */
+export function chainHistoryRefusal(frame, history) {
+  const { entries, complete, curveSlot } = history ?? {};
+  if (!Array.isArray(entries) || !Number.isSafeInteger(curveSlot)) return 'CHAIN_HISTORY_MISSING';
+  if (complete !== true) return 'CHAIN_HISTORY_TOO_LONG';
+  const want = new Map([[sig20(frame.launch.ref), frame.launch.at.slot]]);
+  for (const e of frame.events) if (e.kind === 'buy' || e.kind === 'sell') want.set(sig20(e.ref), e.at.slot);
+  const got = new Map();
+  let earliest = null;
+  for (const row of entries) {
+    if (typeof row?.signature !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(row.signature) || !Number.isSafeInteger(row.slot) ||
+        row.err === undefined) return 'CHAIN_HISTORY_MALFORMED';
+    if (row.err !== null) continue;
+    earliest = row;
+    if (row.slot > curveSlot) continue; // after the evidence point
+    if (got.has(row.signature.slice(0, 20))) return 'CHAIN_HISTORY_MALFORMED';
+    got.set(row.signature.slice(0, 20), row.slot);
+  }
+  if (earliest?.signature.slice(0, 20) !== sig20(frame.launch.ref) || earliest.slot !== frame.launch.at.slot) return 'CHAIN_HISTORY_MISMATCH';
+  if (got.size !== want.size || [...want].some(([sig, slot]) => got.get(sig) !== slot)) return 'CHAIN_HISTORY_MISMATCH';
+  return null;
+}
+
+/** The curve's confirmed signature history at >= `minContextSlot` (bounded pages; -32016 polled up to confirmWaitMs). */
+async function readCurveHistory(rpc, curve, minContextSlot, limits) {
+  const { historyPage, historyPages, confirmWaitMs, confirmPollMs } = { ...ENRICHER_DEFAULTS, ...limits };
+  const entries = [];
+  let polls = Math.ceil(confirmWaitMs / confirmPollMs);
+  for (let page = 0, before = null; page < historyPages; page++) {
+    const config = { commitment: 'confirmed', minContextSlot, limit: historyPage, ...(before ? { before } : {}) };
+    let rows;
+    for (;;) {
+      try {
+        rows = await rpc.call('getSignaturesForAddress', [curve, config]);
+        break;
+      } catch (error) {
+        if (error?.code !== RPC_BELOW_MIN_CONTEXT_SLOT) throw error;
+        if (polls-- <= 0) refuse('CHAIN_HISTORY_UNCONFIRMED');
+        await new Promise((resolve) => setTimeout(resolve, confirmPollMs));
+      }
+    }
+    if (!Array.isArray(rows) || rows.length > historyPage) refuse('CHAIN_HISTORY_MALFORMED');
+    entries.push(...rows);
+    if (rows.length < historyPage) return { entries, complete: true };
+    before = rows.at(-1)?.signature;
+  }
+  return { entries, complete: false };
 }
 
 /**
@@ -425,7 +497,7 @@ export function closedChainEnd(root, steps) {
 }
 
 /** The thin reader: one parallel round-trip (mint + curve + curve ATA, largest accounts), then one for the holder owners. */
-export async function readPumpAccounts(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), minContextSlot: pinned } = {}) {
+export async function readPumpAccounts(rpc, frame, { commitment = 'processed', nowFn = () => Date.now(), minContextSlot: pinned, limits = {} } = {}) {
   if (typeof frame.launch.bondingCurve !== 'string') refuse('CURVE_ADDRESS_MISSING');
   const { curveAta } = pumpAddresses(frame.launch); // refuses a non-canonical curve before any request
   const minContextSlot = pinned ?? pumpReadFloor(frame);
@@ -438,12 +510,20 @@ export async function readPumpAccounts(rpc, frame, { commitment = 'processed', n
   const addresses = Array.isArray(largest.value) ? largest.value.slice(0, ENRICHER_DEFAULTS.maxHolders).map((row) => row?.address) : [];
   if (!addresses.length || addresses.some((a) => typeof a !== 'string')) refuse('LARGEST_MALFORMED');
   const holdersFloor = Math.max(minContextSlot, slotOf(largest, 'LARGEST'));
-  const holders = await stamped(rpc.call('getMultipleAccounts', [addresses, { encoding: 'base64', commitment, minContextSlot: holdersFloor }]))
-    .catch((error) => { throw Object.assign(error, { floor: holdersFloor }); });
-  return { startMs, accounts, largest, holders, floor: minContextSlot, floors: [minContextSlot, minContextSlot, holdersFloor] };
+  const curveSlot = slotOf(accounts, 'MINT');
+  const [holders, history] = await Promise.all([ // round 8: the curve's history joins the holder round (no extra round trip)
+    stamped(rpc.call('getMultipleAccounts', [addresses, { encoding: 'base64', commitment, minContextSlot: holdersFloor }]))
+      .catch((error) => { throw Object.assign(error, { floor: holdersFloor }); }),
+    readCurveHistory(rpc, frame.launch.bondingCurve, Math.max(curveSlot, minContextSlot), limits),
+  ]);
+  return {
+    startMs, accounts, largest, holders, history: { ...history, curveSlot }, floor: minContextSlot,
+    floors: [minContextSlot, minContextSlot, holdersFloor],
+  };
 }
 
-const settled = (code) => code === null || code === 'TRADE_HISTORY_OVERFLOW' || code === 'STREAM_HISTORY_DROPPED'; // no read can change it
+// no read can change it (a chain-history mismatch on the newest tip is refused, not re-read: its next trade's frame follows)
+const settled = (code) => code === null || code === 'TRADE_HISTORY_OVERFLOW' || code === 'STREAM_HISTORY_DROPPED' || code?.startsWith('CHAIN_HISTORY_');
 
 /**
  * Stateful front: per-mint ordered, bounded, latest-wins; restamps decisions with one monotonic clock and hands each

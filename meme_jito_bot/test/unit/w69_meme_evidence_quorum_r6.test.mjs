@@ -5,14 +5,25 @@
  * `complete` with 9 of 11 trades. Every drop path now goes through one rule: the market's `delivered` count includes the
  * dropped trade and its frames carry `historyGap: true`, which frameAlignment refuses STREAM_HISTORY_DROPPED. Each test
  * here fails on 095cd978; each control (at or under the cap) passes on both heads. Disarmed; nothing is signed or sent.
+ * Round 8: a drop for a mint the source does not track yet (pre-create buffer overflow or eviction, a refused pre-create
+ * trade) keeps no record any more (the tombstones are gone); the enricher's chain-history check refuses such a frame
+ * (CHAIN_HISTORY_MISMATCH: the dropped trade is on chain). A drop for a TRACKED mint still gap-marks it.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { PumpCandidateSource } from '../../pump_candidate_source.mjs';
 import { base58Encode } from '../../pump_event_decoder.mjs';
-import { frameAlignment } from '../../pump_evidence_enricher.mjs';
-import { C, CREATE, DEV, ENV0, MINT, at, pct, reserves, stream, trade, verdicts } from './w69_meme_stream_fixture.mjs';
+import * as enricherModule from '../../pump_evidence_enricher.mjs';
+import { C, CREATE, DEV, ENV0, MINT, at, chainOf, honestHistories, onChain, pct, reserves, stream, trade, verdicts } from './w69_meme_stream_fixture.mjs';
+
+/** The gate with every provider's honest chain history for the frame (round 8). */
+const frameAlignment = (f, e) => enricherModule.frameAlignment(f, { ...e, histories: honestHistories(f) });
+/** The gate with the chain's true history: every note in `notes` landed on chain. */
+const onChainAlignment = (f, e, notes) => {
+  const h = { entries: onChain(notes.map((x) => ({ ...x, err: null }))), complete: true, curveSlot: Number.MAX_SAFE_INTEGER };
+  return enricherModule.frameAlignment(f, { ...e, histories: [h, h] });
+};
 
 const L = C.slot;
 const tradesOf = (f) => f.events.filter((e) => e.kind === 'buy' || e.kind === 'sell');
@@ -35,43 +46,50 @@ test('reviewer repro: ten same-slot trades before the create, net-zero tail at t
   const r = await stream({ notes: [...notes, CREATE], curve: S[8] });
   assert.ok(r.frames.length >= 1);
   for (const f of r.frames) assert.equal(f.complete, false, `a frame carrying ${tradesOf(f).length} of 11 trades`);
-  assert.equal(r.frames[0].enrichment.reason, 'STREAM_HISTORY_DROPPED');
-  assert.equal(r.frames[0].candidateSource.historyGap, true);
-  assert.equal(r.source.tradesDelivered(MINT), 11, 'the count includes the two trades the buffer dropped');
+  assert.equal(r.frames[0].enrichment.reason, 'CHAIN_HISTORY_MISMATCH', 'round 8: the two dropped trades are on chain');
+  assert.equal(r.frames[0].candidateSource.historyGap, false, 'the mint was untracked when they were dropped: no record');
 
   // controls at the cap: eight pre-create trades (the eight buys; and six buys plus the net-zero pair) complete
   const eight = await stream({ notes: [...notes.slice(0, 8), CREATE], curve: S[8] });
   assert.deepEqual(verdicts(eight), ['complete']);
   assert.equal(tradesOf(eight.frames[0]).length, 9);
   assert.equal(eight.source.tradesDelivered(MINT), 9);
+  assert.deepEqual(chainOf(eight.frames[0]).length, 9, 'create (with its dev buy) + 8 replayed trades');
   const cycle = await stream({ notes: [...notes.slice(0, 6), note(S[6], S9), note(S9, S[6]), CREATE], curve: S[6] });
   assert.deepEqual(verdicts(cycle), ['complete']);
   assert.equal(tradesOf(cycle.frames[0]).length, 9);
 });
 
 test('pure: frameAlignment refuses a frame whose history has a gap, whatever its reserves', () => {
-  const src = source();
-  const f = lastFrame(src, [...burst(), CREATE]);
+  const notes = [...burst(), CREATE];
+  const f = lastFrame(source(), notes);
   assert.equal(tradesOf(f).length, 9);
-  assert.equal(f.candidateSource.historyGap, true);
-  assert.equal(frameAlignment(f, ev(S[8])), 'STREAM_HISTORY_DROPPED', 'the 9 carried trades do reach S8: only the gap refuses');
-  assert.equal(frameAlignment({ ...f, candidateSource: { ...f.candidateSource, historyGap: undefined } }, ev(S[8])), 'STREAM_HISTORY_DROPPED', 'a frame that does not say false');
-  assert.equal(frameAlignment({ ...f, candidateSource: { ...f.candidateSource, historyGap: false } }, ev(S[8])), null, 'the flag is the only difference');
-  assert.equal(src.tradesDelivered(MINT), 11);
-  assert.equal(src.ingestLogs(note(S[8], S9, { slot: L + 1 })).frames[0].candidateSource.historyGap, true, 'a later trade never clears it');
+  assert.equal(frameAlignment(f, ev(S[8])), null, 'the 9 carried trades reach S8 and agree with a 9-trade history');
+  assert.equal(onChainAlignment(f, ev(S[8]), notes), 'CHAIN_HISTORY_MISMATCH', 'the chain holds 11: the two dropped ones refuse');
+  // a TRACKED mint's drop (a refused trade after the create) still gap-marks it, whatever its reserves and history
+  const src = source();
+  const g = lastFrame(src, [CREATE, note(DEV, S[1])]);
+  src.ingestLogs(ahead(note(S[1], S[2])));
+  const gapped = src.frameNow(MINT);
+  assert.equal(gapped.candidateSource.historyGap, true);
+  assert.equal(frameAlignment(gapped, ev(S[1])), 'STREAM_HISTORY_DROPPED', 'only the gap refuses');
+  assert.equal(frameAlignment({ ...gapped, candidateSource: { ...gapped.candidateSource, historyGap: undefined } }, ev(S[1])), 'STREAM_HISTORY_DROPPED', 'a frame that does not say false');
+  assert.equal(frameAlignment({ ...gapped, candidateSource: { ...gapped.candidateSource, historyGap: false } }, ev(S[1])), null, 'the flag is the only difference');
+  assert.equal(src.ingestLogs(note(S[1], S[3], { slot: L + 1 })).frames[0].candidateSource.historyGap, true, 'a later trade never clears it');
+  assert.equal(frameAlignment(g, ev(S[1])), null, 'control: the frame before the drop');
   const control = lastFrame(source(), [...burst().slice(0, 8), CREATE]);
   assert.equal(frameAlignment(control, ev(S[8])), null, 'control: eight buffered trades replay and align');
 });
 
-test('orphan-mint eviction: a mint whose buffered trade is evicted by 1,024 newer mints opens with a gap', () => {
+test('orphan-mint eviction: a mint whose buffered trade is evicted by 1,024 newer mints never aligns with the chain', () => {
   const others = (k) => Array.from({ length: k }, (_, i) => note(DEV, S[1], { mint: key(3, i + 1) }));
-  for (const [count, gap] of [[1_024, true], [1_023, false]]) {
+  for (const [count, evicted] of [[1_024, true], [1_023, false]]) {
     const src = source();
-    const f = lastFrame(src, [note(DEV, S[1]), ...others(count), CREATE]);
-    assert.equal(src.tradesDelivered(MINT), 2, `${count} newer mints: dev buy + the buffered (or evicted) trade`);
-    if (gap) {
-      assert.equal(f.candidateSource.historyGap, true);
-      assert.equal(frameAlignment(f, ev(DEV)), 'STREAM_HISTORY_DROPPED', 'the dev buy alone reaches DEV: only the gap refuses');
+    const lost = note(DEV, S[1]);
+    const f = lastFrame(src, [lost, ...others(count), CREATE]);
+    if (evicted) {
+      assert.equal(src.tradesDelivered(MINT), 1, 'untracked when evicted: no record (round 8)');
+      assert.equal(onChainAlignment(f, ev(DEV), [CREATE, lost]), 'CHAIN_HISTORY_MISMATCH', 'the evicted trade is on chain');
     } else {
       assert.equal(tradesOf(f).length, 2);
       assert.equal(frameAlignment(f, ev(S[1])), null, 'control: the buffered trade is replayed and the frame aligns');
@@ -114,25 +132,20 @@ test('a decoded trade the source refuses (CLOCK_AHEAD) is lost: gap on a tracked
   const ctl = source();
   lastFrame(ctl, [CREATE, note(DEV, S[1])]);
   assert.equal(frameAlignment(ctl.frameNow(MINT), ev(S[1])), null, 'control: the same trade accepted');
-  // before the create: the tombstone waits while a create could still replay the lost trade
+  // before the create: no record (round 8); the chain history refuses the create frame instead
   const pre = source();
-  pre.ingestLogs(ahead(note(DEV, S[1])));
-  assert.equal(lastFrame(pre, [CREATE]).candidateSource.historyGap, true);
-  // ...and is pruned once every create at or before its slot is STALE_SLOT (maxSlotLag 8)
-  const stale = source();
-  stale.ingestLogs(ahead(note(DEV, S[1])));
-  stale.onSlot(L + 9);
-  stale.ingestLogs(ahead(note(DEV, S[1], { mint: key(3, 9), slot: L + 9 })));
-  assert.equal(stale.getStats().lostTombstones, 1, 'only the fresh one is kept');
+  const refusedPre = ahead(note(DEV, S[1]));
+  pre.ingestLogs(refusedPre);
+  const f = lastFrame(pre, [CREATE]);
+  assert.equal(f.candidateSource.historyGap, false);
+  assert.equal(onChainAlignment(f, ev(DEV), [CREATE, refusedPre]), 'CHAIN_HISTORY_MISMATCH');
 });
 
-test('tombstone cap: evicting a live tombstone (8,193 lost mints in the window) opens every create at or before its slot with a gap', () => {
-  for (const [count, gap] of [[8_193, true], [8_192, false]]) {
-    const src = source();
-    for (let i = 0; i < count; i++) src.ingestLogs(ahead(note(DEV, S[1], { mint: key(5, i + 1) })));
-    assert.equal(src.getStats().lostTombstones, Math.min(count, 8_192));
-    const f = lastFrame(src, [CREATE]);
-    assert.equal(f.candidateSource.historyGap, gap, `${count} lost mints`);
-    assert.equal(src.tradesDelivered(MINT), 1, 'the create\'s own dev buy: mint C itself lost nothing');
-  }
+test('round 8 (P3): no tombstone cap any more: 8,193 lost unrelated mints never gap-mark a fresh mint', () => {
+  const src = source();
+  for (let i = 0; i < 8_193; i++) src.ingestLogs(ahead(note(DEV, S[1], { mint: key(5, i + 1) })));
+  const f = lastFrame(src, [CREATE]);
+  assert.equal(f.candidateSource.historyGap, false);
+  assert.equal(src.tradesDelivered(MINT), 1, 'the create\'s own dev buy: mint C itself lost nothing');
+  assert.equal(frameAlignment(f, ev(DEV)), null, 'its own (honest) history aligns');
 });

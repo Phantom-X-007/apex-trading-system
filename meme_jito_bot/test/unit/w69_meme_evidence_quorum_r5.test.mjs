@@ -13,10 +13,12 @@ import test from 'node:test';
 import { fastShield } from '../../fast_shield.mjs';
 import { PumpCandidateSource } from '../../pump_candidate_source.mjs';
 import * as enricherModule from '../../pump_evidence_enricher.mjs';
-import { C, CREATE, DEV, ENV0, S1, S2, addr, midRead, stream, trade, verdicts, whenReads } from './w69_meme_stream_fixture.mjs';
+import { C, CREATE, DEV, ENV0, S1, S2, addr, honestHistories, midRead, stream, trade, verdicts, whenReads } from './w69_meme_stream_fixture.mjs';
 
 const L = C.slot;
-const { frameAlignment, curveStateKey } = enricherModule;
+const { curveStateKey } = enricherModule;
+/** The gate with every provider's honest chain history for the frame (round 8; the history check has its own suite). */
+const frameAlignment = (f, e) => enricherModule.frameAlignment(f, { ...e, histories: honestHistories(f) });
 const tradesOf = (f) => f.events.filter((e) => e.kind === 'buy' || e.kind === 'sell');
 const requests = (r) => [...r.rpc.fetcher.requests.values()].reduce((a, b) => a + b, 0);
 const ev = (state, minSlot = L) => ({ minSlot, summary: { curve: Object.fromEntries(Object.entries(state).map(([k, v]) => [k, v.toString()])) } });
@@ -98,11 +100,11 @@ test('F2: a same-slot peer buy received while the create frame reads (providers 
   assert.ok(fastShield(live.frames[0]).risks.includes('same_block_bundle'), 'the signal the dc16a15c complete frame lacked');
 });
 
-test('F2 gate: #emit refuses STREAM_TIP_MOVED when a newer trade is received but cannot be linked yet', async () => {
+test('F2 gate: #emit refuses (round 8: the chain history names it) when a newer trade is received but cannot be linked yet', async () => {
   // the newer trade starts from a state the chain has not reached (its predecessor is late): no newest-tip frame exists
   const r = await stream({ notes: [CREATE, midRead(trade(S1, S2))], curve: DEV, enricherOptions: { lagRetryMs: 5, streamWaitMs: 20 } });
   assert.equal(r.frames[0].complete, false);
-  assert.equal(r.frames[0].enrichment.reason, 'STREAM_TIP_MOVED');
+  assert.equal(r.frames[0].enrichment.reason, 'CHAIN_HISTORY_MISMATCH'); // the newer trade is on chain (round 8; was STREAM_TIP_MOVED)
   assert.equal(tradesOf(r.frames[0]).length, 1);
   assert.equal(r.frames.some((f) => f.complete), false);
 });
@@ -110,24 +112,24 @@ test('F2 gate: #emit refuses STREAM_TIP_MOVED when a newer trade is received but
 // ---------------------------------------------------------------------------------------------------------------------
 // Finding 3 (P2): one re-read budget per frame
 // ---------------------------------------------------------------------------------------------------------------------
-test('F3: the static burst replay uses at most 1 + lagRetries quorum rounds (3 reads per provider per round)', async () => {
+test('F3: the static burst replay uses at most 1 + lagRetries quorum rounds (4 reads per provider per round)', async () => {
   let release;
   const released = new Promise((r) => { release = r; });
   let sendFirst;
   const b1 = { ...trade(DEV, S1), when: async (c) => { sendFirst = c.deliver; await released; } };
-  const b2 = { ...trade(S1, S2), when: async (c) => { await whenReads(c.rpc, 6, 15); sendFirst(); c.deliver(); release(); } };
+  const b2 = { ...trade(S1, S2), when: async (c) => { await whenReads(c.rpc, 8, 15); sendFirst(); c.deliver(); release(); } };
   const r = await stream({ notes: [CREATE, b1, b2], curve: S1, enricherOptions: { lagRetryMs: 5 } });
   assert.deepEqual(verdicts(r), ['STALE_READ']);
   const { lagRetries } = enricherModule.ENRICHER_DEFAULTS;
-  assert.ok(requests(r) <= (1 + lagRetries) * 3 * 2, `${requests(r)} requests > ${(1 + lagRetries)} rounds`);
+  assert.ok(requests(r) <= (1 + lagRetries) * 4 * 2, `${requests(r)} requests > ${(1 + lagRetries)} rounds`);
 
   const peer = await stream({ notes: [CREATE, midRead(trade(DEV, S1, { user: addr(98) }))], curve: DEV, enricherOptions: { lagRetryMs: 5 } });
-  assert.ok(requests(peer) <= (1 + lagRetries) * 3 * 2, `F2 path: ${requests(peer)} requests`);
+  assert.ok(requests(peer) <= (1 + lagRetries) * 4 * 2, `F2 path: ${requests(peer)} requests`);
 });
 
 test('F3 control: an honest in-step frame still uses one round', async () => {
   const r = await stream({ notes: [CREATE], curve: DEV });
   assert.deepEqual(verdicts(r), ['complete']);
-  assert.equal(requests(r), 3 * 2);
+  assert.equal(requests(r), 4 * 2); // accounts + largest + holders + curve history
   assert.equal(r.frames[0].candidateSource.curveTip.state, curveStateKey(DEV));
 });

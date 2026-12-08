@@ -8,7 +8,7 @@ export const BPS = 10_000n;
 export const DAY_MS = 86_400_000;
 const METHODS = new Set([
   'getSlot', 'getLatestBlockhash', 'getAccountInfo', 'getMultipleAccounts', 'getTokenLargestAccounts',
-  'getRecentPrioritizationFees', 'simulateTransaction',
+  'getRecentPrioritizationFees', 'simulateTransaction', 'getSignaturesForAddress',
 ]);
 const LAUNCHPADS = new Map([
   ['solana', new Set(['pump.fun', 'letsbonk'])],

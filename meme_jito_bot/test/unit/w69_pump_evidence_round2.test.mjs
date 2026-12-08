@@ -15,7 +15,7 @@ import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_de
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID, pumpAddresses } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress, findProgramAddress, isOnCurve, legendre, legendreLadder } from '../../solana_pda.mjs';
 import { mirroredProviders } from './w69_two_provider_mirror.mjs';
-import { frameTo, reserves } from './w69_meme_stream_fixture.mjs';
+import { HONEST, chainOf, frameTo, reserves } from './w69_meme_stream_fixture.mjs';
 
 const ENV0 = { MEME_JITO_LIVE_ARMED: '0' };
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -77,7 +77,7 @@ function chain({ accounts, accounts2 = accounts, largest, slots = {}, calls = []
       const state = multi++ === 0 ? accounts : accounts2;
       return { context: { slot: multi === 1 ? s.mint : s.holders }, value: params[0].map((a) => state.get(a) ?? null) };
     },
-  }), { calls });
+  }, { history: () => chainOf(HONEST.frame) }), { calls }); // round 8: the frame under test is the whole chain
 }
 /** Token accounts `[address, owner, amount]` -> account map entries + the largest list (sorted as the RPC sorts). */
 function holdersOf(rows) {

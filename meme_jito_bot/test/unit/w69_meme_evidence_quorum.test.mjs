@@ -14,7 +14,7 @@ import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_de
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress } from '../../solana_pda.mjs';
 import { SolTransportDown, createSolanaNode, createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
-import { frameTo, reserves } from './w69_meme_stream_fixture.mjs';
+import { frameTo, reserves, withHistory } from './w69_meme_stream_fixture.mjs';
 
 const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -60,7 +60,7 @@ const setRows = (rows) => (m) => {
 };
 const URLS = ['https://rpc.provider-a.invalid/k', 'https://rpc.provider-b.invalid/k', 'https://rpc.provider-c.invalid/k'];
 const rpcOver = (nodes, urls = URLS) => {
-  const fetcher = solanaFetch(new Map(nodes.map((n, i) => [urls[i], n])));
+  const fetcher = solanaFetch(new Map(nodes.map((n, i) => [urls[i], withHistory(n)])));
   return Object.assign(new ReadOnlyRpc(urls.slice(0, nodes.length), { env: ENV0, fetcher }), { fetcher });
 };
 async function enrich(rpc, { frames = [FRAME] } = {}) {
@@ -214,7 +214,7 @@ test('the enricher itself refuses a one-provider transport per frame (no single-
 test('providers are read in parallel: every provider\'s first round is in flight before any answer returns', async () => {
   const w = world();
   const nodes = [solPersona.honest(w), solPersona.honest(w), solPersona.honest(w)];
-  const inner = solanaFetch(new Map(nodes.map((n, i) => [URLS[i], n])));
+  const inner = solanaFetch(new Map(nodes.map((n, i) => [URLS[i], withHistory(n)])));
   let inFlight = 0;
   let peak = 0;
   const fetcher = async (url, init) => {

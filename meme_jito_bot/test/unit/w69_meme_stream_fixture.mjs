@@ -10,9 +10,9 @@ import { readFileSync } from 'node:fs';
 import { ReadOnlyRpc } from '../../meme_rpc_jito.mjs';
 import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
-import { BONDING_CURVE_DISCRIMINATOR, TOKEN_2022_PROGRAM_ID } from '../../pump_evidence_enricher.mjs';
+import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress } from '../../solana_pda.mjs';
-import { createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
+import { SolRpcError, createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
 
 export const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
 export const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -94,7 +94,9 @@ export function trade(from, to, { slot = C.slot, user = addr(70 + sigSeed), rece
     return `Program data: ${bytes.toString('base64')}`;
   });
   assert.equal(rewritten, 1, 'exactly one TradeEvent rewritten');
-  return { signature: base58Encode(Buffer.alloc(64, sigSeed++)), slot, logs, receivedAtMs };
+  const signature = base58Encode(Buffer.alloc(64, sigSeed++));
+  FULL_SIG.set(signature.slice(0, 20), signature);
+  return { signature, slot, logs, receivedAtMs };
 }
 export const CREATE = { signature: C.signature, slot: C.slot, logs: C.logMessages, receivedAtMs: at() };
 /**
@@ -108,13 +110,84 @@ export function frameTo(state, { slot = C.slot + 1, createAtMs = at(), receivedA
   return src.ingestLogs({ ...trade(DEV, state, { slot, receivedAtMs }), err: null }).frames[0];
 }
 
+/**
+ * Round 8 chain history. FULL_SIG: every signature a fixture made, by its 20-char prefix (the frame's refs carry the
+ * prefix). `chainOf(frame)`: the honest getSignaturesForAddress rows for a frame that IS the chain's whole history
+ * (newest first). `onChain(notes)`: the rows for notes that landed on chain (the ones naming mint C).
+ */
+export const FULL_SIG = new Map([[C.signature.slice(0, 20), C.signature]]);
+const row = (signature, slot) => ({ signature, slot, err: null, memo: null, blockTime: C.blockTime, confirmationStatus: 'confirmed' });
+export function chainOf(frame) {
+  const txs = new Map();
+  for (const e of [frame.launch, ...frame.events.filter((x) => x.kind === 'buy' || x.kind === 'sell')]) {
+    const p = e.ref.split(':')[2];
+    if (!txs.has(p)) txs.set(p, row(FULL_SIG.get(p) ?? p.padEnd(64, '1'), e.at.slot));
+  }
+  return [...txs.values()].reverse().sort((a, b) => b.slot - a.slot);
+}
+const MINT_BYTES = base58Decode(MINT, 32);
+const namesMint = (n) => (n.logs ?? []).some((l) => l.startsWith('Program data: ') && Buffer.from(l.slice(14), 'base64').includes(MINT_BYTES));
+export function onChain(notes, ledger = []) {
+  for (const n of notes) if (n?.signature && n.err == null && namesMint(n) && !ledger.some((r) => r.signature === n.signature)) ledger.unshift(row(n.signature, n.slot));
+  const created = (r) => (r.signature === C.signature ? 1 : 0); // on chain a create precedes every trade of its slot
+  ledger.sort((a, b) => b.slot - a.slot || created(a) - created(b));
+  return ledger;
+}
+/**
+ * The frame a direct enricher test is proving, when its world names no `history`: the last frame submitted to any
+ * enricher in this test file is the chain's whole history (a test-only wrapper; the enricher itself is unchanged).
+ */
+export const HONEST = { frame: null };
+/** Two providers' honest histories for `frame` as the enricher hands them to frameAlignment (pure tests). */
+export const honestHistories = (frame, curveSlot = Number.MAX_SAFE_INTEGER) => {
+  const h = { entries: chainOf(frame), complete: true, curveSlot };
+  return [h, h];
+};
+const submit = PumpEvidenceEnricher.prototype.submit;
+PumpEvidenceEnricher.prototype.submit = function honestSubmit(frame) {
+  HONEST.frame = frame;
+  return submit.call(this, frame);
+};
+
 export const world = (curve, headSlot = HEAD) => createSolanaWorld({
   headSlot,
   accounts: new Map([[MINT, ACC.mint_v2_c.account], [CURVE, curve], ...ROWS.map(([a, owner, amount]) => [a, tokenAccount(owner, amount)])]),
 });
+/**
+ * A node that also answers getSignaturesForAddress from its world's `history` (rows, or (node tip) => rows; mint C's
+ * curve only; without one, HONEST.frame's own history for its curve), confirmed at the node's own tip, unless a node
+ * hook answers the method itself: -32016 below minContextSlot, rows past the tip not yet listed.
+ */
+export const withHistory = (node) => {
+  let seen = 0; // the highest context slot this node has answered at: its history reaches at least that far
+  return {
+  ...node,
+  rpc: async (method, params = []) => {
+    if (method !== 'getSignaturesForAddress') {
+      const out = await node.rpc(method, params);
+      if (Number.isSafeInteger(out?.context?.slot)) seen = Math.max(seen, out.context.slot);
+      return out;
+    }
+    try {
+      return await node.rpc(method, params); // a node hook that answers the method itself wins
+    } catch (error) {
+      if (error?.code !== -32601) throw error;
+    }
+    const tip = Math.max(seen, await node.rpc('getSlot', []));
+    const [address, opts = {}] = params;
+    if (opts.minContextSlot > tip) throw new SolRpcError(-32016, 'Minimum context slot has not been reached');
+    const h = node.view.world.history;
+    let rows = h !== undefined ? (address === CURVE ? (typeof h === 'function' ? h(tip) : h) : [])
+      : HONEST.frame?.launch.bondingCurve === address ? chainOf(HONEST.frame) : [];
+    rows = rows.filter((r) => r.slot <= tip);
+    if (opts.before) rows = rows.slice(rows.findIndex((r) => r.signature === opts.before) + 1);
+    return rows.slice(0, opts.limit ?? 1_000);
+  },
+  };
+};
 export const URLS = ['https://rpc.provider-a.invalid/k', 'https://rpc.provider-b.invalid/k'];
 export const rpcOver = (nodes) => {
-  const fetcher = solanaFetch(new Map(nodes.map((n, i) => [URLS[i], n])));
+  const fetcher = solanaFetch(new Map(nodes.map((n, i) => [URLS[i], withHistory(n)])));
   return Object.assign(new ReadOnlyRpc(URLS.slice(0, nodes.length), { env: ENV0, fetcher }), { fetcher });
 };
 
@@ -138,7 +211,7 @@ export const whenReads = (rpc, n, afterMs = 0) => new Promise((resolve) => {
  * ctx.send(note) delivers any other note, for a burst).
  * `curve`: reserves, or slot -> reserves for a curve that moves with the slot read.
  */
-export async function stream({ notes, curve, nodes = null, enricherOptions = {}, sourceOptions = {}, headSlot = HEAD }) {
+export async function stream({ notes, curve, nodes = null, enricherOptions = {}, sourceOptions = {}, headSlot = HEAD, chain = [] }) {
   FakeWS.all = [];
   const frames = [];
   const deliveredSigs = []; // every logs notification delivered, in order
@@ -146,6 +219,7 @@ export async function stream({ notes, curve, nodes = null, enricherOptions = {},
   let readNow = at(300);
   const w = world(curveAccount(typeof curve === 'function' ? curve(headSlot) : curve), headSlot);
   if (typeof curve === 'function') w.canon.accounts.set(CURVE, (slot) => curveAccount(curve(slot)));
+  w.history = onChain([...notes, ...chain]); // every listed note (and `chain`: never delivered) is on chain from the start
   const rpc = rpcOver(nodes ? nodes(w) : [solPersona.honest(w), solPersona.honest(w)]);
   const factory = createPumpRelayStreamFactory({
     env: ENV0, rpc, enricherOptions: { nowFn: () => (readNow += 7), ...enricherOptions }, sourceOptions,
@@ -154,7 +228,7 @@ export async function stream({ notes, curve, nodes = null, enricherOptions = {},
   const s = await factory({ endpoint: 'wss://logs.example.invalid/ws', onData: (d) => { if (d.memeFrame) { frames.push(d.memeFrame); deliveredAt.push(deliveredSigs.length); } } });
   const ws = FakeWS.all[0];
   const slotNote = (slot) => ws.msg({ jsonrpc: '2.0', method: 'slotNotification', params: { subscription: 12, result: { slot, parent: slot - 1, root: slot - 32 } } });
-  const deliver = (n) => deliveredSigs.push(n.signature) && ws.msg({ jsonrpc: '2.0', method: 'logsNotification', params: { subscription: 11, result: { context: { slot: n.slot }, value: { signature: n.signature, err: null, logs: n.logs } } } });
+  const deliver = (n) => onChain([n], w.history) && deliveredSigs.push(n.signature) && ws.msg({ jsonrpc: '2.0', method: 'logsNotification', params: { subscription: 11, result: { context: { slot: n.slot }, value: { signature: n.signature, err: null, logs: n.logs } } } });
   try {
     ws.emit('open');
     for (const req of ws.sent) ws.msg({ jsonrpc: '2.0', id: req.id, result: req.method === 'logsSubscribe' ? 11 : 12 });

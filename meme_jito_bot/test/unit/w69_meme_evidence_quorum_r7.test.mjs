@@ -6,6 +6,9 @@
  * gap-marked, and an in-flight frame of an evicted mint is refused STREAM_HISTORY_DROPPED. P2: a frame whose history the
  * frame itself (or the source) already marks incomplete is refused before any RPC read. Each repro fails on da3972ef;
  * each control passes on both heads. Disarmed; nothing is signed or sent.
+ * Round 8: the tombstones are gone. The relay no longer tries to prove completeness from its bounded memory; the
+ * enricher's chain-history check (getSignaturesForAddress on >= 2 providers) refuses a replayed create's short frame
+ * CHAIN_HISTORY_MISMATCH. The in-flight (untracked) refusal and the pre-read refusal of a gap-marked frame stay.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -13,7 +16,8 @@ import test from 'node:test';
 import { PumpCandidateSource } from '../../pump_candidate_source.mjs';
 import { base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
 import { solPersona } from '../../../tests/node/live_input_attack_sim_solana.mjs';
-import { C, CREATE, CURVE, DEV, ENV0, MINT, at, curveAccount, pct, reserves, stream, trade } from './w69_meme_stream_fixture.mjs';
+import { PumpEvidenceEnricher } from '../../pump_evidence_enricher.mjs';
+import { C, CREATE, CURVE, DEV, ENV0, MINT, at, curveAccount, pct, reserves, rpcOver, stream, trade, world } from './w69_meme_stream_fixture.mjs';
 
 const L = C.slot;
 const tradesOf = (f) => f.events.filter((e) => e.kind === 'buy' || e.kind === 'sell');
@@ -48,10 +52,10 @@ test('P1 reviewer repro: an evicted market\'s replayed create never publishes co
   const frames = ofC(r);
   assert.ok(frames.length >= 1);
   for (const f of frames) assert.equal(f.complete, false, `complete with ${tradesOf(f).length} of 3 delivered trades`);
-  assert.ok(frames.every((f) => ['STREAM_HISTORY_DROPPED', 'STREAM_TIP_MOVED'].includes(f.enrichment.reason)), frames.map((f) => f.enrichment.reason).join());
+  const reasons = frames.map((f) => f.enrichment.reason);
+  assert.ok(reasons.every((x) => ['STREAM_HISTORY_DROPPED', 'STREAM_TIP_MOVED', 'CHAIN_HISTORY_MISMATCH'].includes(x)), reasons.join());
+  assert.ok(reasons.includes('CHAIN_HISTORY_MISMATCH'), 'round 8: the 1-trade frame of the replayed create is refused by the chain history');
   assert.equal(r.stats.source.marketsEvicted, 2, 'C evicted by the other create, then the other by the replayed create');
-  assert.equal(r.source.frameNow(MINT).candidateSource.historyGap, true, 'the replayed create re-opens the mint gap-marked');
-  assert.ok(r.source.tradesDelivered(MINT) >= 3, 'the count survives the eviction (the replayed dev buy counts again)');
 });
 
 test('P1 controls: keeping the market (maxMarkets 2) or the signature (no dedup ageing) refuse the replay; only 3-trade frames complete', async () => {
@@ -72,40 +76,41 @@ test('P1 controls: keeping the market (maxMarkets 2) or the signature (no dedup 
 test('P1: an in-flight frame of a market evicted before it publishes is refused STREAM_HISTORY_DROPPED (no tracked count)', async () => {
   const gone = await stream({ notes: repro().slice(0, -1), curve: DEV, sourceOptions: { maxMarkets: 1, dedupCapacity: 16 } });
   assert.ok(ofC(gone).length >= 1);
-  for (const f of ofC(gone)) assert.equal(f.enrichment.reason, 'STREAM_HISTORY_DROPPED', 'the in-flight frame and the queued one');
+  // round 8: the in-flight frame may be refused by the chain history first (the buy and sell are on chain); the queued
+  // one (evicted before its read) is refused before any read
+  const reasons = ofC(gone).map((f) => f.enrichment.reason);
+  assert.ok(reasons.every((x) => x === 'STREAM_HISTORY_DROPPED' || x === 'CHAIN_HISTORY_MISMATCH'), reasons.join());
+  assert.ok(reasons.includes('STREAM_HISTORY_DROPPED'), reasons.join());
 });
 
-test('P1 unit: an evicted market is a tombstone with its full count; its replayed create re-opens it gap-marked; a stale one is pruned', () => {
+test('P1 unit (round 8): an evicted market keeps no record; its replayed create re-opens it fresh (the chain history refuses it)', () => {
   const src = new PumpCandidateSource({ env: ENV0, maxMarkets: 1, dedupCapacity: 16 });
   for (const x of repro().slice(0, 4)) src.ingestLogs(x);
-  assert.equal(src.tradesDelivered(MINT), undefined, 'evicted: no tracked count, so no frame of it is current');
-  assert.equal(src.getStats().lostTombstones, 1);
+  assert.equal(src.tradesDelivered(MINT), undefined, 'evicted: no tracked count, so no in-flight frame of it is current');
   for (const x of repro().slice(4)) src.ingestLogs(x);
-  assert.equal(src.tradesDelivered(MINT), 4, 'tombstone 3 + the replayed dev buy');
-  assert.equal(src.frameNow(MINT).candidateSource.historyGap, true);
-  const stale = new PumpCandidateSource({ env: ENV0, maxMarkets: 1, dedupCapacity: 16 });
-  for (const x of repro().slice(0, 4)) stale.ingestLogs(x);
-  stale.onSlot(L + 9); // every create at or before L is now STALE_SLOT: no replay can arrive
-  stale.ingestLogs({ ...createOther(), slot: L + 9, err: null });
-  assert.equal(stale.getStats().lostTombstones, 0, 'C\'s tombstone (and the evicted other mint\'s, also at L) pruned');
-  assert.equal(stale.ingestLogs({ ...CREATE, signature: sig(), err: null, receivedAtMs: at(700) }).reason, 'STALE_SLOT', 'no create for C can arrive any more');
+  assert.equal(src.tradesDelivered(MINT), 1, 'the replayed dev buy only: bounded memory cannot prove completeness');
+  assert.equal(src.frameNow(MINT).candidateSource.historyGap, false);
+  assert.equal('lostTombstones' in src.getStats(), false, 'no tombstones');
 });
 
 test('P2: a gap-marked frame is refused STREAM_HISTORY_DROPPED before any RPC read, whatever the providers say', async () => {
-  // round 6's overflow fixture: ten pre-create trades, the buffer holds eight -> every frame of C is gap-marked
-  const S = [DEV, ...Array.from({ length: 8 }, (_, i) => reserves(pct(7_000 - 100 * i)))];
-  const S9 = reserves(pct(6_000));
-  const notes = [...S.slice(1).map((s, i) => note(S[i], s)), note(S[8], S9), note(S9, S[8]), CREATE].map((x) => ({ err: null, ...x }));
-  const mismatch = (w) => [solPersona.forked(w, { edit: (m) => m.set(CURVE, curveAccount(S9)) }), solPersona.honest(w)];
-  for (const [name, opts] of [['agreeing', { curve: S[8] }], ['mismatched', { curve: S[8], nodes: mismatch }], ['wrong state', { curve: DEV }]]) {
-    const r = await stream({ notes, ...opts });
-    assert.deepEqual(ofC(r).map((f) => f.enrichment.reason), ['STREAM_HISTORY_DROPPED'], name);
-    assert.equal(requests(r), 0, `${name}: no RPC read for a history no read can complete`);
+  // a tracked mint's trade dropped STALE_SLOT (round 8: gap-marks the mint), then a fresh trade: its frame is gap-marked
+  const src = new PumpCandidateSource({ env: ENV0 });
+  src.ingestLogs({ ...CREATE, err: null });
+  src.onSlot(L + 10);
+  assert.equal(src.ingestLogs({ ...note(DEV, S1, { slot: L + 1 }), err: null }).reason, 'STALE_SLOT');
+  const gapped = src.ingestLogs({ ...note(DEV, S1, { slot: L + 10 }), err: null }).frames[0];
+  assert.equal(gapped.candidateSource.historyGap, true);
+  const w = world(curveAccount(S1), L + 10);
+  for (const [name, nodes] of [['agreeing', [solPersona.honest(w), solPersona.honest(w)]], ['mismatched', [solPersona.forked(w, { edit: (m) => m.set(CURVE, curveAccount(DEV)) }), solPersona.honest(w)]]]) {
+    const rpc = rpcOver(nodes);
+    const out = [];
+    const enricher = new PumpEvidenceEnricher({ rpc, env: ENV0, headSlotFn: () => L + 10, onFrame: (f) => out.push(f) });
+    enricher.submit(gapped);
+    await enricher.idle();
+    assert.deepEqual(out.map((f) => f.enrichment.reason), ['STREAM_HISTORY_DROPPED'], name);
+    assert.equal([...rpc.fetcher.requests.values()].reduce((a, b) => a + b, 0), 0, `${name}: no RPC read for a history no read can complete`);
   }
-  // control: eight pre-create trades (at the buffer cap) are read and complete
-  const ok = await stream({ notes: [...notes.slice(0, 8), CREATE].map((x) => ({ err: null, ...x })), curve: S[8] });
-  assert.deepEqual(ofC(ok).map((f) => f.complete), [true]);
-  assert.ok(requests(ok) > 0);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

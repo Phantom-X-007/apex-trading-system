@@ -32,13 +32,12 @@
  *     MEME_JITO_RPC_URLS set, the relay stream factory passes every frame through pump_evidence_enricher.mjs (real mint /
  *     curve / holder reads) before the relay, feed and runner shield; a frame it cannot prove stays without evidence.
  *   - Memory is bounded: dedup FIFO (`dedupCapacity`), market LRU (`maxMarkets`), per-market trade cap
- *     (`maxEventsPerMarket`; never a ring: past it the frames say historyOverflow), pre-create buffer and mint
- *     tombstones, latency ring (4096 samples), message / line caps in the transport and decoder.
- *   - Round 7: a mint's completeness record (`delivered`, `gap`) outlives every bounded structure. A market evicted from
- *     the LRU becomes a tombstone with its full count, like a trade lost before its create (see #tombstone), so a
- *     replayed create (dedup aged out) re-opens it gap-marked and no complete frame for that mint can ever follow; a
- *     tombstone itself evicted past its cap raises lostFloor (fail closed). An in-flight frame of an evicted market
- *     has no tracked count (`tradesDelivered` undefined) and the enricher refuses it STREAM_HISTORY_DROPPED.
+ *     (`maxEventsPerMarket`; never a ring: past it the frames say historyOverflow), pre-create buffer, latency ring
+ *     (4096 samples), message / line caps in the transport and decoder.
+ *   - Round 8: completeness is never proven from this bounded memory (an evicted market, an aged-out dedup entry or a
+ *     dropped notification forgets a trade). The enricher proves it from chain history on >= 2 providers (see
+ *     frameAlignment). As defence in depth, a trade this source receives for a TRACKED mint but cannot carry
+ *     (STALE_SLOT, refused, over a buffer, before its create) gap-marks that mint for good (`historyGap`).
  *
  * Failure modes: disconnect -> reconnect with capped exponential backoff + jitter, `gaps` counted, nothing back-filled;
  * idle socket (no message for `idleTimeoutMs`) -> forced reconnect; malformed / partial / truncated -> tx refused;
@@ -80,7 +79,6 @@ const PROVIDERS = new Set(['yellowstone', 'helius-laserstream', 'relay']);
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const LATENCY_SAMPLES = 4_096;
 const [ORPHAN_MINTS, ORPHAN_TXS] = [1_024, 8]; // trades seen before their create: bounded FIFO by mint, txs per mint
-const LOST_MINTS = 8_192; // tombstones of untracked mints (lost trade or evicted market), pruned once no create could replay them
 /** Trades among decoded events (a zero-quantity trade moves nothing and is never carried). */
 const tradeCount = (events) => events.reduce((k, { name, fields: f }) =>
   k + ((name === 'TradeEvent' && f.token_amount !== 0n) || (name === 'PostCompleteBuyEvent' && f.base_out !== 0n) ? 1 : 0), 0);
@@ -170,8 +168,6 @@ export class PumpCandidateSource {
     this.onFrame = typeof onFrame === 'function' ? onFrame : null;
     this.seen = new BoundedSet(boundedInt(dedupCapacity, 'dedupCapacity', 16, 10_000_000));
     this.orphans = new Map(); // mint -> [{ note, receivedAtMs, events }] delivered before the mint's create
-    this.lostBefore = new Map(); // mint -> { trades, slot }: untracked mints the source delivered for (see #tombstone)
-    this.lostFloor = -1; // a tombstone evicted while live: every create at or before this slot opens with a gap
     this.chainWaiters = new Set();
     this.markets = new Map(); // mint -> market (insertion order = LRU order)
     this.headSlot = 0;
@@ -217,7 +213,10 @@ export class PumpCandidateSource {
     if (this.seen.has(note.signature)) return this.#refuse('DUPLICATE');
     this.seen.add(note.signature);
     this.onSlot(note.slot);
-    if (this.headSlot - note.slot > this.maxSlotLag) return this.#refuse('STALE_SLOT');
+    if (this.headSlot - note.slot > this.maxSlotLag) {
+      try { this.#lostEvents(extract(), note.slot); } catch { /* undecodable: names no mint */ }
+      return this.#refuse('STALE_SLOT');
+    }
     const started = process.hrtime.bigint();
     let events;
     try {
@@ -235,11 +234,7 @@ export class PumpCandidateSource {
     try {
       plan = this.#plan(events, note, receivedAtMs);
     } catch (error) {
-      const byMint = new Map(); // a received trade refused here is lost to its mint's history, never silently
-      for (const e of events) {
-        if (e.name !== 'CreateEvent' && typeof e.fields?.mint === 'string') byMint.set(e.fields.mint, (byMint.get(e.fields.mint) ?? 0) + tradeCount([e]));
-      }
-      for (const [mint, trades] of byMint) this.#lost(mint, trades, note.slot);
+      this.#lostEvents(events); // a received trade refused here is lost to its mint's history, never silently
       return this.#refuse(error instanceof Refusal ? error.code : 'INTERNAL_ERROR'); // never thrown into the socket listener
     }
     this.stats.txAccepted++;
@@ -371,10 +366,8 @@ export class PumpCandidateSource {
     this.markets.delete(mint);
     this.markets.set(mint, market);
     while (this.markets.size > this.maxMarkets) {
-      const [old, gone] = this.markets.entries().next().value;
-      this.markets.delete(old);
+      this.markets.delete(this.markets.keys().next().value);
       this.stats.marketsEvicted++;
-      this.#tombstone(old, gone.delivered, gone.lastSlot); // its count outlives the market (round 7)
     }
   }
 
@@ -397,7 +390,7 @@ export class PumpCandidateSource {
         continue;
       }
       if (change.lost !== undefined) {
-        this.#lost(change.mint, change.lost, note.slot);
+        this.#lost(change.mint, change.lost);
         continue;
       }
       if (change.replayed && change.trade) this.stats.orphansReplayed++;
@@ -407,17 +400,15 @@ export class PumpCandidateSource {
       }
       let market = this.markets.get(change.mint);
       if (change.create) {
-        const lost = this.lostBefore.get(change.mint);
         market = {
           launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
           chain: { root: null, tip: null, tipSlot: 0, seq: 0, linked: new Map(), pending: [], broken: false }, overflow: false,
-          posts: [], delivered: lost?.trades ?? 0, gap: Boolean(lost) || change.create.at.slot <= this.lostFloor, lastSlot: 0,
+          posts: [], delivered: 0, gap: false,
         };
         this.orphans.delete(change.mint);
-        this.lostBefore.delete(change.mint);
       } else if (!market) {
         this.stats.untrackedEvents++; // evicted by a create earlier in this same tx (only with a tiny maxMarkets)
-        this.#lost(change.mint, change.trade ? 1 : 0, note.slot); // onto its tombstone, never silently
+        this.stats.lostTrades += change.trade ? 1 : 0;
         continue;
       }
       if (change.trade) { // never truncated: past the cap the market's frames carry historyOverflow and cannot complete
@@ -431,7 +422,6 @@ export class PumpCandidateSource {
       if (change.curveStep) this.#chain(market.chain, change.curveStep);
       if (change.complete) market.completeRef = change.complete.ref;
       if (change.migration) market.migration = change.migration;
-      market.lastSlot = Math.max(market.lastSlot, note.slot, change.trade?.at.slot ?? 0);
       this.#touch(change.mint, market);
       const entry = touched.get(change.mint) ?? { market, triggers: [], maxIndex: 0, newEvents: [] };
       entry.triggers.push(change.trigger);
@@ -446,7 +436,7 @@ export class PumpCandidateSource {
     for (const [mint, events] of orphaned) {
       const list = this.orphans.get(mint) ?? [];
       if (this.markets.has(mint) || list.length >= ORPHAN_TXS) { // before its create in this tx, or over the per-mint cap
-        this.#lost(mint, tradeCount(events), note.slot);
+        this.#lost(mint, tradeCount(events));
         continue;
       }
       list.push({ note: { signature: note.signature, slot: note.slot }, receivedAtMs, events });
@@ -455,7 +445,7 @@ export class PumpCandidateSource {
       if (this.orphans.size > ORPHAN_MINTS) {
         const [old, txs] = this.orphans.entries().next().value;
         this.orphans.delete(old);
-        this.#lost(old, txs.reduce((k, o) => k + tradeCount(o.events), 0), Math.max(...txs.map((o) => o.note.slot)));
+        this.#lost(old, txs.reduce((k, o) => k + tradeCount(o.events), 0));
       }
     }
     if (this.chainWaiters.size) this.#wake();
@@ -567,37 +557,18 @@ export class PumpCandidateSource {
   }
 
   /**
-   * Round 6: a delivered trade (or any event) for `mint` that the source cannot carry: over a bounded buffer, evicted,
-   * before its create, or refused. It counts as delivered, and the mint's history is incomplete for good (historyGap:
-   * frameAlignment refuses STREAM_HISTORY_DROPPED). Untracked: onto the mint's tombstone.
+   * A delivered trade the source cannot carry (over a bounded buffer, before its create, refused, STALE_SLOT). A tracked
+   * mint counts it as delivered and is gap-marked for good (historyGap: frameAlignment refuses STREAM_HISTORY_DROPPED).
+   * An untracked mint keeps no record: the enricher's chain-history check refuses any frame missing that trade.
    */
-  #lost(mint, trades, slot) {
+  #lost(mint, trades) {
     this.stats.lostTrades += trades;
     const market = this.markets.get(mint);
-    if (market) {
-      market.delivered += trades;
-      market.gap = true;
-      return;
-    }
-    this.#tombstone(mint, trades, slot);
+    if (market) Object.assign(market, { delivered: market.delivered + trades, gap: true });
   }
 
-  /**
-   * Round 7: the completeness record of a mint the source no longer tracks (a trade lost before its create, or its
-   * evicted market with every trade it counted). A create for it opens gap-marked with that count. Kept while a create
-   * could still arrive (a create is at or before the mint's slot here, so past slot + maxSlotLag it is STALE_SLOT);
-   * evicting a live one past LOST_MINTS raises lostFloor, so every create at or before its slot opens with a gap.
-   */
-  #tombstone(mint, trades, slot) {
-    const prev = this.lostBefore.get(mint);
-    this.lostBefore.delete(mint);
-    this.lostBefore.set(mint, { trades: (prev?.trades ?? 0) + trades, slot: Math.max(prev?.slot ?? 0, slot) });
-    for (const [old, t] of this.lostBefore) {
-      const live = t.slot + this.maxSlotLag >= this.headSlot;
-      if (live && this.lostBefore.size <= LOST_MINTS) break;
-      this.lostBefore.delete(old);
-      if (live) this.lostFloor = Math.max(this.lostFloor, t.slot);
-    }
+  #lostEvents(events) {
+    for (const e of events) if (e.name !== 'CreateEvent' && typeof e.fields?.mint === 'string') this.#lost(e.fields.mint, tradeCount([e]));
   }
 
   #closed = (chain) => chain.tip !== null && !chain.pending.length && !chain.broken;
@@ -624,7 +595,6 @@ export class PumpCandidateSource {
     return {
       ...this.stats, eventsDecoded: { ...this.stats.eventsDecoded }, refused: { ...this.stats.refused },
       headSlot: this.headSlot, marketsTracked: this.markets.size, dedupSize: this.seen.size, dedupEvicted: this.seen.evicted,
-      lostTombstones: this.lostBefore.size, lostFloor: this.lostFloor,
       latency: this.latency(), liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
     };
   }

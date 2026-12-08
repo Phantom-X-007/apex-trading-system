@@ -21,7 +21,7 @@ import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_I
 import { associatedTokenAddress } from '../../solana_pda.mjs';
 import { defineAttackMatrix, na, outcome, refused } from '../../../tests/node/live_input_attack_sim.mjs';
 import { createSolanaNode, createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
-import { frameTo, reserves } from './w69_meme_stream_fixture.mjs';
+import { frameTo, reserves, withHistory } from './w69_meme_stream_fixture.mjs';
 
 const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -88,7 +88,7 @@ const setRows = (rows) => (m) => {
 const URLS = ['https://hostile-provider.invalid/rpc', 'https://honest-provider.invalid/rpc'];
 const ONE_HOST = ['https://rpc-1.onehost.io/k', 'https://rpc-2.onehost.io/k'];
 /** The bot's own ReadOnlyRpc over [primary, backup] simulator nodes. */
-const readOnlyRpc = (nodes, urls = URLS) => new ReadOnlyRpc(urls.slice(0, nodes.length), { env: ENV0, fetcher: solanaFetch(new Map(nodes.map((n, i) => [urls[i], n]))) });
+const readOnlyRpc = (nodes, urls = URLS) => new ReadOnlyRpc(urls.slice(0, nodes.length), { env: ENV0, fetcher: solanaFetch(new Map(nodes.map((n, i) => [urls[i], withHistory(n)]))) });
 
 // =====================================================================================================================
 // Row 2: PumpEvidenceEnricher (#800)

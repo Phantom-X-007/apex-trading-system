@@ -14,7 +14,7 @@ import test from 'node:test';
 import { fastShield } from '../../fast_shield.mjs';
 import { base58Encode } from '../../pump_event_decoder.mjs';
 import * as enricherModule from '../../pump_evidence_enricher.mjs';
-import { C, CREATE, DEV, S1, S2, addr, at, frameTo, midRead, reserves, stream, trade, verdicts, whenReads } from './w69_meme_stream_fixture.mjs';
+import { C, CREATE, DEV, S1, S2, addr, at, frameTo, honestHistories, midRead, reserves, stream, trade, verdicts, whenReads } from './w69_meme_stream_fixture.mjs';
 
 const L = C.slot;
 const { curveStateKey } = enricherModule;
@@ -30,7 +30,8 @@ test('frameAlignment: (a) floor, (b) reserves the frame\'s own trades reach, (c)
   const { frameAlignment } = enricherModule;
   assert.equal(typeof frameAlignment, 'function', 'one exported invariant');
   const frame = frameTo(S1, { slot: L + 1 }); // create + dev buy (slot L) + one buy DEV -> S1 (slot L + 1)
-  const ev = (state, minSlot) => ({ minSlot, summary: { curve: Object.fromEntries(Object.entries(state).map(([k, v]) => [k, v.toString()])) } });
+  // round 8: every provider's chain history for the frame (honest here; chainHistoryRefusal is tested in the r8 suite)
+  const ev = (state, minSlot) => ({ minSlot, summary: { curve: Object.fromEntries(Object.entries(state).map(([k, v]) => [k, v.toString()])) }, histories: honestHistories(frame) });
   assert.equal(frameAlignment(frame, ev(S1, L + 1)), null);
   assert.equal(frameAlignment(frame, ev(S1, L)), 'STALE_READ', '(a) evidence below the floor (the buy\'s slot)');
   assert.equal(frameAlignment(frame, ev(DEV, L + 1)), 'STREAM_TRADE_GAP', '(b) curve the frame\'s trades do not reach');

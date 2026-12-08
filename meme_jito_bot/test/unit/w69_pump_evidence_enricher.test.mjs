@@ -15,6 +15,7 @@ import { ReadOnlyRpc, availableBy, stampOrder } from '../../meme_rpc_jito.mjs';
 import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode } from '../../pump_event_decoder.mjs';
 import { mirroredProviders } from './w69_two_provider_mirror.mjs';
+import { HONEST, chainOf } from './w69_meme_stream_fixture.mjs';
 import {
   BONDING_CURVE_DISCRIMINATOR, LIVE_BROADCAST_CAPABLE, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
   decodeBondingCurveAccount, decodeMintAccount, decodeTokenAccount, pumpEvidenceFromReads,
@@ -123,7 +124,7 @@ function mockRpc(w, calls = []) {
       if (params[0][0] === L.asset) return { context: { slot: w.slots.accounts }, value: [w.mint, w.curve, w.ata] };
       return { context: { slot: w.slots.holders }, value: w.holders };
     },
-  });
+  }, { history: () => w.history ?? chainOf(HONEST.frame ?? FRAME) }); // round 8: the frame under test is the whole chain
 }
 function readsFor(w, { startMs = T0, readMs = T0 + 120, headSlot = CREATE.slot + 2 } = {}) {
   return {
@@ -401,7 +402,15 @@ test('disarmed-safe: armed env refused, only allowlisted read methods, no sign /
   await assert.rejects(rpc.callProvider(1, 'sendTransaction', ['x']), /read-only allowlist/);
   const { frame } = await enrichOnce(world(), { rpc });
   assert.equal(frame.complete, true, 'the real ReadOnlyRpc wire path yields evidence');
-  assert.deepEqual(bodies.map((b) => b.method).sort(), ['getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getTokenLargestAccounts', 'getTokenLargestAccounts']);
+  assert.deepEqual(bodies.map((b) => b.method).sort(), [
+    'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getSignaturesForAddress', 'getSignaturesForAddress',
+    'getTokenLargestAccounts', 'getTokenLargestAccounts',
+  ]);
+  for (const b of bodies.filter((x) => x.method === 'getSignaturesForAddress')) {
+    assert.equal(b.params[0], FRAME.launch.bondingCurve, 'round 8: the curve history, never another address');
+    assert.equal(b.params[1].commitment, 'confirmed', 'the only commitment getSignaturesForAddress serves');
+    assert.ok(b.params[1].minContextSlot >= CREATE.slot + 1, 'pinned at the curve read slot');
+  }
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
