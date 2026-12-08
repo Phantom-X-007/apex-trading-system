@@ -22,7 +22,7 @@ import test from "node:test";
 import * as S from "../../evm_live_signer.mjs";
 import { CHAINLINK_ETH_USD_MAINNET, loadRunnerConfig, main, resolveKeeperTargetFiles } from "../../keeper_runner.mjs";
 import { MULTICALL3_ADDRESS, encodeDynamicBytes, makeEvmRpc, padBool, padUint256 } from "../../evm_rpc.mjs";
-import { attestingFetch } from "./attested_multicall_fixture.mjs";
+import { attestingFetch, signerSeesScan } from "./attested_multicall_fixture.mjs";
 import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
 import { PK_POLICY, PK_SELECTORS, lpTokenFor, pegKeeperRow } from "./pegkeeper_membership_fixture.mjs";
 
@@ -186,41 +186,42 @@ function encodeAggregate3Output(results) {
 }
 /** The scan endpoint: every PegKeeper read answers `profitRaw` (estimate_caller_profit / the update() simulation). */
 function scanRpc(profitRaw) {
-  return makeEvmRpc("https://eth.example.invalid/v2/SCAN_SECRET_TOKEN", {
-    expectedChainId: 1,
-    fetchImpl: attestingFetch(async (_url, init) => {
-      const body = JSON.parse(init.body);
-      const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
-      if (body.method === "eth_chainId") return ok("0x1");
-      if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${BLOCK_TS.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
-      if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
-      if (body.method === "eth_call") {
-        const tx = body.params[0];
-        const to = String(tx.to).toLowerCase();
-        if (to === CHAINLINK_ETH_USD_MAINNET) {
-          if (tx.data === "0x313ce567") return ok(`0x${padUint256(8n)}`);
-          return ok(`0x${padUint256(77n)}${padUint256(3_000_00000000n)}${padUint256(BLOCK_TS - 60n)}${padUint256(BLOCK_TS - 60n)}${padUint256(77n)}`);
-        }
-        if (to === MULTICALL3_ADDRESS.toLowerCase()) {
-          return ok(encodeAggregate3Output([
-            { success: true, returnData: `0x${padUint256(profitRaw)}` },
-            { success: true, returnData: `0x${padUint256(BLOCK_TS - 1200n)}` },
-            { success: true, returnData: `0x${padUint256(900n)}` },
-            { success: true, returnData: `0x${padUint256(100_000n * WAD)}` },
-          ]));
-        }
-        return ok(`0x${padUint256(profitRaw)}`);
+  const url = "https://eth.example.invalid/v2/SCAN_SECRET_TOKEN";
+  // W69 keepers trust: `fixture` is this scan node, for signerSeesScan (the signer hosts are on ITS chain)
+  const fetchImpl = attestingFetch(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const ok = (result) => ({ status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
+    if (body.method === "eth_chainId") return ok("0x1");
+    if (body.method === "eth_getBlockByNumber") return ok({ number: "0x1400100", hash: `0x${"ab".repeat(32)}`, timestamp: `0x${BLOCK_TS.toString(16)}`, baseFeePerGas: `0x${(8n * GWEI).toString(16)}`, gasLimit: "0x1c9c380" });
+    if (body.method === "eth_estimateGas") return ok(`0x${(200_000n).toString(16)}`);
+    if (body.method === "eth_call") {
+      const tx = body.params[0];
+      const to = String(tx.to).toLowerCase();
+      if (to === CHAINLINK_ETH_USD_MAINNET) {
+        if (tx.data === "0x313ce567") return ok(`0x${padUint256(8n)}`);
+        return ok(`0x${padUint256(77n)}${padUint256(3_000_00000000n)}${padUint256(BLOCK_TS - 60n)}${padUint256(BLOCK_TS - 60n)}${padUint256(77n)}`);
       }
-      throw new Error(`unexpected ${body.method}`);
-    }),
+      if (to === MULTICALL3_ADDRESS.toLowerCase()) {
+        return ok(encodeAggregate3Output([
+          { success: true, returnData: `0x${padUint256(profitRaw)}` },
+          { success: true, returnData: `0x${padUint256(BLOCK_TS - 1200n)}` },
+          { success: true, returnData: `0x${padUint256(900n)}` },
+          { success: true, returnData: `0x${padUint256(100_000n * WAD)}` },
+        ]));
+      }
+      return ok(`0x${padUint256(profitRaw)}`);
+    }
+    throw new Error(`unexpected ${body.method}`);
   });
+  return Object.assign(makeEvmRpc(url, { expectedChainId: 1, fetchImpl }), { fixture: { fetchImpl, url } });
 }
 
 /** Run an armed main(--once) with `rows` (as a file or JSON) against the in-memory chain; returns what happened. */
 async function armedOnce({ rows, viaFile = true, profitRaw, mockOpts = {}, wrapFetch = (f) => f }) {
   const d = tempDir("apex-w69-r2-armed-");
-  const mock = createMockEvm({ headNumber: 0x1400100n, onCall: () => ({ result: `0x${padUint256(profitRaw)}` }), now: () => Number(BLOCK_TS) * 1000, ...mockOpts });
-  mock.state.headHash = `0x${"ab".repeat(32)}`;
+  const mock = createMockEvm({ headNumber: 0x1400100n, baseFeeWei: 8n * GWEI, onCall: () => ({ result: `0x${padUint256(profitRaw)}` }), now: () => Number(BLOCK_TS) * 1000, ...mockOpts });
+  mock.state.headHash = `0x${"ab".repeat(32)}`; // the signer hosts and the scan are on ONE chain (same base fee, same state)
+  const scan = scanRpc(profitRaw);
   const stateDir = path.join(d, "state");
   const lockDir = path.join(d, "locks");
   const keyFile = writeKeyFile(d);
@@ -229,8 +230,8 @@ async function armedOnce({ rows, viaFile = true, profitRaw, mockOpts = {}, wrapF
   let err = "";
   try {
     const code = await main(["--once"], env, {
-      ethRpc: scanRpc(profitRaw), now: () => Number(BLOCK_TS) * 1000, stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } },
-      live: { fetchImpl: wrapFetch(mock.fetchImpl), lockDir, haltFiles: [path.join(d, "GLOBAL_HALT")] },
+      ethRpc: scan, now: () => Number(BLOCK_TS) * 1000, stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } },
+      live: { fetchImpl: signerSeesScan(wrapFetch(mock.fetchImpl), scan.fixture), lockDir, haltFiles: [path.join(d, "GLOBAL_HALT")] },
     });
     const events = fs.existsSync(path.join(stateDir, "events.jsonl")) ? fs.readFileSync(path.join(stateDir, "events.jsonl"), "utf8") : "";
     return { code, err, mock, relays: mock.state.relayLog.length, locked: fs.existsSync(S.signerLockPath(1, mock.signer.address, lockDir)), events };

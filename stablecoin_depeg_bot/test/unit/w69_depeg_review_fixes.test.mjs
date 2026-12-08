@@ -15,7 +15,8 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { scanBlockAt, twoScanHosts, twoSignerHosts } from "./two_provider_fixture.mjs";
 import {
   assertDepegRouteTokens, buildDepegLivePlans, depegLiveSpec, depegRouteTokenAddresses, isBindableAtomicDepegRoute, loadDepegTokenAllowlist,
 } from "../../depeg_live_plans.mjs";
@@ -292,7 +293,7 @@ function armed({ dir, chainId = 1, route, extra = {}, nativeUsd = "3000", routeK
   return {
     ...armedEnv("STABLE_DEPEG", {
       keyFile, chainId, executor: EXECUTOR,
-      extra: { ...modeExtra, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }), STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ [chainId]: FIXTURE_TOKENS }), ...extra },
+      extra: { ...twoSignerHosts(chainId), ...modeExtra, ...(nativeUsd === null ? {} : { STABLE_DEPEG_NATIVE_USD: nativeUsd }), STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ [chainId]: FIXTURE_TOKENS }), ...extra },
     }),
     STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ [routeKey]: route }),
   };
@@ -313,7 +314,7 @@ async function runLive({ chainId = 1, actual, l1Fee = null, route, extra = {}, n
     const env = armed({ dir, chainId, route, extra, nativeUsd });
     const { live, armedConfig } = await openLive({ dir, env, mock });
     try {
-      const out = await live.execute({ plans: [{ opportunityId: "opp-1", chainId, optimalFlashUsdMicro: 1_000_000n }], acceptedIds: new Set(["opp-1"]) });
+      const out = await live.execute({ plans: [{ opportunityId: "opp-1", chainId, optimalFlashUsdMicro: 1_000_000n, ...scanBlockAt(mock) }], acceptedIds: new Set(["opp-1"]) });
       return { out, mock, sent: mock.state.relayLog.length + mock.state.sequencerLog.length, floorWei: armedConfig.chains.get(chainId).minNetProfitWei };
     } finally {
       live.close();
@@ -382,7 +383,7 @@ describe("P1-2: a zero or unconvertible STABLE_DEPEG_MIN_NET_PROFIT_USD refuses 
     const dir = tempDir();
     const mock = createMockEvm({ chainId: 1, executor: EXECUTOR, onCall: executorCalls({ actual: 10n ** 18n }) });
     try {
-      const env = { ...armed({ dir, route: nativeRoute(1), nativeUsd: null }), STABLE_DEPEG_STATE_DIR: path.join(dir, "s") };
+      const env = { ...armed({ dir, route: nativeRoute(1), nativeUsd: null }), ...twoScanHosts(1), STABLE_DEPEG_STATE_DIR: path.join(dir, "s") };
       let text = "";
       const code = await main(["--once"], { env, loadDotenv: false, stdout: { write: (s) => { text += s; } }, live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] }, now: () => NOW });
       assert.equal(code, 2, text);
@@ -513,7 +514,8 @@ describe("a failed fee / capacity read refuses the pool instead of defaulting", 
   const rpcWith = (fail = new Set(), chainId = 1) => ({
     chainId, // chain-pinned, as makeFailoverRpc: a pool is hydrated only from an RPC on its own chain
     async call(method, params) {
-      if (method === "eth_getBlockByNumber") return { number: "0x1", timestamp: `0x${BigInt(NOW / 1000).toString(16)}`, baseFeePerGas: "0x3b9aca00" };
+      // the live_harness mock's head (20,000,000 and its hash): a scanned plan carries this block to signerHeadGate
+      if (method === "eth_getBlockByNumber") return { number: "0x1312d00", hash: headHashOf(20_000_000n), timestamp: `0x${BigInt(NOW / 1000).toString(16)}`, baseFeePerGas: "0x3b9aca00" };
       if (method === "eth_maxPriorityFeePerGas") return "0x5f5e100";
       const [rows] = abiDecode([{ array: { tuple: ["address", "bool", "bytes"] } }], `0x${params[0].data.slice(10)}`);
       return enc([{ array: { tuple: ["bool", "bytes"] } }], [rows.map(([t, , d]) => {

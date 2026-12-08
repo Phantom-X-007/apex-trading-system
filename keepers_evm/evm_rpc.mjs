@@ -783,6 +783,18 @@ function attestBatch(results, { chainId, block, from }) {
   }
 }
 
+/** The JSON-RPC form of an eth_call transaction (what is sent, and what a pinned scan read records for re-running). */
+function wireCallTx(tx) {
+  if (!tx || typeof tx !== "object" || !isValidAddress(tx.to)) {
+    throw new RangeError("eth_call requires tx.to to be a valid EVM address");
+  }
+  const cleanTx = { to: normalizeAddress(tx.to), data: `0x${normalizeHexBytes(tx.data || "0x", "tx.data")}` };
+  if (tx.from != null) cleanTx.from = normalizeAddress(tx.from, "tx.from");
+  if (tx.gas != null) cleanTx.gas = typeof tx.gas === "string" ? tx.gas : toHexQuantity(tx.gas);
+  if (tx.value != null) cleanTx.value = typeof tx.value === "string" ? tx.value : toHexQuantity(tx.value);
+  return cleanTx;
+}
+
 /** Typed eth_* helpers over one `call(method, params)` function (no routing, no verification). */
 function attachEvmHelpers(baseRpc) {
   async function eth_chainId() {
@@ -800,14 +812,7 @@ function attachEvmHelpers(baseRpc) {
   }
 
   async function eth_call(tx, blockTag = "latest") {
-    if (!tx || typeof tx !== "object" || !isValidAddress(tx.to)) {
-      throw new RangeError("eth_call requires tx.to to be a valid EVM address");
-    }
-    const cleanTx = { to: normalizeAddress(tx.to), data: `0x${normalizeHexBytes(tx.data || "0x", "tx.data")}` };
-    if (tx.from != null) cleanTx.from = normalizeAddress(tx.from, "tx.from");
-    if (tx.gas != null) cleanTx.gas = typeof tx.gas === "string" ? tx.gas : toHexQuantity(tx.gas);
-    if (tx.value != null) cleanTx.value = typeof tx.value === "string" ? tx.value : toHexQuantity(tx.value);
-    const raw = await baseRpc.call("eth_call", [cleanTx, wireBlockTag(blockTag)]);
+    const raw = await baseRpc.call("eth_call", [wireCallTx(tx), wireBlockTag(blockTag)]);
     if (typeof raw !== "string" || !HEX_RE.test(raw) || (raw.length - 2) % 2 !== 0) {
       throw new Error(`MALFORMED_ETH_CALL_RESPONSE from ${baseRpc.redacted}`);
     }
@@ -1017,6 +1022,13 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
   // A failed attestation poisons the scan: nothing more is read through it (the next scan starts on another endpoint).
   let attestFailure = null;
   let attested = false;
+  // W69 keepers trust: every pinned data read of an attesting scan (attested batches and plain eth_calls) as sent (wire
+  // tx, pinned tag) and as answered (raw bytes), so an armed boundary can re-run it at the same block hash elsewhere
+  const pinnedReads = [];
+  const noteRead = (tx, at, raw) => {
+    if (attest) pinnedReads.push(Object.freeze({ tx: Object.freeze(wireCallTx(tx)), blockTag: at, raw: String(raw).toLowerCase() }));
+    return raw;
+  };
   const read = (fn) => {
     let p;
     try {
@@ -1037,13 +1049,18 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
   const attestedMulticall = async (calls, opts, at) => {
     const target = normalizeAddress(opts.multicallAddress ?? MULTICALL3_ADDRESS, "multicall3");
     const head = attestationCalls(chainId, block, target);
-    const res = await reader.multicall3([...head, ...calls], { ...opts, blockTag: at });
+    // the same request reader.multicall3 sends, kept with its raw answer (one eth_call, no added round trip)
+    const tx = { to: target, data: encodeAggregate3([...head, ...calls]), ...(opts.gas != null ? { gas: opts.gas } : {}) };
+    const raw = await reader.eth_call(tx, at);
+    const res = decodeAggregate3(raw);
+    if (res.length !== head.length + calls.length) throw new Error(`MULTICALL3_LENGTH_MISMATCH: expected ${head.length + calls.length}, got ${res.length}`);
     try {
       attestBatch(res.slice(0, head.length), { chainId, block, from: endpoint });
     } catch (err) {
       attestFailure ??= err;
       throw err;
     }
+    if (calls.length > 0) noteRead(tx, at, raw);
     if (!attested && !evidenceWithheld) onAttested?.(); // the head is now evidence for later scans of this chain (floor + anchor)
     attested = true;
     return res.slice(head.length);
@@ -1059,6 +1076,10 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
     /** true once a batch of this scan passed its in-batch attestation */
     get attested() {
       return attested;
+    },
+    /** The pinned data reads so far: [{ tx, blockTag, raw }] (a wrapping scan reports its inner scan's). */
+    get pinnedReads() {
+      return attest ? pinnedReads.slice() : Array.isArray(reader?.pinnedReads) ? reader.pinnedReads : [];
     },
     /** What this process already knew about the chain's head when this scan opened (see `makeFailoverEvmRpc`). */
     headEvidence,
@@ -1097,7 +1118,7 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
     },
     eth_call: async (tx, tag) => {
       const at = pin(tag, "eth_call");
-      return read(() => reader.eth_call(tx, at));
+      return read(async () => noteRead(tx, at, await reader.eth_call(tx, at)));
     },
     eth_estimateGas: async (tx, tag) => {
       const at = pin(tag, "eth_estimateGas");
@@ -1157,13 +1178,13 @@ function makeScan(reader, { chainId, block, endpoint, nowS = null, onReadError =
  * attestation-only batch (this PC's clock may be slow), so it can serve later scans as evidence. A head without `baseFeePerGas` is refused (the fee would have to
  * come from `eth_gasPrice`, which cannot be pinned) unless `requireBaseFee` is false.
  */
-export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS = 30, requireBaseFee = true } = {}) {
+export async function openScan(rpc, { expectedChainId, nowS = null, maxHeadAgeS = 30, requireBaseFee = true, commonHead = false } = {}) {
   if (!rpc) throw new TypeError("openScan requires an rpc client");
   if (expectedChainId == null) throw refusal("RPC_CHAIN_UNBOUND", "a scan needs the chain id it expects");
   const want = BigInt(expectedChainId);
   let scan;
   if (typeof rpc.beginScan === "function") {
-    scan = await rpc.beginScan({ expectedChainId: want, maxHeadAgeS });
+    scan = await rpc.beginScan({ expectedChainId: want, maxHeadAgeS, ...(commonHead ? { commonHead: true } : {}) });
   } else {
     const [, head] = await allInOrder([rpc.verifyChainId(want), rpc.eth_getBlockByNumber("latest", false)]);
     // a scan handed in as `rpc` keeps its own clock and head evidence (and its reads keep its pin and attestation: they
@@ -1606,7 +1627,7 @@ export function makeFailoverEvmRpc(
    * Open one scan for chain `want`: choose the endpoint, verify it, pin its head. `maxHeadAgeS`: the age limit of the
    * scan being opened (its anchor "future" bound, see anchorFutureLeadS; default 30 s for direct reads).
    */
-  async function open(want, { maxHeadAgeS = 30 } = {}) {
+  async function open(want, { maxHeadAgeS = 30, commonHead = false } = {}) {
     const maxAge = Number.isFinite(Number(maxHeadAgeS)) && Number(maxHeadAgeS) > 0 ? Number(maxHeadAgeS) : 30;
     const futureLead = anchorFutureLeadS(maxAge);
     for (const notice of state.notices.splice(0)) emit({ from: notice.from, to: servingInstead(notice.idx), reason: notice.reason, kind: "endpoint_refused" });
@@ -1614,7 +1635,9 @@ export function makeFailoverEvmRpc(
     const epoch = state.epoch;
     const startActive = state.active;
     const failures = new Map();
-    const comparing = multi && state.compare;
+    // commonHead (W69 keepers trust): every endpoint is asked each scan (one parallel round trip), so one that was down
+    // before is asked again now, and the head chosen below is one a second provider has too
+    const comparing = multi && (state.compare || commonHead);
     let verified = comparing ? [] : await ask(fast, [startActive], want, failures);
     let askedAll = !multi;
     if (!verified.length && multi) {
@@ -1732,9 +1755,30 @@ export function makeFailoverEvmRpc(
     const eligible = dated.length ? dated : verified;
     let freshest = eligible[0].block.number;
     for (const v of eligible) if (v.block.number > freshest) freshest = v.block.number;
+    // commonHead: the highest block two DISTINCT providers have both reached (the second-highest per-provider head),
+    // read on the endpoint whose head it is: an honest provider one block behind can then confirm the block and the
+    // state read at its hash (the one ahead has it in its history). W69 round 2: decided over EVERY eligible head,
+    // before the freshest-lag filter, whenever two providers' heads sit within PREFERRED_MAX_LAG_BLOCKS of that block:
+    // one provider far ahead, honest or not, never displaces two that agree. Without such a pair (two providers far
+    // apart), the freshest heads' common block as before; the armed boundary refuses what it cannot confirm.
+    let pool = eligible.filter((v) => v.block.number + PREFERRED_MAX_LAG_BLOCKS >= freshest);
+    if (commonHead) {
+      const tops = new Map();
+      for (const v of eligible) if (!(tops.get(hostOf[v.idx]) >= v.block.number)) tops.set(hostOf[v.idx], v.block.number);
+      const sorted = [...tops.values()].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+      // W69 round 3 (Codex @ ce0558cf): search every head, highest first, for a block that two distinct providers both
+      // reached within PREFERRED_MAX_LAG_BLOCKS of it (an outlier far ahead plus an honest pair one block apart: the pair
+      // decides at the lower of its two heads, which both have); only without any such pair, the old fallback
+      let common;
+      for (let i = 1; i < sorted.length && common === undefined; i += 1) {
+        const h = sorted[i];
+        if (sorted.filter((n) => n >= h && n <= h + PREFERRED_MAX_LAG_BLOCKS).length >= 2) common = h;
+      }
+      if (common === undefined) common = sorted.filter((n) => n + PREFERRED_MAX_LAG_BLOCKS >= freshest)[1];
+      if (common !== undefined) pool = eligible.filter((v) => v.block.number === common);
+    }
     const t = now();
-    const chosen = eligible
-      .filter((v) => v.block.number + PREFERRED_MAX_LAG_BLOCKS >= freshest)
+    const chosen = pool
       .sort((a, b) => Number(t < eps[a.idx].penaltyUntil) - Number(t < eps[b.idx].penaltyUntil) || a.idx - b.idx)[0];
     eps[chosen.idx].penaltyUntil = 0;
     if (askedAll) state.compare = false;
@@ -1843,7 +1887,7 @@ export function makeFailoverEvmRpc(
       return redactedOf(state.active);
     },
     activeIndex: () => state.active,
-    beginScan: async ({ expectedChainId: scanChain = null, maxHeadAgeS = 30 } = {}) => open(bind(scanChain), { maxHeadAgeS }),
+    beginScan: async ({ expectedChainId: scanChain = null, maxHeadAgeS = 30, commonHead = false } = {}) => open(bind(scanChain), { maxHeadAgeS, commonHead }),
     /** A fresh check of the endpoint that would serve now (one round trip); nothing is kept from it. */
     verifyChainId: async (chain) => (await open(bind(chain))).chainId,
     call: async (method, params = []) => {

@@ -81,9 +81,15 @@ function simProbe(provider, o = {}) {
         return has ? { number: q(BLOCK), hash, timestamp: q(TS), ...(baseFee === null ? {} : { baseFeePerGas: q(baseFee) }) } : null;
       }
       const [tx, at] = params;
-      assert.equal(tx.to, EXECUTOR, "only the executor is called");
+      // #816 round 8: the pin check (Multicall3.getBlockNumber at the pinned hash) answers the block it executes at
+      if (method === "eth_call" && String(tx?.to).toLowerCase() === RS.MULTICALL3_ADDRESS) {
+        assert.deepEqual(at, TAG, "the pin check is pinned to the evidence block hash");
+        if (unknownBlock) throw new RS.RpcAnswerError("header not found", -32000);
+        return `0x${BLOCK.toString(16).padStart(64, "0")}`;
+      }
+      assert.equal(tx.to, EXECUTOR, "only the executor (and the Multicall3 pin check) is called");
       if (method === "eth_estimateGas") {
-        assert.equal(at, q(BLOCK), "eth_estimateGas names the block by number");
+        assert.deepEqual(at, TAG, "eth_estimateGas is pinned by EIP-1898 to the evidence block hash too (#816 round 7)");
         executorAnswer(tx, o);
         return q(gas);
       }
@@ -130,22 +136,22 @@ const gateOf = (plan, res, nowMs = NOW_MS) => {
 
 describe("W69 simulation supplier: a real eth_call of the exact plan at the attested block", () => {
   it("the exact V3 plan, from the on-chain operator, pinned by block hash on 2 providers; stamped; the latency gate passes on it", async () => {
-    const { res, probes, world } = await simulate({ probes: [simProbe("a.example", { gas: 300_000n }), simProbe("b.example", { gas: 310_000n })] });
+    const { res, probes, world } = await simulate({ probes: [simProbe("a.example", { gas: 300_000n }), simProbe("b.example", { gas: 305_000n })] });
     const built = R.oracleLagSimPlanBuilder(ENV)({ scanner: "oracle_lag", chainId: 1, plan: world.plan }).plan;
     assert.equal(built.to, EXECUTOR);
     assert.deepEqual(res.simulation, {
       schema: S.SIM_EVIDENCE_SCHEMA, simEngine: "local_eth_call", simReverted: false,
-      gasUsed: 310_000n, gasPriceWei: 1_125_000_000n, baseFeePerGasWei: GWEI,
+      gasUsed: 305_000n, gasPriceWei: 1_125_000_000n, baseFeePerGasWei: GWEI,
       grossProfitWei: PROFIT_WEI, profitRaw: PROFIT, profitToken: USDC, minProfitFloorRaw: 250_000n,
       blockNumber: BLOCK, blockHash: HASH, headBlock: BLOCK, simTsMs: NOW_MS, providers: ["a.example", "b.example"], from: OPERATOR, to: EXECUTOR,
     });
     for (const p of probes) {
-      assert.deepEqual([...p.calls].sort(), ["eth_blockNumber", "eth_call", "eth_call", "eth_call", "eth_estimateGas", "eth_getBlockByNumber"], "reads only, nothing sent");
+      assert.deepEqual([...p.calls].sort(), ["eth_blockNumber", "eth_call", "eth_call", "eth_call", "eth_call", "eth_estimateGas", "eth_getBlockByNumber"], "reads only, nothing sent");
       assert.deepEqual(p.froms, [OPERATOR, OPERATOR], "probe + exact calldata, both from the executor's operator");
     }
     const { missingEvidence, gated } = gateOf(world.plan, res);
     assert.deepEqual([missingEvidence, gated.accepted, gated.oraclePassed, gated.revmGateVerified, gated.reasons], [[], true, true, true, []]);
-    assert.equal(gated.revmGate.netProfitWei, PROFIT_WEI - 310_000n * 1_125_000_000n, "exact BigInt: probed profit less gas at the carried base fee");
+    assert.equal(gated.revmGate.netProfitWei, PROFIT_WEI - 305_000n * 1_125_000_000n, "exact BigInt: probed profit less gas at the carried base fee");
     assert.equal(gated.broadcastsAttempted, 0);
   });
 
@@ -192,7 +198,8 @@ describe("W69 simulation supplier: a real eth_call of the exact plan at the atte
     ["providers disagree on the profit by 1 raw unit", { probes: [simProbe("a.example"), simProbe("b.example", { actual: PROFIT + 1n })] }, "SIM_PROVIDER_DISAGREE", null],
     ["providers disagree on the base fee", { probes: [simProbe("a.example"), simProbe("b.example", { baseFee: GWEI + 1n })] }, "SIM_PROVIDER_DISAGREE", null],
     ["a stale block: one provider's head is past the simulated block", { probes: [simProbe("a.example"), simProbe("b.example", { head: BLOCK + 1n })] }, "SIM_BLOCK_STALE", /head 101 > simulated 100/],
-    ["a provider's block N is not the evidence block (fork / reorg)", { probes: [simProbe("a.example"), simProbe("b.example", { hash: FORK }), simProbe("c.example")] }, "SIM_BLOCK_MISMATCH", /b\.example/],
+    // #816 round 6: with two providers a forked one leaves too few attesting; with three, the two on the evidence block attest
+    ["a provider's block N is not the evidence block (fork / reorg)", { probes: [simProbe("a.example"), simProbe("b.example", { hash: FORK })] }, "SIM_BLOCK_MISMATCH", /b\.example/],
     ["the evidence block is not the scan block", { world: attested({ prov: provenance({ blockNumber: BLOCK - 1n }) }) }, "SIM_BLOCK_MISMATCH", /not the scan block/],
     ["the evidence names no block", { world: attested({ prov: null }) }, "SIM_EVIDENCE_BLOCK_UNKNOWN", null],
     ["no executor address", { env: { ...ENV, ORACLE_REBASE_EXECUTOR_V3_ADDRESS_1: "" } }, "SIM_NO_EXECUTOR", null],
@@ -313,6 +320,7 @@ function fetchStub(sim = {}) {
           return reply({ result: body.method === "eth_estimateGas" ? q(300_000n) : ret });
         }
         assert.equal(body.method, "eth_call");
+        if (tx.data === RS.FN_MC_GET_BLOCK_NUMBER.selector) return reply({ result: RS.abiEncode(["uint256"], [BLOCK]) }); // #816 round 8 pin check
         const [items] = RS.abiDecode(RS.FN_AGGREGATE3.inTypes, `0x${tx.data.slice(10)}`);
         return reply({ result: RS.abiEncode(RS.FN_AGGREGATE3.outTypes, [items.map(([target, , data]) => {
           const sel = data.slice(0, 10);

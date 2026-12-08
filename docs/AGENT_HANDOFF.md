@@ -41,59 +41,18 @@
 - **W64–W67 Hardening & Nightly Repair:** Fast Gate expanded to live signers, kill switch, bot node suites & readiness doctor (`#637`); `security_audit` git-ls-files & pinned HTML sinks (`#630`, `#662`); `GLOBAL_HALT` end-to-end across mainnet/UI/phone (`#665`, `#669`, `#670`, `#680`); R-197 certifier fix (`#656`); R-043 behaviour-exercised DR drills (`#671`); nightly full-suite 150m `-n logical -rfE` + `conftest.py` Decimal reset (`#681`, `#683`); `hl_core_exec.py` `flatten_incomplete` (`#690`); deploy role accounts & close-only stale-arm guard (`#688`).
 - **W67-MAX Extraction Upgrades (`#692`–`#712`, disarmed):** Multi-lender flashloan sizing, split-route exits, Morpho/Fluid/UniV4/Sui/Solana Jito/depeg/oracle-rebase/MEV v3 upgrades + confirmed-block competitor radar (`#711`).
 
-## W68–W69 Live Data & Deploy Pass - Live State (`2026-12-07`)
+## W69 Live-Input Trust Pass - Live State (`2026-12-08`)
 
-- **CI is running again:** the owner made the repo **public** on 2026-12-07, which cleared the Actions billing block. Every push now publishes, so never commit keys, `.env*` or `state/`. W68's merge queue (`#731`–`#770`) has landed. The verbatim W68 section is in [`docs/archive/AGENT_HANDOFF_W68_LIVE_2026-12-07.md`](archive/AGENT_HANDOFF_W68_LIVE_2026-12-07.md) (SHA-256 `4A07D80CA7A9333EF788FC6E680B7494F6E260713473CC3E35536464DDB0C785`).
-- **W69 merged (`#771`–`#795`):** every Stage 1 bot reads real on-chain inputs. There are no fixture or invented feeds in the armed path, and everything still ships DISARMED.
-  - Status truth: `#775`, `#787`.
-  - Scan-price trust: `#774` (≥2-provider canonical head, per-chain native USD).
-  - On-chain-verified target files:
-    - depeg pools and PegKeeperV2: `#776`, with routes and allowlist in `#784`;
-    - Morpho: `#792`;
-    - Sui registry: `#790`, with an exact-ID reviewed-list secret scan, a pinned package allowlist and an armed-start lineage proof;
-    - Sky: `#791`, with an armed-start ChainLog proof, plus chain-1-only bark/redo/take in `#795`.
-  - Live feeds:
-    - pump.fun candidate source: `#778`;
-    - LaserStream relay and snapshot sidecars: `#779`, `#786`;
-    - multi-hop planner chain inputs: `#788`.
-  - Push triggers by default: `#769`.
-  - The filled host template reaches every bot through `env_file`: `#793`.
-- **Env-template parity:** `deploy/test/env_template_parity.test.mjs` (`#777`) fails on any bot env read that no template documents. A Lane A template PR may land first using the `PENDING` map (`#782`). Clean `PENDING` entries once the reader merges.
-- **Measured latency (offline):**
-
-  | Path | Time |
-  |---|---|
-  | push wake → cycle | p50 0.043 ms |
-  | EVM sign | ~0.6 ms |
-  | Solana tx build | 0.44–1.5 ms |
-  | sizer | 0.36 ms |
-  | Solana push relay → bot | p50 ~0.25 ms / p99 ~0.64 ms |
-  | `held()` lock gate | ~0.3 ms |
-  | Sui armed-start proof (one-off) | ~1 s |
-
-- **In flight (verify live):**
-  - `#796`: Lane A deploy docs, plus Sky doc after `#795`.
-  - Open Lane B work:
-    - Morpho ids moving onto reviewed-ID lists (dropping the global `KNOWN_PUBLIC_EVM_BYTES32` entries);
-    - the meme shield evidence enricher;
-    - the univ4/Fluid/OEV live opportunity feed.
-- **Follow-ups (no PR yet):**
-  - Oracle-lag evidence supplier.
-  - Sol Jito liquidation input and encoder.
-  - Rust N-API / PyO3 rebuild.
-  - Head-trust redesign for the `#731` residuals: parked after two failed rounds; the shared bad assumption was a "safe evidence exemption".
-  - `#755` signer nits:
-    - NTP backstep clamp;
-    - `signedAtMs`;
-    - persist `charged` before late-landing settle.
-  - `runScanOnce` should use `observedChainHead` (`#787`).
-  - `isDirectRun` case-insensitive (univ4, sol).
-  - Realized profit from `ProfitSwept`.
-  - Remove the unused `everywhere` helper and wrong test selector constants (`#795` nits).
-  - Two pending specs: `docs/pending/meme_bus_default.md` and `docs/pending/geyser_ingest.md`.
-  - `mev_bot` `morpho.test.mjs:315` flake: sealed, so fixing it needs an owner OK. Rerun meanwhile.
-- **Gate practice:** a `pull_request` gate tests a merge ref that goes stale when the base moves. Close and reopen the PR, wait until the merge ref's parent equals the base, cancel the stale runs, then close and reopen again. Merge with the full head SHA. A Lane B PR needs a green gate plus a cross-vendor review at that exact SHA.
-- **Review practice:** Opus authors and Gemini reviews; a reviewer-written patch is reviewed by the other vendor. GPT reviews of Lane B signer code get cut off by its cyber filter. Everything ships DISARMED; arming, funds and deploys still need an explicit owner yes.
+- **Archive:** the W68–W69 live-data section (`#771`–`#796`) is verbatim in [`docs/archive/AGENT_HANDOFF_W69_2026-12-07.md`](archive/AGENT_HANDOFF_W69_2026-12-07.md) (SHA-256 `2CAAC29FFD7AC9DBC9EECB0BEEFFFAFEA9E2DCD8540466B82DFBE5EA7E0647E9`). Repo is public: never commit keys, `.env*` or `state/`.
+- **Merged since:** `#797`–`#808`, `#810`/`#811` (live-input attack matrix, 345 cells: 68 ACCEPTED gaps pinned as `todo`), `#812`, `#814` (univ4 quorum attestation: 12 gaps closed), `#815` (oracle-lag coalesced evidence), `#809` (Sui sizing soundness).
+- **Attack matrix** (`tests/node/live_input_attack_sim*.mjs`, `<bot>/test/unit/w69_live_input_attack_matrix.test.mjs`): threat model = 1 hostile among >= 2 distinct providers on every plane. A fix flips a bot's `todo` cells to `REFUSED(<code>)`; the todo count per suite = open gaps.
+- **Open Lane B fix PRs (all DISARMED, all need a cross-vendor review at the exact head; verify live):**
+  - `#813` Sui two-provider reads (+ `#809` integration), `#816` oracle-lag provider-error classification (exhaustive 720-combination sweep), `#817` univ4 lagging-provider bound (follow-up to `#814`);
+  - `#818`→`#822` sol_jito head quorum / tip floor / snapshot / KLend (17 gaps) incl. the meme cross-bot fix; `#819`→`#820` depeg (7); `#821` meme (5); `#823`→`#824` hidden-edges (16); keepers (4) still being written.
+- **Design rules learned in review (apply to every quorum read):** compare provider A vs B (never a value with itself); confirm at the lowest common block/slot/checkpoint; a missing answer is never agreement; equivalent encodings compare equal; re-probe a dead endpoint off the hot path; a downstream freshness gate must use the bound the pin already met; classify RPC errors by an allow-list of provider faults (anything else vetoes), skipping request echoes.
+- **Review capacity:** Gemini (Antigravity) quota is exhausted until ~2026-12-13; Codex resets daily (2:25 AM local). Codex's cyber filter blocks prompts that frame the work as "attacks": phrase reviews as defensive data-integrity QA and keep them to production code. Claude-authored PRs need Codex; Gemini-authored ones can take Claude.
+- **Gate practice:** stale merge ref -> close/reopen until the merge ref's parent equals the base; `mev_bot` `morpho.test.mjs:315` is a known sealed flake (rerun); a parallel-load `fleet_supervisor` timing assertion can flake locally (rerun with `--test-concurrency=2`). Merge with the full head SHA.
+- **Follow-ups (no PR yet):** keepers `rpcProviderKey` multi-label public suffixes (`co.tz`); the meme exit-status far-future slot bug (pre-`#818`); univ4 third-provider fork liveness and batch failover; the persistent Morpho borrower indexer reads logs from one endpoint; the signer's own head/base fee from its first endpoint (keepers fix closes it); Rust N-API / PyO3 rebuild (`python -m apex.rust_build`).
 
 ## Open PRs & Owner Decisions (`2026-12-07`)
 

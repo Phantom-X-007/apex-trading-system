@@ -42,8 +42,7 @@ import {
 } from "./rpc_safety.mjs";
 import {
   DEFAULT_UNIV4_CONFIG, LP_FEE_DYNAMIC_FLAG, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR,
-  decodeUniV4Slot0, detectDynamicFeeHookRegime, fetchUniV4PoolStatesViaMulticall, scanUniV4Opportunities, verifyUnlockDeltaInvariant,
-} from "./univ4_scanner.mjs";
+  decodeUniV4Slot0, detectDynamicFeeHookRegime, fetchUniV4PoolStatesViaMulticall, scanUniV4Opportunities, verifyUnlockDeltaInvariant, PIN_MAX_TELEMETRY_AGE } from "./univ4_scanner.mjs";
 import { FLUID_VAULT_SMART_BOTH, scanFluidOpportunities } from "./fluid_dex_scanner.mjs";
 import { FLUID_VAULT_REGISTRY, discoverFluidOpportunities } from "./fluid_live_discovery.mjs";
 import { LIVE_FEED_SELECTORS, openPinnedQuorumSession, parseUniV4HookLiveFeedConfig, readUniV4HookLiveFeed } from "./univ4_hook_live_feed.mjs";
@@ -286,7 +285,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
   }
 
   const stateById = new Map();
-  let blockTimestampMs = null; let stamp = {}; let onChainManager = null; let baseFeePerGasWei = null;
+  let blockTimestampMs = null; let stamp = {}; let onChainManager = null; let baseFeePerGasWei = null; let pinMaxAgeMs = null;
   if (uniqueIds.length > 0) {
     const session = await openPinnedQuorumSession({
       providers, rpc, chainId: effectiveChainId, quorum, maxHeadAgeMs, maxHeadSpreadBlocks, ns: "HYDRATION", nowMs,
@@ -305,6 +304,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
       throw hydrationFail("STATE_VIEW_MANAGER_MISMATCH");
     }
     blockTimestampMs = attested.timestampS * 1000n; baseFeePerGasWei = attested.baseFeePerGasWei;
+    pinMaxAgeMs = typeof session.maxPinAgeMs === "bigint" ? session.maxPinAgeMs : null; // #817: the bound the pin already met
     stamp = { blockNumber: attested.number, blockHash: session.pin.hash };
     uniqueIds.forEach((id, i) => {
       const s0 = rows[1 + i * 2]; const lq = rows[2 + i * 2];
@@ -423,7 +423,7 @@ export async function hydrateUniV4OpportunitiesFromMulticall({
       ? {
           ...opp,
           ...stamp,
-          ...(allHopsFresh ? { timestampMs: blockTimestampMs } : {}),
+          ...(allHopsFresh ? { timestampMs: blockTimestampMs, ...(pinMaxAgeMs !== null ? { [PIN_MAX_TELEMETRY_AGE]: pinMaxAgeMs } : {}) } : {}),
           hops,
           ...(failedHop ? { onChainHydrationError: failedHop.onChainHydrationError } : {}),
         }

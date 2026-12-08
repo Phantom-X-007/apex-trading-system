@@ -30,6 +30,7 @@ import { firepitConfigFromEnv, scanFirepit } from "./firepit_basket_scanner.mjs"
 import {
   LiveSignerError, openEvmLiveSession, resolveLiveArming, scanPlaneEnv, weiToUsdUnits,
 } from "../keepers_evm/evm_live_signer.mjs";
+import { armedChainRpcHostProblems } from "../keepers_evm/keeper_runner.mjs";
 import { SoakMetrics, elapsedMs } from "../keepers_evm/soak_metrics.mjs";
 import { createEvmPushSet, createPollDeadline, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "../keepers_evm/push_trigger.mjs";
 import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
@@ -37,7 +38,7 @@ import { evmStatusModeFields } from "../keepers_evm/evm_status_mode.mjs";
 // Wave 61 B10: process-lifetime soak totals embedded in keeper_status.json (observation only, never raises).
 const HIDDEN_EDGES_SOAK_METRICS = new SoakMetrics();
 import {
-  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, eulerChainRefusal,
+  SCAN_ONLY_REASON, TWELVE_SECOND_CHAIN_IDS, armedChainRefusal, armedScanHostProblems, buildEulerEvcPlans, createSimRevertCooldown, buildMorphoPreLiqPlans, eulerChainRefusal,
   eulerProfitTokenProblems,
   hiddenEdgesLiveSpec, isArmedExecutionChain, loadHiddenEdgesRoutes, nativeUsdResolver,
 } from "./hidden_edges_live_plans.mjs";
@@ -822,7 +823,9 @@ export async function runCycle(ctx) {
         pgaFeeWei: feeWeiForChain(scfg.chainId),
       });
     }
-    return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState });
+    // W69: a scan of an armed chain reads through the >= 2-provider quorum (its plans may reach the signer)
+    const quorum = Boolean(live) && Array.isArray(live.chains) && live.chains.includes(scfg?.chainId);
+    return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState, quorum });
   };
   const [firepit, morpho, euler] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
@@ -1797,6 +1800,10 @@ export function createHiddenEdgesAccelerator({
  */
 export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps = {}, now = () => Date.now() }) {
   const routes = loadHiddenEdgesRoutes(env);
+  // W69 attack matrix: every plane of an armed chain (the signer's HIDDEN_EDGES_LIVE_RPC_URLS_<id>, the Morpho and
+  // Euler scans) names >= 2 distinct providers, or the start is refused here, before any read (keepers_evm #774)
+  const hostProblems = [...armedChainRpcHostProblems(armedConfig), ...armedScanHostProblems(armedConfig, cfg)];
+  if (hostProblems.length) throw new LiveSignerError(hostProblems[0].split(":")[0], hostProblems.map((p) => p.slice(p.indexOf(":") + 2)).join("; ").slice(0, 400));
   const armedChainIds = [...armedConfig.chains.keys()];
   // The Morpho scanner's block-time default (12 s) is Ethereum's: on a faster chain it would shrink the discovery
   // window, the reorg overlap and the alert horizon (all in blocks) to a fraction of the intended time.
@@ -1917,7 +1924,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, ethCall: session.ethCall, nowMs, nativeUsdMicro: nativeUsdFor,
           maxPlans: armedConfig.maxPlansPerCycle ?? 4, cooldown: (id) => eulerCooldown.reasonFor(id, cycle),
           // W68 round 7: checkLiquidation is pinned to the block the Euler scan read (its head), never "latest"
-          scanBlock: euler?.summary?.block ?? null,
+          scanBlock: euler?.summary?.block ?? null, freshBlock: euler?.summary?.freshBlock ?? null,
         })
         : { plans: [], skipped: [] };
       // Last gate before the signer, on the built plan itself: whatever produced it, a plan whose chain id is not a

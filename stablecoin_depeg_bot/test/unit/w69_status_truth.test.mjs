@@ -12,6 +12,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { scanBlockAt, stampScanBlock, twoSignerHosts } from "./two_provider_fixture.mjs";
 import { depegLiveSpec } from "../../depeg_live_plans.mjs";
 import { buildConfig, openDepegLive, runCycle } from "../../depeg_runner.mjs";
 import { createCircuitBreaker } from "../../rpc_safety.mjs";
@@ -63,7 +64,7 @@ describe("W69 stablecoin_depeg status names the effective mode", () => {
     const mock = createMockEvm({ executor: EXECUTOR, onCall: mockExecutor(30_000_000n) });
     try {
       const keyFile = writeKeyFile(dir);
-      const env = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: TOKEN_ALLOWLIST_JSON, STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
+      const env = { ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), ...twoSignerHosts(1), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: TOKEN_ALLOWLIST_JSON, STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }) };
       const arming = S.resolveLiveArming(env, depegLiveSpec(env));
       assert.equal(arming.armed, true);
       const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: dir });
@@ -72,7 +73,7 @@ describe("W69 stablecoin_depeg status names the effective mode", () => {
       const said = [];
       let doc;
       try {
-        doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, say: (l) => said.push(l), live });
+        doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, say: (l) => said.push(l), live: stampScanBlock(live, mock) });
       } finally {
         live.close();
       }

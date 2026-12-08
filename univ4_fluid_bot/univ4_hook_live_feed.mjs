@@ -30,7 +30,7 @@ import { MULTICALL3_ATTESTATION_EXCEPTIONS } from "../keepers_evm/evm_rpc.mjs";
 import { assertReadOnlyRpcMethod, decodeAddressAt, decodeAggregate3, decodeInt256At, decodeUint256At, encodeAggregate3, encodeCall, hexToBigInt,
   MULTICALL3_ADDRESS, mulDivDown, mulDivUp, normalizeAddress, normalizeBytes32, padAddress, padBytes32, parseDecimalToBigInt,
   Q192, toHexQuantity, toStrictBigInt, WAD, ZERO_ADDRESS } from "./rpc_safety.mjs";
-import { decodeUniV4Slot0, LP_FEE_DYNAMIC_FLAG, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "./univ4_scanner.mjs";
+import { decodeUniV4Slot0, LP_FEE_DYNAMIC_FLAG, PIN_MAX_TELEMETRY_AGE, STATE_VIEW_GET_LIQUIDITY_SELECTOR, STATE_VIEW_GET_SLOT0_SELECTOR } from "./univ4_scanner.mjs";
 import { NO_L1_DATA_FEE_CHAIN_IDS, v4PoolKey } from "./univ4_fluid_live_plans.mjs";
 import { tickToSqrtPriceX96, V4_MAX_TICK, V4_MIN_TICK } from "./flashloan_optimal_sizer.mjs";
 
@@ -54,6 +54,9 @@ const HEADER_CALLS = Object.freeze(HEADER_FIELDS.map(([, fn]) => Object.freeze({
 const Q96 = 1n << 96n;
 const PPM = 1_000_000n;
 const CHAIN_NAMES = Object.freeze({ 1: "ethereum", 999: "hyperevm", 43114: "avalanche", 11155111: "sepolia" });
+// Nominal block interval (ms) per chain, used only to widen the per-head age bound by the allowed head spread. Upper-end
+// values (slower blocks widen more); a chain missing here gets no widening.
+export const CHAIN_BLOCK_TIME_MS = Object.freeze({ 1: 12_000n, 11155111: 12_000n, 10: 2_000n, 8453: 2_000n, 130: 1_000n, 137: 2_000n, 56: 3_000n, 43114: 2_000n, 999: 1_000n });
 const ROOT_KEYS = ["chainId", "stateView", "poolManager", "nativeUsdFeed", "quorum", "maxHeadAgeMs", "maxHeadSpreadBlocks", "maxFeedAgeS", "priorityFeeGwei", "tokens", "cycles"];
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const bad = (msg) => { throw new RangeError(`UNIV4_HOOK_LIVE_FEED_JSON: ${msg}`); };
@@ -232,6 +235,12 @@ export async function openPinnedQuorumSession({
 }) {
   const t0 = clock(); const q = Number(quorum); const maxAge = BigInt(maxHeadAgeMs);
   const staleCode = `${ns}_STALE_HEAD`; const quorumCode = `${ns}_QUORUM_UNMET`;
+  // W69 #814 follow-up: the pin is the LOWEST quorum head, so an honest provider one block behind hands it a head up to
+  // one block time older than the newest. On 12 s Ethereum blocks a 15 s bound then refused ~79% of cycles whenever one
+  // provider trailed by a block. A head is admitted while no older than maxHeadAgeMs + maxHeadSpreadBlocks block times
+  // (the spread the quorum already allows), and the NEWEST admitted head must still meet maxHeadAgeMs, so a set of
+  // uniformly stale providers is refused exactly as before. Unknown block time = 0: the bound is unchanged.
+  const admitAge = maxAge + BigInt(maxHeadSpreadBlocks) * (CHAIN_BLOCK_TIME_MS[Number(chainId)] ?? 0n);
   if (MULTICALL3_ATTESTATION_EXCEPTIONS.has(BigInt(chainId))) throw fail(`${ns}_HEADER_UNATTESTED`, "chainId");
   const list = resolveQuorumProviders({ providers, rpc });
   if (!Number.isInteger(q) || q < 2 || list.length < q) throw fail(quorumCode);
@@ -239,7 +248,7 @@ export async function openPinnedQuorumSession({
     try {
       assertReadOnlyRpcMethod("eth_chainId"); assertReadOnlyRpcMethod("eth_getBlockByNumber");
       const [chainHex, blk] = await Promise.all([p.call("eth_chainId", []), p.call("eth_getBlockByNumber", ["latest", false])]);
-      return { i, ...parseHead(chainHex, blk, { chainId, maxHeadAgeMs: maxAge, wrongChainCode, staleCode }, nowMs) };
+      return { i, ...parseHead(chainHex, blk, { chainId, maxHeadAgeMs: admitAge, wrongChainCode, staleCode }, nowMs) };
     } catch (err) { return { i, error: err?.code ?? `${ns}_HEAD_UNREADABLE` }; }
   }));
   const good = heads.filter((h) => !h.error).sort((a, b) => (a.number < b.number ? -1 : a.number > b.number ? 1 : a.i - b.i));
@@ -247,8 +256,15 @@ export async function openPinnedQuorumSession({
     const seen = new Set(heads.map((h) => h.error));
     throw fail([staleCode, wrongChainCode].find((c) => seen.has(c)) ?? quorumCode);
   }
-  if (good.at(-1).number - good[0].number > BigInt(maxHeadSpreadBlocks)) throw fail(`${ns}_HEAD_DIVERGENCE`);
-  const pin = good[0]; const quorumClients = good.slice(0, q).map((h) => list[h.i]);
+  if (BigInt(nowMs) - good.at(-1).timestampS * 1000n > maxAge) throw fail(staleCode);
+  // the quorum is the q HIGHEST admitted heads and the pin is the lowest of those: a slower extra provider (admitted under
+  // the widened age bound) neither drags the pin back nor fails the spread check of a healthy quorum (#817 review)
+  // highest heads first; among equal heights the configured order wins (a later-listed provider never displaces an
+  // earlier one at the same height, #817 review round 2)
+  const chosen = [...good].sort((a, b) => (a.number > b.number ? -1 : a.number < b.number ? 1 : a.i - b.i)).slice(0, q)
+    .sort((a, b) => (a.number < b.number ? -1 : a.number > b.number ? 1 : a.i - b.i));
+  if (chosen.at(-1).number - chosen[0].number > BigInt(maxHeadSpreadBlocks)) throw fail(`${ns}_HEAD_DIVERGENCE`);
+  const pin = chosen[0]; const quorumClients = chosen.map((h) => list[h.i]);
   const headMs = clock() - t0; const tag = { blockHash: pin.hash, requireCanonical: true };
   const gas = toHexQuantity(LIVE_FEED_CALL_GAS); const gasPrice = toHexQuantity(pin.baseFeePerGasWei);
 
@@ -263,7 +279,7 @@ export async function openPinnedQuorumSession({
     if (rows.length !== chunkCalls.length) throw fail(`${ns}_MALFORMED_RETURN`);
     const attested = attestPinnedHeader({ chainId }, rows, HEADER_AT, pin, { ns });
     const age = BigInt(nowMs) - attested.timestampS * 1000n;
-    if (age < -2_000n || age > maxAge) throw fail(staleCode);
+    if (age < -2_000n || age > admitAge) throw fail(staleCode);
     return { rows, attested };
   }
 
@@ -295,7 +311,9 @@ export async function openPinnedQuorumSession({
     if (confirmed.length < q || !confirmed.some((c) => c.i !== pin.i)) throw fail(reorgCode);
   }
 
-  return { pin, quorum: q, headMs, readBatch, verifyCanonicalHead };
+  // maxPinAgeMs: the age bound this session already enforced on the pinned block; downstream freshness checks of rows
+  // read at the pin must use it, or they drop exactly the opportunities the widened bound admits (#817 review)
+  return { pin, quorum: q, headMs, readBatch, verifyCanonicalHead, maxPinAgeMs: admitAge };
 }
 
 /** Decode one pinned aggregate3 result into opportunity rows (pure). The pinned header must be attested by the batch. */
@@ -318,7 +336,7 @@ export function decodeUniV4HookLiveFeed(cfg, rows, at, head) {
   const stamp = { blockNumber: head.number, blockHash: head.hash };
   return cfg.cycles.map((c) => {
     const base = { opportunityId: `univ4-live:${cfg.chainId}:${c.id}`, chain: CHAIN_NAMES[cfg.chainId], chainId: cfg.chainId,
-      settlementToken: c.settle.sym, timestampMs: head.timestampS * 1000n, liveFeed: { source: LIVE_FEED_SOURCE, ...stamp, providers: cfg.quorum }, ...stamp };
+      settlementToken: c.settle.sym, timestampMs: head.timestampS * 1000n, ...(typeof head.maxAgeMs === "bigint" ? { [PIN_MAX_TELEMETRY_AGE]: head.maxAgeMs } : {}), liveFeed: { source: LIVE_FEED_SOURCE, ...stamp, providers: cfg.quorum }, ...stamp };
     try {
       const settle = settleInfo(c.settle);
       let cap = c.maxFlashWad < settle.pmBalanceWad ? c.maxFlashWad : settle.pmBalanceWad;
@@ -361,7 +379,7 @@ export async function readUniV4HookLiveFeed({ providers, config, nowMs = Date.no
   const { calls, at } = buildCalls(cfg);
   const { rows, attested, readMs } = await session.readBatch(calls, { includeHeaderRows: true });
   const t2 = clock();
-  const out = decodeUniV4HookLiveFeed(cfg, rows, at, { number: attested.number, hash: session.pin.hash, timestampS: attested.timestampS, baseFeePerGasWei: attested.baseFeePerGasWei });
+  const out = decodeUniV4HookLiveFeed(cfg, rows, at, { number: attested.number, hash: session.pin.hash, timestampS: attested.timestampS, baseFeePerGasWei: attested.baseFeePerGasWei, maxAgeMs: session.maxPinAgeMs });
   const t3 = clock();
   return { rows: out, blockNumber: session.pin.number, blockHash: session.pin.hash, providersAgreed: cfg.quorum,
     timings: { headMs: session.headMs, readMs, decodeMs: t3 - t2, cycleMs: t3 - t0 } };
