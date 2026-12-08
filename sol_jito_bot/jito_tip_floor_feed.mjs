@@ -47,9 +47,9 @@ const MAX_BODY_CHARS = 65_536;
 /** Byte bound on the HTTP body while it streams (the read is cancelled past it, never buffered whole). */
 export const MAX_TIP_FLOOR_BODY_BYTES = 65_536;
 const FIELDS = Object.freeze([
-  ["tipFloorP50Lamports", "landed_tips_50th_percentile"],
-  ["tipFloorP75Lamports", "landed_tips_75th_percentile"],
-  ["tipFloorP95Lamports", "landed_tips_95th_percentile"],
+  ["tipFloorP50Lamports", "landed_tips_50th_percentile", "p50"],
+  ["tipFloorP75Lamports", "landed_tips_75th_percentile", "p75"],
+  ["tipFloorP95Lamports", "landed_tips_95th_percentile", "p95"],
 ]);
 const TOKEN_RE = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
 
@@ -103,6 +103,12 @@ function exceedsTipFloorJump(candidate, fixed, ratio) {
     if (typeof a === "bigint" && a >= 1n && candidate[key] > a * ratio) return true;
   }
   return false;
+}
+
+/** Owner's fixed curve: exact BigInts, `0 <= P50 <= P75 <= P95` (the tip engine's own curve rule). */
+function isValidFixedCurve(fixed) {
+  const v = FIELDS.map(([key]) => fixed?.[key]);
+  return v.every((x) => typeof x === "bigint" && x >= 0n) && v[0] <= v[1] && v[1] <= v[2];
 }
 
 function readOnlyEndpoint(endpoint) {
@@ -247,22 +253,29 @@ export function createLiveTipFloorFeed({
     if (!Number.isFinite(age) || age < 0 || age > maxAgeMs || age + rowAgeAtFetchMs > maxRowAgeMs) {
       return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_READ_STALE", ageMs, ...base } };
     }
+    // #822 r5: the fixed curve is validated BEFORE any comparison with it (a jump must never mask an invalid fixed floor).
+    // Not exact non-negative monotonic BigInts = no ceiling: the fixed floors as given, exactly as with the feed off.
+    if (!isValidFixedCurve(fixedFloors)) {
+      return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "FIXED_TIP_FLOOR_INVALID", ageMs, ...base } };
+    }
     if (exceedsTipFloorJump(floors, fixedFloors, maxJumpRatio)) {
       return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "LIVE_TIP_FLOOR_JUMP", ageMs, ...base } };
     }
-    if (maxRaiseRatio === null) return { floors: { ...floors }, status: { source: "live", reason: "FRESH", ageMs, ...base } };
-    // #822 r4: an unconfirmed live floor never raises a bid above the owner's fixed floor (x maxRaiseRatio)
+    // #822 r4: an unconfirmed live floor never raises a bid above the owner's fixed floor (x maxRaiseRatio).
+    // #822 r5: `lowered` marks each percentile the live read STRICTLY lowered under the fixed one; only those may bid below
+    // their floor (jito_tip_engine `liveTipFloorLowered`). A percentile capped back to (or equal to) the fixed floor keeps
+    // the fixed floor's refusal semantics, so a live read equal to the fixed floors behaves exactly as the feed being off.
     const used = {};
+    const lowered = {};
     let capped = false;
-    for (const [key] of FIELDS) {
-      if (typeof fixedFloors[key] !== "bigint" || fixedFloors[key] < 0n) {
-        return { floors: fixedFloors, status: { source: "fixed_fallback", reason: "FIXED_TIP_FLOOR_INVALID", ageMs, ...base } };
-      }
-      const cap = fixedFloors[key] * maxRaiseRatio;
-      used[key] = floors[key] > cap ? cap : floors[key];
-      capped ||= floors[key] > cap;
+    for (const [key, , tier] of FIELDS) {
+      const cap = maxRaiseRatio === null ? null : fixedFloors[key] * maxRaiseRatio;
+      const over = cap !== null && floors[key] > cap;
+      used[key] = over ? cap : floors[key];
+      capped ||= over;
+      lowered[tier] = used[key] < fixedFloors[key];
     }
-    return { floors: used, status: { source: "live", reason: capped ? "FRESH_CAPPED_AT_FIXED" : "FRESH", ageMs, ...base } };
+    return { floors: used, lowered, status: { source: "live", reason: capped ? "FRESH_CAPPED_AT_FIXED" : "FRESH", ageMs, ...base } };
   }
 
   return {
