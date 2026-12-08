@@ -837,7 +837,8 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
       }
     });
   };
-  return { head, freshHead, gasPriceWei: withGasPrice ? head.baseFeePerGas : null, providers: heads.length, callMany };
+  // scanProviders (W69 indexer quorum): the providers at or past the pin, the only ones asked for its ranges' logs
+  return { head, freshHead, gasPriceWei: withGasPrice ? head.baseFeePerGas : null, providers: heads.length, scanProviders: heads.map(({ p }) => p), callMany };
 }
 
 /**

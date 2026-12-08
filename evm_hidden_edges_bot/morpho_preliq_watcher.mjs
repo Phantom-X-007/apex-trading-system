@@ -32,7 +32,7 @@ import {
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { borrowersForMarket, isRangeLimitError, reorgLookbackBlocksFor, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
+import { borrowersForMarket, isRangeLimitError, quorumBorrowLogs, reorgLookbackBlocksFor, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
 import {
   loanRawToWei, morphoBlueLiquidationIncentiveFactorWad, normalizeFlashSources, planFlashloanLiquidationGlobal, profitSharePriorityFee,
 } from "./flashloan_optimal_sizer.mjs";
@@ -935,8 +935,10 @@ export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, ba
  * Advance the durable borrower index to the canonical head for the given markets and return each market's indexed
  * borrowers. A corrupt, symlinked or wrong-chain index file (or a wrong-chain RPC) is refused untouched and yields no
  * indexed borrowers; a market whose chunk read failed keeps its persisted borrowers and does not affect the others.
+ * `scanQuorum` (W69, armed: collectMorpho's openScanQuorum): every indexed log range needs >= 2 agreeing providers
+ * (runBorrowerIndexer `quorum`, the same rule as Borrow-log discovery); prune reads the pinned quorum batch.
  */
-export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketIds, cycle = 1 }) {
+export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketIds, cycle = 1, scanQuorum = null }) {
   const ic = cfg.index;
   const byMarket = new Map();
   const lastSeen = new Map(); // marketId -> Map(borrower -> lastSeenBlock), for new-Borrow tier invalidation
@@ -957,6 +959,7 @@ export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketI
       rpc, file: ic.path, chainId: cfg.chainId, morpho: cfg.morpho, markets, headBlock: headNumber, verifyChainId: true,
       pruneZeroBorrowShares: report.pruneRan, maxChunksPerMarket: ic.maxChunksPerMarket, maxBorrowersPerMarket: ic.maxBorrowersPerMarket,
       reorgLookbackBlocks: reorgLookbackBlocksFor(cfg.blockTimeMs ?? 12_000n),
+      quorum: scanQuorum ? { providers: scanQuorum.scanProviders, callMany: scanQuorum.callMany } : null,
     });
     for (const { marketId } of markets) {
       const r = run.markets[marketId];
@@ -1021,18 +1024,9 @@ async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock, stri
  * read again, never "no borrower" (a provider that drops or invents a Borrow log can only stall the window).
  * A provider's -32005 range-limit answer is passed on as is (the caller halves the span).
  */
-async function quorumSightings({ rpc, filter, fromBlock, toBlock, strictBlocks }) {
-  const providers = Array.isArray(rpc?.providers) ? rpc.providers : [];
-  const got = await Promise.allSettled(providers.map(async (p) => parseSightings(await p.call("eth_getLogs", [filter]), { fromBlock, toBlock, strictBlocks, morpho: filter.address })));
-  const capped = got.find((r) => r.status === "rejected" && isLogRangeLimitError(r.reason));
-  if (capped) throw capped.reason;
-  const malformed = got.find((r) => r.status === "rejected" && r.reason?.code === "RPC_MALFORMED");
-  if (malformed) throw malformed.reason;
-  const ok = got.filter((r) => r.status === "fulfilled").map((r) => r.value);
-  if (ok.length < 2) throw new SafetyError("DISCOVERY_BEHIND", `Borrow logs [${fromBlock}, ${toBlock}]: ${ok.length} distinct scan provider(s) answered, 2 required`);
-  const sig = (m) => [...m].map(([b, set]) => `${b}:${[...set].sort().join(",")}`).sort().join("|");
-  if (ok.some((m) => sig(m) !== sig(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the Borrow logs of [${fromBlock}, ${toBlock}]`);
-  return ok[0];
+function quorumSightings({ rpc, filter, fromBlock, toBlock, strictBlocks }) {
+  const parse = (logs) => parseSightings(logs, { fromBlock, toBlock, strictBlocks, morpho: filter.address });
+  return quorumBorrowLogs(rpc?.providers, filter, parse, { isRangeLimit: isLogRangeLimitError, what: `Borrow logs [${fromBlock}, ${toBlock}]` });
 }
 function parseSightings(logs, { fromBlock, toBlock, strictBlocks, morpho = null }) {
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
@@ -1478,7 +1472,7 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   // W67-MAX durable borrower index (optional): advance to the canonical head, then merge its borrowers.
   let morphoIndex = null;
   if (cfg.index) {
-    const { byMarket: indexed, lastSeen, report } = await advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: head.number, marketIds: [...templates.keys()], cycle });
+    const { byMarket: indexed, lastSeen, report } = await advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: head.number, marketIds: [...templates.keys()], cycle, scanQuorum: q });
     morphoIndex = report;
     // A borrower whose newest Borrow sighting advanced since the last cycle drops its tier: it is re-evaluated now.
     if (morphoState?.tierMemory) {
