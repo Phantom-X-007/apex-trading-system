@@ -1098,7 +1098,7 @@ test('round 3 finding 3: checkpoint at epoch 992 while the gas endpoint still se
             data = { checkpoint: { sequenceNumber: seq }, multiGetObjects: request.variables.keys.map(({ address }) => asGql(objects.get(address))) };
           } else if (/ApexTickSnapshot|ApexCheckpointHeader/.test(request.query)) {
             data = {
-              checkpoint: { sequenceNumber: String(seq), timestamp: new Date(ts).toISOString(), epoch: { epochId: epoch, referenceGasPrice: null } },
+              checkpoint: { sequenceNumber: String(seq), timestamp: new Date(ts).toISOString(), digest: `cp${seq}`, epoch: { epochId: epoch, referenceGasPrice: null } },
               address: { balance: { totalBalance: String(10n * S), coinType: { repr: SUI } } },
             };
           } else throw new Error(`unexpected query ${request.query.slice(0, 40)}`);
@@ -1108,8 +1108,8 @@ test('round 3 finding 3: checkpoint at epoch 992 while the gas endpoint still se
         switch (request.method) {
           case 'sui_getChainIdentifier': result = CHAIN_ID; break;
           case 'sui_getLatestCheckpointSequenceNumber': result = String(seq); break;
-          case 'sui_getCheckpoint': result = { sequenceNumber: String(seq), timestampMs: String(ts), epoch }; break;
-          case 'sui_getReferenceGasPrice': result = gasPrice; break; // the scalar reply carries no epoch
+          case 'sui_getCheckpoint': result = { sequenceNumber: String(seq), timestampMs: String(ts), digest: `cp${seq}`, epoch }; break;
+          case 'suix_getReferenceGasPrice': result = gasPrice; break; // the scalar reply carries no epoch
           case 'suix_getLatestSuiSystemState': result = { epoch: gasEpoch, referenceGasPrice: gasPrice }; break;
           case 'suix_getBalance': result = { coinType: SUI, totalBalance: String(10n * S) }; break;
           case 'sui_multiGetObjects': result = request.params[0].map((id) => asRpc(objects.get(id), id)); break;
@@ -1118,7 +1118,11 @@ test('round 3 finding 3: checkpoint at epoch 992 while the gas endpoint still se
         return reply({ jsonrpc: '2.0', id: request.id, result });
       };
       const failover = transportKind === 'graphql failover';
-      const urls = transportKind === 'json-rpc' ? ['https://lag.invalid/'] : ['https://lag.invalid/graphql', ...(failover ? ['https://fresh.invalid/graphql'] : [])];
+      // W69 #813 r3: object reads and the gas price need >= 2 distinct providers, so every topology has two that agree on
+      // the checkpoint (same digest). `failover`: one provider still at the old gas epoch beside two fresh ones.
+      const urls = transportKind === 'json-rpc' ? ['https://lag.invalid/', 'https://lag2.invalid/']
+        : failover ? ['https://lag.invalid/graphql', 'https://fresh.invalid/graphql', 'https://fresh2.invalid/graphql']
+          : ['https://lag.invalid/graphql', 'https://lag2.invalid/graphql'];
       const rpc = createSuiStreamingTransport({
         urls, now: () => nowMs,
         fetch: async (url, options) => endpointFetch(!String(url).includes('fresh'))(url, options),

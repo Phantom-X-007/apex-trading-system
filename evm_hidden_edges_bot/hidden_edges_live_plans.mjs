@@ -41,9 +41,15 @@ import {
 import {
   LiveSignerError, ZERO_ADDRESS, functionSelector, isValidAddress, l1FeeModelOf, nativeUsdMicroForChain, nativeUsdMicroFromEnv, parseUrlList,
 } from "../keepers_evm/evm_live_signer.mjs";
-import { mapLimit, parseDecimalToScaled } from "./rpc_and_safety.mjs";
+import { mapLimit, parseDecimalToScaled, rpcProviderKey } from "./rpc_and_safety.mjs";
 
 const lc = (s) => String(s ?? "").toLowerCase();
+/** The higher of two positive BigInt block numbers (a non-BigInt side is ignored; neither: undefined). */
+const maxBlock = (a, b) => {
+  const ok = (x) => typeof x === "bigint" && x > 0n;
+  if (!ok(a)) return ok(b) ? b : a;
+  return ok(b) && b > a ? b : a;
+};
 const CHECK_LIQUIDATION_SIG = "checkLiquidation(address,address,address)";
 export const PRELIQUIDATE_TYPES = ["address", "uint256", "uint256", "bytes"];
 
@@ -63,6 +69,23 @@ export const isArmedExecutionChain = (chainId) => strictInt(chainId, 1, Number.M
 
 /** Chains whose block time is Ethereum's 12 s slot, the Morpho scanner's default; any other armed Morpho chain must set MORPHO_BLOCK_TIME_MS. */
 export const TWELVE_SECOND_CHAIN_IDS = Object.freeze([1, 11155111]);
+
+/**
+ * W69 armed preflight (as keepers_evm's ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS): every enabled Morpho / Euler scan plane
+ * on an armed chain needs URLs on >= 2 DISTINCT providers (rpcProviderKey: two subdomains of one provider are one), so
+ * the scan quorum always has a second witness. Returns the problems (empty: none). No I/O.
+ */
+export function armedScanHostProblems(armedConfig, cfg) {
+  const problems = [];
+  const armed = armedConfig?.chains instanceof Map ? armedConfig.chains : new Map();
+  for (const [sc, env] of [[cfg?.morpho, "MORPHO_RPC_URLS"], [cfg?.euler, "EULER_RPC_URLS"]]) {
+    // (no URL: no scan plane, the scanner reports UNCONFIGURED and plans nothing)
+    if (!sc?.enabled || !armed.has(sc.chainId) || !Array.isArray(sc.rpcUrls) || !sc.rpcUrls.length) continue;
+    const hosts = new Set(sc.rpcUrls.map(rpcProviderKey).filter(Boolean));
+    if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${sc.chainId}: ${hosts.size} distinct scan RPC host(s); set ${env} to at least two providers`);
+  }
+  return problems;
+}
 
 /** null when a plan on `chainId` may go to the signer, else the skip reason. Only a safe integer chain id can pass. */
 export function armedChainRefusal(chainId) {
@@ -238,8 +261,10 @@ export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByCha
       const sizedGrossWei = sizedNetWei === null ? null : pos(p.expectedGrossProfitWei);
       const grossWei = sizedGrossWei ?? (sizedNetWei === null ? expectedProfitWei ?? toWei(p.expectedGrossUsdMicro) : null);
       const netWei = sizedNetWei ?? toWei(p.expectedNetUsdMicro);
-      // W68 round 7: the head block the scan forecast this plan from; the signer never simulates it against an older one
-      const scanHead = p.forecast?.headBlock;
+      // W68 round 7: the head block the scan forecast this plan from; the signer never simulates it against an older one.
+      // W69 r2: a quorum scan's newest head (freshBlock) is the floor when higher: a lagging scan provider moves the
+      // pinned state a block back, never the head the signer simulates and signs on
+      const scanHead = maxBlock(p.forecast?.headBlock, p.freshBlock);
       plans.push({
         id, source: "morpho_preliq", chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
         expectedProfitWei: grossWei ?? netWei ?? expectedProfitWei,
@@ -477,10 +502,11 @@ export const EULER_READS_IN_FLIGHT = 8;
  * Block consistency (W68 round 7): every checkLiquidation read is pinned to `scanBlock`, the head block the Euler scan
  * ran at (ethCall(chainId, call, { blockTag: scanBlock, pinned: true })): all legs read one block, and any error answer
  * is final for that plan (no shape-based failover, so a revert can never move the signer's read endpoint to a lagging
- * one). Each plan carries minBlockNumber = scanBlock: the signer never simulates or signs it against an older head.
+ * one). Each plan carries minBlockNumber = scanBlock: the signer never simulates or signs it against an older head
+ * (W69 r2: or the quorum scan's newest head `freshBlock` when that is higher).
  * Without a positive BigInt scanBlock every plan is refused (NO_SCAN_BLOCK) before any read.
  */
-export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null, scanBlock = null }) {
+export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null, scanBlock = null, freshBlock = null }) {
   const plans = [];
   const skipped = [];
   const fail = (id, err) => skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
@@ -565,7 +591,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
         ];
         plans.push({
           id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n,
-          expectedProfitWei: r.expectedProfitWei, rankProfitWei: r.rankProfitWei, realizedProbe: r.realizedProbe, minBlockNumber: scanBlock,
+          expectedProfitWei: r.expectedProfitWei, rankProfitWei: r.rankProfitWei, realizedProbe: r.realizedProbe, minBlockNumber: maxBlock(scanBlock, freshBlock),
         });
         cooldownKeys.set(r.id, r.coolKey);
       } catch (err) {

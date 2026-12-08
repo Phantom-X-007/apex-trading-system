@@ -3,7 +3,7 @@
  * pure-BigInt ABI/Multicall3 helpers, URL + secret-token redaction, STABLE_DEPEG_LIVE_ARMED=0 guard,
  * HALT kill switch, and persisted rolling revert-gas circuit breaker (Wave 19-B, Pure Lane A).
  *
- * ZERO EXTERNAL RUNTIME DEPENDENCIES: pure Node 20+/22 ESM built-ins only.
+ * ZERO EXTERNAL RUNTIME DEPENDENCIES: Node 20+/22 ESM built-ins plus the repo's own keepers_evm/evm_rpc.mjs (rpcProviderKey).
  * STRICTLY DISARMED: BROADCAST_CAPABLE === false, STABLE_DEPEG_LIVE_ARMED=0 enforced,
  * read-only JSON-RPC allowlist throws before any network I/O on write/send/signing methods.
  */
@@ -12,6 +12,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { fileURLToPath } from "node:url";
+import { rpcProviderKey } from "../keepers_evm/evm_rpc.mjs";
 
 export const SCHEMA_VERSION = "apex.stablecoin_depeg_bot.v1";
 export const BROADCAST_CAPABLE = false;
@@ -834,11 +835,43 @@ export function makeFailoverRpc(
     throw new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${list.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
   }
 
+  // W69 attack matrix: one read client per DISTINCT provider (registrable domain, keepers_evm rpcProviderKey) over this
+  // list's own endpoints, for the quorum reads (pinQuorumScan / quorumAt). A provider asks its own endpoints in order on
+  // a transport failure only. Nothing but a proven chain id is remembered between calls: a provider that is down now is
+  // asked again on the next call (never benched for the life of the process).
+  const groups = new Map();
+  list.forEach((u, i) => {
+    const key = rpcProviderKey(u);
+    if (key) groups.set(key, [...(groups.get(key) ?? []), i]);
+  });
+  const providers = Object.freeze([...groups].map(([provider, idxs]) => Object.freeze({
+    provider,
+    async call(method, params = []) {
+      assertReadOnlyMethod(method);
+      let lastErr;
+      for (const i of idxs) {
+        if (banned[i]) continue;
+        try {
+          await verifyChain(i);
+          return await clients[i].call(method, params);
+        } catch (e) {
+          if (e instanceof RpcAnswerError) throw e;
+          lastErr = e;
+          if (e instanceof SafetyError && e.code === "RPC_WRONG_CHAIN") continue;
+          if (!(e && e.transport) && !(e instanceof SafetyError && e.code === "RPC_MALFORMED")) throw e;
+          failures[i]++;
+        }
+      }
+      throw lastErr ?? new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `provider ${provider}: no usable endpoint`);
+    },
+  })));
+
   return {
     call,
     // the chain every endpoint is verified against (eth_chainId) before its first read; undefined when unpinned
     chainId: expectChainId === undefined ? undefined : Number(expectChainId),
     endpoints: clients.map((c) => c.redacted),
+    providers,
     get activeEndpoint() {
       return clients[active].redacted;
     },
@@ -847,6 +880,7 @@ export function makeFailoverRpc(
 }
 
 const HEX_DATA_RE = /^0x([0-9a-fA-F]{2})*$/;
+const BLOCK_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 
 export async function getHead(rpc) {
   const b = await rpc.call("eth_getBlockByNumber", ["latest", false]);
@@ -855,7 +889,8 @@ export async function getHead(rpc) {
   const timestampS = quantityToBig(b.timestamp, "block.timestamp");
   if (timestampS <= 0n) throw new SafetyError("RPC_MALFORMED", "block.timestamp is zero");
   const baseFeePerGas = b.baseFeePerGas == null ? null : quantityToBig(b.baseFeePerGas, "block.baseFeePerGas");
-  return { number, timestampS, baseFeePerGas };
+  const hash = typeof b.hash === "string" && BLOCK_HASH_RE.test(b.hash) ? b.hash.toLowerCase() : null;
+  return { number, hash, timestampS, baseFeePerGas };
 }
 
 export async function getGasPriceWei(rpc) {
@@ -875,10 +910,10 @@ export async function getEip1559FeeWei(rpc, head = null) {
   const blk = head ?? (await getHead(rpc));
   if (blk.baseFeePerGas != null && blk.baseFeePerGas > 0n) {
     const priorityFeeWei = (await tipRead) ?? 100_000_000n; // 0.1 gwei conservative fallback tip
-    return { baseFeeWei: blk.baseFeePerGas, priorityFeeWei, blockNumber: blk.number, blockTimestampS: blk.timestampS };
+    return { baseFeeWei: blk.baseFeePerGas, priorityFeeWei, blockNumber: blk.number, blockHash: blk.hash ?? null, blockTimestampS: blk.timestampS };
   }
   const gasPriceWei = await getGasPriceWei(rpc);
-  return { baseFeeWei: gasPriceWei, priorityFeeWei: 0n, blockNumber: blk.number, blockTimestampS: blk.timestampS };
+  return { baseFeeWei: gasPriceWei, priorityFeeWei: 0n, blockNumber: blk.number, blockHash: blk.hash ?? null, blockTimestampS: blk.timestampS };
 }
 
 export async function ethCall(rpc, to, data, blockTag = "latest") {
@@ -906,6 +941,7 @@ export async function multicall3(rpc, calls, { blockTag = "latest", address = MU
 
 export async function callMany(rpc, items, opts = {}) {
   if (!items.length) return [];
+  if (rpc?.quorum) return callManyQuorum(rpc.quorum, items, opts);
   const raw = await multicall3(
     rpc,
     items.map((it) => ({ target: it.target, callData: it.fn.data(it.args ?? []) })),
@@ -919,6 +955,184 @@ export async function callMany(rpc, items, opts = {}) {
       return { ok: false, error: e.code || "DECODE_FAILED", value: null };
     }
   });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4b. W69 attack matrix: >= 2-provider pinned-block quorum reads (stablecoin_depeg_bot FORKED_HEAD / BASE_FEE_SPOOF /
+//     REORG_BETWEEN_READS). The priced inputs are read at ONE block hash on every distinct provider in parallel and the
+//     answers are compared value by value; the header (hash, time, base fee) is taken only where providers agree.
+// ---------------------------------------------------------------------------------------------------------------
+/** True when `rpc` (makeFailoverRpc) spans at least two distinct providers, so every read can be a quorum read. */
+export const hasQuorumProviders = (rpc) => Array.isArray(rpc?.providers) && rpc.providers.length >= 2;
+
+/** A JSON-RPC quantity in any equivalent encoding ("0x04" == "0x4"); null when it is not one. */
+const lenientQuantity = (q) => (typeof q === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(q) ? BigInt(q) : null);
+
+/** A header as compared across providers: { number, hash, timestampS, baseFeePerGas } or null (not a usable header). */
+function quorumHeader(b) {
+  if (!b || typeof b !== "object") return null;
+  const number = lenientQuantity(b.number);
+  const timestampS = lenientQuantity(b.timestamp);
+  const baseFeePerGas = b.baseFeePerGas == null ? null : lenientQuantity(b.baseFeePerGas);
+  if (number === null || timestampS === null || timestampS <= 0n || typeof b.hash !== "string" || !BLOCK_HASH_RE.test(b.hash)) return null;
+  if (b.baseFeePerGas != null && baseFeePerGas === null) return null;
+  return { number, hash: b.hash.toLowerCase(), timestampS, baseFeePerGas };
+}
+
+/**
+ * Pin the scan block on >= 2 distinct providers (rpc.providers), all in parallel:
+ *   1. every provider's latest header; N = the highest block at least TWO providers have reached (honest providers one
+ *      block apart confirm at the lower common block; a laggard below N is left out, never counted);
+ *   2. block N from every provider whose head is past N (only those; none when all agree on the height);
+ *   3. every answer for N must be the same block: another number or hash is SCAN_BLOCK_NOT_CANONICAL; the same hash
+ *      with another timestamp or baseFeePerGas is SCAN_HEADER_MISMATCH; fewer than 2 distinct providers answering N is
+ *      SCAN_BLOCK_UNCONFIRMED (a missing answer is never agreement); fewer than 2 usable heads is SCAN_QUORUM_UNMET.
+ * The base fee is therefore never one endpoint's claim: it is the value every confirming provider gives for that hash.
+ * Returns { number, hash, timestampS, baseFeePerGas, providers: [provider keys that confirmed] }.
+ */
+export async function pinQuorumBlock(rpc) {
+  const providers = hasQuorumProviders(rpc) ? rpc.providers : [];
+  if (providers.length < 2) throw new SafetyError("SCAN_QUORUM_UNMET", `${providers.length} distinct provider(s) configured, 2 required`);
+  const heads = await Promise.allSettled(providers.map((p) => p.call("eth_getBlockByNumber", ["latest", false])));
+  const usable = [];
+  heads.forEach((h, i) => {
+    const hdr = h.status === "fulfilled" ? quorumHeader(h.value) : null;
+    if (hdr) usable.push({ p: providers[i], hdr });
+  });
+  if (usable.length < 2) {
+    const why = heads.find((h) => h.status === "rejected")?.reason;
+    throw new SafetyError("SCAN_QUORUM_UNMET", `${usable.length} of ${providers.length} provider(s) answered a usable head${why ? ` (${errText(why, 100)})` : ""}`);
+  }
+  const n = usable.map((u) => u.hdr.number).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))[1];
+  const atN = await Promise.all(usable.filter((u) => u.hdr.number >= n).map(async (u) => {
+    if (u.hdr.number === n) return { provider: u.p.provider, hdr: u.hdr };
+    let b;
+    try {
+      b = await u.p.call("eth_getBlockByNumber", [toQuantity(n), false]);
+    } catch {
+      return null; // no answer (never agreement)
+    }
+    if (b === null || b === undefined) return null;
+    return { provider: u.p.provider, hdr: quorumHeader(b), raw: true };
+  }));
+  const got = atN.filter(Boolean);
+  const want = got.find((g) => g.hdr && g.hdr.number === n)?.hdr ?? null;
+  for (const g of got) {
+    if (!g.hdr || g.hdr.number !== n || g.hdr.hash !== want?.hash) {
+      throw new SafetyError("SCAN_BLOCK_NOT_CANONICAL", `provider ${String(g.provider).slice(0, 48)} has block ${n} as ${String(g.hdr?.hash ?? "malformed").slice(0, 18)}…, another provider as ${String(want?.hash).slice(0, 18)}…`);
+    }
+    if (g.hdr.timestampS !== want.timestampS || g.hdr.baseFeePerGas !== want.baseFeePerGas) {
+      throw new SafetyError("SCAN_HEADER_MISMATCH", `block ${n} ${want.hash.slice(0, 18)}…: provider ${String(g.provider).slice(0, 48)} claims timestamp ${g.hdr.timestampS} / baseFeePerGas ${g.hdr.baseFeePerGas}, another ${want.timestampS} / ${want.baseFeePerGas}`);
+    }
+  }
+  const confirmed = [...new Set(got.map((g) => g.provider))];
+  if (confirmed.length < 2) throw new SafetyError("SCAN_BLOCK_UNCONFIRMED", `block ${n} confirmed by ${confirmed.length} distinct provider(s), 2 required`);
+  return { number: n, hash: want.hash, timestampS: want.timestampS, baseFeePerGas: want.baseFeePerGas, providers: confirmed };
+}
+
+/**
+ * A read view of `rpc` pinned to `pin` ({ number, hash }): callMany through it runs ONE aggregate3 per chunk at
+ * { blockHash, requireCanonical: true } on every distinct provider in parallel (see callManyQuorum). `codes`: the
+ * refusal codes of this plane ({ disagreement, unmet }). `cacheKey` is the underlying client (per-client caches).
+ */
+export function quorumAt(rpc, pin, { disagreement = "SCAN_STATE_DISAGREEMENT", unmet = "SCAN_QUORUM_UNMET" } = {}) {
+  if (!hasQuorumProviders(rpc)) throw new SafetyError(unmet, "a quorum read needs >= 2 distinct providers");
+  if (typeof pin?.number !== "bigint" || typeof pin?.hash !== "string" || !BLOCK_HASH_RE.test(pin.hash)) throw new SafetyError(unmet, "a quorum read needs a pinned (number, hash)");
+  return Object.freeze({
+    chainId: rpc.chainId,
+    cacheKey: rpc,
+    quorum: Object.freeze({ providers: rpc.providers, pin: { number: pin.number, hash: pin.hash.toLowerCase() }, disagreement, unmet }),
+    call: async (method) => {
+      throw new SafetyError("QUORUM_VIEW_CALL_ONLY", `${String(method).slice(0, 40)}: a pinned quorum view only serves callMany`);
+    },
+  });
+}
+
+/**
+ * The scan's pinned head over >= 2 providers: pinQuorumBlock, the fee data the scanner prices gas with, and the quorum
+ * read view at that block. Returns { feeData, view, pin }. No fee input is one provider's word (W69 review round 2):
+ *   - base fee: the baseFeePerGas every confirming provider reports for the pinned hash. A header without one (or 0) is
+ *     SCAN_BASE_FEE_UNATTESTED: eth_gasPrice is one node's quote, not block data, and is never read here.
+ *   - priority fee: `priorityFeeWei`, the caller's per-chain constant (SUPPORTED_CHAINS[chain].defaultPriorityFeeWei).
+ *     eth_maxPriorityFeePerGas is a node-local estimate, not consensus data, so nothing can attest it; honest providers
+ *     routinely quote different values, so requiring agreement would refuse honest cycles; and with two providers every
+ *     aggregate (max, min, mean) moves when one of them does (max lets one provider remove opportunities, min lets it
+ *     add them). A constant is the only scan tip no provider can move. It ranks and sizes plans only: the signer still
+ *     bids its own live fee under its cap, and the executor's on-chain minProfit check still binds.
+ */
+export async function pinQuorumScan(rpc, { priorityFeeWei } = {}) {
+  if (typeof priorityFeeWei !== "bigint" || priorityFeeWei < 0n) throw new SafetyError("SCAN_PRIORITY_FEE_UNSET", "the quorum scan needs the chain's constant priority fee");
+  const pin = await pinQuorumBlock(rpc);
+  if (pin.baseFeePerGas === null || pin.baseFeePerGas <= 0n) {
+    throw new SafetyError("SCAN_BASE_FEE_UNATTESTED", `block ${pin.number} ${pin.hash.slice(0, 18)}… carries no baseFeePerGas the providers agree on (${pin.baseFeePerGas ?? "absent"})`);
+  }
+  const feeData = { baseFeeWei: pin.baseFeePerGas, priorityFeeWei, blockNumber: pin.number, blockHash: pin.hash, blockTimestampS: pin.timestampS };
+  return { feeData, view: quorumAt(rpc, pin), pin };
+}
+
+const canonValue = (v) => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? `n${x}` : typeof x === "string" ? x.toLowerCase() : x));
+
+/**
+ * callMany over a quorumAt view. Every distinct provider answers each chunk at the pinned hash in parallel; at least 2
+ * must answer (else `unmet`: a missing answer is never agreement). Per subcall, the DECODED values are compared across
+ * providers (so equivalent encodings agree, and provider A is compared with provider B, never with itself):
+ *   - every answer decodes to the same value -> that value;
+ *   - a decoded value against another value, or against a revert -> `disagreement` (the whole read is refused);
+ *   - a decoded value against an undecodable answer (a null / empty field) -> `disagreement` too: the empty answer is
+ *     never coerced, never outvoted into agreement, and never read as "absent" (W69 review round 2);
+ *   - every answer reverts, or every answer is undecodable -> { ok: false } (the caller's own typed refusal); a revert
+ *     against an undecodable answer is a `disagreement`.
+ * A numeric `blockTag` must be the pinned block's own number (the read runs at the hash either way).
+ */
+async function callManyQuorum(q, items, { blockTag = "latest", address = MULTICALL3_ADDRESS, chunkSize = 150 } = {}) {
+  if (blockTag !== "latest" && blockTag !== undefined && blockTag !== null) {
+    const n = typeof blockTag === "string" ? lenientQuantity(blockTag) : typeof blockTag === "bigint" ? blockTag : null;
+    if (n !== q.pin.number) throw new SafetyError(q.unmet, `a read at ${String(blockTag).slice(0, 24)} is not the pinned block ${q.pin.number}`);
+  }
+  const tag = { blockHash: q.pin.hash, requireCanonical: true };
+  const out = [];
+  for (let off = 0; off < items.length; off += chunkSize) {
+    const chunk = items.slice(off, off + chunkSize);
+    const data = FN_AGGREGATE3.data([chunk.map((it) => [reqAddress("call.target", it.target), true, it.fn.data(it.args ?? [])])]);
+    const settled = await Promise.allSettled(q.providers.map((p) => p.call("eth_call", [{ to: address, data }, tag])));
+    const answers = [];
+    let firstErr = null;
+    settled.forEach((s, i) => {
+      try {
+        if (s.status !== "fulfilled") throw s.reason;
+        if (typeof s.value !== "string" || !HEX_DATA_RE.test(s.value)) throw new SafetyError("RPC_MALFORMED", "eth_call result is not hex data");
+        const [rows] = FN_AGGREGATE3.decode(s.value);
+        if (rows.length !== chunk.length) throw new SafetyError("MULTICALL_LENGTH_MISMATCH", `${rows.length} results for ${chunk.length} calls`);
+        answers.push({ provider: q.providers[i].provider, rows });
+      } catch (e) {
+        firstErr = firstErr ?? e;
+      }
+    });
+    if (answers.length < 2) {
+      throw new SafetyError(q.unmet, `${answers.length} of ${q.providers.length} provider(s) answered the read at block ${q.pin.number}${firstErr ? ` (${errText(firstErr, 100)})` : ""}`);
+    }
+    chunk.forEach((it, k) => {
+      const per = answers.map(({ provider, rows }) => {
+        const [success, returnData] = rows[k];
+        if (!success) return { provider, kind: "REVERT" };
+        try {
+          return { provider, kind: "OK", value: it.fn.decode(returnData) };
+        } catch (e) {
+          return { provider, kind: "MALFORMED", error: e?.code || "DECODE_FAILED" };
+        }
+      });
+      // every provider must give the same KIND of answer, and the same decoded value: a value against a revert or an
+      // empty / undecodable answer is a disagreement (W69 review round 2), never "absent" (a skipped lender) and never
+      // outvoted into the value; only when ALL agree on no value does the caller see { ok: false }
+      const key = (r) => (r.kind === "OK" ? `OK:${canonValue(r.value)}` : r.kind);
+      const other = per.find((r) => key(r) !== key(per[0]));
+      if (other) {
+        throw new SafetyError(q.disagreement, `block ${q.pin.number}: providers ${String(per[0].provider).slice(0, 48)} (${per[0].kind}) and ${String(other.provider).slice(0, 48)} (${other.kind}) disagree on call ${off + k} (${String(it.target).slice(0, 42)})`);
+      }
+      out.push(per[0].kind === "OK" ? { ok: true, value: per[0].value } : { ok: false, error: per[0].kind === "MALFORMED" ? "RPC_MALFORMED" : "CALL_REVERTED", value: null });
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

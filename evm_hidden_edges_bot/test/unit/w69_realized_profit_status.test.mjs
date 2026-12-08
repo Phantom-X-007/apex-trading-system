@@ -10,7 +10,7 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { mineSwept } from "../../../keepers_evm/test/unit/realized_profit_fixture.mjs";
 import { hiddenEdgesLiveSpec } from "../../hidden_edges_live_plans.mjs";
 import { buildConfig, openHiddenEdgesLive, runCycle } from "../../hidden_edges_runner.mjs";
@@ -54,7 +54,7 @@ describe("evm_hidden_edges_bot realized profit", () => {
     try {
       const stateDir = path.join(dir, "state", "evm_hidden_edges_bot");
       const keyFile = writeKeyFile(dir);
-      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000", EULER_EVC: A(0xec0) };
+      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000", EULER_EVC: A(0xec0) };
       const cfg = buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir });
       const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
       const live = await openHiddenEdgesLive({ env, cfg, armedConfig: S.resolveLiveArming(env, hiddenEdgesLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] } }, now: () => NOW });

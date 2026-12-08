@@ -179,10 +179,11 @@ describe("keccak256, ABI and strict validators", () => {
     assert.equal(S.mulDivFloor(10n, 1n, 3n), 3n);
     assert.throws(() => S.mulDivCeil(1n, 1n, 0n), /INVALID_INPUT/);
   });
-  it("strict RPC quantities: no leading zeros, no empty, no non-hex", () => {
+  it("strict RPC quantities: no empty, no non-hex, no > 256 bits (W69 r2: leading zeros are the same number)", () => {
     assert.equal(S.quantityToBig("0x0"), 0n);
     assert.equal(S.quantityToBig("0x10"), 16n);
-    for (const bad of ["0x", "0x01", "10", "0xzz", null, 5]) assert.throws(() => S.quantityToBig(bad), /RPC_MALFORMED/, String(bad));
+    assert.equal(S.quantityToBig("0x01"), 1n);
+    for (const bad of ["0x", "10", "0xzz", `0x${"0".repeat(65)}`, null, 5]) assert.throws(() => S.quantityToBig(bad), /RPC_MALFORMED/, String(bad));
   });
 });
 
@@ -1097,7 +1098,7 @@ describe("supply chain and lane hygiene", () => {
   it("uses only Node built-ins and relative imports: zero npm packages, signing only via the shared Lane B keepers_evm signer, no child processes", () => {
     // Wave 58 PR-B8: the only parent-directory imports are the shared Lane B modules (signer + V3/EOA encoder; W61 B10 soak metrics;
     // W68 push-trigger gate, which loads no socket module; W69 status mode fields).
-    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url", "../keepers_evm/evm_live_signer.mjs", "../keepers_evm/executor_v3_encoder.mjs", "../keepers_evm/soak_metrics.mjs", "../keepers_evm/push_trigger.mjs", "../keepers_evm/evm_status_mode.mjs"]);
+    const allowed = new Set(["node:fs", "node:path", "node:crypto", "node:buffer", "node:url", "../keepers_evm/evm_live_signer.mjs", "../keepers_evm/executor_v3_encoder.mjs", "../keepers_evm/soak_metrics.mjs", "../keepers_evm/push_trigger.mjs", "../keepers_evm/evm_status_mode.mjs", "../keepers_evm/keeper_runner.mjs", "../keepers_evm/evm_rpc.mjs"]);
     for (const f of sources) {
       const text = fs.readFileSync(path.join(BOT_DIR, f), "utf8");
       const specs = [...text.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;'"]*?from\s+["']([^"']+)["']/g)].map((m) => m[1]);

@@ -12,6 +12,7 @@ import path from "node:path";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { l1FeeModelOf } from "../../../keepers_evm/evm_live_signer.mjs";
 import { RPC_URL, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { twoSignerHosts } from "./two_provider_fixture.mjs";
 import { depegLiveSpec, depegRouteTokenAddresses } from "../../depeg_live_plans.mjs";
 import { buildConfig, main } from "../../depeg_runner.mjs";
 import { SUPPORTED_CHAINS, evaluatePsmDexArb, scanStableDepegs } from "../../psm_depeg_scanner.mjs";
@@ -179,7 +180,8 @@ describe("armed main(['--once']) on Arbitrum 42161 scans, plans and broadcasts o
       const scanMock = rpcAnswersChainId === 42161
         ? mock
         : createMockEvm({ chainId: rpcAnswersChainId, executor: EXECUTOR, baseFeeWei: 10_000_000n, onCall: onChainCalls({ actual: 25_000_000n }) });
-      const scanFetch = async (url, init) => scanMock.fetchImpl(url.replace("arb-scan.live.invalid", "rpc.live.invalid"), init);
+      // W69: two scan providers (the armed preflight refuses one); both are the same mock chain
+      const scanFetch = async (url, init) => scanMock.fetchImpl(url.replace(/arb-scan2?\.live\.invalid/, "rpc.live.invalid"), init);
       const keyFile = writeKeyFile(dir);
       const poolsFile = path.join(dir, "pools.json");
       fs.writeFileSync(poolsFile, JSON.stringify([arbPool()]));
@@ -190,7 +192,8 @@ describe("armed main(['--once']) on Arbitrum 42161 scans, plans and broadcasts o
           chainId: 42161,
           executor: EXECUTOR,
           extra: {
-            STABLE_DEPEG_ARBITRUM_RPC_URLS: "https://arb-scan.live.invalid/v2/key",
+            ...twoSignerHosts(42161),
+            STABLE_DEPEG_ARBITRUM_RPC_URLS: "https://arb-scan.live.invalid/v2/key,https://arb-scan2.live.invalid/v2/key",
             STABLE_DEPEG_SUBMIT_MODE_42161: "sequencer",
             STABLE_DEPEG_SEQUENCER_URLS_42161: SEQUENCER_URL,
             STABLE_DEPEG_NATIVE_USD: "3000",

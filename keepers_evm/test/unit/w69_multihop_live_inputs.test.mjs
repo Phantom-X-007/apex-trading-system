@@ -23,7 +23,7 @@ import {
 import {
   MULTIHOP_SELECTORS, createMultihopLiveSource, keeperLiveOverdriveSources, parseMultihopPoolRegistry,
 } from "../../multihop_live_source.mjs";
-import { answerBatch, parentOf } from "./attested_multicall_fixture.mjs";
+import { answerBatch, parentOf, signerSeesScan } from "./attested_multicall_fixture.mjs";
 import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm, headHashOf, tempDir, writeKeyFile } from "./live_harness.mjs";
 
 const A = (n) => `0x${n.toString(16).padStart(40, "0")}`;
@@ -97,6 +97,8 @@ const brOn = () => keeperBackrunMultihopSettings({ KEEPER_BACKRUN_MULTIHOP_LIVE_
 const noKeepers = { KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" };
 const jsonBig = (x) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
 
+/** The scan node the signer hosts share a chain with (the last scanRpc built; signerSeesScan). */
+let sharedScan = null;
 /** A scan RPC (makeFailoverEvmRpc, attested batches) for one node at `head` (chain 1 by default; `ageS`: head age). Counts requests. */
 function scanRpc({ hash, pools = CHAIN_POOLS, latencyMs = 0, ageS = 0, chainId = 1, head = HEAD, url = "https://eth-scan.example.invalid/K0" } = {}) {
   hash ??= headHashOf(head);
@@ -120,6 +122,7 @@ function scanRpc({ hash, pools = CHAIN_POOLS, latencyMs = 0, ageS = 0, chainId =
     throw new Error(`scan fixture: ${body.method}`);
   };
   resetFailoverHealth();
+  if (chainId === 1) sharedScan = { fetchImpl, url };
   return { stats, rpc: makeFailoverEvmRpc([url], { expectedChainId: chainId, fetchImpl, health: new Map(), retries: 0, now: () => Date.now(), monotonicNow: () => 0 }) };
 }
 
@@ -136,6 +139,7 @@ const flashExecutor = (actual) => ({ to, data }) => {
 async function withLiveSession(onCall, fn) {
   const dir = tempDir("w69-multihop-");
   const mock = createMockEvm({ chainId: 1, executor: EXECUTOR, onCall, baseFeeWei: 10n * GWEI, headNumber: HEAD });
+  sharedScan = null;
   try {
     const env = armedEnv("KEEPER", { chainId: 1, keyFile: writeKeyFile(dir), executor: EXECUTOR, extra: { KEEPER_STATE_DIR: path.join(dir, "state"), KEEPER_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}`, ...noKeepers } });
     const config = loadRunnerConfig({ ...env, KEEPER_LIVE_ARMED: "0" });
@@ -143,7 +147,7 @@ async function withLiveSession(onCall, fn) {
     const breaker = createKeeperBreaker({ statePath: config.breakerStatePath, haltPath: config.haltPath });
     const live = await openKeeperLive({
       env, config, armedConfig: S.resolveLiveArming(env, keeperDynamicBidSpec(env)).config, breaker,
-      deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } },
+      deps: { live: { fetchImpl: signerSeesScan(mock.fetchImpl, () => sharedScan), lockDir: path.join(dir, "locks"), haltFiles: [] } },
     });
     try {
       return await fn({ live, mock, config, breaker, env, dir });

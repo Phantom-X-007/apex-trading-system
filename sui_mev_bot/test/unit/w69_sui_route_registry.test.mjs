@@ -119,6 +119,7 @@ test('env.example points SUI_MEV_REGISTRY_FILE at the committed file (shipped co
   const armed = {
     SUI_MEV_LIVE_ARMED: '1', APEX_SUI_PRIVATE_KEY_FILE: '/nonexistent/never-read', SUI_MEV_OPERATOR: `0x${'a'.repeat(64)}`,
     SUI_MEV_TREASURY: `0x${'c'.repeat(64)}`, SUI_MEV_REGISTRY_FILE: registryPath,
+    APEX_SUI_RPC_URLS: 'https://sui-gql-a.test/graphql,https://sui-gql-b.test/graphql',
   };
   // A registry no longer stands in for the pin (static gates only; no key is loaded here).
   assert.throws(() => enforceLiveArmingPreflight({ ...armed, SUI_MEV_ALLOWED_PACKAGES: '' }), /PACKAGE_ALLOWLIST_REQUIRED/);

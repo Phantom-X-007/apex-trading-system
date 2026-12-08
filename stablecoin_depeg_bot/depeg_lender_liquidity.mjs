@@ -9,7 +9,7 @@
  *   the PoolManager's token balance). SKY_FLASH (Sky DssFlash) is ERC-3156, which the executor has no path for: refused.
  * A route offers its own flash leg plus owner-declared alternates `flashLenders: { "<LENDER>": { provider, aToken? } }`.
  */
-import { FN_BALANCE_OF, USD_MICRO, callMany, defineFn, quantityToBig, toQuantity } from "./rpc_safety.mjs";
+import { FN_BALANCE_OF, SafetyError, USD_MICRO, callMany, defineFn, hasQuorumProviders, quantityToBig, quorumAt, toQuantity } from "./rpc_safety.mjs";
 import { SUPPORTED_CHAINS, getPlanSizingModel } from "./psm_depeg_scanner.mjs";
 import { OP_GAS_PRICE_ORACLE, isValidAddress, l1FeeModelOf } from "../keepers_evm/evm_live_signer.mjs";
 import { usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -177,7 +177,15 @@ export function createDepegProductionSizing({ routes, rpcByChain, nativeUsdFor, 
     const nativeUsdMicro = nativeUsdFor(plan.chainId);
     if (typeof nativeUsdMicro !== "bigint" || nativeUsdMicro <= 0n) return veto("NATIVE_USD_UNKNOWN");
     const { forms, refused } = depegRouteLenderForms(route);
-    const read = await readDepegLenderLiquidity(rpc, {
+    // W69 attack matrix: with >= 2 distinct providers the lender balances are read at the scan block's HASH on every one
+    // of them in parallel and compared (LENDER_STATE_DISAGREEMENT / LENDER_QUORUM_UNMET); a plan whose scan block was not
+    // pinned by hash is never sized on one provider's word.
+    let readRpc = rpc;
+    if (hasQuorumProviders(rpc)) {
+      if (model.blockNumber === null || typeof model.blockHash !== "string") return veto("LENDER_BLOCK_UNPINNED");
+      readRpc = quorumAt(rpc, { number: model.blockNumber, hash: model.blockHash }, { disagreement: "LENDER_STATE_DISAGREEMENT", unmet: "LENDER_QUORUM_UNMET" });
+    }
+    const read = await readDepegLenderLiquidity(readRpc, {
       forms, loanToken: lc(route.flash.loanToken), chainId: plan.chainId, blockTag: model.blockNumber !== null ? toQuantity(model.blockNumber) : "latest",
     });
     const lenderLiquidity = { offered: read.lenders, skipped: [...refused, ...read.skipped] };
@@ -215,7 +223,9 @@ export function createDepegProductionSizing({ routes, rpcByChain, nativeUsdFor, 
       try {
         return [p?.opportunityId, await sizeOne(p)];
       } catch (e) {
-        return [p?.opportunityId, { chainId: p?.chainId, vetoReason: `LENDER_READ_FAILED: ${String(e?.code || e?.message || e).slice(0, 80)}` }];
+        // a quorum refusal keeps its own code (the plan is vetoed either way)
+        const quorum = e instanceof SafetyError && /^LENDER_(STATE_DISAGREEMENT|QUORUM_UNMET)$/.test(e.code);
+        return [p?.opportunityId, { chainId: p?.chainId, vetoReason: quorum ? String(e.message).slice(0, 200) : `LENDER_READ_FAILED: ${String(e?.code || e?.message || e).slice(0, 80)}` }];
       }
     }));
     for (const [id, input] of sized) if (typeof id === "string" && input) byOpportunity[id] = input;

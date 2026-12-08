@@ -20,7 +20,7 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as IDX from "../../morpho_borrower_indexer.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
@@ -78,7 +78,7 @@ async function withArmed({ chainId, env: extra = {}, mock: mockOpts = {} }, run 
   const mock = createMockEvm({ chainId, executor: EXECUTOR, baseFeeWei: 10_000_000n, ...mockOpts, onCall: (c) => (reads.push(c.to), userCall(c)) });
   try {
     const keyFile = writeKeyFile(dir);
-    const seq = chainId === 1 ? {} : { [`HIDDEN_EDGES_SUBMIT_MODE_${chainId}`]: "sequencer", [`HIDDEN_EDGES_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL };
+    const seq = { [`HIDDEN_EDGES_LIVE_RPC_URLS_${chainId}`]: `${RPC_URL},${RPC_URL_B}`, ...(chainId === 1 ? {} : { [`HIDDEN_EDGES_SUBMIT_MODE_${chainId}`]: "sequencer", [`HIDDEN_EDGES_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL }) };
     const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: seq }), ...extra };
     if (chainId !== 1) delete env[`HIDDEN_EDGES_RELAYS_${chainId}`];
     const arming = SG.resolveLiveArming(env, LP.hiddenEdgesLiveSpec(env));

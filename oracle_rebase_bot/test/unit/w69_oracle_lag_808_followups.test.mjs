@@ -163,6 +163,8 @@ describe("1. Fast-chain SIM_BLOCK_STALE coalescing (latest attested head, parall
           const ret = executorAnswer(p0);
           return reply({ result: body.method === "eth_estimateGas" ? q(300_000n) : ret });
         }
+        // #816 round 8: the simulation's pin check (a direct Multicall3.getBlockNumber at the pinned hash)
+        if (p0?.data === RS.FN_MC_GET_BLOCK_NUMBER.selector) return reply({ result: RS.abiEncode(["uint256"], [targetN]) });
         // Multicall3 aggregate3 (scanOracleLag at latest=100, then evidence at pinned hash)
         timeline.push(`${host}:mc3@${p1 === "latest" ? `latest(${targetN})` : targetN}`);
         const [items] = RS.abiDecode(RS.FN_AGGREGATE3.inTypes, `0x${p0.data.slice(10)}`);
@@ -454,6 +456,7 @@ describe("4. Strict revert & return-data check in simulatePlanAtBlock", () => {
         if (method === "eth_blockNumber") return q(BLOCK);
         if (method === "eth_getBlockByNumber") return { number: q(BLOCK), hash: hashOf(BLOCK), timestamp: q(TS), baseFeePerGas: q(GWEI) };
         const [tx] = params;
+        if (method === "eth_call" && String(tx?.to).toLowerCase() === RS.MULTICALL3_ADDRESS) return `0x${BLOCK.toString(16).padStart(64, "0")}`; // pin check
         if (method === "eth_estimateGas") return gasFn ? gasFn(tx) : q(300_000n);
         if (tx.data === SEL_OPERATOR) return opFn ? opFn(tx) : word(OPERATOR);
         const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${tx.data.slice(10)}`);
@@ -466,17 +469,28 @@ describe("4. Strict revert & return-data check in simulatePlanAtBlock", () => {
     };
   }
 
-  it("a data-less revert on 1 of 3 providers vetoes as SIM_REVERTED (never ignored as unanswered)", async () => {
+  // #816 round 6 (redesign): a provider attests only with a fully well-formed success; anything else (here a data-less
+  // revert) means it does not attest. Two agreeing providers at the pinned hash outvote it; with only two providers it
+  // leaves too few attesting, so the plan is still refused.
+  it("a data-less revert on 1 of 3 providers does not attest: the 2 agreeing providers decide; with 2 providers it refuses", async () => {
     const datalessRevert = () => { throw new RS.RpcAnswerError("execution reverted", 3); };
     for (const hook of [{ exactFn: datalessRevert }, { probeFn: datalessRevert }, { gasFn: datalessRevert }]) {
-      const res = await S.simulatePlanAtBlock({
+      const three = await S.simulatePlanAtBlock({
         probes: [customProbe("a.example"), customProbe("b.example"), customProbe("c.example", hook)],
         built: builtPlan(),
         block: { number: BLOCK, hash: hashOf(BLOCK) },
         now: () => NOW_MS,
       });
-      assert.equal(res.refusedReason, "SIM_REVERTED", RS.safeJson(res));
-      assert.equal(res.simulation, undefined);
+      assert.equal(three.refusedReason, undefined, RS.safeJson(three));
+      assert.deepEqual(three.simulation.providers, ["a.example", "b.example"]);
+      const two = await S.simulatePlanAtBlock({
+        probes: [customProbe("a.example"), customProbe("c.example", hook)],
+        built: builtPlan(),
+        block: { number: BLOCK, hash: hashOf(BLOCK) },
+        now: () => NOW_MS,
+      });
+      assert.notEqual(two.refusedReason, undefined, RS.safeJson(two));
+      assert.equal(two.simulation, undefined);
     }
   });
 
