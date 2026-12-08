@@ -42,7 +42,8 @@ const ROUTE = {
 };
 const RPC1 = "rpc1.live.invalid";
 const RPC2 = "rpc2.live.invalid";
-const TWO_URLS = { HIDDEN_EDGES_LIVE_RPC_URLS_1: `https://${RPC1},https://${RPC2}` };
+const RPC3 = "rpc3.live.invalid";
+const TWO_URLS = { HIDDEN_EDGES_LIVE_RPC_URLS_1: `https://${RPC1},https://${RPC2},https://${RPC3}` };
 const hashOf = (n) => `0x${n.toString(16).padStart(64, "0")}`;
 const toOf = (body) => String(body.params?.[0]?.to ?? "").toLowerCase();
 
@@ -55,10 +56,11 @@ function modelledChain(mock, ep, evcAt = () => null) {
   const log = [];
   const fetchImpl = async (url, init) => {
     const host = new URL(url).host;
-    const e = ep[host];
-    if (!e) return mock.fetchImpl(url, init);
     const body = JSON.parse(init.body);
     const reply = (payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, ...payload }) });
+    if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === USDC) return reply({ result: "0x6080604052" });
+    const e = ep[host] ?? (host === RPC3 ? { head: mock.state.headNumber, down: ep[RPC1]?.down } : null);
+    if (!e) return mock.fetchImpl(url, init);
     if (e.down?.(body)) return { status: 503, ok: false, text: async () => "upstream down" };
     const p = body.params ?? [];
     if (body.method === "eth_getBlockByNumber" && p[0] === "latest") {
@@ -112,9 +114,10 @@ async function withEulerSession(fetchFor, fn) {
     const arming = SG.resolveLiveArming(env, LP.hiddenEdgesLiveSpec(env));
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
+    // (signerQuorum 1: these cases pin the W68 single-endpoint signer; the W69 #827 quorum signer is w69_hidden_edges_quorum)
     const live = await R.openHiddenEdgesLive({
       env, cfg, armedConfig: arming.config, breaker,
-      deps: { live: { fetchImpl: fetchFor(mock), lockDir: path.join(dir, "locks"), haltFiles: [] } },
+      deps: { live: { fetchImpl: fetchFor(mock), lockDir: path.join(dir, "locks"), haltFiles: [] }, signerQuorum: 1 },
       now: () => NOW,
     });
     try {
@@ -133,7 +136,7 @@ const eulerPlan = (signer, id = "already-liquidated") => ({
   steps: [{ op: "Vault.liquidate", vault: VAULT, violator: addr(0x777), collateral: COLL }],
   expectedNetUsdMicro: 50_000_000n,
 });
-const run = (live, mock, id) => live.execute({ morpho: { plans: [] }, euler: { summary: { block: mock.state.headNumber }, plans: [eulerPlan(mock.signer.address, id)] }, nowMs: NOW });
+const run = (live, mock, id) => live.execute({ morpho: { plans: [] }, euler: { summary: { block: mock.state.headNumber, blockHash: hashOf(mock.state.headNumber) }, plans: [eulerPlan(mock.signer.address, id)] }, nowMs: NOW });
 
 // the shapes of rounds 5 and 6: at block N the violator was already liquidated (cool-off); at N - 1 it was not
 const SHAPES = [
@@ -282,9 +285,9 @@ describe("P2: eth_getLogs answers are never failed over; Morpho discovery halves
       const asked = [];
       const nodes = [node("primary", () => primaryHead, { logCap, lagError }, asked), node("secondary", () => primaryHead - 1n, { logCap, lagError }, asked)];
       let k = 0;
-      const rpc = S.makeFailoverRpc(["https://primary.test", "https://secondary.test"], { expectChainId: 42161, clientFactory: () => nodes[k++] });
+      const rpc = S.makeFailoverRpc(["https://a.oneprovider.io", "https://b.oneprovider.io"], { expectChainId: 42161, clientFactory: () => nodes[k++] });
       const cfg = W.morphoConfigFromEnv({
-        MORPHO_RPC_URLS: "https://primary.test,https://secondary.test", MORPHO_CHAIN_ID: "42161", MORPHO_BLUE: MORPHO,
+        MORPHO_RPC_URLS: "https://a.oneprovider.io,https://b.oneprovider.io", MORPHO_CHAIN_ID: "42161", MORPHO_BLUE: MORPHO,
         MORPHO_TARGETS_FILE: "t.json", MORPHO_NATIVE_PRICE_USD: "3000", MORPHO_BLOCK_TIME_MS: "250", MORPHO_DISCOVERY_BLOCKS: "800",
       });
       const state = W.createMorphoScanState();

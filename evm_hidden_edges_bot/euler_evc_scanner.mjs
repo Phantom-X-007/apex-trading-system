@@ -360,8 +360,9 @@ export function eulerConfigFromEnv(env = process.env) {
  * `quorum` (W69, armed): the head and every pinned read (the controller lists included: an empty list one provider
  * answers alone never clears an account) come from >= 2 distinct scan providers that must agree (openScanQuorum).
  */
-export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null, quorum = false }) {
+export async function collectEuler({ cfg, rpc, nowMs, owners, staticCache = null, quorum = false, onPin = null }) {
   const q = quorum ? await openScanQuorum(rpc, { chainId: cfg.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS }) : null;
+  if (q && typeof onPin === "function") onPin({ number: q.head.number, hash: q.head.hash }); // (the armed boundary starts its proof now)
   const head = q ? q.head : await getHead(rpc);
   const lag = BigInt(Math.floor(nowMs / 1000)) - head.timestampS;
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
@@ -525,7 +526,7 @@ export function sampleEulerOpportunities(nowMs) {
   ];
 }
 
-export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null, quorum = false }) {
+export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFile = readJsonFile, staticCache = null, quorum = false, onPin = null }) {
   const base = { scanner: "euler", results: [], plans: [], summary: {} };
   if (!cfg.enabled) return { ...base, status: "DISABLED" };
   try {
@@ -549,7 +550,7 @@ export async function scanEuler({ cfg, rpc = null, nowMs, sample = false, readFi
       if (!cfg.vaults.length) missing.push("vaults");
       if (!owners.length) missing.push("owners");
       if (missing.length || !rpc) return { ...base, status: "UNCONFIGURED", summary: { missing } };
-      ({ opportunities, meta } = await collectEuler({ cfg, rpc, nowMs, owners, staticCache, quorum }));
+      ({ opportunities, meta } = await collectEuler({ cfg, rpc, nowMs, owners, staticCache, quorum, onPin }));
     }
     const results = opportunities.map((o) => {
       try {

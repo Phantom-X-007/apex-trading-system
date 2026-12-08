@@ -15,7 +15,7 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
@@ -170,11 +170,12 @@ const eulerRoute = (chainId, over = {}) => ({
 });
 const readyMorpho = (over = {}) => ({
   kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "m1", marketId: SAMPLE_MARKET, borrower: addr(0x1), target: addr(0xcc),
-  calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]), expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6, ...over,
+  calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]), expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6,
+  pricedAtBlock: 20_000_000n, pricedAtBlockHash: headHashOf(20_000_000n), ...over,
 });
 const readyEuler = (liquidator, over = {}) => ({
   kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: "e1", vault: VAULT, violator: addr(0x77), liquidatorSubAccount: liquidator,
-  expectedNetUsdMicro: 80_000_000n, steps: [{ op: "Vault.liquidate", collateral: COLL }], ...over,
+  expectedNetUsdMicro: 80_000_000n, steps: [{ op: "Vault.liquidate", collateral: COLL }], pricedAtBlockHash: headHashOf(20_000_000n), ...over,
 });
 const codes = (skipped) => skipped.map((s) => s.reason.split(":")[0]);
 const bindMorpho = (route, { plan = {}, chainId = 1 } = {}) => LP.buildMorphoPreLiqPlans({
@@ -214,6 +215,13 @@ async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra 
   try {
     const keyFile = writeKeyFile(dir);
     const seq = { [`HIDDEN_EDGES_LIVE_RPC_URLS_${chainId}`]: `${RPC_URL},${RPC_URL_B}`, ...(chainId === 1 ? {} : { [`HIDDEN_EDGES_SUBMIT_MODE_${chainId}`]: "sequencer", [`HIDDEN_EDGES_SEQUENCER_URLS_${chainId}`]: SEQUENCER_URL }) };
+    const baseFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "eth_getCode" && [USDC, COLL, VAULT].includes(String(body.params?.[0]).toLowerCase())) {
+        return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: "0x6080604052" }) };
+      }
+      return mock.fetchImpl(url, init);
+    };
     const env = {
       ...armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: seq }),
       HIDDEN_EDGES_NATIVE_USD: "3000", [`HIDDEN_EDGES_NATIVE_USD_${chainId}`]: "3000", MORPHO_CHAIN_ID: String(chainId), EULER_CHAIN_ID: String(chainId), EULER_ENABLED: euler ? "1" : "0",
@@ -228,7 +236,7 @@ async function withArmed({ chainId = 1, morpho = null, euler = null, env: extra 
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
     const live = await R.openHiddenEdgesLive({
-      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: wrapFetch(mock.fetchImpl), lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
+      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: wrapFetch(baseFetch), lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
     });
     calls.length = 0; // the session's own start-up reads (operator, paused, treasury) are not plan reads
     try {
@@ -460,7 +468,7 @@ describe("W68 review P1-2 / P1-4 / P1-5: armed, a plan is forwarded only where t
       assert.equal(String(signed.tx.to).toLowerCase(), EXECUTOR);
     });
     await withArmed({ euler: eulerRoute(1), onCall: checkLiquidationOk }, async ({ live, mock, calls, liquidator }) => {
-      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
       assert.equal(res.broadcast, 1, JSON.stringify(res.results));
       assert.deepEqual(res.planSkips, []);
       assert.ok(calls.includes(VAULT), "checkLiquidation was read");
@@ -561,7 +569,7 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     };
     await withArmed({ euler: eulerRoute(1), onCall: checkLiquidationOk, wrapFetch }, async ({ live, mock, liquidator: sub }) => {
       const plans = crowd().map((p) => ({ ...p, liquidatorSubAccount: sub }));
-      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans }, nowMs: NOW });
       assert.ok(st.max <= LP.EULER_READS_IN_FLIGHT, `${st.max} reads in flight`);
       assert.equal(res.results[0].id, "euler_evc:whale");
       assert.equal(res.results[0].outcome, "BROADCAST", JSON.stringify(res.results[0]));
@@ -577,8 +585,8 @@ describe("W68 review P1-4 / P2-1: Euler plans are read best first, in bounded wa
     const stale = ({ to }) => (to === EVC ? { revert: "0x" } : null);
     await withArmed({ euler: eulerRoute(1, { collaterals: [COLL, addr(0xa2)] }), onCall: firstOf(checkLiquidationOk, stale) }, async ({ live, mock, calls, liquidator: sub }) => {
       const plan = readyEuler(sub, { steps: [COLL, addr(0xa2)].map((collateral) => ({ op: "Vault.liquidate", collateral })) });
-      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
-      assert.equal(calls.filter((to) => to === VAULT).length, 2, "one checkLiquidation per leg");
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans: [plan] }, nowMs: NOW });
+      assert.equal(calls.filter((to) => to === VAULT).length, 4, "one checkLiquidation per leg on each of the two signer providers (W69 quorum)");
       assert.equal(res.planned, 1);
       assert.ok(calls.includes(EVC), "the signer simulated the whole batch");
       assert.equal(res.broadcast, 0);

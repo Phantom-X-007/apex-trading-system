@@ -12,7 +12,8 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { armedScanFixture, withSampleOracle } from "./armed_morpho_fixture.mjs";
 import { hiddenEdgesLiveSpec } from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import { createCircuitBreaker } from "../../rpc_and_safety.mjs";
@@ -127,11 +128,12 @@ describe("W69 hidden_edges gate telemetry carries only values the cycle observed
 
   it("an armed session (fake key, mock RPC) reports armed in every mode field, and still no invented gate number", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: v3Executor({ actual: 50_000_000n }) });
+    const mock = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: withSampleOracle(v3Executor({ actual: 50_000_000n })) });
     try {
       const stateDir = path.join(dir, "state", "evm_hidden_edges_bot");
       const keyFile = writeKeyFile(dir);
-      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000", EULER_EVC: EVC };
+      const scanFix = armedScanFixture(dir, { headNumber: SAMPLE_HEAD, nowMs: NOW });
+      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), ...scanFix.env, HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000" };
       const arming = S.resolveLiveArming(env, hiddenEdgesLiveSpec(env));
       assert.equal(arming.armed, true);
       const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir });
@@ -140,7 +142,7 @@ describe("W69 hidden_edges gate telemetry carries only values the cycle observed
       const said = [];
       let doc;
       try {
-        doc = await R.runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, rpcFor: () => null, lastAlerts: new Map(), say: (l) => said.push(l), live });
+        doc = await R.runCycle({ cfg, now: () => NOW, cycle: 1, sample: false, breaker, rpcFor: scanFix.rpcFor, lastAlerts: new Map(), say: (l) => said.push(l), live });
       } finally {
         live.close();
       }

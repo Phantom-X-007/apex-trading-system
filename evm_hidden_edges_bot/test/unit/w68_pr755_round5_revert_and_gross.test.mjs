@@ -69,9 +69,18 @@ async function withEulerSession({ mockOpts = {}, extraEnv = {}, envOverrides = {
     const arming = SG.resolveLiveArming(env, LP.hiddenEdgesLiveSpec(env));
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
+    const innerFetch = fetchFor(mock);
+    const fetchWithCode = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === USDC) {
+        return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: "0x6080604052" }) };
+      }
+      return innerFetch(url, init);
+    };
+    // (signerQuorum 1: these cases pin the W68 single-endpoint signer; the W69 #827 quorum signer is w69_hidden_edges_quorum)
     const live = await R.openHiddenEdgesLive({
       env, cfg, armedConfig: arming.config, breaker,
-      deps: { live: { fetchImpl: fetchFor(mock), lockDir: path.join(dir, "locks"), haltFiles: [] } },
+      deps: { live: { fetchImpl: fetchWithCode, lockDir: path.join(dir, "locks"), haltFiles: [] }, signerQuorum: 1 },
       now: () => NOW,
     });
     try {
@@ -88,7 +97,7 @@ const eulerPlan = (signer, id = "already-liquidated") => ({
   kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: id,
   vault: VAULT, violator: addr(0x777), liquidatorSubAccount: LP.evcSubAccount(signer, 255),
   steps: [{ op: "Vault.liquidate", vault: VAULT, violator: addr(0x777), collateral: COLL }],
-  expectedNetUsdMicro: 50_000_000n,
+  expectedNetUsdMicro: 50_000_000n, pricedAtBlockHash: LH.headHashOf(20_000_000n),
 });
 
 describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2", () => {
@@ -103,7 +112,7 @@ describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2
         return mock.fetchImpl(LH.RPC_URL, init);
       };
       await withEulerSession({ extraEnv: TWO_URLS, fetchFor }, async (live, mock) => {
-        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [eulerPlan(mock.signer.address)] }, nowMs: NOW });
+        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: LH.headHashOf(20_000_000n) }, plans: [eulerPlan(mock.signer.address)] }, nowMs: NOW });
         assert.equal(res.results[0].outcome, "SIMULATION_FAILED");
         assert.equal(res.results[0].reason, "REVERTED");
         assert.equal(mock.state.relayLog.length, 0);
@@ -139,7 +148,7 @@ describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2
       return mock.fetchImpl(LH.RPC_URL, init);
     };
     await withEulerSession({ extraEnv: TWO_URLS, fetchFor: rateLimited }, async (live, mock) => {
-      const r1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [eulerPlan(mock.signer.address, "rate-limited")] }, nowMs: NOW });
+      const r1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: LH.headHashOf(20_000_000n) }, plans: [eulerPlan(mock.signer.address, "rate-limited")] }, nowMs: NOW });
       assert.equal(r1.results[0].outcome, "SIMULATION_FAILED");
       assert.equal(r1.results[0].reason, "REVERTED");
       assert.deepEqual(asked, ["rpc1.live.invalid"]);
@@ -152,11 +161,11 @@ describe("P1: a -32603-wrapped revert on rpc1 never fails over to a lagging rpc2
     };
     await withEulerSession({ extraEnv: TWO_URLS, fetchFor: down }, async (live, mock) => {
       const plan = eulerPlan(mock.signer.address, "healthy-plan");
-      const r1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
+      const r1 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: LH.headHashOf(20_000_000n) }, plans: [plan] }, nowMs: NOW });
       assert.equal(r1.results[0].outcome, "SIMULATION_FAILED");
       assert.equal(r1.results[0].reason, "REVERTED_TRANSPORT");
       assert.equal(live.eulerCooldown.size, 0);
-      const r2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
+      const r2 = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: LH.headHashOf(20_000_000n) }, plans: [plan] }, nowMs: NOW });
       assert.ok(!r2.planSkips.some((s) => /SIM_REVERT_COOLDOWN/.test(s.reason)), JSON.stringify(r2.planSkips));
       assert.equal(mock.state.relayLog.length, 0);
     });
@@ -220,7 +229,7 @@ describe("P2: Euler EOA plans gate on the profit before gas; the after-gas net o
       const r = evaluate(mock.signer.address);
       assert.equal(r.grossProfitUsdMicro - r.dexSwapCostUsdMicro - r.evcBatchFlashFeeUsdMicro, 21_483_376n); // $21.48 before gas
       const plan = HE.simulateEulerBatch(r, cfg.euler.optimizer);
-      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [plan] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: LH.headHashOf(20_000_000n) }, plans: [plan] }, nowMs: NOW });
       assert.equal(res.results[0].outcome, "BROADCAST", JSON.stringify(res.results[0], (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
       assert.ok(mock.state.relayLog.length > 0);
     });

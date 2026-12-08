@@ -11,11 +11,12 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
 import * as W from "../../morpho_preliq_watcher.mjs";
+import { signerQuorumEnforced } from "./armed_morpho_fixture.mjs";
 
 const NOW = 1_795_737_600_000;
 // W68 round 8 (R7-2b): the mock chain stamps its head from this file's fixed clock, not the wall clock
@@ -41,11 +42,12 @@ const eulerRoute = (chainId) => ({
 });
 const readyMorpho = (over = {}) => ({
   kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: "m1", marketId: MARKET, borrower: addr(0x1), target: addr(0xcc),
-  calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]), expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6, ...over,
+  calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]), expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6,
+  pricedAtBlock: 20_000_000n, pricedAtBlockHash: headHashOf(20_000_000n), ...over,
 });
 const readyEuler = (liquidator) => ({
   kind: "EULER_EVC_BATCH_PLAN", wouldExecute: true, opportunityId: "e1", vault: VAULT, violator: addr(0x77), liquidatorSubAccount: liquidator,
-  expectedNetUsdMicro: 80_000_000n, steps: [{ op: "Vault.liquidate", collateral: COLL }],
+  expectedNetUsdMicro: 80_000_000n, steps: [{ op: "Vault.liquidate", collateral: COLL }], pricedAtBlockHash: headHashOf(20_000_000n),
 });
 const codes = (skipped) => skipped.map((s) => s.reason.split(":")[0]);
 /** The executor as the signer's profit probe sees it: InsufficientProfit(actual, asked) until minProfit <= actual. */
@@ -55,6 +57,13 @@ const v3Probe = (probed) => ({ to, data }) => {
   return minProfit > probed ? { revert: E.encodeV3Error("InsufficientProfit(uint256,uint256)", [probed, minProfit]) } : { result: "0x" };
 };
 const checkLiquidationOk = ({ to }) => (to === VAULT ? { result: `0x${w64(1_000n)}${w64(10_000n)}` } : null);
+/**
+ * How many signer endpoints read the OP Stack fee. Before keepers_evm #827 the signer reads it once (failover); with
+ * #827's quorum enforced, every provider that confirmed the simulation is asked (both RPC_URL and RPC_URL_B here) and
+ * the answers must match exactly. Branching on the signer keeps these tests true before and after #827 lands.
+ */
+const FEE_READERS = (await signerQuorumEnforced()) ? 2 : 1;
+const feeReadCounts = (mock) => mock.state.l1FeeLog.reduce((m, e) => ({ ...m, [e.fn]: (m[e.fn] ?? 0) + 1 }), {});
 
 /** An armed session on one rollup (sequencer submit) against the in-memory EVM; `run` gets the live session and the mock. */
 async function withArmed({ chainId, morpho = null, euler = null, env: extra = {}, onCall = () => null, l1FeeUpperBoundWei = 1n }, run) {
@@ -132,7 +141,8 @@ describe("W68 rollup unlock: healthy rollup plans reach the signer once and broa
       assert.equal(res.broadcast, 1, JSON.stringify(res.results));
       assert.deepEqual(res.planSkips, []);
       assert.ok(calls.includes(EXECUTOR), "the signer probed the executor");
-      assert.deepEqual(mock.state.l1FeeLog.map((e) => e.fn), ["l1FeeUpperBound", "operatorFee"], "the fee was read once");
+      // one read of each oracle view per fee reader (both views, in parallel, of every confirming provider under #827)
+      assert.deepEqual(feeReadCounts(mock), { l1FeeUpperBound: FEE_READERS, operatorFee: FEE_READERS }, "the fee was read once per fee reader");
       assert.equal(res.results[0].l1FeeWei, ((l1 * 1_125n + 999n) / 1_000n).toString(), "the signer charged the fee over its one-block window");
       assert.equal(mock.state.sequencerLog.length, 1);
       assert.equal(String(mock.state.sequencerLog[0].tx.to).toLowerCase(), EXECUTOR);
@@ -148,7 +158,7 @@ describe("W68 rollup unlock: healthy rollup plans reach the signer once and broa
       assert.equal(res.broadcast, 0);
       assert.equal(res.results[0].outcome, "UNPROFITABLE", JSON.stringify(res.results));
       assert.match(res.results[0].reason, /^NET_BELOW_MIN/);
-      assert.equal(mock.state.l1FeeLog.filter((e) => e.fn === "l1FeeUpperBound").length, 1);
+      assert.equal(feeReadCounts(mock).l1FeeUpperBound, FEE_READERS);
       assert.equal(mock.state.sequencerLog.length, 0);
     });
     // the control: the same probe with a small fee broadcasts

@@ -1,5 +1,5 @@
 /**
- * W69 live-input attack matrix, evm_hidden_edges_bot (Lane B; ACCEPTED cells fixed by the W69 hidden-edges trust PRs).
+ * W69 live-input attack matrix, evm_hidden_edges_bot (Lane B).
  *
  * Every live on-chain reader of this bot against every attack class of tests/node/live_input_attack_sim.mjs. Rows:
  *   1. morpho_preliq_watcher.scanMorpho (head + two pinned Multicall3 batches) up to the armed boundary
@@ -28,7 +28,7 @@ import { buildConfig, createHiddenEdgesContextCache, openHiddenEdgesLive, runCyc
 import { ABI as MORPHO_ABI, BORROW_EVENT_SIG, createMorphoScanState } from "../../morpho_preliq_watcher.mjs";
 import { abiDecode, abiEncode, createCircuitBreaker, eventTopic, makeFailoverRpc, openScanQuorum, quantityToBig } from "../../rpc_and_safety.mjs";
 import {
-  EvmRevert, GWEI, WAD, accepted, addrWord, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, na, outcome, quantity, refused,
+  EvmRevert, GWEI, WAD, addrWord, createEvmNode, createEvmWorld, defineAttackMatrix, evmFetch, evmPersona, na, outcome, quantity, refused,
 } from "../../../tests/node/live_input_attack_sim.mjs";
 
 const T0 = 1_800_000_000; // the cycle clock (s); every honest head is 2 s old
@@ -475,7 +475,7 @@ const eulerRow = {
         return armedCycle({ world: w, scanner: "euler", scan: [x, logsNode(w)], live: [x, evmPersona.honest(w)] });
       }, honestRun("euler", worldFn));
     }),
-    LYING_ARMED_PROOF: accepted("evm_hidden_edges_bot armed start (eulerProfitTokenProblems): the proof that every Euler route's profitToken is a contract answering balanceOf asks the signer plane's FIRST endpoint only (session.ethCall). Repro: HIDDEN_EDGES_EULER_ROUTES_JSON names profitToken = an address with no code (honest providers: balanceOf returns empty data, the start is refused CONFIG_INVALID PROFIT_TOKEN_NO_CODE); provider X, first of the two HIDDEN_EDGES_LIVE_RPC_URLS_1 (the second is honest), answers balanceOf on that address with one uint256 word. The armed session opens with a route whose realised-reward probe can never be read. A fix must ask >=2 distinct providers (eth_getCode and balanceOf) and refuse a disagreement.", async () => {
+    LYING_ARMED_PROOF: refused("CONFIG_INVALID", async () => {
       const route = eulerRoute({ profitToken: NO_CODE });
       const honest = boundary(await (async () => { const w = idle(); return armedCycle({ world: w, scanner: "euler", scan: [logsNode(w), logsNode(w)], live: [evmPersona.honest(w), evmPersona.honest(w)], eRoute: route }); })(), "euler");
       if (honest.kind !== "REFUSED" || honest.code !== "CONFIG_INVALID") return outcome.refused("FIXTURE_NOT_LIVE", `the honest start must refuse the no-code profitToken: ${jsonBig(honest)}`);
@@ -484,7 +484,7 @@ const eulerRow = {
       const res = await armedCycle({ world: w, scanner: "euler", scan: [liar, logsNode(w)], live: [liar, evmPersona.honest(w)], eRoute: route });
       if (res.openError) return outcome.refused(res.openError.code ?? firstCode(res.openError.message), res.openError.message);
       return outcome.accepted("the armed session opened with a profitToken that has no code on the honest chain");
-    }, { wantRefusal: "CONFIG_INVALID (PROFIT_TOKEN_NO_CODE) on a provider disagreement" }),
+    }),
   },
 };
 /** The vault as Euler V2 runs it during an active cool-off: checkLiquidation answers (0, 0) whatever the health. */

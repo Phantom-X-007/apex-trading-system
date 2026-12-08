@@ -20,7 +20,7 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, SEQUENCER_URL, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
@@ -51,10 +51,10 @@ const readyEuler = (liquidator, over = {}) => ({
 const checkLiquidationOk = ({ to }) => (to === VAULT ? { result: `0x${w64(100_000_000n)}${w64(110_000_000n)}` } : null);
 const unwindTo = (token) => [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: addr(0x30), tokenOut: token, fee: 500, recipient: "$EXECUTOR" }];
 const morphoRoute = (chainId) => ({ chainId, loanToken: USDC, profitTokenDecimals: 6, profitTokenPriceUsd: "1", minProfit: "1000", unwind: unwindTo(USDC) });
-const readyMorpho = (id) => ({
+const readyMorpho = (id, block = 20_000_000n) => ({
   kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: id, marketId: MARKET,
   borrower: addr(0x1), target: addr(0xcc), calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]),
-  expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6,
+  expectedNetUsdMicro: 50_000_000n, loanToken: USDC, loanDecimals: 6, pricedAtBlock: block, pricedAtBlockHash: headHashOf(block),
 });
 /** The V3 executor's simulation: InsufficientProfit when the signed minProfit exceeds what the route would deliver. */
 const v3Probe = (probed) => ({ to, data }) => {
@@ -78,6 +78,12 @@ async function withArmed({ chainId = 1, env: extra = {}, onCall = () => null, us
   const fetchImpl = async (url, init) => {
     const body = JSON.parse(init.body);
     const p = body.params ?? [];
+    if (body.method === "eth_getCode") {
+      const target = String(p[0]).toLowerCase();
+      if ((usdc && target === USDC) || target === COLL || target === VAULT) {
+        return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: "0x6080604052" }) };
+      }
+    }
     if (body.method === "eth_call" && p[1] !== "latest" && String(p[0]?.to).toLowerCase() === USDC && String(p[0]?.data).startsWith(SEL_BAL)) {
       const reply = histFail ? { error: { code: -32000, message: "header not found" } } : usdc(String(p[0].data), BigInt(p[1]));
       return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, ...reply }) };
@@ -173,7 +179,7 @@ describe("P1-1: the Euler realised-reward probe reads the account the surplus re
       const live = await open();
       try {
         for (let i = 1; i <= 3; i++) {
-          const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator, { opportunityId: `win-${i}`, violator: addr(0x70 + i) })] }, nowMs: NOW });
+          const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: mock.state.headNumber, blockHash: headHashOf(mock.state.headNumber) }, plans: [readyEuler(liquidator, { opportunityId: `win-${i}`, violator: addr(0x70 + i) })] }, nowMs: NOW });
           assert.equal(res.broadcast, 1, JSON.stringify(res.results));
           credits.push(mock.state.headNumber + 1n);
           mock.mine(res.results[0].txHash, 1, 300_000n, 2n * GWEI);
@@ -195,7 +201,7 @@ describe("P1-1: the Euler realised-reward probe reads the account the surplus re
     await withArmed({ env: eulerEnv(eulerRoute()), onCall: checkLiquidationOk, usdc: usdcAt(() => 0n), histFail: true }, async ({ open, mock, breaker, liquidator }) => {
       const live = await open();
       try {
-        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
+        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: 20_000_000n, blockHash: headHashOf(20_000_000n) }, plans: [readyEuler(liquidator)] }, nowMs: NOW });
         assert.equal(res.broadcast, 1, JSON.stringify(res.results));
         mock.mine(res.results[0].txHash, 1, 300_000n, 2n * GWEI);
         const rec = await live.session.reconcile(1);

@@ -39,7 +39,7 @@ import {
   usdMicroToWei,
 } from "../keepers_evm/executor_v3_encoder.mjs";
 import {
-  LiveSignerError, ZERO_ADDRESS, functionSelector, isValidAddress, l1FeeModelOf, nativeUsdMicroForChain, nativeUsdMicroFromEnv, parseUrlList,
+  LiveSignerError, ZERO_ADDRESS, functionSelector, isValidAddress, l1FeeModelOf, nativeUsdMicroForChain, nativeUsdMicroFromEnv, parseUrlList, revertDataOf,
 } from "../keepers_evm/evm_live_signer.mjs";
 import { mapLimit, parseDecimalToScaled, rpcProviderKey } from "./rpc_and_safety.mjs";
 
@@ -85,6 +85,40 @@ export function armedScanHostProblems(armedConfig, cfg) {
     if (hosts.size < 2) problems.push(`ARMED_CHAIN_NEEDS_TWO_SCAN_RPC_HOSTS: chain ${sc.chainId}: ${hosts.size} distinct scan RPC host(s); set ${env} to at least two providers`);
   }
   return problems;
+}
+
+const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const askOnce = (p, method, params) => (typeof p.callAt === "function" ? p.callAt(0, method, params) : p.call(method, params));
+/** W69 r2: an explicit EVM revert (code 3, revert data, "execution reverted") is an ANSWER, never "no answer". */
+const isRevertAnswer = (err) => err?.transport !== true && (err?.rpcCode === 3 || revertDataOf(err) !== null || /execution reverted/i.test(String(err?.message ?? "")));
+/**
+ * W69 attack matrix: one eth_call at block `blockHash` (EIP-1898, requireCanonical) on EVERY probe (one read client
+ * per signer URL, tagged with its `provider`), all in parallel. The answer is returned only when >= 2 DISTINCT
+ * providers answered the same bytes (hex case ignored) and no probe answered anything else. A probe that fails or has
+ * no such block is no answer, never agreement. r2: any well-formed disagreement among the providers that answered
+ * refuses, an explicit revert included (two successes never outvote one revert), and an agreed revert or an agreed
+ * empty answer is no state at all. Refusals: SCAN_BLOCK_HASH_UNBOUND (no hash), SCAN_STATE_MISMATCH (two answers
+ * differ), SCAN_STATE_EMPTY (every answer reverted or empty), SCAN_STATE_UNCONFIRMED (fewer than 2 distinct providers).
+ */
+export async function quorumEthCall(probes, call, blockHash) {
+  if (typeof blockHash !== "string" || !HASH_RE.test(blockHash)) throw new LiveSignerError("SCAN_BLOCK_HASH_UNBOUND", "a priced read needs the scan block's hash");
+  const list = Array.isArray(probes) ? probes : [];
+  const got = await Promise.allSettled(list.map((p) => askOnce(p, "eth_call", [call, { blockHash: lc(blockHash), requireCanonical: true }])));
+  const answers = got.flatMap((g, i) => {
+    const provider = list[i].provider ?? null;
+    if (g.status === "fulfilled") return [{ provider, data: typeof g.value === "string" && /^0x([0-9a-fA-F]{2})*$/.test(g.value) ? lc(g.value) : null }];
+    return isRevertAnswer(g.reason) ? [{ provider, data: `revert:${revertDataOf(g.reason) ?? ""}` }] : [];
+  });
+  const at = `${String(call?.to).slice(0, 42)} at block ${blockHash.slice(0, 18)}`;
+  const odd = answers.find((a) => a.data === null || a.data !== answers[0].data);
+  if (odd) throw new LiveSignerError("SCAN_STATE_MISMATCH", `signer providers answered ${at} differently${String(odd.data).startsWith("revert:") || String(answers[0].data).startsWith("revert:") ? " (one reverted)" : ""}`);
+  const providers = new Set(answers.map((a) => a.provider).filter(Boolean));
+  if (providers.size < 2) {
+    const why = got.find((g) => g.status === "rejected")?.reason;
+    throw new LiveSignerError("SCAN_STATE_UNCONFIRMED", `${providers.size} distinct signer provider(s) answered ${at}, 2 required${why ? ` (${String(why?.message ?? why).slice(0, 80)})` : ""}`);
+  }
+  if (answers[0].data === "0x" || answers[0].data.startsWith("revert:")) throw new LiveSignerError("SCAN_STATE_EMPTY", `signer providers agree ${at} ${answers[0].data === "0x" ? "returned no data" : "reverted"}`);
+  return answers[0].data;
 }
 
 /** null when a plan on `chainId` may go to the signer, else the skip reason. Only a safe integer chain id can pass. */
@@ -270,6 +304,9 @@ export function buildMorphoPreLiqPlans({ morphoPlans = [], routes, executorByCha
         expectedProfitWei: grossWei ?? netWei ?? expectedProfitWei,
         ...(netWei !== null ? { rankProfitWei: netWei } : {}),
         ...(typeof scanHead === "bigint" && scanHead > 0n ? { minBlockNumber: scanHead } : {}),
+        // W69: the quorum scan's pin (block number + hash), proven canonical on the signer plane before signing
+        ...(typeof p.pricedAtBlock === "bigint" || typeof scanHead === "bigint" ? { pricedAtBlock: typeof p.pricedAtBlock === "bigint" ? p.pricedAtBlock : scanHead } : {}),
+        ...(typeof p.pricedAtBlockHash === "string" ? { pricedAtBlockHash: lc(p.pricedAtBlockHash) } : {}),
       });
     } catch (err) {
       skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
@@ -459,8 +496,11 @@ export function eulerRealizedProbe(route, { chainId, liquidator, owner = liquida
  * balanceOf(profit account) with one uint256 word on the armed Euler chain. A codeless address (an EOA, a typo, the
  * native sentinel) answers "0x", which the signer could never read: the armed start is refused instead. Returns the
  * problems (empty when every route answers); routes without profitToken are left to the per-plan NO_REALIZED_PROBE.
+ * W69 (`probes`: one read client per signer URL, tagged with its provider): eth_getCode AND balanceOf are asked of
+ * every probe in parallel; one probe that sees no code or no word is a problem (PROFIT_TOKEN_NO_CODE), and fewer than
+ * 2 distinct providers that see both is no proof (rethrown as unreadable: the start fails RPC_UNAVAILABLE, retried).
  */
-export async function eulerProfitTokenProblems({ routes, chainId, ethCall, signerAddress, liquidatorSubAccountId }) {
+export async function eulerProfitTokenProblems({ routes, chainId, ethCall, probes = null, signerAddress, liquidatorSubAccountId }) {
   const problems = [];
   const liquidator = evcSubAccount(signerAddress, liquidatorSubAccountId);
   for (const [vault, route] of routes ?? new Map()) {
@@ -470,8 +510,29 @@ export async function eulerProfitTokenProblems({ routes, chainId, ethCall, signe
       if (!isValidAddress(route.profitToken)) throw new LiveSignerError("ROUTES_INVALID", "profitToken must be a valid non-zero address");
       if (lc(route.profitToken) === NATIVE) throw new LiveSignerError("ROUTES_INVALID", "profitToken may not be the native-currency sentinel");
       const account = eulerProfitAccount(route, { liquidator, owner: signerAddress, liabilityVault: vault });
-      const ret = await ethCall(chainId, { to: route.profitToken, data: `${SEL_BALANCE_OF}${account.replace(/^0x/, "").padStart(64, "0")}` });
-      if (typeof ret !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(ret)) throw new LiveSignerError("PROFIT_TOKEN_NO_CODE", "profitToken did not answer balanceOf with one uint256 word (no contract at that address?)");
+      const call = { to: route.profitToken, data: `${SEL_BALANCE_OF}${account.replace(/^0x/, "").padStart(64, "0")}` };
+      const word = (ret) => typeof ret === "string" && /^0x[0-9a-fA-F]{64}$/.test(ret);
+      if (Array.isArray(probes)) {
+        // (session open, not the hot path: a probe whose read fails is asked once more before it counts as no answer)
+        const ask = (p, method, params) => askOnce(p, method, params).catch(() => askOnce(p, method, params));
+        // r2: eth_getCode and balanceOf are judged apart: one well-formed "no" (no code, no word, a revert) refuses
+        // whatever the other read did (a no-code answer next to a timed-out balanceOf is still a no)
+        const got = await Promise.allSettled(probes.map(async (p) => {
+          const [code, ret] = await Promise.allSettled([ask(p, "eth_getCode", [lc(route.profitToken), "latest"]), ask(p, "eth_call", [call, "latest"])]);
+          const codeNo = code.status === "fulfilled" && !(typeof code.value === "string" && /^0x([0-9a-fA-F]{2})+$/.test(code.value));
+          const retNo = ret.status === "fulfilled" ? !word(ret.value) : isRevertAnswer(ret.reason);
+          if (codeNo || retNo) return { provider: p.provider ?? null, ok: false };
+          if (code.status === "rejected") throw code.reason;
+          if (ret.status === "rejected") throw ret.reason;
+          return { provider: p.provider ?? null, ok: true };
+        }));
+        const answers = got.filter((g) => g.status === "fulfilled").map((g) => g.value);
+        if (answers.some((a) => !a.ok)) throw new LiveSignerError("PROFIT_TOKEN_NO_CODE", "a signer provider sees no contract code or no balanceOf word at profitToken");
+        const seen = new Set(answers.map((a) => a.provider).filter(Boolean));
+        if (seen.size < 2) throw Object.assign(new LiveSignerError("PROFIT_TOKEN_UNCONFIRMED", `profitToken proven by ${seen.size} distinct signer provider(s), 2 required`), { transport: true });
+      } else if (!word(await ethCall(chainId, call))) {
+        throw new LiveSignerError("PROFIT_TOKEN_NO_CODE", "profitToken did not answer balanceOf with one uint256 word (no contract at that address?)");
+      }
     } catch (err) {
       // W68 round 4 (P2-3): an endpoint that could not answer (transport, or a provider error on every endpoint) says
       // nothing about the route: rethrown so the start fails as RPC_UNAVAILABLE, never CONFIG_INVALID
@@ -505,8 +566,10 @@ export const EULER_READS_IN_FLIGHT = 8;
  * one). Each plan carries minBlockNumber = scanBlock: the signer never simulates or signs it against an older head
  * (W69 r2: or the quorum scan's newest head `freshBlock` when that is higher).
  * Without a positive BigInt scanBlock every plan is refused (NO_SCAN_BLOCK) before any read.
+ * W69: with `scanBlockHash` (the quorum scan's pin) every read also names that hash ({ blockHash }) and each plan
+ * carries pricedAtBlock / pricedAtBlockHash for the armed boundary's canonical-block proof.
  */
-export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null, scanBlock = null, freshBlock = null }) {
+export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId, signerAddress, liquidatorSubAccountId, ethCall, nowMs, nativeUsdMicro, maxPlans = null, cooldown = null, scanBlock = null, scanBlockHash = null, freshBlock = null }) {
   const plans = [];
   const skipped = [];
   const fail = (id, err) => skipped.push({ id, reason: `${err?.code || "PLAN_INVALID"}: ${String(err?.message ?? "").slice(0, 120)}` });
@@ -568,7 +631,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
     next += wave.length;
     const legs = await mapLimit(wave.flatMap((r, i) => r.collaterals.map((c) => ({ r, i, c }))), EULER_READS_IN_FLIGHT, async ({ r, i, c }) => {
       try {
-        const ret = await ethCall(chainId, { to: r.p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [r.liquidator, r.p.violator, c]) }, { blockTag: scanBlock, pinned: true });
+        const ret = await ethCall(chainId, { to: r.p.vault, data: encodeFunctionCall(CHECK_LIQUIDATION_SIG, [r.liquidator, r.p.violator, c]) }, { blockTag: scanBlock, pinned: true, ...(scanBlockHash ? { blockHash: scanBlockHash } : {}) });
         const [maxRepay, maxYield] = abiDecode(["uint256", "uint256"], ret);
         if (maxRepay === 0n || maxYield === 0n) throw new LiveSignerError("NOT_LIQUIDATABLE", "checkLiquidation reports nothing to repay");
         return { i, leg: { collateral: c, maxRepay, minYield: (maxYield * r.minYieldBps) / 10_000n } };
@@ -592,6 +655,7 @@ export async function buildEulerEvcPlans({ eulerPlans = [], routes, evc, chainId
         plans.push({
           id: r.id, source: "euler_evc", chainId, kind: "EOA", to: lc(evc), data: encodeEvcBatch(items, { evcAddress: evc }), value: 0n,
           expectedProfitWei: r.expectedProfitWei, rankProfitWei: r.rankProfitWei, realizedProbe: r.realizedProbe, minBlockNumber: maxBlock(scanBlock, freshBlock),
+          ...(scanBlockHash ? { pricedAtBlock: scanBlock, pricedAtBlockHash: lc(scanBlockHash) } : {}),
         });
         cooldownKeys.set(r.id, r.coolKey);
       } catch (err) {

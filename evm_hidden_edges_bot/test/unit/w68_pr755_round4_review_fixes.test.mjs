@@ -19,7 +19,7 @@ import { describe, it } from "node:test";
 
 import * as SG from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, headHashOf, tempDir, word as w64, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import * as LP from "../../hidden_edges_live_plans.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
 import * as S from "../../rpc_and_safety.mjs";
@@ -47,6 +47,7 @@ const sizedMorpho = (id, { net, gross }) => ({
   kind: "MORPHO_PRELIQ_ALERT", level: "READY", wouldExecute: true, opportunityId: id, marketId: MARKET,
   borrower: addr(0x1), target: addr(0xcc), calldata: W.ABI.preLiquidate.data([addr(0x1), 777n, 0n, "0x"]),
   expectedNetUsdMicro: (net * 3_000n * 10n ** 18n) / 10n ** 30n, expectedNetProfitWei: net, expectedGrossProfitWei: gross, loanToken: USDC, loanDecimals: 6,
+  pricedAtBlock: 20_000_000n, pricedAtBlockHash: headHashOf(20_000_000n),
 });
 const v3Probe = (probed) => ({ to, data }) => {
   if (to !== EXECUTOR) return null;
@@ -59,6 +60,13 @@ const checkLiquidationOk = ({ to }) => (to === VAULT ? { result: `0x${w64(100_00
 async function withArmed({ env: extra = {}, onCall = () => null, baseFeeWei = GWEI, wrapFetch = (f) => f }, run) {
   const dir = tempDir();
   const mock = createMockEvm({ chainId: 1, executor: EXECUTOR, baseFeeWei, onCall });
+  const baseFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === USDC && onCall({ to: USDC, data: `${SEL_BAL}${"0".repeat(64)}` }) !== null) {
+      return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: "0x6080604052" }) };
+    }
+    return mock.fetchImpl(url, init);
+  };
   try {
     const keyFile = writeKeyFile(dir);
     const env = {
@@ -71,7 +79,7 @@ async function withArmed({ env: extra = {}, onCall = () => null, baseFeeWei = GW
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
     const open = () => R.openHiddenEdgesLive({
-      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: wrapFetch(mock.fetchImpl), lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
+      env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: wrapFetch(baseFetch), lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW,
     });
     return await run({ open, mock, breaker });
   } finally {

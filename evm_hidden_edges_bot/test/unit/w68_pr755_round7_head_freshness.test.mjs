@@ -48,7 +48,11 @@ const MORPHO_ROUTE = {
   unwind: [{ kind: "uniV3ExactInputSingle", router: addr(0x20), tokenIn: addr(0x30), tokenOut: USDC, fee: 500, recipient: "$EXECUTOR" }],
 };
 const reply = (id, payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
-const head = (id, n, hash, tsS, baseFee = GWEI) => reply(id, { result: { number: SG.toQuantity(n), hash, baseFeePerGas: SG.toQuantity(baseFee), timestamp: SG.toQuantity(tsS) } });
+const head = (id, n, hash, tsS, baseFee = GWEI, reqTag = "latest") => (
+  typeof reqTag === "string" && /^0x[0-9a-f]+$/i.test(reqTag) && BigInt(reqTag) > n
+    ? reply(id, { result: null })
+    : reply(id, { result: { number: SG.toQuantity(n), hash, baseFeePerGas: SG.toQuantity(baseFee), timestamp: SG.toQuantity(tsS) } })
+);
 /** A geth-like lagging endpoint: a call pinned above its head answers "unknown block" / "header not found". */
 const beyond = (body, n, hashAtHead) => {
   if (body.method !== "eth_call" && body.method !== "eth_estimateGas") return null;
@@ -89,14 +93,30 @@ async function withLive({ chainId, mock, fetchImpl, now = () => NOW, extra = {} 
       };
     const seq = chainId === 1 ? {} : { [`HIDDEN_EDGES_SUBMIT_MODE_${chainId}`]: "sequencer", [`HIDDEN_EDGES_SEQUENCER_URLS_${chainId}`]: LH.SEQUENCER_URL };
     const env = {
-      ...LH.armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: { [`HIDDEN_EDGES_LIVE_RPC_URLS_${chainId}`]: "https://rpc1.live.invalid,https://rpc2.live.invalid", ...seq, ...extra } }),
+      ...LH.armedEnv("HIDDEN_EDGES", { keyFile, chainId, executor: EXECUTOR, extra: { [`HIDDEN_EDGES_LIVE_RPC_URLS_${chainId}`]: "https://rpc1.live.invalid,https://rpc2.live.invalid,https://rpc3.live.invalid", ...seq, ...extra } }),
       ...base,
     };
     if (chainId !== 1) delete env[`HIDDEN_EDGES_RELAYS_${chainId}`];
     const arming = SG.resolveLiveArming(env, LP.hiddenEdgesLiveSpec(env));
     const cfg = R.buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "state") });
     const breaker = S.createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now });
-    const live = await R.openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now });
+    const wrappedFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "eth_getCode" && String(body.params?.[0]).toLowerCase() === USDC) {
+        return reply(body.id, { result: "0x6080604052" });
+      }
+      if (new URL(url).host === "rpc3.live.invalid") {
+        if (body.method === "eth_getBlockByNumber" && /^0x[0-9a-f]+$/i.test(String(body.params?.[0]))) {
+          const latest = await fetchImpl("https://rpc1.live.invalid", { ...init, body: JSON.stringify({ ...body, params: ["latest", false] }) });
+          const j = JSON.parse(await latest.text());
+          if (j?.result && BigInt(j.result.number) === BigInt(body.params[0])) return reply(body.id, { result: j.result });
+        }
+        return fetchImpl("https://rpc1.live.invalid", init);
+      }
+      return fetchImpl(url, init);
+    };
+    // (signerQuorum 1: these cases pin the W68 single-endpoint signer; the W69 #827 quorum signer is w69_hidden_edges_quorum)
+    const live = await R.openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: wrappedFetch, lockDir: path.join(dir, "locks"), haltFiles: [] }, signerQuorum: 1 }, now });
     try {
       return await fn(live);
     } finally {
@@ -143,12 +163,15 @@ describe("5A: an Euler checkLiquidation error never moves the signer onto a lagg
         return mock.fetchImpl(url, init);
       };
       await withLive({ chainId: 1, mock, fetchImpl }, async (live) => {
-        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: N }, plans: [eulerPlan(mock.signer.address, "already-liquidated-at-N")] }, nowMs: NOW });
+        rpc2Asked.length = 0; // startup profitToken proof is before execute()
+        const res = await live.execute({ morpho: { plans: [] }, euler: { summary: { block: N, blockHash: hashN }, plans: [eulerPlan(mock.signer.address, "already-liquidated-at-N")] }, nowMs: NOW });
         assert.equal(res.results.length, 0, JSON.stringify(res));
         assert.equal(res.planSkips.length, 1);
-        assert.match(res.planSkips[0].reason, /^RPC_ERROR/);
+        // W69: checkLiquidation is asked at N's hash of every signer provider and used only when >= 2 agree: rpc1 (and
+        // rpc3, its mirror) answer the error, the lagging rpc2 does not have block N: no provider confirms the leg
+        assert.match(res.planSkips[0].reason, /^SCAN_STATE_UNCONFIRMED/);
         assert.equal(mock.state.relayLog.length, 0, "no bundle");
-        assert.deepEqual(rpc2Asked.filter((m) => m.startsWith("eth_call") || m.startsWith("eth_estimateGas")), [], "the lagging rpc2 simulated nothing");
+        assert.deepEqual(rpc2Asked.filter((m) => m === `eth_call:${EVC}` || m.startsWith("eth_estimateGas")), [], "the lagging rpc2 simulated nothing");
       });
     });
   }
@@ -203,7 +226,7 @@ describe("5A via Morpho: the signer's endpoint was moved to a 1-block-lagging rp
         return mock.fetchImpl(LH.RPC_URL, init);
       }
       if (host === "rpc2.live.invalid") {
-        if (body.method === "eth_getBlockByNumber") return head(body.id, N - 1n, hashLag, NOW_S - 2n, 10_000_000n);
+        if (body.method === "eth_getBlockByNumber") return head(body.id, N - 1n, hashLag, NOW_S - 2n, 10_000_000n, body.params?.[0]);
         if (toExec) sim.rpc2 += 1;
         return beyond(body, N - 1n, hashLag) ?? mock.fetchImpl(LH.RPC_URL, init);
       }
@@ -213,7 +236,7 @@ describe("5A via Morpho: the signer's endpoint was moved to a 1-block-lagging rp
       blip = true;
       await live.session.refreshTelemetry();
       blip = false;
-      const res = await live.execute({ morpho: { plans: [morphoPlan("forecast-at-N", { forecast: { headBlock: N } })] }, euler: { plans: [] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [morphoPlan("forecast-at-N", { forecast: { headBlock: N }, pricedAtBlockHash: hashN })] }, euler: { plans: [] }, nowMs: NOW });
       // rpc1's probe at N answers InsufficientProfit(0, ...): the profit is gone at N
       assert.equal(`${res.results[0].outcome}:${res.results[0].reason}`, "UNPROFITABLE:PROBED_PROFIT_BELOW_FLOOR: 0 < 1000", JSON.stringify(res.results[0]));
       assert.equal(sim.rpc2, 0, "rpc2 (one block behind the scan) simulated nothing");
@@ -243,7 +266,7 @@ describe("5B/5C: one transient 503 on rpc1 + a 2 h stale rpc2 never sends to the
     it(`${label}: nothing sent (before: BROADCAST on 2-hour-old state)`, async () => {
       const hashLive = hashOf("11", N_LIVE);
       const hashStale = hashOf("22", N_STALE);
-      const mock = LH.createMockEvm({ chainId: BASE_ID, executor: EXECUTOR, baseFeeWei: 10_000_000n, estimateGas: 500_000n, headNumber: N_STALE, l1FeeUpperBoundWei: 10_000_000_000_000n, onCall: v3Probe(3_000_000n) });
+      const mock = LH.createMockEvm({ chainId: BASE_ID, executor: EXECUTOR, baseFeeWei: 10_000_000n, estimateGas: 500_000n, headNumber: N_LIVE, l1FeeUpperBoundWei: 10_000_000_000_000n, onCall: v3Probe(3_000_000n) });
       let blip = false;
       let clockMs = NOW;
       const fetchImpl = async (url, init) => {
@@ -258,7 +281,7 @@ describe("5B/5C: one transient 503 on rpc1 + a 2 h stale rpc2 never sends to the
           return mock.fetchImpl(LH.RPC_URL, init);
         }
         if (host === "rpc2.live.invalid") {
-          if (body.method === "eth_getBlockByNumber") return head(body.id, N_STALE, hashStale, BigInt(Math.floor(clockMs / 1000)) - 7_800n, 10_000_000n);
+          if (body.method === "eth_getBlockByNumber") return head(body.id, N_STALE, hashStale, BigInt(Math.floor(clockMs / 1000)) - 7_800n, 10_000_000n, body.params?.[0]);
           return beyond(body, N_STALE, hashStale) ?? mock.fetchImpl(LH.RPC_URL, init);
         }
         return mock.fetchImpl(url, init);
@@ -268,15 +291,15 @@ describe("5B/5C: one transient 503 on rpc1 + a 2 h stale rpc2 never sends to the
         await live.session.refreshTelemetry();
         blip = false;
         clockMs += 600_000;
-        const plan = morphoPlan("stale-2h-plan", { forecast: { headBlock: N_LIVE } });
+        const plan = morphoPlan("stale-2h-plan", { forecast: { headBlock: N_LIVE }, pricedAtBlockHash: hashLive });
         const res = await live.execute({ morpho: { plans: [plan] }, euler: { plans: [] }, nowMs: clockMs });
         // rpc1 current: its head is used (rpc2's is 2 h old) and its probe says the profit is gone; rpc1 frozen: no head passes
         const want = rpc1Ts(clockMs) === NOW_S ? /^STALE_HEAD:HEAD_TOO_OLD/ : /^UNPROFITABLE:PROBED_PROFIT_BELOW_FLOOR: 0 < /;
         assert.match(`${res.results[0].outcome}:${res.results[0].reason}`, want, JSON.stringify(res.results[0]));
         assert.equal(mock.state.sequencerLog.length, 0, "nothing sent to the Base sequencer");
         assert.equal(live.session.journal(BASE_ID).record(), null);
-        // the same plan without the forecast (the reviewer's plan shape): the head age alone refuses rpc2's head
-        const res2 = await live.execute({ morpho: { plans: [morphoPlan("no-forecast")] }, euler: { plans: [] }, nowMs: clockMs });
+        // the same plan at the live head without forecast.headBlock: the head age alone refuses rpc2's head
+        const res2 = await live.execute({ morpho: { plans: [morphoPlan("no-forecast", { pricedAtBlock: N_LIVE, pricedAtBlockHash: hashLive })] }, euler: { plans: [] }, nowMs: clockMs });
         assert.match(`${res2.results[0].outcome}:${res2.results[0].reason}`, want, JSON.stringify(res2.results[0]));
         assert.equal(mock.state.sequencerLog.length, 0);
       });
@@ -307,6 +330,7 @@ describe("5D: the OP Stack L1 fee read is pinned to the simulation block", () =>
       }
       if (host === "rpc2.live.invalid") {
         const lag = hashOf("33", N - 20n);
+        if (body.method === "eth_getBlockByNumber") return head(body.id, N - 20n, lag, NOW_S - 40n, 10_000_000n, body.params?.[0]);
         if (toOracle) oracleOn.rpc2 += 1;
         const b = beyond(body, N - 20n, lag);
         if (b) return b;
@@ -319,7 +343,7 @@ describe("5D: the OP Stack L1 fee read is pinned to the simulation block", () =>
       return mock.fetchImpl(url, init);
     };
     await withLive({ chainId: BASE_ID, mock, fetchImpl, extra: { [`HIDDEN_EDGES_MAX_TX_COST_ETH_${BASE_ID}`]: "0.02" } }, async (live) => {
-      const res = await live.execute({ morpho: { plans: [morphoPlan("l1-spike-victim")] }, euler: { plans: [] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [morphoPlan("l1-spike-victim", { forecast: { headBlock: N }, pricedAtBlockHash: hashN })] }, euler: { plans: [] }, nowMs: NOW });
       assert.equal(res.results[0].outcome, "L1_FEE_UNAVAILABLE", JSON.stringify(res.results[0]));
       assert.equal(mock.state.sequencerLog.length, 0);
       assert.equal(oracleOn.rpc2, 0, "the lagging endpoint was never asked for the fee");
@@ -335,15 +359,15 @@ describe("5D: the OP Stack L1 fee read is pinned to the simulation block", () =>
     const fetchImpl = async (url, init) => {
       const body = JSON.parse(init.body);
       const host = new URL(url).host;
-      if (host === "rpc1.live.invalid") {
+      if (host === "rpc1.live.invalid" || host === "rpc2.live.invalid") {
         if (body.method === "eth_getBlockByNumber") return head(body.id, N, hashN, NOW_S, 10_000_000n);
-        if (body.method === "eth_call" && String(body.params?.[0]?.to ?? "").toLowerCase() === LH.OP_GAS_PRICE_ORACLE) tags.push(body.params[1]);
+        if (host === "rpc1.live.invalid" && body.method === "eth_call" && String(body.params?.[0]?.to ?? "").toLowerCase() === LH.OP_GAS_PRICE_ORACLE) tags.push(body.params[1]);
         return mock.fetchImpl(LH.RPC_URL, init);
       }
-      return mock.fetchImpl(url.replace("rpc2.live.invalid", "rpc.live.invalid"), init);
+      return mock.fetchImpl(url, init);
     };
     await withLive({ chainId: BASE_ID, mock, fetchImpl }, async (live) => {
-      const res = await live.execute({ morpho: { plans: [morphoPlan("healthy", { expectedNetUsdMicro: 7_500_000n, expectedGrossUsdMicro: 12_000_000n, forecast: { headBlock: N } })] }, euler: { plans: [] }, nowMs: NOW });
+      const res = await live.execute({ morpho: { plans: [morphoPlan("healthy", { expectedNetUsdMicro: 7_500_000n, expectedGrossUsdMicro: 12_000_000n, forecast: { headBlock: N }, pricedAtBlockHash: hashN })] }, euler: { plans: [] }, nowMs: NOW });
       assert.equal(res.results[0].outcome, "BROADCAST", JSON.stringify(res.results[0]));
       assert.equal(mock.state.sequencerLog.length, 1);
       assert.deepEqual(tags, [{ blockHash: hashN }, { blockHash: hashN }]);

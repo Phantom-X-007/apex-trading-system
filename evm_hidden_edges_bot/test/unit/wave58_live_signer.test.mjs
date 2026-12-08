@@ -10,7 +10,8 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, tempDir, word, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, armedEnv, createMockEvm as createMockEvmAt, tempDir, word, relayAuthAddress, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { armedScanFixture, withSampleOracle } from "./armed_morpho_fixture.mjs";
 import {
   buildEulerEvcPlans, buildEulerUnwindItems, buildMorphoPreLiqPlans, decodePreLiquidateCalldata, evcSubAccount, hiddenEdgesLiveSpec, loadHiddenEdgesRoutes,
 } from "../../hidden_edges_live_plans.mjs";
@@ -53,7 +54,7 @@ describe("evm_hidden_edges_bot armed refusals (before any I/O)", () => {
       assert.match(c1.text(), /refused: LIVE_ARMED_REFUSED: armed preflight failed: no operator key/);
       const keyFile = writeKeyFile(dir);
       const c2 = capture();
-      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } }), HIDDEN_EDGES_STATE_DIR: stateDir };
+      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), HIDDEN_EDGES_STATE_DIR: stateDir };
       assert.equal(await main(["--once", "--offline-sample"], { env, stdout: c2.stdout, loadDotenv: false, fetchImpl }), 2);
       assert.match(c2.text(), /never runs on offline sample fixtures/);
       assert.equal(fetched, 0);
@@ -176,18 +177,19 @@ const SAMPLE_HEAD = 24_000_000n;
 describe("runCycle armed end to end (sample scanners -> live session -> private relays)", () => {
   it("READY Morpho PreLiq is probed, signed with minProfit under the probed profit and bundled; status carries gas telemetry", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: v3Executor({ actual: 50_000_000n }) });
+    const mock = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: withSampleOracle(v3Executor({ actual: 50_000_000n })) });
     try {
       const stateDir = path.join(dir, "state", "evm_hidden_edges_bot");
       const keyFile = writeKeyFile(dir);
-      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000", EULER_EVC: EVC };
+      const scanFix = armedScanFixture(dir, { headNumber: SAMPLE_HEAD, nowMs: NOW });
+      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), ...scanFix.env, HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000" };
       const arming = S.resolveLiveArming(env, hiddenEdgesLiveSpec(env));
       assert.equal(arming.armed, true);
       const cfg = buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir });
       const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
       const live = await openHiddenEdgesLive({ env, cfg, armedConfig: arming.config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] } }, now: () => NOW });
       const said = [];
-      const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, rpcFor: () => null, lastAlerts: new Map(), say: (l) => said.push(l), live });
+      const doc = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: false, breaker, rpcFor: scanFix.rpcFor, lastAlerts: new Map(), say: (l) => said.push(l), live });
       live.close();
       assert.equal(doc.armed, true);
       assert.equal(doc.dryRun, false);
@@ -217,8 +219,9 @@ describe("runCycle armed end to end (sample scanners -> live session -> private 
       // (a) unset HIDDEN_EDGES_NATIVE_USD: before W68 round 5 the session opened and the USDC plan was refused
       // PROFIT_WEI_UNKNOWN; the per-chain USD floor (MORPHO_MIN_NET_PROFIT_USD) cannot be converted without a price, so
       // the armed start itself is now refused, before any plan or send
-      const mockA = createMockEvm({ executor: EXECUTOR, onCall: v3Executor({ actual: 50_000_000n }) });
-      const envA = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), EULER_EVC: EVC };
+      const scanFix = armedScanFixture(dir, { headNumber: SAMPLE_HEAD, nowMs: NOW });
+      const mockA = createMockEvm({ executor: EXECUTOR, onCall: withSampleOracle(v3Executor({ actual: 50_000_000n })) });
+      const envA = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), ...scanFix.env, HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }) };
       const cfgA = buildConfig({ ...envA, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sA") });
       await assert.rejects(
         openHiddenEdgesLive({ env: envA, cfg: cfgA, armedConfig: S.resolveLiveArming(envA, hiddenEdgesLiveSpec(envA)).config, breaker: createCircuitBreaker({ stateDir: cfgA.stateDir, ...cfgA.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockA.fetchImpl, lockDir: path.join(dir, "lA"), haltFiles: [] } }, now: () => NOW }),
@@ -227,11 +230,11 @@ describe("runCycle armed end to end (sample scanners -> live session -> private 
       assert.equal(mockA.state.relayLog.length, 0);
 
       // (b) live probe $0.05 (50000 raw USDC) is negative net-after-gas even with HIDDEN_EDGES_NATIVE_USD=3000
-      const mockB = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: v3Executor({ actual: 50_000n }) });
+      const mockB = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: withSampleOracle(v3Executor({ actual: 50_000n })) });
       const envB = { ...envA, HIDDEN_EDGES_NATIVE_USD: "3000" };
       const cfgB = buildConfig({ ...envB, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir: path.join(dir, "sB") });
       const liveB = await openHiddenEdgesLive({ env: envB, cfg: cfgB, armedConfig: S.resolveLiveArming(envB, hiddenEdgesLiveSpec(envB)).config, breaker: createCircuitBreaker({ stateDir: cfgB.stateDir, ...cfgB.breaker, now: () => NOW }), deps: { live: { fetchImpl: mockB.fetchImpl, lockDir: path.join(dir, "lB"), haltFiles: [] } }, now: () => NOW });
-      const docB = await runCycle({ cfg: cfgB, now: () => NOW, cycle: 1, sample: true, breaker: createCircuitBreaker({ stateDir: cfgB.stateDir, ...cfgB.breaker, now: () => NOW }), rpcFor: () => null, lastAlerts: new Map(), say: () => {}, live: liveB });
+      const docB = await runCycle({ cfg: cfgB, now: () => NOW, cycle: 1, sample: false, breaker: createCircuitBreaker({ stateDir: cfgB.stateDir, ...cfgB.breaker, now: () => NOW }), rpcFor: scanFix.rpcFor, lastAlerts: new Map(), say: () => {}, live: liveB });
       liveB.close();
       assert.equal(docB.liveExecution.broadcast, 0);
       assert.equal(docB.liveExecution.results[0].outcome, "UNPROFITABLE");

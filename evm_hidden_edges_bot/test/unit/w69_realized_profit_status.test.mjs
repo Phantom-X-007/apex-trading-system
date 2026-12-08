@@ -10,8 +10,9 @@ import path from "node:path";
 
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
-import { GWEI, RPC_URL, RPC_URL_B, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { GWEI, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
 import { mineSwept } from "../../../keepers_evm/test/unit/realized_profit_fixture.mjs";
+import { armedScanFixture, withSampleOracle } from "./armed_morpho_fixture.mjs";
 import { hiddenEdgesLiveSpec } from "../../hidden_edges_live_plans.mjs";
 import { buildConfig, openHiddenEdgesLive, runCycle } from "../../hidden_edges_runner.mjs";
 import { createCircuitBreaker } from "../../rpc_and_safety.mjs";
@@ -50,16 +51,17 @@ function bothBlocks(doc) {
 describe("evm_hidden_edges_bot realized profit", () => {
   it("a landed Morpho PreLiq sweep shows in loan-token base units with its gas in wei, beside the simulated soak totals", async () => {
     const dir = tempDir();
-    const mock = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: v3Executor(ACTUAL) });
+    const mock = createMockEvm({ executor: EXECUTOR, headNumber: SAMPLE_HEAD, onCall: withSampleOracle(v3Executor(ACTUAL)) });
     try {
       const stateDir = path.join(dir, "state", "evm_hidden_edges_bot");
       const keyFile = writeKeyFile(dir);
-      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR, extra: { HIDDEN_EDGES_LIVE_RPC_URLS_1: `${RPC_URL},${RPC_URL_B}` } }), HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000", EULER_EVC: A(0xec0) };
+      const scanFix = armedScanFixture(dir, { headNumber: SAMPLE_HEAD, nowMs: NOW });
+      const env = { ...armedEnv("HIDDEN_EDGES", { keyFile, executor: EXECUTOR }), ...scanFix.env, HIDDEN_EDGES_MORPHO_ROUTES_JSON: JSON.stringify({ [MARKET]: morphoRoute() }), HIDDEN_EDGES_NATIVE_USD: "3000" };
       const cfg = buildConfig({ ...env, HIDDEN_EDGES_LIVE_ARMED: "0" }, { stateDir });
       const breaker = createCircuitBreaker({ stateDir: cfg.stateDir, ...cfg.breaker, now: () => NOW });
       const live = await openHiddenEdgesLive({ env, cfg, armedConfig: S.resolveLiveArming(env, hiddenEdgesLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [path.join(dir, "GLOBAL_HALT")] } }, now: () => NOW });
       try {
-        const cycle = (n) => runCycle({ cfg, now: () => NOW, cycle: n, sample: true, breaker, rpcFor: () => null, lastAlerts: new Map(), say: () => {}, live });
+        const cycle = (n) => runCycle({ cfg, now: () => NOW, cycle: n, sample: false, breaker, rpcFor: scanFix.rpcFor, lastAlerts: new Map(), say: () => {}, live });
         const first = await cycle(1);
         assert.equal(first.liveExecution.broadcast, 1, JSON.stringify(first.liveExecution));
         assert.equal(bothBlocks(first).sweptTxs, 0, "a broadcast realizes nothing");
