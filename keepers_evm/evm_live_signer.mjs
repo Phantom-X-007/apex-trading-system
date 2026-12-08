@@ -3661,9 +3661,10 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const valid = [];
     let firstProblem = null;
     let transportErr = null;
-    let behindPlan = false;
+    const behindIdx = new Set(); // endpoints whose latest answer is a block or two behind the plan floor
     const take = (answers, wantNumber = null) => {
       for (const { r, idx } of answers) {
+        behindIdx.delete(idx);
         if (r.status !== "fulfilled") {
           transportErr ??= r.reason;
           continue;
@@ -3671,7 +3672,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
         const w = judge(r.value, true);
         if (w.problem) {
           firstProblem ??= w;
-          if (w.behindBy !== undefined && w.behindBy <= HEAD_CATCH_UP_MAX_BLOCKS) behindPlan = true;
+          if (w.behindBy !== undefined && w.behindBy <= HEAD_CATCH_UP_MAX_BLOCKS) behindIdx.add(idx);
         } else if (providerOf(idx) && (wantNumber === null || w.number === wantNumber)) valid.push({ ...w, idx, provider: providerOf(idx) });
       }
     };
@@ -3697,18 +3698,37 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const spent = cycle ?? new Map();
     let polls = 0;
     const t0 = monoNow();
-    while (target === undefined && behindPlan && catchUpMs - (spent.get(ch.cfg.chainId) ?? 0) - (monoNow() - t0) >= HEAD_CATCH_UP_POLL_MS) {
-      behindPlan = false;
-      await new Promise((r) => setTimeout(r, HEAD_CATCH_UP_POLL_MS));
-      const have = new Set(valid.map((e) => e.idx));
-      const again = all.filter((idx) => !wrongChain.has(idx) && !have.has(idx));
-      let timer;
-      const left = Math.max(0, catchUpMs - (spent.get(ch.cfg.chainId) ?? 0) - (monoNow() - t0));
-      const late = new Promise((r) => { timer = setTimeout(r, left, []); });
-      take(await Promise.race([askAll(again, "latest"), late]).finally(() => clearTimeout(timer)));
-      polls += 1;
+    const budgetLeft = () => catchUpMs - (spent.get(ch.cfg.chainId) ?? 0) - (monoNow() - t0);
+    // #824 round-3 review: each re-read counts the moment it lands, so one silent endpoint never discards another's
+    // answer. An endpoint is asked again only once its previous read landed, at most once per HEAD_CATCH_UP_POLL_MS.
+    const inflight = new Set();
+    const landed = [];
+    let wake = null;
+    const launch = (idx) => {
+      inflight.add(idx);
+      rpc.callAt(idx, "eth_getBlockByNumber", ["latest", false])
+        .then((value) => ({ status: "fulfilled", value }), (reason) => ({ status: "rejected", reason }))
+        .then((r) => { inflight.delete(idx); landed.push({ r, idx }); wake?.(); });
+    };
+    while (target === undefined && (behindIdx.size || inflight.size) && budgetLeft() >= HEAD_CATCH_UP_POLL_MS) {
+      await new Promise((r) => setTimeout(r, HEAD_CATCH_UP_POLL_MS)); // pace: give a lagging provider time to advance
+      take(landed.splice(0));
       target = quorumTop();
+      if (target !== undefined) break;
+      const have = new Set(valid.map((e) => e.idx));
+      const again = all.filter((idx) => !wrongChain.has(idx) && !have.has(idx) && !inflight.has(idx));
+      for (const idx of again) launch(idx);
+      if (again.length) polls += 1;
+      // collect answers as they land until this poll's window (and never the cycle budget) ends
+      const until = monoNow() + Math.max(0, Math.min(HEAD_CATCH_UP_POLL_MS, budgetLeft()));
+      while (target === undefined && monoNow() < until && inflight.size) {
+        await new Promise((r) => { const t = setTimeout(r, until - monoNow()); wake = () => { clearTimeout(t); r(); }; });
+        wake = null;
+        take(landed.splice(0));
+        target = quorumTop();
+      }
     }
+    wake = null;
     if (polls) spent.set(ch.cfg.chainId, (spent.get(ch.cfg.chainId) ?? 0) + (monoNow() - t0));
     if (target === undefined) {
       if (firstProblem && polls) return { ...firstProblem, problem: `${firstProblem.problem} after ${polls} catch-up read(s)` };

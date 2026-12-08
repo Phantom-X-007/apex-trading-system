@@ -22,6 +22,8 @@ const CALLS = { TESTBOT_ALLOWED_CALLS_JSON: JSON.stringify([{ to: TARGET, select
 const KEEPER_BASE = { TESTBOT_MAX_FEE_GWEI_8453: "1", TESTBOT_MAX_PRIORITY_GWEI_8453: "50", TESTBOT_MAX_TX_COST_ETH_8453: "0.05" };
 const HOST_A = new URL(RPC_URL).host;
 const HOST_B = new URL(RPC_URL_B).host;
+const RPC_URL_C = "https://rpc3.live.invalid/v2/THIRD_SECRET_TOKEN";
+const HOST_C = new URL(RPC_URL_C).host;
 const toQ = (n) => `0x${BigInt(n).toString(16)}`;
 const isLatest = (body) => body.method === "eth_getBlockByNumber" && body.params?.[0] === "latest";
 const chainOf = (head) => createMockEvm({ chainId: 8453, baseFeeWei: GWEI / 100n, headNumber: head, l1FeeUpperBoundWei: 10n ** 12n, onCall: () => ({ result: `0x${word(1n)}` }) });
@@ -35,22 +37,23 @@ async function withQuorumSession({ heads, hook = () => null, deps = {} }, fn) {
   const dir = tempDir("apex-w69-catchup-");
   const a = chainOf(heads.a);
   const b = chainOf(heads.b);
-  const ctl = { counting: false, latest: { [HOST_A]: 0, [HOST_B]: 0 } };
+  const c = heads.c === undefined ? null : chainOf(heads.c);
+  const ctl = { counting: false, latest: { [HOST_A]: 0, [HOST_B]: 0, ...(c ? { [HOST_C]: 0 } : {}) } };
   const fetchImpl = async (url, init) => {
     const host = new URL(url).host;
-    const node = host === HOST_B ? b : a;
-    if (host === HOST_A || host === HOST_B) {
+    const node = host === HOST_B ? b : host === HOST_C && c ? c : a;
+    if (host === HOST_A || host === HOST_B || (c && host === HOST_C)) {
       const body = JSON.parse(init.body);
       if (ctl.counting && isLatest(body)) ctl.latest[host] += 1;
       const own = await hook(host, body, node, ctl);
       if (own) return { status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, ...own }) };
     }
-    return node.fetchImpl(host === HOST_B ? String(url).replace(HOST_B, HOST_A) : url, init);
+    return node.fetchImpl(host === HOST_B || host === HOST_C ? String(url).replace(host, HOST_A) : url, init);
   };
   try {
     const env = armedEnv("TESTBOT", {
       keyFile: writeKeyFile(dir), chainId: 8453,
-      extra: { ...CALLS, ...KEEPER_BASE, TESTBOT_SUBMIT_MODE_8453: "sequencer", TESTBOT_SEQUENCER_URLS_8453: SEQUENCER_URL, TESTBOT_LIVE_RPC_URLS_8453: `${RPC_URL},${RPC_URL_B}` },
+      extra: { ...CALLS, ...KEEPER_BASE, TESTBOT_SUBMIT_MODE_8453: "sequencer", TESTBOT_SEQUENCER_URLS_8453: SEQUENCER_URL, TESTBOT_LIVE_RPC_URLS_8453: c ? `${RPC_URL},${RPC_URL_B},${RPC_URL_C}` : `${RPC_URL},${RPC_URL_B}` },
     });
     const spec = { botId: "testbot", prefix: "TESTBOT", armedKey: "TESTBOT_LIVE_ARMED", defaultChainIds: [1], requiresV3: () => false, maxFeeCapsBaseOnly: true };
     const config = S.resolveLiveArming(env, spec).config;
@@ -60,7 +63,7 @@ async function withQuorumSession({ heads, hook = () => null, deps = {} }, fn) {
     });
     try {
       ctl.counting = true;
-      await fn({ session, a, b, ctl, sent: () => a.state.sequencerLog.length + b.state.sequencerLog.length });
+      await fn({ session, a, b, c, ctl, sent: () => a.state.sequencerLog.length + b.state.sequencerLog.length + (c ? c.state.sequencerLog.length : 0) });
     } finally {
       session.close();
     }
@@ -180,6 +183,40 @@ test("r3 the catch-up budget is per chain per cycle: 3 plans behind the floor wa
     assert.deepEqual(res.results.map((r) => r.outcome), ["STALE_HEAD", "STALE_HEAD", "STALE_HEAD"], JSON.stringify(res.results));
     assert.equal(sent(), 0);
     assert.ok(ms < S.HEAD_CATCH_UP_MS * 2, `${ms} ms for 3 plans`);
+  });
+});
+
+// Codex review of b88bbb02 (round 3): B at the floor, A catches up on its first re-read, C (also behind) never answers
+// its re-read. The re-reads used to race the cap as ONE batch, so C's silence discarded A's landed answer: refused
+// HEAD_BEHIND_PLAN at ~306 ms with nothing sent. Each re-read now counts the moment it lands.
+test("r3 review: a silent third provider never discards another provider's landed catch-up answer (sent at once)", async () => {
+  const hook = (host, body, node, ctl) => {
+    if (!isLatest(body)) return null;
+    if (host === HOST_C && ctl.latest[host] >= 2) return new Promise(() => {}); // C: its re-read never settles
+    if (host === HOST_A && ctl.latest[host] >= 2) node.state.headNumber = N + 1n; // A: caught up on its first re-read
+    return null;
+  };
+  await withQuorumSession({ heads: { a: N, b: N + 1n, c: N }, hook }, async ({ session, a, ctl, sent }) => {
+    const t0 = performance.now();
+    const r = await session.executeOne(plan(a));
+    const ms = performance.now() - t0;
+    assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
+    assert.equal(sent(), 1);
+    assert.ok(ms < S.HEAD_CATCH_UP_MS - S.HEAD_CATCH_UP_POLL_MS, `signed as soon as A + B agree, not after the cap: ${ms} ms`);
+    assert.equal(ctl.latest[HOST_C], 2, "C's hanging read is not re-sent while it is in flight");
+  });
+  // control: with C answering (still behind) the same fixture sends too
+  const answering = (host, body, node, ctl) => (host === HOST_A && isLatest(body) && ctl.latest[host] >= 2 ? ((node.state.headNumber = N + 1n), null) : null);
+  await withQuorumSession({ heads: { a: N, b: N + 1n, c: N }, hook: answering }, async ({ session, a, sent }) => {
+    const r = await session.executeOne(plan(a));
+    assert.equal(r.outcome, "BROADCAST", JSON.stringify(r));
+    assert.equal(sent(), 1);
+  });
+  // and a third provider alone at the floor never decides: A and C stay behind and B is the only one at N + 1
+  await withQuorumSession({ heads: { a: N, b: N + 1n, c: N }, hook: (host, body, _n, ctl) => (host === HOST_C && isLatest(body) && ctl.latest[host] >= 2 ? new Promise(() => {}) : null) }, async ({ session, a, sent }) => {
+    const r = await session.executeOne(plan(a));
+    assert.equal(r.outcome, "STALE_HEAD", JSON.stringify(r));
+    assert.equal(sent(), 0);
   });
 });
 
