@@ -10,7 +10,7 @@ import { after, describe, it } from "node:test";
 
 import * as I from "../../morpho_borrower_indexer.mjs";
 import * as W from "../../morpho_preliq_watcher.mjs";
-import { FN_AGGREGATE3, abiDecode, abiEncode, makeFailoverRpc, openScanQuorum, toQuantity } from "../../rpc_and_safety.mjs";
+import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, openScanQuorum, toQuantity } from "../../rpc_and_safety.mjs";
 import { FIXTURE_MARKET, FIXTURE_PRELIQ, armedScanFixture } from "./armed_morpho_fixture.mjs";
 
 const A = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
@@ -39,15 +39,42 @@ after(() => {
   for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
 });
 
-/** One provider's node: the canonical Borrow logs, optionally rewritten by `lie`; `down` = every call is a transport failure. */
-function node({ lie = null, head = HEAD, zeroShares = false } = {}) {
+const NOW_MS = 1_800_000_000_000;
+const tsOf = (n) => 1_800_000_000n - (HEAD - n) * 12n;
+// Multicall3 header views (openScanQuorum leads every pinned batch with them), by selector
+const MC3_VIEWS = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [defineFn(sig, [], ["uint256"]).selector.toLowerCase(), sig]));
+
+/**
+ * One provider's node: the canonical Borrow logs, optionally rewritten by `lie`; `down` = every call is a transport
+ * failure. Its chain's block hashes are the canonical ones below `forkFrom` and its own branch's from there on; a
+ * pinned eth_call (EIP-1898 blockHash) of a hash not on its chain answers "header not found", as a node does.
+ */
+function node({ lie = null, head = HEAD, zeroShares = false, forkFrom = null } = {}) {
+  const hashAt = (b) => `0x${b.toString(16).padStart(62, "0")}${forkFrom !== null && b >= forkFrom ? "fb" : "00"}`;
   const n = {
-    lie, down: false, getLogs: 0,
+    lie, down: false, getLogs: 0, ethCalls: 0,
     async call(method, params = []) {
       if (n.down) throw Object.assign(new Error("connect ECONNREFUSED"), { transport: true });
       if (method === "eth_chainId") return "0x1";
       if (method === "eth_blockNumber") return toQuantity(head);
-      if (method === "eth_getBlockByNumber") return { number: toQuantity(head), hash: `0x${head.toString(16).padStart(64, "0")}`, timestamp: toQuantity(1_800_000_000n - (HEAD - head) * 12n), baseFeePerGas: "0x1" };
+      if (method === "eth_getBlockByNumber") return { number: toQuantity(head), hash: hashAt(head), timestamp: toQuantity(tsOf(head)), baseFeePerGas: "0x1" };
+      if (method === "eth_call") {
+        n.ethCalls++;
+        const tag = params[1];
+        let at = head;
+        if (tag && typeof tag === "object") {
+          at = null;
+          for (let b = head; b >= head - 5n; b--) if (hashAt(b) === tag.blockHash) at = b;
+          if (at === null) throw new Error("header not found");
+        }
+        const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
+        return abiEncode(FN_AGGREGATE3.outTypes, [calls.map(([target, , cd]) => {
+          const view = String(target).toLowerCase() === MULTICALL3_ADDRESS ? MC3_VIEWS.get(cd.slice(0, 10).toLowerCase()) : null;
+          if (view) return [true, abiEncode(["uint256"], [view === "getChainId()" ? 1n : view === "getBlockNumber()" ? at : view === "getBasefee()" ? 1n : tsOf(at)])];
+          // a position: zeroShares = this provider claims every borrower repaid
+          return [true, abiEncode(["uint256", "uint128", "uint128"], [0n, zeroShares ? 0n : 7n, 0n])];
+        })]);
+      }
       if (method === "eth_getLogs") {
         n.getLogs++;
         const from = BigInt(params[0].fromBlock);
@@ -55,19 +82,18 @@ function node({ lie = null, head = HEAD, zeroShares = false } = {}) {
         const logs = EVENTS.filter((e) => e.block >= from && e.block <= to).map((e) => borrowLog(e.who, e.block));
         return n.lie ? n.lie(logs, from, to) : logs;
       }
-      if (method === "eth_call" && zeroShares) { // a single provider claiming every borrower repaid (position = 0 shares)
-        const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
-        return abiEncode(FN_AGGREGATE3.outTypes, [calls.map(() => [true, abiEncode(["uint256", "uint128", "uint128"], [0n, 0n, 0n])])]);
-      }
       throw new Error(`unexpected ${method}`);
     },
   };
   return n;
 }
 const rpcOver = (nodes) => makeFailoverRpc(HOSTS.slice(0, nodes.length), { expectChainId: 1, retries: 0, clientFactory: (u) => nodes[HOSTS.indexOf(u)] });
-const run = (file, rpc, extra = {}) => I.runBorrowerIndexer({
+/** What advanceMorphoBorrowerIndex hands the index: the armed scan's openScanQuorum (r2: pinned batch reader, pin witness, pin). */
+const quorumOf = (q) => ({ providers: q.scanProviders, callMany: q.callMany, confirmPin: q.confirmPin, head: q.head.number });
+const scanQuorum = (rpc) => openScanQuorum(rpc, { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 60 });
+const run = async (file, rpc, extra = {}) => I.runBorrowerIndexer({
   rpc, file, chainId: 1, morpho: MORPHO, markets: [{ marketId: MKT, startBlock: S0 }], headBlock: HEAD, maxChunkBlocks: 500n, minChunkBlocks: 500n,
-  quorum: { providers: rpc.providers }, ...extra,
+  ...("quorum" in extra ? {} : { quorum: quorumOf(await scanQuorum(rpc)) }), ...extra,
 });
 const stored = (file) => (fs.existsSync(file) ? I.borrowersForMarket(I.loadBorrowerIndex(file, { chainId: 1, morpho: MORPHO }), MKT) : []);
 
@@ -91,6 +117,52 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
     assert.deepEqual(stored(file), [OLD, VICTIM, TIP]);
     assert.equal(m.chunks, 2);
     assert.deepEqual([shouty.getLogs, noisy.getLogs], [2, 2], "each range: one eth_getLogs per provider, no extra round trip");
+    assert.deepEqual([shouty.ethCalls, noisy.ethCalls], [1, 1], "r2: one pin confirmation per provider per run, in the first range's round");
+  });
+
+  it("r2 honest baseline: providers one block apart with the same hash at the pin still index", async () => {
+    for (const order of [0, 1]) {
+      const nodes = [node({ head: HEAD + 1n }), node()];
+      if (order) nodes.reverse();
+      const file = tmpFile();
+      const m = (await run(file, rpcOver(nodes))).markets[MKT];
+      assert.equal(m.status, "OK", m.error);
+      assert.equal(m.lastIndexedBlock, HEAD);
+      assert.deepEqual(stored(file), [OLD, VICTIM, TIP]);
+      assert.deepEqual(nodes.map((n) => [n.getLogs, n.ethCalls]), [[2, 1], [2, 1]]);
+    }
+  });
+
+  it("r2 (finding 1): a provider a block ahead on another branch at the pin is no witness: the cursor never passes a pin only one provider confirms", async () => {
+    for (const order of [0, 1]) {
+      const nodes = [node({ head: HEAD + 1n, forkFrom: HEAD }), node()]; // both report the same Borrow logs
+      if (order) nodes.reverse();
+      const rpc = rpcOver(nodes);
+      const q = await scanQuorum(rpc);
+      assert.equal(q.head.number, HEAD);
+      assert.equal(q.scanProviders.length, 2, "openScanQuorum admits both (heads differ in number, not at one number)");
+      const file = tmpFile();
+      const m = (await run(file, rpc, { quorum: quorumOf(q) })).markets[MKT];
+      assert.equal(m.status, "DISCOVERY_BEHIND", `order ${order}: ${m.status} ${m.error}`);
+      assert.match(m.error, /SCAN_PIN_UNCONFIRMED/);
+      assert.equal(m.lastIndexedBlock, null);
+      assert.equal(fs.existsSync(file), false, "no range committed, nothing written");
+    }
+    // with a third provider on the pinned branch, the two witnesses suffice and the forked one is left out
+    const three = [node({ head: HEAD + 1n, forkFrom: HEAD, lie: LIES.forges }), node(), node()];
+    const file3 = tmpFile();
+    const m3 = (await run(file3, rpcOver(three))).markets[MKT];
+    assert.equal(m3.status, "OK", m3.error);
+    assert.deepEqual(stored(file3), [OLD, VICTIM, TIP]);
+  });
+
+  it("r2: openScanQuorum.confirmPin is one pinned header batch: a provider without the pin's hash refuses SCAN_BLOCK_NOT_CANONICAL", async () => {
+    const nodes = [node({ head: HEAD + 1n, forkFrom: HEAD }), node()];
+    const q = await scanQuorum(rpcOver(nodes));
+    const [forked, honest] = q.scanProviders;
+    await assert.rejects(q.confirmPin(forked), (e) => e.code === "SCAN_BLOCK_NOT_CANONICAL");
+    assert.equal(await q.confirmPin(honest), true);
+    assert.deepEqual(nodes.map((n) => n.ethCalls), [1, 1]);
   });
 
   for (const [what, lie] of Object.entries(LIES)) {
@@ -119,10 +191,11 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
 
   it("a provider down at the start is no answer: nothing is indexed until it is back (2 providers); with 3, the other two suffice", async () => {
     const nodes = [node(), node()];
-    nodes[1].down = true;
     const rpc = rpcOver(nodes);
+    const q = quorumOf(await scanQuorum(rpc));
+    nodes[1].down = true; // (down after the scan opened: its logs and its pin confirmation fail)
     const file = tmpFile();
-    const r1 = (await run(file, rpc)).markets[MKT];
+    const r1 = (await run(file, rpc, { quorum: q })).markets[MKT];
     assert.equal(r1.status, "DISCOVERY_BEHIND");
     assert.equal(r1.lastIndexedBlock, null);
     assert.equal(fs.existsSync(file), false, "no range committed, nothing written");
@@ -140,7 +213,8 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
   it("two entries of one provider (same rpcProviderKey) are one answer, never a quorum", async () => {
     const rpc = rpcOver([node()]);
     const file = tmpFile();
-    const r = (await run(file, rpc, { quorum: { providers: [rpc.providers[0], { ...rpc.providers[0] }] } })).markets[MKT];
+    const quorum = { providers: [rpc.providers[0], { ...rpc.providers[0] }], callMany: async () => [], confirmPin: async () => true, head: HEAD };
+    const r = (await run(file, rpc, { quorum })).markets[MKT];
     assert.equal(r.status, "DISCOVERY_BEHIND");
     assert.equal(r.lastIndexedBlock, null);
   });
@@ -155,11 +229,34 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
       asked += items.length;
       return items.map(() => ({ ok: true, value: [0n, 7n, 0n] })); // what >= 2 providers agreed at the pinned block
     };
-    const r = (await run(file, rpc, { pruneZeroBorrowShares: true, quorum: { providers: rpc.providers, callMany } })).markets[MKT];
+    const r = (await run(file, rpc, { pruneZeroBorrowShares: true, quorum: { ...quorumOf(await scanQuorum(rpc)), callMany } })).markets[MKT];
     assert.equal(asked, 3);
     assert.equal(r.pruned, 0);
     assert.equal(r.sharesUpdated, 3);
     assert.deepEqual(stored(file), [OLD, VICTIM, TIP]);
+    // the real pinned batch: one provider's zero against another's 7 shares is a mismatch, so nothing is pruned
+    const mixed = [node({ zeroShares: true }), node()];
+    const file2 = tmpFile();
+    const r2 = (await run(file2, rpcOver(mixed), { pruneZeroBorrowShares: true })).markets[MKT];
+    assert.equal(r2.pruned, 0);
+    assert.match(r2.pruneError, /SCAN_STATE_MISMATCH/);
+    assert.deepEqual(stored(file2), [OLD, VICTIM, TIP]);
+  });
+
+  it("r2 (finding 2): a quorum without its pinned batch reader (or pin witness, or pin) is refused before any read: never a one-provider prune", async () => {
+    const nodes = [node({ zeroShares: true }), node({ zeroShares: true })];
+    const rpc = rpcOver(nodes);
+    const file = tmpFile();
+    await run(file, rpc);
+    assert.deepEqual(stored(file), [OLD, VICTIM, TIP]);
+    const full = quorumOf(await scanQuorum(rpc));
+    const before = nodes.map((n) => n.getLogs + n.ethCalls);
+    for (const quorum of [{ ...full, callMany: undefined }, { ...full, confirmPin: undefined }, { ...full, head: undefined }]) {
+      await assert.rejects(run(file, rpc, { pruneZeroBorrowShares: true, quorum }), (e) => e.code === "INVALID_INPUT");
+    }
+    await assert.rejects(run(file, rpc, { quorum: full, headBlock: HEAD + 1n }), (e) => e.code === "INVALID_INPUT" && /past the quorum's pin/.test(e.message));
+    assert.deepEqual(nodes.map((n) => n.getLogs + n.ethCalls), before, "nothing was read");
+    assert.deepEqual(stored(file), [OLD, VICTIM, TIP], "both borrowers kept");
   });
 
   it("dry run (no quorum) is unchanged: one failover client, the second provider is never asked", async () => {
@@ -176,7 +273,7 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
 describe("W69 watcher wiring: the armed scan's quorum reaches the index", () => {
   it("openScanQuorum names the providers at or past the pin (a lagging one is never asked for index logs)", async () => {
     const nodes = [node(), node(), node({ head: HEAD - 1n })];
-    const q = await openScanQuorum(rpcOver(nodes), { chainId: 1, nowMs: 1_800_000_000_000, maxHeadLagS: 60 });
+    const q = await scanQuorum(rpcOver(nodes));
     assert.equal(q.head.number, HEAD);
     assert.deepEqual(q.scanProviders.map((p) => p.provider), ["rpc.alpha.invalid", "rpc.beta.invalid"]);
   });
@@ -189,13 +286,13 @@ describe("W69 watcher wiring: the armed scan's quorum reaches the index", () => 
     });
     const nodes = [node({ lie: LIES.omits }), node()];
     const rpc = rpcOver(nodes);
-    const scanQuorum = { scanProviders: rpc.providers, callMany: null };
-    const a = await W.advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: HEAD, marketIds: [MKT], scanQuorum });
+    const q = await scanQuorum(rpc);
+    const a = await W.advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: HEAD, marketIds: [MKT], scanQuorum: q });
     assert.equal(a.report.markets[MKT].status, "DISCOVERY_BEHIND");
     assert.equal(a.report.status, "DEGRADED");
     assert.deepEqual(a.byMarket.get(MKT), []);
     nodes[0].lie = null;
-    const b = await W.advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: HEAD, marketIds: [MKT], scanQuorum });
+    const b = await W.advanceMorphoBorrowerIndex({ cfg, rpc, headNumber: HEAD, marketIds: [MKT], scanQuorum: q });
     assert.equal(b.report.status, "OK");
     assert.deepEqual(b.byMarket.get(MKT), [OLD, VICTIM, TIP]);
   });

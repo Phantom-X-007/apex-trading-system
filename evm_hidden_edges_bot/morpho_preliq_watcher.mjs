@@ -936,7 +936,8 @@ export function sizeMorphoCandidate(pos, result, sizing, { nativePriceUsdWad, ba
  * borrowers. A corrupt, symlinked or wrong-chain index file (or a wrong-chain RPC) is refused untouched and yields no
  * indexed borrowers; a market whose chunk read failed keeps its persisted borrowers and does not affect the others.
  * `scanQuorum` (W69, armed: collectMorpho's openScanQuorum): every indexed log range needs >= 2 agreeing providers
- * (runBorrowerIndexer `quorum`, the same rule as Borrow-log discovery); prune reads the pinned quorum batch.
+ * (runBorrowerIndexer `quorum`, the same rule as Borrow-log discovery), each a witness of the pin's hash
+ * (confirmPin); prune reads the pinned quorum batch.
  */
 export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketIds, cycle = 1, scanQuorum = null }) {
   const ic = cfg.index;
@@ -959,7 +960,7 @@ export async function advanceMorphoBorrowerIndex({ cfg, rpc, headNumber, marketI
       rpc, file: ic.path, chainId: cfg.chainId, morpho: cfg.morpho, markets, headBlock: headNumber, verifyChainId: true,
       pruneZeroBorrowShares: report.pruneRan, maxChunksPerMarket: ic.maxChunksPerMarket, maxBorrowersPerMarket: ic.maxBorrowersPerMarket,
       reorgLookbackBlocks: reorgLookbackBlocksFor(cfg.blockTimeMs ?? 12_000n),
-      quorum: scanQuorum ? { providers: scanQuorum.scanProviders, callMany: scanQuorum.callMany } : null,
+      quorum: scanQuorum ? { providers: scanQuorum.scanProviders, callMany: scanQuorum.callMany, confirmPin: scanQuorum.confirmPin, head: scanQuorum.head.number } : null,
     });
     for (const { marketId } of markets) {
       const r = run.markets[marketId];

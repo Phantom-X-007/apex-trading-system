@@ -32,7 +32,8 @@
  *   (quorumBorrowLogs, the #823 discovery rule). It is applied and the cursor moves only when >= 2 distinct providers
  *   answer the same sightings (removed logs and other contracts' logs are not sightings); otherwise the market stops
  *   at DISCOVERY_BEHIND with the cursor at the last agreed chunk, and the range is read again next run. Reads stay at
- *   or below the pinned head (agreed by hash on >= 2 providers); a reorg between providers is a disagreement, so a
+ *   or below the pinned head, and a provider's logs count only once its own pinned batch confirms the pin's hash
+ *   (confirmPin, r2), so every committed range rests on >= 2 providers on that branch; a reorg between providers is a disagreement, so a
  *   range is retried, never lost, and the reorg lookback above still re-reads the tail. Prune reads the pinned quorum.
  *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
  *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
@@ -137,17 +138,23 @@ export function sightingsKey(m) {
  * than 2 answers, or two that differ, is DISCOVERY_BEHIND: the window is incomplete and read again, never "no
  * borrower" (a provider that drops, invents or marks removed a Borrow log can only stall it; a missing answer never
  * agrees). A range-limit answer (`isRangeLimit`: the caller halves the span) or a malformed one is thrown as is.
+ * r2: a provider with `pinned` (the index's pin witness) counts only once pinned() resolves (asked in the same
+ * parallel round as its logs): one that cannot confirm the pin's hash is no answer, never a disagreement.
  */
 export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit = isRangeLimitError, what = "Borrow logs" } = {}) {
   const keys = new Set();
   const distinct = (Array.isArray(providers) ? providers : []).filter((p, i) => !keys.has(p?.provider ?? i) && keys.add(p?.provider ?? i));
-  const got = await Promise.allSettled(distinct.map(async (p) => parse(await p.call("eth_getLogs", [filter]))));
+  const witness = (p) => p.pinned?.().catch((e) => {
+    throw new SafetyError("SCAN_PIN_UNCONFIRMED", `a scan provider does not confirm the pinned block (${e?.code ?? errText(e, 60)})`);
+  });
+  const got = await Promise.allSettled(distinct.map(async (p) => parse((await Promise.all([p.call("eth_getLogs", [filter]), witness(p)]))[0])));
   const capped = got.find((r) => r.status === "rejected" && isRangeLimit(r.reason));
   if (capped) throw capped.reason;
   const bad = got.find((r) => r.status === "rejected" && r.reason?.code === "RPC_MALFORMED");
   if (bad) throw bad.reason;
   const ok = got.filter((r) => r.status === "fulfilled").map((r) => r.value);
-  if (ok.length < 2) throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required`);
+  const why = got.find((r) => r.status === "rejected")?.reason;
+  if (ok.length < 2) throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required${why ? ` (${errText(why, 90)})` : ""}`);
   if (ok.some((m) => sightingsKey(m) !== sightingsKey(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the ${what}`);
   return ok[0];
 }
@@ -451,10 +458,15 @@ function normalizeRunConfig(o) {
     return { marketId, startBlock: blockBig(`markets[${i}].startBlock`, m?.startBlock) };
   });
   if (typeof o.file !== "string" || o.file.length === 0) throw new SafetyError("INVALID_INPUT", "file path required");
+  // r2: a quorum is the whole openScanQuorum (pinned batch reader, pin witness and pin), never providers alone: without
+  // callMany a prune would fall back to one provider's zero shares, without confirmPin / head a range could pass a
+  // pin that only one provider vouches for. Refused before anything is read or written (loud, not a silent skip).
   const qo = o.quorum ?? null;
-  if (qo !== null && (!Array.isArray(qo.providers) || qo.providers.some((p) => typeof p?.call !== "function") || (qo.callMany != null && typeof qo.callMany !== "function"))) {
-    throw new SafetyError("INVALID_INPUT", "quorum needs { providers: [{ provider, call }], callMany? }");
+  if (qo !== null && (!Array.isArray(qo.providers) || qo.providers.some((p) => typeof p?.call !== "function")
+    || typeof qo.callMany !== "function" || typeof qo.confirmPin !== "function" || typeof qo.head !== "bigint")) {
+    throw new SafetyError("INVALID_INPUT", "quorum needs openScanQuorum's { providers, callMany, confirmPin, head }");
   }
+  if (qo !== null && o.headBlock != null && blockBig("headBlock", o.headBlock) > qo.head) throw new SafetyError("INVALID_INPUT", "headBlock is past the quorum's pin");
   return {
     quorum: qo,
     file: o.file,
@@ -650,12 +662,16 @@ export async function runBorrowerIndexer(opts = {}) {
     const got = quantityToBig(await ro.call("eth_chainId", []), "chainId");
     if (got !== BigInt(cfg.chainId)) throw new SafetyError("RPC_WRONG_CHAIN", `RPC answers chain ${got}, expected ${cfg.chainId}`);
   }
-  const head = cfg.headBlock ?? quantityToBig(await ro.call("eth_blockNumber", []), "blockNumber");
+  const head = cfg.headBlock ?? cfg.quorum?.head ?? quantityToBig(await ro.call("eth_blockNumber", []), "blockNumber");
   const index = loadBorrowerIndex(cfg.file, { chainId: cfg.chainId, morpho: cfg.morpho });
-  // W69 armed: every log range read through the quorum's pinned providers, each behind the same read-only allowlist
+  // W69 armed: every log range read through the quorum's pinned providers, each behind the same read-only allowlist.
+  // r2: each counts only as a witness of the pin's hash (confirmPin, once per run, in the same round as its first range)
   const q = cfg.quorum && {
-    providers: cfg.quorum.providers.map((p) => ({ provider: p.provider, call: ro.guard(p) })),
-    callMany: cfg.quorum.callMany ?? null,
+    providers: cfg.quorum.providers.map((p) => {
+      let w = null;
+      return { provider: p.provider, call: ro.guard(p), pinned: () => (w ??= Promise.resolve().then(() => cfg.quorum.confirmPin(p))) };
+    }),
+    callMany: cfg.quorum.callMany,
   };
   const markets = {};
   for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head, q || null);
