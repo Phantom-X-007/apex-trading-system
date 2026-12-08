@@ -8,6 +8,10 @@
  *
  *   P1-1  SOL_JITO_MAX_TIP_LAMPORTS holds on liquidations, upstream_execution and the no-producer (scanner tip) path.
  *   P1-2  a live floor above the share / profit / absolute cap bids the cap and marks belowFloor instead of refusing.
+ *
+ * #822 r5 (Codex): below-floor bidding applies only to a percentile the live feed STRICTLY lowered under the owner's fixed
+ * floor. So these tests now set fixed floors above the caps (SOL_JITO_TIP_FLOOR_P*_LAMPORTS) and a lower live read; a live
+ * floor equal to / capped at the fixed one keeps the fixed refusal (see w69_tip_floor_real_cadence "#822 r5").
  *   P1-3  calibrateFlashArbTipLamports depends on the P50 / P75 / P95 curve (it was algebraically invariant).
  */
 import { test } from "node:test";
@@ -23,20 +27,30 @@ import { SAMPLE_LST_CLMM_OPPORTUNITIES } from "../../lst_clmm_scanner.mjs";
 import { buildRunnerTipFloorFeed, loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
 import { DEFAULT_FLASH_MAX_TIP_LAMPORTS, calibrateFlashArbTipLamports, resolveSolExecution } from "../../sol_live_executor.mjs";
 
+const NOW_ISO = "2026-12-06T00:00:00Z";
 const body = (p50, p75, p95) =>
-  `[{"landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
+  `[{"time":"${NOW_ISO}","landed_tips_50th_percentile":${p50},"landed_tips_75th_percentile":${p75},"landed_tips_95th_percentile":${p95}}]`;
 
-async function readyFeed(jsonBody) {
+/** Production feed bounds (200x jump, raise ratio 1); `fixed` is the runner's fixed curve the read must be live against. */
+async function readyFeed(jsonBody, fixed) {
   const feed = createLiveTipFloorFeed({
     fetchImpl: async () => ({ ok: true, status: 200, text: async () => jsonBody }),
     monoNowMs: () => 1_000,
+    nowMs: () => Date.parse(NOW_ISO),
     setIntervalFn: () => ({ unref() {} }),
     clearIntervalFn: () => {},
   });
   await feed.refresh();
-  assert.equal(feed.resolve({ tipFloorP50Lamports: 1n, tipFloorP75Lamports: 1n, tipFloorP95Lamports: 1n }).status.source, "live");
+  assert.equal(feed.resolve(fixed).status.source, "live");
   return feed;
 }
+
+/** Fixed floors set by the owner above the caps (SOL_JITO_TIP_FLOOR_P*_LAMPORTS), so a lower live read STRICTLY lowers them. */
+const fixedEnv = (p50, p75, p95) => ({
+  SOL_JITO_TIP_FLOOR_P50_LAMPORTS: String(p50),
+  SOL_JITO_TIP_FLOOR_P75_LAMPORTS: String(p75),
+  SOL_JITO_TIP_FLOOR_P95_LAMPORTS: String(p95),
+});
 
 function tmp(t) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "w68-pr748-"));
@@ -85,17 +99,23 @@ function execCfg(jitoConfig, extra = {}) {
 
 test("P1-1 liquidation path: a live P75 above SOL_JITO_MAX_TIP_LAMPORTS bids the cap (was 18,000,000 > 15,000,000)", async (t) => {
   const cfg = loadRunnerConfig(LIQ_ENV, { stateDir: tmp(t), useSample: true });
-  const feed = await readyFeed(body("0.01", "0.018", "0.03")); // P75 = 18,000,000 lamports
   const fixed = (await runScanOnce({ env: LIQ_ENV, config: cfg, obligations: [LIQ], lstOpportunities: [] })).lendingSummary.results[0];
-  const liveRun = await runScanOnce({ env: LIQ_ENV, config: cfg, tipFloorFeed: feed, obligations: [LIQ], lstOpportunities: [] });
-  const live = liveRun.lendingSummary.results[0];
   assert.equal(fixed.executable, true);
-  assert.equal(fixed.jito.optimalTipLamports, 12_065_583n, "fixed floors: 50% share, under the cap, unchanged");
+  assert.equal(fixed.jito.optimalTipLamports, 12_065_583n, "default fixed floors: 50% share, under the cap, unchanged");
+  // Owner's fixed P75 18,050,000 (above the 15,000,000 cap): fixed refuses; the live read lowers P75 to 18,000,000.
+  const highEnv = { ...LIQ_ENV, ...fixedEnv(10_000_000n, 18_050_000n, 30_000_000n) };
+  const highCfg = loadRunnerConfig(highEnv, { stateDir: tmp(t), useSample: true });
+  const fixedHigh = (await runScanOnce({ env: highEnv, config: highCfg, obligations: [LIQ], lstOpportunities: [] })).lendingSummary.results[0];
+  assert.equal(fixedHigh.reason, "TIP_CAP_BELOW_TIP_FLOOR", "fixed floors keep their refusal");
+  const feed = await readyFeed(body("0.01", "0.018", "0.03"), highCfg.jitoConfig); // P75 = 18,000,000 lamports
+  const liveRun = await runScanOnce({ env: highEnv, config: highCfg, tipFloorFeed: feed, obligations: [LIQ], lstOpportunities: [] });
+  const live = liveRun.lendingSummary.results[0];
   assert.equal(live.executable, true);
   assert.equal(live.jito.optimalTipLamports, CAP, "the live floor is clamped to SOL_JITO_MAX_TIP_LAMPORTS");
   assert.equal(live.jito.tipCappedFromLamports, 18_000_000n);
   assert.equal(live.jito.belowFloor, true);
   assert.equal(live.jito.tipFloorSource, TIP_FLOOR_SOURCES.LIVE);
+  assert.equal(live.jito.tipFloorAnchorSource, TIP_FLOOR_SOURCES.LIVE, "P75 strictly lowered (18,050,000 -> 18,000,000)");
   assert.ok(live.netProfitLamports >= cfg.jitoConfig.minProfitLamports);
   assert.equal(liveRun.status.jitoEconomics.tipBelowFloorCount, 1, "status reports the below-floor bid");
   const tipIx = live.atomicV0Plan.instructions.find((i) => i.op === "jitoTipTransferAtomic");
@@ -131,9 +151,9 @@ test("P1-1 upstream_execution path: the executor clamps a scanner tip above maxT
 });
 
 test("P1-1 no-producer path: scanner LST tips stay within the cap, and the executor re-clamps a scanner tip on the Jupiter route", async (t) => {
-  const env = { SOL_JITO_LIVE_ARMED: "0", SOL_JITO_LIVE_TIP_FLOOR: "1", SOL_JITO_MAX_TIP_LAMPORTS: "50000000" };
+  const env = { SOL_JITO_LIVE_ARMED: "0", SOL_JITO_LIVE_TIP_FLOOR: "1", SOL_JITO_MAX_TIP_LAMPORTS: "50000000", ...fixedEnv(100_000_000n, 350_000_000n, 500_000_000n) };
   const cfg = loadRunnerConfig(env, { stateDir: tmp(t), useSample: true });
-  const feed = await readyFeed(body("0.1", "0.3", "0.5"));
+  const feed = await readyFeed(body("0.1", "0.3", "0.5"), cfg.jitoConfig); // P75 350,000,000 -> 300,000,000
   // No opportunityProducer: the scanner's own tip is what the executor would use (recalibrateTip stays off).
   const res = await runScanOnce({ env, config: cfg, tipFloorFeed: feed, lstOpportunities: [SAMPLE_LST_CLMM_OPPORTUNITIES[0]], obligations: [] });
   const lst = res.lstSummary.results[0];
@@ -165,10 +185,15 @@ test("P1-2 whale arb + 2,000,000 cap + 0.95 SOL live P75: executable at the cap 
   };
   const env = { SOL_JITO_LIVE_ARMED: "0", SOL_JITO_LIVE_TIP_FLOOR: "1", SOL_JITO_MAX_TIP_LAMPORTS: "2000000" };
   const cfg = loadRunnerConfig(env, { stateDir: tmp(t), useSample: true });
-  const feed = await readyFeed(body("0.9", "0.95", "1"));
   const fixed = (await runScanOnce({ env, config: cfg, lstOpportunities: [whale], obligations: [] })).lstSummary.results[0];
-  const live = (await runScanOnce({ env, config: cfg, tipFloorFeed: feed, lstOpportunities: [whale], obligations: [] })).lstSummary.results[0];
-  assert.equal(fixed.executable, true);
+  assert.equal(fixed.executable, true, "default fixed floors (60,000) sit under the 2,000,000 cap");
+  // Owner's fixed P75 0.96 SOL: fixed refuses (cap below floor); the live read lowers P75 to 0.95 SOL and bids the cap.
+  const highEnv = { ...env, ...fixedEnv(900_000_000n, 960_000_000n, 1_000_000_000n) };
+  const highCfg = loadRunnerConfig(highEnv, { stateDir: tmp(t), useSample: true });
+  const fixedHigh = (await runScanOnce({ env: highEnv, config: highCfg, lstOpportunities: [whale], obligations: [] })).lstSummary.results[0];
+  assert.equal(fixedHigh.reason, "TIP_CAP_BELOW_TIP_FLOOR");
+  const feed = await readyFeed(body("0.9", "0.95", "1"), highCfg.jitoConfig);
+  const live = (await runScanOnce({ env: highEnv, config: highCfg, tipFloorFeed: feed, lstOpportunities: [whale], obligations: [] })).lstSummary.results[0];
   assert.equal(live.executable, true, live.reason);
   assert.equal(live.jito.optimalTipLamports, 2_000_000n);
   assert.equal(live.jito.belowFloor, true);
@@ -176,9 +201,11 @@ test("P1-2 whale arb + 2,000,000 cap + 0.95 SOL live P75: executable at the cap 
 });
 
 test("P1-2 default caps + 0.30 SOL live P75 on the 0.364 SOL sample arb: bids the 75% share cap (was TIP_FLOOR_EXCEEDS_MAX_SHARE_CAP)", async (t) => {
-  const env = { SOL_JITO_LIVE_ARMED: "0", SOL_JITO_LIVE_TIP_FLOOR: "1" };
+  const env = { SOL_JITO_LIVE_ARMED: "0", SOL_JITO_LIVE_TIP_FLOOR: "1", ...fixedEnv(100_000_000n, 350_000_000n, 500_000_000n) };
   const cfg = loadRunnerConfig(env, { stateDir: tmp(t), useSample: true });
-  const feed = await readyFeed(body("0.1", "0.3", "0.5"));
+  const fixed = (await runScanOnce({ env, config: cfg, lstOpportunities: [SAMPLE_LST_CLMM_OPPORTUNITIES[0]], obligations: [] })).lstSummary.results[0];
+  assert.equal(fixed.reason, "TIP_FLOOR_EXCEEDS_MAX_SHARE_CAP", "the owner's fixed 0.35 SOL P75 refuses");
+  const feed = await readyFeed(body("0.1", "0.3", "0.5"), cfg.jitoConfig); // P75 lowered to 0.30 SOL
   const run = await runScanOnce({ env, config: cfg, tipFloorFeed: feed, lstOpportunities: [SAMPLE_LST_CLMM_OPPORTUNITIES[0]], obligations: [] });
   const live = run.lstSummary.results[0];
   assert.equal(live.executable, true, live.reason);
@@ -192,7 +219,9 @@ test("P1-2 default caps + 0.30 SOL live P75 on the 0.364 SOL sample arb: bids th
 });
 
 test("P1-2 engine: live floors clamp to min(share cap, surplus - minProfit); fixed floors keep their refusals", () => {
-  const base = { grossProfitLamports: 1_000_000n, computeUnits: 200_000n, microLamportsPerCu: 0n, maxTipShareBp: 7_500n, minProfitLamports: 50_000n };
+  // #822 r5: "live" = the live feed strictly lowered every percentile (liveTipFloorLowered); see the r5 pins at the end.
+  const LOWERED = { p50: true, p75: true, p95: true };
+  const base = { grossProfitLamports: 1_000_000n, computeUnits: 200_000n, microLamportsPerCu: 0n, maxTipShareBp: 7_500n, minProfitLamports: 50_000n, liveTipFloorLowered: LOWERED };
   const floors = (p75) => ({ tipFloorP50Lamports: 1_000n, tipFloorP75Lamports: p75, tipFloorP95Lamports: p75 });
   // Floor above the 75% share cap.
   const fixedShare = calibrateJitoBundleBid({ ...base, ...floors(900_000n) });
@@ -227,10 +256,33 @@ test("P1-2 engine: live floors clamp to min(share cap, surplus - minProfit); fix
   assert.equal(capped.jito.optimalTipLamports, 100_000n);
   assert.equal(capped.jito.belowFloor, true);
   assert.equal(capped.jito.netProfitLamports, liveBid.preTipSurplusLamports - 100_000n);
+
+  // #822 r5: a "live" anchor the feed did NOT strictly lower (flags missing, false, or for another percentile) keeps the
+  // fixed refusals, including on the absolute cap.
+  for (const flags of [null, undefined, {}, { p50: true, p75: false, p95: true }, { p75: "true" }, { p75: 1 }]) {
+    const r = calibrateJitoBundleBid({ ...base, ...floors(900_000n), tipFloorSource: "live", liveTipFloorLowered: flags });
+    assert.equal(r.reason, "TIP_FLOOR_EXCEEDS_MAX_SHARE_CAP", JSON.stringify(flags) ?? "undefined");
+    const b = calibrateJitoBundleBid({ ...base, ...floors(300_000n), tipFloorSource: "live", liveTipFloorLowered: flags });
+    assert.equal(b.tipFloorAnchorSource, TIP_FLOOR_SOURCES.FIXED);
+    assert.equal(applyAbsoluteTipCap(b, 100_000n).reason, "TIP_CAP_BELOW_TIP_FLOOR");
+  }
+  // the flag of the tier's own anchor decides: P95 lowered lets an urgent bid clamp, not a competitive one
+  const p95Only = { ...base, ...floors(900_000n), tipFloorSource: "live", liveTipFloorLowered: { p50: false, p75: false, p95: true } };
+  assert.equal(calibrateJitoBundleBid({ ...p95Only, urgencyTier: "urgent" }).belowFloor, true);
+  assert.equal(calibrateJitoBundleBid({ ...p95Only, urgencyTier: "competitive" }).reason, "TIP_FLOOR_EXCEEDS_MAX_SHARE_CAP");
 });
 
 test("P1-2 property: a live floor never refuses an edge the fixed floors send, and never lifts a tip past either cap", () => {
   const fixedCurve = { tipFloorP50Lamports: 15_000n, tipFloorP75Lamports: 60_000n, tipFloorP95Lamports: 250_000n };
+  // #822 r4/r5: as the production feed does, each live percentile is capped at the fixed one, and below-floor needs the
+  // anchor strictly lowered (flagged per percentile against `fixedCurve`)
+  const capAtFixed = (curve) =>
+    Object.fromEntries(Object.entries(curve).map(([k, v]) => [k, v > fixedCurve[k] ? fixedCurve[k] : v]));
+  const loweredVs = (curve) => ({
+    p50: curve.tipFloorP50Lamports < fixedCurve.tipFloorP50Lamports,
+    p75: curve.tipFloorP75Lamports < fixedCurve.tipFloorP75Lamports,
+    p95: curve.tipFloorP95Lamports < fixedCurve.tipFloorP95Lamports,
+  });
   const liveCurves = [
     { tipFloorP50Lamports: 1n, tipFloorP75Lamports: 1n, tipFloorP95Lamports: 1n },
     { tipFloorP50Lamports: 10_000n, tipFloorP75Lamports: 36_197n, tipFloorP95Lamports: 1_447_906n },
@@ -245,7 +297,8 @@ test("P1-2 property: a live floor never refuses an edge the fixed floors send, a
         const fixedBid = calibrateJitoBundleBid({ ...args, ...fixedCurve });
         const fixed = fixedBid.executable ? applyAbsoluteTipCap(fixedBid, cap) : { ok: false };
         for (const curve of liveCurves) {
-          const liveBid = calibrateJitoBundleBid({ ...args, ...curve, tipFloorSource: "live" });
+          const used = capAtFixed(curve);
+          const liveBid = calibrateJitoBundleBid({ ...args, ...used, tipFloorSource: "live", liveTipFloorLowered: loweredVs(used) });
           const live = liveBid.executable ? applyAbsoluteTipCap(liveBid, cap) : { ok: false, reason: liveBid.reason };
           if (fixed.ok) {
             compared += 1;

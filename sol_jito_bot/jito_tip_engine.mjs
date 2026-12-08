@@ -60,6 +60,12 @@ export const URGENCY_TIERS = Object.freeze({
 });
 
 /** Where the P50 / P75 / P95 tip floors came from: operator env floors ("fixed") or Jito's published percentiles ("live"). */
+const TIER_ANCHOR_KEYS = new Map([
+  [URGENCY_TIERS.STANDARD, "p50"],
+  [URGENCY_TIERS.COMPETITIVE, "p75"],
+  [URGENCY_TIERS.URGENT, "p95"],
+]);
+
 export const TIP_FLOOR_SOURCES = Object.freeze({
   FIXED: "fixed",
   LIVE: "live",
@@ -162,6 +168,9 @@ export function normalizeTipFloorCurve({
  * may only move the bid within [minTip, min(maxTipShareBp x surplus, surplus - minProfit)]: when it sits above that ceiling
  * the bid is the ceiling and `belowFloor` is true. A bundle that does not land costs nothing (zero revert burn), so a capped
  * underbid is always better than a refusal; the live floor can never by itself refuse a bundle the fixed floors would send.
+ * W69 #822 r5: below-floor bidding applies only when `liveTipFloorLowered[p50|p75|p95]` is `true` for the tier's anchor,
+ * i.e. the live feed STRICTLY lowered that percentile under the fixed floor. Any other anchor (live equal to / capped at the
+ * fixed floor, or no flags) keeps the fixed floor's refusals, so a live read can never turn a fixed refusal into a bid.
  */
 export function calibrateJitoBundleBid({
   grossProfitLamports,
@@ -182,6 +191,7 @@ export function calibrateJitoBundleBid({
   maxSlotLag = DEFAULT_MAX_SLOT_LAG,
   tipAccountSeed = 0n,
   tipFloorSource = TIP_FLOOR_SOURCES.FIXED,
+  liveTipFloorLowered = null,
 } = {}) {
   const reject = (reason, detail = "", extra = {}) => ({
     executable: false,
@@ -259,16 +269,14 @@ export function calibrateJitoBundleBid({
 
   // 4. Validate urgency tier -> tip floor anchor
   const tier = String(urgencyTier || URGENCY_TIERS.COMPETITIVE).toLowerCase();
-  let floorAnchorLamports;
-  if (tier === URGENCY_TIERS.STANDARD) {
-    floorAnchorLamports = curve.p50;
-  } else if (tier === URGENCY_TIERS.COMPETITIVE) {
-    floorAnchorLamports = curve.p75;
-  } else if (tier === URGENCY_TIERS.URGENT) {
-    floorAnchorLamports = curve.p95;
-  } else {
+  const anchorKey = TIER_ANCHOR_KEYS.get(tier);
+  if (anchorKey === undefined) {
     return reject("INVALID_URGENCY_TIER", `Unsupported urgencyTier: ${tier}`);
   }
+  const floorAnchorLamports = curve[anchorKey];
+  // #822 r5: the anchor is "live" only if the live feed strictly lowered this percentile (else: fixed refusal semantics)
+  const anchorSource =
+    floorSource === TIP_FLOOR_SOURCES.LIVE && liveTipFloorLowered?.[anchorKey] === true ? TIP_FLOOR_SOURCES.LIVE : TIP_FLOOR_SOURCES.FIXED;
 
   // 5. Exact base signature fee + CU priority fee
   const feeBreakdown = computeSolanaTxFeeLamports({
@@ -318,7 +326,7 @@ export function calibrateJitoBundleBid({
   // Live floor above the ceiling: bid the ceiling (never below minTip; if the ceiling is below minTip the fixed floors
   // refuse too, so the checks below still refuse it).
   const liveCeilingLamports = minBigInt(maxTipByShareLamports, maxTipByProfitLamports);
-  const belowFloor = floorSource === TIP_FLOOR_SOURCES.LIVE && tipFloorAnchorLamports > liveCeilingLamports && liveCeilingLamports >= minTip;
+  const belowFloor = anchorSource === TIP_FLOOR_SOURCES.LIVE && tipFloorAnchorLamports > liveCeilingLamports && liveCeilingLamports >= minTip;
   const requiredTipFloorLamports = belowFloor ? liveCeilingLamports : tipFloorAnchorLamports;
 
   if (maxTipByProfitLamports < minTip) {
@@ -416,6 +424,7 @@ export function calibrateJitoBundleBid({
     urgencyTier: tier,
     tipFloorCurveLamports: curve,
     tipFloorSource: floorSource,
+    tipFloorAnchorSource: anchorSource,
     tipFloorAnchorLamports,
     requiredTipFloorLamports,
     belowFloor,
@@ -502,7 +511,8 @@ export function applyAbsoluteTipCap(jito, maxTipLamports, solPriceUsdMicros = DE
   }
   if (jito.optimalTipLamports <= cap) return { ok: true, jito, capped: false };
   const floor = jito.requiredTipFloorLamports ?? JITO_MIN_TIP_LAMPORTS;
-  const live = jito.tipFloorSource === TIP_FLOOR_SOURCES.LIVE;
+  // #822 r5: only an anchor the live feed strictly lowered may bid under it (absent = fixed: refuse)
+  const live = jito.tipFloorAnchorSource === TIP_FLOOR_SOURCES.LIVE;
   if (cap < floor && !live) {
     return { ok: false, reason: "TIP_CAP_BELOW_TIP_FLOOR", detail: `maxTipLamports (${cap}) < tip floor (${floor})` };
   }
