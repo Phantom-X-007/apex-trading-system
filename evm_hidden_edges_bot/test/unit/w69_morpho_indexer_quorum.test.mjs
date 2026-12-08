@@ -48,11 +48,13 @@ const MC3_VIEWS = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockT
  * One provider's node: the canonical Borrow logs, optionally rewritten by `lie`; `down` = every call is a transport
  * failure. Its chain's block hashes are the canonical ones below `forkFrom` and its own branch's from there on; a
  * pinned eth_call (EIP-1898 blockHash) of a hash not on its chain answers "header not found", as a node does.
+ * r3: `forkFrom` can change mid-run (the node switches branch); `onLogs(from, to)` is awaited before its logs answer;
+ * `seq` records its eth_getLogs ("L<from>") and eth_call ("C") answers in the order they complete.
  */
-function node({ lie = null, head = HEAD, zeroShares = false, forkFrom = null } = {}) {
-  const hashAt = (b) => `0x${b.toString(16).padStart(62, "0")}${forkFrom !== null && b >= forkFrom ? "fb" : "00"}`;
+function node({ lie = null, head = HEAD, zeroShares = false, forkFrom = null, onLogs = null } = {}) {
+  const hashAt = (b) => `0x${b.toString(16).padStart(62, "0")}${n.forkFrom !== null && b >= n.forkFrom ? "fb" : "00"}`;
   const n = {
-    lie, down: false, getLogs: 0, ethCalls: 0,
+    lie, down: false, getLogs: 0, ethCalls: 0, forkFrom, onLogs, seq: [],
     async call(method, params = []) {
       if (n.down) throw Object.assign(new Error("connect ECONNREFUSED"), { transport: true });
       if (method === "eth_chainId") return "0x1";
@@ -60,6 +62,7 @@ function node({ lie = null, head = HEAD, zeroShares = false, forkFrom = null } =
       if (method === "eth_getBlockByNumber") return { number: toQuantity(head), hash: hashAt(head), timestamp: toQuantity(tsOf(head)), baseFeePerGas: "0x1" };
       if (method === "eth_call") {
         n.ethCalls++;
+        n.seq.push("C");
         const tag = params[1];
         let at = head;
         if (tag && typeof tag === "object") {
@@ -80,6 +83,8 @@ function node({ lie = null, head = HEAD, zeroShares = false, forkFrom = null } =
         const from = BigInt(params[0].fromBlock);
         const to = BigInt(params[0].toBlock);
         const logs = EVENTS.filter((e) => e.block >= from && e.block <= to).map((e) => borrowLog(e.who, e.block));
+        n.seq.push(`L${from - S0}`);
+        await n.onLogs?.(from, to);
         return n.lie ? n.lie(logs, from, to) : logs;
       }
       throw new Error(`unexpected ${method}`);
@@ -96,6 +101,15 @@ const run = async (file, rpc, extra = {}) => I.runBorrowerIndexer({
   ...("quorum" in extra ? {} : { quorum: quorumOf(await scanQuorum(rpc)) }), ...extra,
 });
 const stored = (file) => (fs.existsSync(file) ? I.borrowersForMarket(I.loadBorrowerIndex(file, { chainId: 1, morpho: MORPHO }), MKT) : []);
+
+/** r3: every eth_getLogs answer of a node is followed by a pin confirmation before its next eth_getLogs (and at the end). */
+function assertBracketed(seq) {
+  seq.forEach((x, i) => {
+    if (x === "C") return;
+    const next = seq.slice(i + 1).find((y) => y === "C" || y.startsWith("L"));
+    assert.equal(next, "C", `${seq.join(" ")}: the read at ${i} is not followed by a confirmation`);
+  });
+}
 
 const LIES = {
   omits: (logs) => logs.filter((l) => l.topics[2] !== word(VICTIM)),
@@ -117,7 +131,10 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
     assert.deepEqual(stored(file), [OLD, VICTIM, TIP]);
     assert.equal(m.chunks, 2);
     assert.deepEqual([shouty.getLogs, noisy.getLogs], [2, 2], "each range: one eth_getLogs per provider, no extra round trip");
-    assert.deepEqual([shouty.ethCalls, noisy.ethCalls], [1, 1], "r2: one pin confirmation per provider per run, in the first range's round");
+    // r2: one pin confirmation per provider per run in the first range's round; r3: plus one after each range's logs
+    assert.deepEqual([shouty.ethCalls, noisy.ethCalls], [3, 3], "r3: 1 pre-read + 1 post-read confirmation per range");
+    for (const n of [shouty, noisy]) assert.deepEqual(n.seq.filter((x) => x !== "C").length, 2);
+    for (const n of [shouty, noisy]) assertBracketed(n.seq);
   });
 
   it("r2 honest baseline: providers one block apart with the same hash at the pin still index", async () => {
@@ -129,7 +146,7 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
       assert.equal(m.status, "OK", m.error);
       assert.equal(m.lastIndexedBlock, HEAD);
       assert.deepEqual(stored(file), [OLD, VICTIM, TIP]);
-      assert.deepEqual(nodes.map((n) => [n.getLogs, n.ethCalls]), [[2, 1], [2, 1]]);
+      assert.deepEqual(nodes.map((n) => [n.getLogs, n.ethCalls]), [[2, 3], [2, 3]]);
     }
   });
 
@@ -154,6 +171,52 @@ describe("W69 durable Morpho index: every log range needs >= 2 agreeing provider
     const m3 = (await run(file3, rpcOver(three))).markets[MKT];
     assert.equal(m3.status, "OK", m3.error);
     assert.deepEqual(stored(file3), [OLD, VICTIM, TIP]);
+  });
+
+  it("r3 (Codex mid-run reorg): both confirm the pin in the first range, one switches branch before the second: DISCOVERY_BEHIND, cursor stays at the first range", async () => {
+    for (const who of [0, 1]) {
+      const nodes = [node(), node()];
+      // the switch lands when that provider is asked for the second range: its Borrow logs still match the other's
+      nodes[who].onLogs = (from) => {
+        if (from === S0 + 500n) nodes[who].forkFrom = S0 + 900n;
+      };
+      const file = tmpFile();
+      const m = (await run(file, rpcOver(nodes))).markets[MKT];
+      assert.equal(m.status, "DISCOVERY_BEHIND", `switcher ${who}: ${m.status} ${m.error}`);
+      assert.match(m.error, /SCAN_PIN_UNCONFIRMED.*after its logs/);
+      assert.equal(m.lastIndexedBlock, S0 + 499n);
+      assert.equal(m.complete, false);
+      assert.equal(I.loadBorrowerIndex(file, { chainId: 1, morpho: MORPHO }).markets.get(MKT).lastIndexedBlock, S0 + 499n, "persisted cursor");
+      assert.deepEqual(stored(file), [OLD]);
+    }
+  });
+
+  it("r3: a reorg on one provider between its log read and its confirmation is no answer (2 providers: nothing indexed; 3: the other two suffice)", async () => {
+    for (const width of [2, 3]) {
+      for (let who = 0; who < width; who++) {
+        // 2 providers: the switcher's logs still match (only the bracket can catch it); 3: its logs name a phantom
+        const nodes = Array.from({ length: width }, (_, i) => node({ lie: i === who && width === 3 ? LIES.forges : null }));
+        nodes[who].onLogs = async (from) => {
+          if (from !== S0) return;
+          await new Promise((r) => setTimeout(r, 5)); // its pre-read confirmation (same round) has landed by now
+          assert.equal(nodes[who].ethCalls, 1, "the pre-read confirmation answered before the switch");
+          nodes[who].forkFrom = HEAD - 2n;
+        };
+        const file = tmpFile();
+        const m = (await run(file, rpcOver(nodes))).markets[MKT];
+        if (width === 2) {
+          assert.equal(m.status, "DISCOVERY_BEHIND", `width 2, switcher ${who}: ${m.status} ${m.error}`);
+          assert.match(m.error, /SCAN_PIN_UNCONFIRMED/);
+          assert.equal(m.lastIndexedBlock, null);
+          assert.equal(fs.existsSync(file), false, "no range committed, nothing written");
+        } else {
+          assert.equal(m.status, "OK", `width 3, switcher ${who}: ${m.error}`);
+          assert.equal(m.lastIndexedBlock, HEAD);
+          assert.deepEqual(stored(file), [OLD, VICTIM, TIP], "the switcher's phantom is never stored");
+          nodes.forEach((n, i) => i === who || assert.equal(n.ethCalls, 3, `provider ${i}: pre-read + one post-read confirmation per range`));
+        }
+      }
+    }
   });
 
   it("r2: openScanQuorum.confirmPin is one pinned header batch: a provider without the pin's hash refuses SCAN_BLOCK_NOT_CANONICAL", async () => {

@@ -33,7 +33,8 @@
  *   answer the same sightings (removed logs and other contracts' logs are not sightings); otherwise the market stops
  *   at DISCOVERY_BEHIND with the cursor at the last agreed chunk, and the range is read again next run. Reads stay at
  *   or below the pinned head, and a provider's logs count only once its own pinned batch confirms the pin's hash
- *   (confirmPin, r2), so every committed range rests on >= 2 providers on that branch; a reorg between providers is a disagreement, so a
+ *   (confirmPin, r2) after those logs landed (r3: once per range, before its cursor is saved), so every committed range
+ *   rests on >= 2 providers on that branch; a reorg between providers is a disagreement, so a
  *   range is retried, never lost, and the reorg lookback above still re-reads the tail. Prune reads the pinned quorum.
  *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
  *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
@@ -140,14 +141,20 @@ export function sightingsKey(m) {
  * agrees). A range-limit answer (`isRangeLimit`: the caller halves the span) or a malformed one is thrown as is.
  * r2: a provider with `pinned` (the index's pin witness) counts only once pinned() resolves (asked in the same
  * parallel round as its logs): one that cannot confirm the pin's hash is no answer, never a disagreement.
+ * r3: with `reconfirm`, that provider's answer counts only once reconfirm() resolves, asked after its own logs landed,
+ * so a confirmation brackets every read it vouches for (a branch switch after an earlier confirmation is no answer).
  */
 export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit = isRangeLimitError, what = "Borrow logs" } = {}) {
   const keys = new Set();
   const distinct = (Array.isArray(providers) ? providers : []).filter((p, i) => !keys.has(p?.provider ?? i) && keys.add(p?.provider ?? i));
-  const witness = (p) => p.pinned?.().catch((e) => {
-    throw new SafetyError("SCAN_PIN_UNCONFIRMED", `a scan provider does not confirm the pinned block (${e?.code ?? errText(e, 60)})`);
+  const witness = (fn, when) => fn?.().catch((e) => {
+    throw new SafetyError("SCAN_PIN_UNCONFIRMED", `${when}, a scan provider does not confirm the pin (${e?.code ?? errText(e, 60)})`);
   });
-  const got = await Promise.allSettled(distinct.map(async (p) => parse((await Promise.all([p.call("eth_getLogs", [filter]), witness(p)]))[0])));
+  const got = await Promise.allSettled(distinct.map(async (p) => {
+    const sightings = parse((await Promise.all([p.call("eth_getLogs", [filter]), witness(p.pinned, "before its logs")]))[0]);
+    await witness(p.reconfirm, "after its logs");
+    return sightings;
+  }));
   const capped = got.find((r) => r.status === "rejected" && isRangeLimit(r.reason));
   if (capped) throw capped.reason;
   const bad = got.find((r) => r.status === "rejected" && r.reason?.code === "RPC_MALFORMED");
@@ -567,8 +574,9 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     };
     let logs;
     try {
-      // W69 armed: this range from every pinned scan provider in one parallel round; it is applied (and the cursor
-      // moves) only when >= 2 distinct providers answer the same sightings, else DISCOVERY_BEHIND and it is read again.
+      // W69 armed: this range from every pinned scan provider in one parallel round (r3: each then re-confirms the pin);
+      // it is applied (and the cursor moves) only when >= 2 distinct confirmed providers answer the same sightings,
+      // else DISCOVERY_BEHIND and it is read again.
       logs = q
         ? await quorumBorrowLogs(q.providers, filter, (raw) => sightingsOf(parseAll(raw, true)), { what: `Borrow logs [${from}, ${to}]` })
         : await ro.call("eth_getLogs", [filter]);
@@ -666,10 +674,16 @@ export async function runBorrowerIndexer(opts = {}) {
   const index = loadBorrowerIndex(cfg.file, { chainId: cfg.chainId, morpho: cfg.morpho });
   // W69 armed: every log range read through the quorum's pinned providers, each behind the same read-only allowlist.
   // r2: each counts only as a witness of the pin's hash (confirmPin, once per run, in the same round as its first range)
+  // r3: and, for every range, only once a fresh confirmPin asked after its logs landed resolves (before that range's
+  // cursor is saved): an earlier confirmation never vouches for a later read (a mid-run branch switch is no answer).
   const q = cfg.quorum && {
     providers: cfg.quorum.providers.map((p) => {
       let w = null;
-      return { provider: p.provider, call: ro.guard(p), pinned: () => (w ??= Promise.resolve().then(() => cfg.quorum.confirmPin(p))) };
+      return {
+        provider: p.provider, call: ro.guard(p),
+        pinned: () => (w ??= Promise.resolve().then(() => cfg.quorum.confirmPin(p))),
+        reconfirm: () => Promise.resolve().then(() => cfg.quorum.confirmPin(p)),
+      };
     }),
     callMany: cfg.quorum.callMany,
   };
