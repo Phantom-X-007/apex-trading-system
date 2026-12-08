@@ -422,17 +422,19 @@ const writerConfig = () => ({
 function fakeSnapshotFetch({ phaseA = 1_000, phaseB = 1_000, head = 1_001 } = {}) {
   const methods = [];
   const urls = [];
-  let gma = 0;
+  const gmaByUrl = new Map();
   return {
     methods,
     urls,
     async fetch(url, init) {
       const body = JSON.parse(init.body);
       methods.push(body.method);
-      urls.push(String(url));
+      const u = String(url);
+      urls.push(u);
       let result;
       if (body.method === "getMultipleAccounts") {
-        gma += 1;
+        const gma = (gmaByUrl.get(u) ?? 0) + 1;
+        gmaByUrl.set(u, gma);
         result = { context: { slot: gma === 1 ? phaseA : phaseB }, value: body.params[0].map(() => null) };
       } else if (body.method === "getSlot") result = head;
       else throw new Error(`unexpected RPC ${body.method}`);
@@ -442,7 +444,8 @@ function fakeSnapshotFetch({ phaseA = 1_000, phaseB = 1_000, head = 1_001 } = {}
 }
 
 test("live snapshot: the real PR #705 fetch path uses only the 3-method allowlist and fails closed on SNAPSHOT_SLOT_SKEW / SNAPSHOT_STALE", async () => {
-  const env = { ...ENV0, SOL_JITO_SNAPSHOT_RPC_URLS: "https://snapshot.fake-solana.test/" };
+  const snapUrls = ["https://snapshot.fake-solana.test/", "https://snapshot-b.fake-solana-b.test/"];
+  const env = { ...ENV0, SOL_JITO_SNAPSHOT_RPC_URLS: snapUrls.join(",") };
   const run = async (script) => {
     const net = fakeSnapshotFetch(script);
     const src = createLiveSnapshotRefreshSource({ env, writerConfig: writerConfig(), fetchImpl: net.fetch, maxAgeMs: 2_000 });
@@ -459,7 +462,7 @@ test("live snapshot: the real PR #705 fetch path uses only the 3-method allowlis
   for (const { net } of [skew, stale, missing]) {
     assert.ok(net.methods.length > 0);
     assert.ok(net.methods.every((m) => W.SNAPSHOT_READ_ONLY_RPC_METHODS.has(m)), net.methods.join(","));
-    assert.ok(net.urls.every((u) => u === "https://snapshot.fake-solana.test/"));
+    assert.ok(net.urls.every((u) => snapUrls.includes(u)));
   }
   const summary = missing.src.statusSummary();
   assert.deepEqual(summary.reasonCounts, { ACCOUNT_MISSING: 1 });
@@ -658,6 +661,7 @@ test("runner armed --once: keyless live refresh feeds the producer, the runtime 
     APEX_SOL_PRIVATE_KEY: "never-read-by-the-stub-runtime",
     SOL_JITO_AUTH_UUID: "never-seen-by-the-snapshot",
     SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+    SOL_RPC_FALLBACK_URL: "https://rpc-backup.fake-solana-b.test/",
     SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: cfgFile,
     SOL_JITO_POOL_SNAPSHOT_FILE: snapFile,
   };
@@ -721,7 +725,12 @@ test("runner armed --once: keyless live refresh feeds the producer, the runtime 
 
   // Without any snapshot source the runtime keeps the pre-W68 null reader (behaviour unchanged).
   let args3 = null;
-  await solMain(["--once", "--state-dir", dir], { SOL_JITO_LIVE_ARMED: "1", APEX_SOL_PRIVATE_KEY: "x", SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/" }, {
+  await solMain(["--once", "--state-dir", dir], {
+    SOL_JITO_LIVE_ARMED: "1",
+    APEX_SOL_PRIVATE_KEY: "x",
+    SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+    SOL_RPC_FALLBACK_URL: "https://rpc-backup.fake-solana-b.test/",
+  }, {
     createRuntime: async (a) => {
       args3 = a;
       return fakeLive();
@@ -846,6 +855,7 @@ async function armedOnce(t, { env = {}, doc, nowFn = undefined }) {
     SOL_JITO_LIVE_ARMED: "1",
     APEX_SOL_PRIVATE_KEY: "never-read",
     SOL_RPC_PRIMARY_URL: "https://rpc.fake-solana.test/",
+    SOL_RPC_FALLBACK_URL: "https://rpc-backup.fake-solana-b.test/",
     SOL_JITO_LIVE_SNAPSHOT_CONFIG_FILE: cfgFile,
     ...env,
   }, {

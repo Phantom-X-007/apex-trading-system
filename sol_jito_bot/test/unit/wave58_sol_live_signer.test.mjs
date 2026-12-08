@@ -20,6 +20,7 @@ import { SAMPLE_LST_CLMM_OPPORTUNITIES } from "../../lst_clmm_scanner.mjs";
 import { loadRunnerConfig, main as solMain, runScanOnce } from "../../sol_jito_runner.mjs";
 import {
   FAKE_BLOCK_ENGINE_URL,
+  FAKE_FALLBACK_RPC_URL,
   FAKE_RPC_URL,
   createFakeSolanaNetwork,
   lookupTableData,
@@ -664,7 +665,7 @@ function tokenData(amount) {
 async function makeExecutor(t, net, { signer = SIGNER, haltDir = null, journalDir = null, margin = 20n } = {}) {
   const dir = journalDir ?? tmp(t);
   const lockDir = tmp(t);
-  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl: net.fetch });
   const blockEngine = B.createJitoBlockEngineClient({ urls: [FAKE_BLOCK_ENGINE_URL], fetchImpl: net.fetch });
   const gas = B.createSolGasTelemetry({ rpc, pubkey: signer.publicKey });
   const cache = (await import("../../blockhash_leader_cache.mjs")).createBlockhashLeaderCache({ rpc, env: { SOL_JITO_LIVE_ARMED: "0" }, commitment: "confirmed" });
@@ -872,7 +873,7 @@ test("concurrency: overlapping submit() calls for the same intentKey serialize a
   const net = fakeMainnet();
   const dir = tmp(t);
   const lockDir = tmp(t);
-  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl: net.fetch });
   const blockEngine = B.createJitoBlockEngineClient({ urls: [FAKE_BLOCK_ENGINE_URL], fetchImpl: net.fetch });
   const gas = B.createSolGasTelemetry({ rpc, pubkey: SIGNER.publicKey });
   const cache = (await import("../../blockhash_leader_cache.mjs")).createBlockhashLeaderCache({ rpc, env: { SOL_JITO_LIVE_ARMED: "0" }, commitment: "confirmed" });
@@ -989,6 +990,7 @@ function armedEnv(extra = {}) {
     SOL_JITO_LIVE_ARMED: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...seed, ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_KLEND_FLASH_FEE_BPS: "0",
     ...extra,
@@ -1062,7 +1064,11 @@ test("armed runScanOnce: executable LST candidate -> atomic KLend flash v0 tx ->
   const runtime = await X.createSolLiveRuntime({ env: armedEnv(), cfg, fetchImpl: net.fetch, signerLockDir: tmp(t), haltPaths: [] });
   t.after(() => runtime.release());
   const scannerEnv = B.deriveScannerEnv(armedEnv());
-  const readOnly = (await import("../../sol_rpc_safety.mjs")).createSolanaReadOnlyRpcClient({ rpcUrls: [FAKE_RPC_URL], env: scannerEnv, fetchImpl: net.fetch });
+  const readOnly = (await import("../../sol_rpc_safety.mjs")).createSolanaReadOnlyRpcClient({
+    rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL],
+    env: scannerEnv,
+    fetchImpl: net.fetch,
+  });
   const res = await runScanOnce({ env: scannerEnv, config: cfg, rpcClient: readOnly, live: runtime, obligations: [], lstOpportunities: [lstWithExecution(), SAMPLE_LST_CLMM_OPPORTUNITIES[1]] });
   assert.equal(res.status.mode, "LIVE_ARMED_ATOMIC");
   assert.equal(res.status.liveArmed, true);

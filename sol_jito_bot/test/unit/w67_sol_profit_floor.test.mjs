@@ -11,7 +11,7 @@ import test from "node:test";
 import * as S from "../../sol_live_tx_signer.mjs";
 import * as X from "../../sol_live_executor.mjs";
 import { loadRunnerConfig } from "../../sol_jito_runner.mjs";
-import { FAKE_JUPITER_BASE, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, tokenAccountData } from "../helpers/fake_solana_network.mjs";
+import { FAKE_FALLBACK_RPC_URL, FAKE_JUPITER_BASE, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor, tokenAccountData } from "../helpers/fake_solana_network.mjs";
 
 const SEED = crypto.createHash("sha256").update("w67-profit-floor-throwaway-seed").digest();
 const SIGNER = S.solanaSignerFromSeed(SEED);
@@ -85,6 +85,7 @@ async function cycle(t, { edgeBp, tip, envExtra = {}, lstPre = null, lstDrain = 
     SOL_JITO_LIVE_ARMED: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...SEED, ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_JUPITER_API_URL: FAKE_JUPITER_BASE,
     SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY: pubkeyFor("klend-lma"),

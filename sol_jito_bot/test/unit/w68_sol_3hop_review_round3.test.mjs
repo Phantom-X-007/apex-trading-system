@@ -21,6 +21,7 @@ import * as X from "../../sol_live_executor.mjs";
 import { createLiveSolanaRpcClient } from "../../jito_bundle_broadcaster.mjs";
 import { loadRunnerConfig } from "../../sol_jito_runner.mjs";
 import {
+  FAKE_FALLBACK_RPC_URL,
   FAKE_JUPITER_BASE,
   FAKE_RPC_URL,
   createFakeSolanaNetwork,
@@ -121,6 +122,7 @@ function baseEnv() {
     SOL_JITO_LIVE_TRIANGULAR: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...SEED, ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_JUPITER_API_URL: FAKE_JUPITER_BASE,
     SOL_JITO_KLEND_LENDING_MARKET: X.KAMINO_MAIN_MARKET,
@@ -456,7 +458,7 @@ test("a warm payer ATA address is re-read and refuses when its token owner chang
   const net = makeNet({ borrow: SOL, cycleMints: [JITOSOL, MSOL] });
   for (const [address, account] of Object.entries(allExist())) net.setAccount(address, account);
   net.setConfirmedAccount(JITO_ATA, tokenAcct(JITOSOL, 0n));
-  const rpc = createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL], fetchImpl: net.fetch });
+  const rpc = createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl: net.fetch });
   const read = () => X.readTriangularPayerTokenState({ rpc, payer: PAYER, mintA: JITOSOL, mintB: MSOL, minContextSlot: HEAD });
   assert.equal((await read()).accounts[1].address, JITO_ATA);
 

@@ -32,6 +32,7 @@ import * as S from "../../sol_live_tx_signer.mjs";
 import * as X from "../../sol_live_executor.mjs";
 import { loadRunnerConfig, main as solMain, runScanOnce } from "../../sol_jito_runner.mjs";
 import {
+  FAKE_FALLBACK_RPC_URL,
   FAKE_JUPITER_BASE,
   FAKE_RPC_URL,
   createFakeSolanaNetwork,
@@ -266,6 +267,7 @@ function armedEnv(extra = {}) {
     SOL_JITO_LIVE_TRIANGULAR: "1",
     APEX_SOL_PRIVATE_KEY: JSON.stringify([...SEED, ...SIGNER.publicKeyBytes]),
     SOL_RPC_PRIMARY_URL: FAKE_RPC_URL,
+    SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL,
     SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt",
     SOL_JITO_JUPITER_API_URL: FAKE_JUPITER_BASE,
     SOL_JITO_KLEND_LENDING_MARKET: X.KAMINO_MAIN_MARKET,

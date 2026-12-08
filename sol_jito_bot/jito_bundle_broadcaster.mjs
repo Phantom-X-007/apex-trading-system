@@ -48,7 +48,9 @@ import {
   REPO_ROOT,
   bytesTouchDrift,
   errText,
+  fetchQuorumSolHead,
   findBlockedProtocolPath,
+  groupSolRpcProviders,
   isBlockedProtocol,
   isDriftStakedSol,
   redactUrl,
@@ -96,6 +98,8 @@ export const LIVE_RPC_METHODS = Object.freeze(
     "getMultipleAccounts",
     "simulateTransaction",
     "getSignatureStatuses",
+    // W69: pure read used by the cross-provider head quorum (sol_rpc_safety.fetchQuorumSolHead).
+    "isBlockhashValid",
   ]),
 );
 export const BLOCK_ENGINE_METHODS = Object.freeze(
@@ -318,34 +322,55 @@ export function createLiveSolanaRpcClient({ rpcUrls, fetchImpl = globalThis.fetc
   let active = 0;
   let reqId = 0;
 
-  async function call(method, params = []) {
+  const providerGroups = groupSolRpcProviders(endpoints);
+
+  async function callIndices(indices, method, params = [], rotateActive = false) {
     if (!LIVE_RPC_METHODS.has(method)) throw new LiveExecutionRefusal("RPC_METHOD_NOT_ALLOWED", String(method).slice(0, 40));
     const errors = [];
-    for (let k = 0; k < endpoints.length; k++) {
-      const i = (active + k) % endpoints.length;
+    for (let k = 0; k < indices.length; k++) {
+      const i = rotateActive ? indices[(active + k) % indices.length] : indices[k];
       if (nowFn() < cooldown[i]) {
         errors.push(`${safe[i]}: cooling down`);
         continue;
       }
       try {
         const result = await postJsonRpc({ fetchImpl, url: endpoints[i], safeUrl: safe[i], method, params, id: ++reqId, timeoutMs, nowFn });
-        active = i;
+        if (rotateActive) active = i;
         return result;
       } catch (err) {
         if (err instanceof RpcTransportError && err.retryAfterMs !== null) cooldown[i] = nowFn() + err.retryAfterMs;
         errors.push(errText(err, 160));
       }
     }
-    throw new Error(`All ${endpoints.length} live Solana RPC endpoint(s) failed for ${method}: ${errors.join(" | ")}`.slice(0, 600));
+    throw Object.assign(
+      new Error(`All ${indices.length} live Solana RPC endpoint(s) failed for ${method}: ${errors.join(" | ")}`.slice(0, 600)),
+      { isTransport: true },
+    );
   }
+
+  const allIndices = endpoints.map((_, i) => i);
+  const call = (method, params = []) => callIndices(allIndices, method, params, true);
+  const providerCalls = providerGroups.map((g) => ({
+    provider: g.provider,
+    call: (method, params = []) => callIndices(g.indices, method, params, false),
+  }));
 
   return {
     redactedUrls: safe,
+    providers: providerCalls,
     call,
+    /** W69: blockhash + block height confirmed by >= 2 distinct providers (HEAD_QUORUM_UNMET with fewer). */
+    async fetchQuorumBlockhash(commitment = "confirmed") {
+      return fetchQuorumSolHead(providerCalls, { commitment });
+    },
+    /** Every answering provider must report the same genesis hash (a disagreement is refused, never resolved by order). */
     async getGenesisHash() {
-      const r = await call("getGenesisHash", []);
-      if (typeof r !== "string") throw new Error("Malformed getGenesisHash response");
-      return r;
+      const settled = await Promise.allSettled(providerCalls.map((p) => p.call("getGenesisHash", [])));
+      const hashes = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
+      if (hashes.some((h) => typeof h !== "string")) throw new Error("Malformed getGenesisHash response");
+      if (hashes.length < Math.min(2, providerCalls.length)) throw new Error(`GENESIS_QUORUM_UNMET: ${hashes.length} of ${providerCalls.length} provider(s) answered`);
+      if (new Set(hashes).size !== 1) throw new Error("GENESIS_PROVIDER_DISAGREEMENT: providers report different genesis hashes");
+      return hashes[0];
     },
     async getSlot(commitment = "confirmed") {
       return exactLamports(await call("getSlot", [{ commitment }]), "slot");

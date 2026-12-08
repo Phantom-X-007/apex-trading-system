@@ -129,7 +129,7 @@ test("CLI armed (SOL_JITO_LIVE_ARMED=1) fails closed with exit 2 before network 
 // 2. Strict Read-Only Solana JSON-RPC Allowlist, Failover & URL Redaction
 // =============================================================================
 
-test("Read-only Solana JSON-RPC allowlist permits exact 8 methods and blocks broadcast methods BEFORE fetch()", async () => {
+test("Read-only Solana JSON-RPC allowlist permits exact 9 methods and blocks broadcast methods BEFORE fetch()", async () => {
   const expectedAllowed = [
     "getSlot",
     "getBlockHeight",
@@ -139,8 +139,9 @@ test("Read-only Solana JSON-RPC allowlist permits exact 8 methods and blocks bro
     "getRecentPrioritizationFees",
     "getGenesisHash",
     "simulateTransaction",
+    "isBlockhashValid", // W69 head quorum: confirm a lower-slot blockhash on a provider ahead of it (pure read)
   ];
-  assert.equal(READ_ONLY_SOL_RPC_METHODS.size, 8);
+  assert.equal(READ_ONLY_SOL_RPC_METHODS.size, 9);
   assert.deepEqual([...READ_ONLY_SOL_RPC_METHODS].sort(), [...expectedAllowed].sort());
   for (const m of expectedAllowed) {
     assert.equal(assertReadOnlyRpcMethod(m), m);
@@ -307,6 +308,7 @@ test("Solana read-only RPC client fails over cleanly and scrubs URL secrets in e
     rpcUrls: [
       "https://primary-rpc.invalid/?api-key=PLACEHOLDER_PRIMARY_SECRET",
       "https://fallback-rpc.invalid/PLACEHOLDER_PATH_TOKEN",
+      "https://fallback-b-rpc.invalid/PLACEHOLDER_PATH_TOKEN_2",
     ],
     fetchImpl: mockFetch,
     env: { SOL_JITO_LIVE_ARMED: "0" },

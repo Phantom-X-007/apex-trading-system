@@ -5,7 +5,7 @@
  *   - a slot-indexed world (`createSolanaWorld`): accounts are values or functions of the slot, so a read answered at the
  *     wrong slot shows; `world.fork(label, { edit })` is a consistent lie at the same slots;
  *   - one JSON-RPC node of it (`createSolanaNode`) answering only what the readers call (getSlot, getBlockHeight,
- *     getLatestBlockhash, getRecentPrioritizationFees, getEpochInfo, getMultipleAccounts / getAccountInfo with
+ *     getLatestBlockhash, isBlockhashValid, getRecentPrioritizationFees, getEpochInfo, getMultipleAccounts / getAccountInfo with
  *     context.slot and minContextSlot, getTokenLargestAccounts capped at 20 rows as on mainnet);
  *   - personas (`solPersona`), one per attack class that applies on Solana, and the transports: `solanaFetch` (HTTP
  *     JSON-RPC, what ReadOnlyRpc / createSnapshotRpcClient / createSolanaReadOnlyRpcClient POST), `solanaProbe` (a bare
@@ -36,6 +36,25 @@ export function b58(bytes) {
     out = `1${out}`;
   }
   return out;
+}
+/** Base58 decode (Bitcoin alphabet), restated. */
+function b58Decode(text) {
+  let n = 0n;
+  for (const c of String(text)) {
+    const i = ALPHABET.indexOf(c);
+    if (i < 0) throw new RangeError("invalid base58");
+    n = n * 58n + BigInt(i);
+  }
+  const out = [];
+  while (n > 0n) {
+    out.unshift(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  for (const c of String(text)) {
+    if (c !== "1") break;
+    out.unshift(0);
+  }
+  return Buffer.from(out);
 }
 /** A deterministic 32-byte key for a label. */
 export const solKey = (label) => b58(createHash("sha256").update(`apex-attack-sim-sol|${label}`).digest());
@@ -151,8 +170,19 @@ export function createSolanaNode({ view, name = "node", hooks = {} } = {}) {
       case "getBlockHeight":
         return view.blockHeight(tip());
       case "getLatestBlockhash": {
+        const [opts] = params;
         const s = tip();
+        if (opts?.minContextSlot !== undefined && opts.minContextSlot > s) throw new SolRpcError(-32016, "Minimum context slot has not been reached");
         return { context: ctx(s), value: { blockhash: view.blockhash(s), lastValidBlockHeight: view.blockHeight(s) + BLOCKHASH_VALIDITY } };
+      }
+      case "isBlockhashValid": {
+        // true iff `blockhash` is one of this node's own last BLOCKHASH_VALIDITY blockhashes (a fork's are not the canon's)
+        const [hash, opts] = params;
+        const s = tip();
+        if (opts?.minContextSlot !== undefined && opts.minContextSlot > s) throw new SolRpcError(-32016, "Minimum context slot has not been reached");
+        let valid = false;
+        for (let k = 0; k <= BLOCKHASH_VALIDITY && !valid; k++) valid = view.blockhash(s - k) === hash;
+        return { context: ctx(s), value: valid };
       }
       case "getRecentPrioritizationFees": {
         const s = tip();
@@ -183,6 +213,30 @@ export function createSolanaNode({ view, name = "node", hooks = {} } = {}) {
           context: ctx(at.contextSlot),
           value: rows.slice(0, LARGEST_ACCOUNTS_CAP).map((r) => ({ address: r.address, amount: r.amount.toString(), decimals: r.decimals, uiAmount: null, uiAmountString: r.amount.toString() })),
         };
+      }
+      case "getProgramAccounts": {
+        const [programId, opts = {}] = params;
+        const at = stateSlot(method, params, opts);
+        const filters = Array.isArray(opts?.filters) ? opts.filters : [];
+        let rows = [];
+        for (const address of at.view.accounts.keys()) {
+          const a = at.view.account(address, at.slot);
+          if (!a || a.owner !== programId) continue;
+          const d = accountBytes(a);
+          const match = filters.every((f) => {
+            if (f && typeof f.dataSize === "number") return d.length === f.dataSize;
+            if (f && f.memcmp && typeof f.memcmp.offset === "number" && typeof f.memcmp.bytes === "string") {
+              const needle = b58Decode(f.memcmp.bytes);
+              return f.memcmp.offset + needle.length <= d.length && d.subarray(f.memcmp.offset, f.memcmp.offset + needle.length).equals(needle);
+            }
+            return true;
+          });
+          if (!match) continue;
+          const sliced = opts?.dataSlice ? d.subarray(opts.dataSlice.offset, opts.dataSlice.offset + opts.dataSlice.length) : d;
+          rows.push({ pubkey: address, account: accountJson({ ...a, data: sliced }) });
+        }
+        if (hooks.programAccounts) rows = hooks.programAccounts(rows, programId) ?? rows;
+        return opts?.withContext ? { context: ctx(at.contextSlot), value: rows } : rows;
       }
       default:
         throw new SolRpcError(-32601, `Method not found: ${method}`);
@@ -245,6 +299,8 @@ export const solPersona = Object.freeze({
     }),
   /** OMITTED_ROWS: getTokenLargestAccounts drops the rows `drop(row)` selects. */
   holderOmitter: (world, { drop }) => createSolanaNode({ view: world.canon, name: "holder-omitter", hooks: { largest: (rows) => rows.filter((r) => !drop(r)) } }),
+  /** OMITTED_ROWS: getProgramAccounts drops the rows `drop(row)` selects. */
+  programAccountOmitter: (world, { drop }) => createSolanaNode({ view: world.canon, name: "gpa-omitter", hooks: { programAccounts: (rows) => rows.filter((r) => !drop(r)) } }),
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

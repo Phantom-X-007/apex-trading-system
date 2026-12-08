@@ -128,7 +128,15 @@ export function world(tune = {}) {
   };
   const tokenBalance = (mint, amount) => [{ accountIndex: 1, mint, owner: PAYER, programId: S.SPL_TOKEN_PROGRAM_ID, uiTokenAmount: { amount: String(amount), decimals: 6 } }];
   const history = []; // { slot, key, prev } per account write at landing, oldest first
-  const finality = { lagSlots: 0, omitContextSlot: false, confirmedLag: 0, confirmedLagSlots: 1 };
+  const finality = { lagSlots: 0, omitContextSlot: false, confirmedLagSlots: 1 };
+  // W69 (#818): the two providers serve the same chain, so each lags the same `confirmedLag` reads (one counter each)
+  const RPCS = [F.FAKE_RPC_URL, F.FAKE_FALLBACK_RPC_URL];
+  const lagLeft = new Map(RPCS.map((u) => [u, 0]));
+  Object.defineProperty(finality, 'confirmedLag', {
+    enumerable: true,
+    get: () => Math.max(...lagLeft.values()),
+    set: (n) => RPCS.forEach((u) => lagLeft.set(u, n)),
+  });
   const landAll = () => {
     for (const bundle of net.calls.sentBundles) for (const sig of bundle.sigs) {
       if (net.signatureStatuses.has(sig) || !sims.has(sig)) continue;
@@ -163,16 +171,18 @@ export function world(tune = {}) {
     result: { ...(withContext ? { context: { slot: Number(slot) } } : {}), value: req.params[0].map((k) => accountJson(accountAt(k, slot))) },
   }), { status: 200, headers: { 'content-type': 'application/json' } });
   const commitmentFetch = async (url, init) => {
-    if (String(url) === F.FAKE_RPC_URL && typeof init?.body === 'string') {
+    const u = String(url);
+    if (lagLeft.has(u) && typeof init?.body === 'string') {
       const req = JSON.parse(init.body);
       const commitment = req.method === 'getMultipleAccounts' ? req.params?.[1]?.commitment : null;
+      const log = u === F.FAKE_RPC_URL ? net.calls.rpc : net.calls.fallbackRpc;
       if (commitment === 'finalized' && (finality.lagSlots > 0 || finality.omitContextSlot)) {
-        net.calls.rpc.push({ method: req.method, params: req.params });
+        log.push({ method: req.method, params: req.params });
         return laggedRead(req, net.state.slot - BigInt(finality.lagSlots), !finality.omitContextSlot);
       }
-      if (commitment === 'confirmed' && finality.confirmedLag > 0) {
-        finality.confirmedLag -= 1;
-        net.calls.rpc.push({ method: req.method, params: req.params });
+      if (commitment === 'confirmed' && lagLeft.get(u) > 0) {
+        lagLeft.set(u, lagLeft.get(u) - 1);
+        log.push({ method: req.method, params: req.params });
         return laggedRead(req, net.state.slot - BigInt(finality.confirmedLagSlots), true);
       }
     }
@@ -199,7 +209,7 @@ export function world(tune = {}) {
 
 export const liveEnv = (extra = {}) => ({
   MEME_JITO_PRIVATE_KEY: JSON.stringify([...F.seedFor(SEED), ...SIGNER.publicKeyBytes]),
-  MEME_JITO_RPC_URLS: F.FAKE_RPC_URL,
+  MEME_JITO_RPC_URLS: `${F.FAKE_RPC_URL},${F.FAKE_FALLBACK_RPC_URL}`, // two providers serving the same chain (W69 head quorum)
   MEME_JITO_BLOCK_ENGINE_URLS: F.FAKE_BLOCK_ENGINE_URL,
   ...extra,
 });
