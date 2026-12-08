@@ -49,6 +49,14 @@ export const DEFAULT_TELEMETRY_MAX_AGE_MS = 30_000;
 export const DEFAULT_MAX_HEAD_AGE_MS = 30_000;
 /** W68 round 8 (P1-2): a signer head stamped more than this far ahead of the PC clock is refused (the scanners' bound). */
 export const MAX_HEAD_AHEAD_MS = 30_000n;
+/**
+ * W69 #824 round 3 (quorum >= 2 only): when a signer provider's head is up to HEAD_CATCH_UP_MAX_BLOCKS below the plan's
+ * floor (HEAD_BEHIND_PLAN), the endpoints with no usable head are read again, in parallel, every HEAD_CATCH_UP_POLL_MS,
+ * for at most HEAD_CATCH_UP_MS per chain per executePlans cycle (deps.headCatchUpMs, 0 = off). Then the refusal stands.
+ */
+export const HEAD_CATCH_UP_MS = 300;
+export const HEAD_CATCH_UP_POLL_MS = 25;
+export const HEAD_CATCH_UP_MAX_BLOCKS = 2n;
 /** W68 round 9 (P1-2b): a read endpoint's eth_chainId proof expires after this long (re-checked off the hot path). */
 export const DEFAULT_CHAIN_VERIFY_TTL_MS = 30_000;
 /** W68 round 9 (P1-1c): at most this many same-nonce transactions a nonce mark remembers (the newest are kept). */
@@ -3022,6 +3030,9 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   if (quorumProviders >= 2 && (typeof deps.providerKeyOf !== "function" || deps.readRpcFactory)) {
     throw new LiveSignerError("CONFIG_INVALID", "quorumProviders >= 2 needs deps.providerKeyOf and per-URL read clients");
   }
+  const catchUpMs = deps.headCatchUpMs ?? HEAD_CATCH_UP_MS;
+  if (!Number.isSafeInteger(catchUpMs) || catchUpMs < 0 || catchUpMs > 2_000) throw new LiveSignerError("CONFIG_INVALID", "headCatchUpMs must be an integer in 0..2000");
+  const monoNow = deps.monoNow ?? (() => performance.now());
   const signer = deps.signer ?? loadSignerFromSource(env, config.keySource, { fsImpl });
   const relayAuthSigner = deps.relayAuthSigner ?? (config.relayAuthKeySource ? loadSignerFromSource(env, config.relayAuthKeySource, { fsImpl }) : null);
   // W62 B4: never sign relay auth with the funds key, and never open a relays-mode chain without a dedicated auth key
@@ -3643,13 +3654,14 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * agreement. Returns { head, number, hash, baseFee, idx, idxs (one endpoint per agreeing provider) }
    * or { problem }. An endpoint down earlier is asked again every call (nothing is cached across cycles).
    */
-  async function readQuorumHead(ch, judge) {
+  async function readQuorumHead(ch, judge, cycle = null) {
     const { rpc, quorum: need } = ch;
     const providerOf = (idx) => ch.providers?.[idx] ?? null;
     const askAll = async (idxs, tag) => (await Promise.allSettled(idxs.map((idx) => rpc.callAt(idx, "eth_getBlockByNumber", [tag, false])))).map((r, k) => ({ r, idx: idxs[k] }));
     const valid = [];
     let firstProblem = null;
     let transportErr = null;
+    let behindPlan = false;
     const take = (answers, wantNumber = null) => {
       for (const { r, idx } of answers) {
         if (r.status !== "fulfilled") {
@@ -3657,8 +3669,10 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
           continue;
         }
         const w = judge(r.value, true);
-        if (w.problem) firstProblem ??= w;
-        else if (providerOf(idx) && (wantNumber === null || w.number === wantNumber)) valid.push({ ...w, idx, provider: providerOf(idx) });
+        if (w.problem) {
+          firstProblem ??= w;
+          if (w.behindBy !== undefined && w.behindBy <= HEAD_CATCH_UP_MAX_BLOCKS) behindPlan = true;
+        } else if (providerOf(idx) && (wantNumber === null || w.number === wantNumber)) valid.push({ ...w, idx, provider: providerOf(idx) });
       }
     };
     const all = Array.from({ length: rpc.size }, (_, idx) => idx);
@@ -3673,9 +3687,31 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const wrongChain = new Set(all.filter((idx) => chainIds[idx].status !== "fulfilled" || !onChain(chainIds[idx].value)));
     take(heads.filter((a) => !wrongChain.has(a.idx)));
     const tops = new Map();
-    for (const e of valid) if (!(tops.get(e.provider) >= e.number)) tops.set(e.provider, e.number);
-    const target = [...tops.values()].sort((x, y) => (x > y ? -1 : x < y ? 1 : 0))[need - 1];
+    const quorumTop = () => {
+      for (const e of valid) if (!(tops.get(e.provider) >= e.number)) tops.set(e.provider, e.number);
+      return [...tops.values()].sort((x, y) => (x > y ? -1 : x < y ? 1 : 0))[need - 1];
+    };
+    let target = quorumTop();
+    // r3 catch-up: a provider a block or two behind the plan's floor is read again (never on the in-sync path). Every
+    // answer passes the same judge and the same `need` distinct providers; a silent or late endpoint stays no answer.
+    const spent = cycle ?? new Map();
+    let polls = 0;
+    const t0 = monoNow();
+    while (target === undefined && behindPlan && catchUpMs - (spent.get(ch.cfg.chainId) ?? 0) - (monoNow() - t0) >= HEAD_CATCH_UP_POLL_MS) {
+      behindPlan = false;
+      await new Promise((r) => setTimeout(r, HEAD_CATCH_UP_POLL_MS));
+      const have = new Set(valid.map((e) => e.idx));
+      const again = all.filter((idx) => !wrongChain.has(idx) && !have.has(idx));
+      let timer;
+      const left = Math.max(0, catchUpMs - (spent.get(ch.cfg.chainId) ?? 0) - (monoNow() - t0));
+      const late = new Promise((r) => { timer = setTimeout(r, left, []); });
+      take(await Promise.race([askAll(again, "latest"), late]).finally(() => clearTimeout(timer)));
+      polls += 1;
+      target = quorumTop();
+    }
+    if (polls) spent.set(ch.cfg.chainId, (spent.get(ch.cfg.chainId) ?? 0) + (monoNow() - t0));
     if (target === undefined) {
+      if (firstProblem && polls) return { ...firstProblem, problem: `${firstProblem.problem} after ${polls} catch-up read(s)` };
       if (firstProblem) return firstProblem;
       if (!valid.length) throw transportErr ?? transportError("no endpoint answered");
       return { problem: `HEAD_QUORUM_UNMET: ${tops.size} distinct signer provider(s) gave a usable head, ${need} required` };
@@ -3709,7 +3745,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
    * Healthy path: one eth_getBlockByNumber, exactly as before.
    * Returns { head, number, idx } or { problem }.
    */
-  async function readSignerHead(ch, minBlockNumber) {
+  async function readSignerHead(ch, minBlockNumber, cycle = null) {
     const rpc = ch.rpc;
     const maxAgeMs = BigInt(maxHeadAgeMsOf());
     const floor = liveHeadFloor(ch);
@@ -3735,7 +3771,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       if (typeof head.hash !== "string" || !HASH_RE.test(head.hash)) return { problem: `HEAD_HASH_MISSING: block ${number} has no 32-byte hash`, number };
       if (number < required) {
         const why = typeof minBlockNumber === "bigint" && minBlockNumber === required ? "HEAD_BEHIND_PLAN" : "HEAD_REGRESSED";
-        return { problem: `${why}: block ${number} < ${required}`, number };
+        return { problem: `${why}: block ${number} < ${required}`, number, ...(why === "HEAD_BEHIND_PLAN" ? { behindBy: required - number } : {}) };
       }
       if (!requireBaseFee) return { head, number };
       if (head.baseFeePerGas === undefined || head.baseFeePerGas === null) {
@@ -3749,7 +3785,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
       }
       return { head, number, hash: lc(head.hash), baseFee };
     };
-    if ((ch.quorum ?? 1) >= 2 && typeof rpc.callAt === "function") return readQuorumHead(ch, judge);
+    if ((ch.quorum ?? 1) >= 2 && typeof rpc.callAt === "function") return readQuorumHead(ch, judge, cycle);
     let first;
     if (typeof rpc.callWithIndex === "function") {
       first = await rpc.callWithIndex("eth_getBlockByNumber", ["latest", false], { transportOnly: true });
@@ -3775,7 +3811,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
   }
 
   /** One plan through every gate. Never throws; returns { id, chainId, outcome, reason, ... }. */
-  async function executeOne(plan) {
+  async function executeOne(plan, cycle = null) {
     const base = { id: String(plan?.id ?? "?").slice(0, 120), chainId: plan?.chainId ?? null, kind: plan?.kind ?? null, source: plan?.source ?? null };
     const skip = (outcome, reason, extra = {}) => {
       stats.skipped += 1;
@@ -3827,7 +3863,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     let effectiveProfitWei = typeof plan.expectedProfitWei === "bigint" ? plan.expectedProfitWei : null;
     try {
       // W68 round 7 (P1-1): a fresh head, never below one this chain already accepted or the plan's own scan block
-      const got = await readSignerHead(ch, minBlockNumber);
+      const got = await readSignerHead(ch, minBlockNumber, cycle instanceof Map ? cycle : null);
       if (got.problem) return skip("STALE_HEAD", `${got.problem} (nothing was signed)`);
       const { head, idx: headIdx } = got;
       const quorumIdxs = (ch.quorum ?? 1) >= 2 && Array.isArray(got.idxs) ? got.idxs : null;
@@ -4233,12 +4269,13 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     const results = [];
     const sentOn = new Set();
     for (const cid of chains.keys()) await reconcile(cid);
+    const catchUpSpent = new Map(); // r3: one head catch-up budget per chain per cycle
     for (const plan of list.slice(0, config.maxPlansPerCycle ?? 4)) {
       if (sentOn.has(plan.chainId)) {
         results.push({ id: String(plan.id ?? "?"), chainId: plan.chainId, kind: plan.kind, source: plan.source ?? null, outcome: "DEFERRED", reason: "ONE_IN_FLIGHT_PER_CHAIN" });
         continue;
       }
-      const r = await executeOne(plan);
+      const r = await executeOne(plan, catchUpSpent);
       results.push(r);
       record(r);
       if (r.outcome === "BROADCAST" || r.outcome === "SUBMIT_REJECTED") sentOn.add(plan.chainId);
@@ -4301,7 +4338,7 @@ export async function openEvmLiveSession({ config, env = process.env, stateDir, 
     signerAddress: signer.address,
     chains: [...chains.keys()],
     executePlans,
-    executeOne,
+    executeOne: (plan) => executeOne(plan),
     reconcile,
     reconcileAll,
     statusFields,

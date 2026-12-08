@@ -534,3 +534,68 @@ describe("W69 r2 #824 P1-2: the shared signer is opened with a 2-provider quorum
     assert.match(JSON.stringify(laterFee), /BASE_FEE_MISMATCH/);
   });
 });
+
+// =====================================================================================================================
+// W69 review round 3 (#824 with keepers_evm #827 merged, OpenAI cross-vendor review of bd09595d): honest one-block skew
+// =====================================================================================================================
+/**
+ * Two honest signer providers one block apart: `aheadHost` is at N + 1 from the start, the other at N until its
+ * `catchUpOn`-th latest-block read in the cycle (Infinity: never). Block N + 1 is the same block on both (headHashOf).
+ */
+function honestSkew(aheadHost, catchUpOn) {
+  const latestReads = { [HOST_1]: 0, [HOST_2]: 0 };
+  const rewrite = (host, body) => {
+    const isHead = body.method === "eth_getBlockByNumber" && body.params?.[0] === "latest";
+    if (isHead) latestReads[host] += 1;
+    const atNext = host === aheadHost || latestReads[host] >= catchUpOn;
+    if (!atNext || !["eth_blockNumber", "eth_getBlockByNumber"].includes(body.method)) return null;
+    if (body.method === "eth_blockNumber") return { result: toQuantity(N + 1n) };
+    if (!["latest", toQuantity(N + 1n)].includes(body.params[0])) return null;
+    return { result: { number: toQuantity(N + 1n), hash: headHashOf(N + 1n), timestamp: toQuantity(NOW_S), baseFeePerGas: toQuantity(5n * GWEI) } };
+  };
+  return { rewrite, latestReads, lagHost: aheadHost === HOST_1 ? HOST_2 : HOST_1 };
+}
+const resetReads = (reads) => { reads[HOST_1] = 0; reads[HOST_2] = 0; };
+
+describe("W69 r3 #824 + #827: honest providers one block apart with the scan's freshBlock floor are sent once the lagging one catches up", () => {
+  it("Codex repro: the scan pins N (2 providers) with freshBlock N + 1; Morpho in both provider orders is sent after a catch-up read", async () => {
+    for (const aheadHost of [HOST_1, HOST_2]) {
+      const pinned = await quorum(aheadHost === HOST_1 ? scanRpc(chainNode({ head: N + 1n }), chainNode({ head: N })) : scanRpc(chainNode({ head: N }), chainNode({ head: N + 1n })));
+      assert.deepEqual([pinned.head.number, pinned.freshHead.number], [N, N + 1n]);
+      // the lagging provider reaches N + 1 one read after the signer's quorum round (boundary read, quorum read, catch-up read)
+      const skew = honestSkew(aheadHost, 3);
+      await withSession({ rewrite: skew.rewrite }, async (live, mock) => {
+        resetReads(skew.latestReads);
+        const res = await morphoCycle(live, morphoPlan({ freshBlock: pinned.freshHead.number }));
+        // before r3 (#827 at 4a7f0614): broadcast 0, STALE_HEAD HEAD_BEHIND_PLAN: block 22000000 < 22000001
+        assert.equal(res.broadcast, 1, `${aheadHost} ahead: ${JSON.stringify(res.results ?? res.planSkips)}`);
+        assert.ok(mock.state.relayLog.length > 0);
+        assert.ok(skew.latestReads[skew.lagHost] > skew.latestReads[aheadHost], `the lagging provider alone was read again: ${JSON.stringify(skew.latestReads)}`);
+      });
+    }
+  });
+
+  it("Codex repro: Euler on the same skew (freshBlock N + 1, provider 2 ahead) is sent after a catch-up read", async () => {
+    const skew = honestSkew(HOST_2, 3);
+    await withSession({ euler: true, rewrite: skew.rewrite }, async (live, mock) => {
+      const euler = eulerScan(mock.signer.address);
+      euler.summary.freshBlock = N + 1n;
+      resetReads(skew.latestReads);
+      const res = await live.execute({ morpho: { plans: [] }, euler, nowMs: NOW });
+      assert.equal(res.broadcast, 1, JSON.stringify(res.results ?? res.planSkips));
+      assert.ok(mock.state.relayLog.length > 0);
+    });
+  });
+
+  it("a lagging provider that never reaches the floor is still refused (HEAD_BEHIND_PLAN after the bounded catch-up), nothing signed", async () => {
+    const skew = honestSkew(HOST_2, Infinity);
+    await withSession({ rewrite: skew.rewrite }, async (live, mock) => {
+      const t0 = performance.now();
+      const res = await morphoCycle(live, morphoPlan({ freshBlock: N + 1n }));
+      assert.equal(res.broadcast, 0);
+      assert.equal(mock.state.relayLog.length, 0);
+      assert.match(JSON.stringify(res.results), /HEAD_BEHIND_PLAN: block 22000000 < 22000001 after \d+ catch-up read/);
+      assert.ok(performance.now() - t0 < SG.HEAD_CATCH_UP_MS + 1_000, "bounded by the catch-up cap");
+    });
+  });
+});
