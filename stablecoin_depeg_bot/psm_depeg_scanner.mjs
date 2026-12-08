@@ -59,6 +59,8 @@ import {
   formatScaled,
   freshnessSkip,
   getEip1559FeeWei,
+  hasQuorumProviders,
+  pinQuorumScan,
   isqrt,
   maxBig,
   minBig,
@@ -947,6 +949,11 @@ function flashFeeWad(sizeWad, flashLoanFeeBps) {
  * owner's maxFlashUsdMicro and the venue depth caps; the sizer never searches above them), the gas inputs and the scan
  * block. Held off the plan object so status / events JSON never carries it.
  */
+/** The plan's scan-block fields: { scanBlockNumber, scanBlockHash } of a hydrated row (null when not read on chain). */
+const scanBlockFields = (opp) => ({
+  scanBlockNumber: typeof opp?.scanBlockNumber === "bigint" ? opp.scanBlockNumber : null,
+  scanBlockHash: typeof opp?.scanBlockHash === "string" ? opp.scanBlockHash : null,
+});
 const PLAN_SIZING_MODEL = new WeakMap();
 export function getPlanSizingModel(plan) {
   return plan && typeof plan === "object" ? PLAN_SIZING_MODEL.get(plan) ?? null : null;
@@ -960,6 +967,9 @@ function recordSizingModel(plan, opp, roundTripWad, minSearchWad, maxSearchWad) 
     gasUnits: toBigField("gasUnits", opp.gasUnits, chainMeta.defaultGasUnits),
     baseFeeWei: toBigField("baseFeeWei", opp.baseFeeWei, chainMeta.defaultBaseFeeWei),
     blockNumber: typeof opp.scanBlockNumber === "bigint" ? opp.scanBlockNumber : null,
+    // W69: the scan block's hash (pinned on >= 2 providers when the client has them): lender reads and the armed
+    // boundary's canonical-block proof (signerHeadGate) bind to it
+    blockHash: typeof opp.scanBlockHash === "string" ? opp.scanBlockHash : null,
   });
 }
 
@@ -1145,6 +1155,9 @@ export function evaluateCurveClmmArb(opp, cfg = {}, nowMs = null) {
   const plan = actionable
     ? {
         kind: "ATOMIC_FLASH_ARB_PLAN",
+        // W69: the scan block the plan was priced at (number + hash; null on offline rows): the armed boundary proves it
+        // canonical on >= 2 signer providers (signerHeadGate) before anything is signed
+        ...scanBlockFields(opp),
         routeKind: "CURVE_CLMM_ARB",
         dryRunOnly: true,
         opportunityId,
@@ -1540,6 +1553,9 @@ export function evaluatePsmDexArb(opp, cfg = {}, nowMs = null) {
   const plan = actionable
     ? {
         kind: "ATOMIC_FLASH_PSM_PLAN",
+        // W69: the scan block the plan was priced at (number + hash; null on offline rows): the armed boundary proves it
+        // canonical on >= 2 signer providers (signerHeadGate) before anything is signed
+        ...scanBlockFields(opp),
         routeKind: "PSM_DEX_ARB",
         dryRunOnly: true,
         opportunityId,
@@ -1752,8 +1768,10 @@ export async function fetchClmmPoolOnChain(rpc, poolCfg, { chainId = null } = {}
   if (dec0 === null || dec1 === null) {
     // A pool's token0 / token1 and their decimals never change: read once per RPC client and pool (2 round trips), then
     // reuse, so every later cycle hydrates this pool in a single round trip. Failed reads are never cached.
-    let perRpc = CLMM_DECIMALS_CACHE.get(rpc);
-    if (!perRpc) CLMM_DECIMALS_CACHE.set(rpc, (perRpc = new Map()));
+    // (a pinned quorum view is new every cycle: the cache is keyed on its underlying client)
+    const cacheKey = rpc?.cacheKey ?? rpc;
+    let perRpc = CLMM_DECIMALS_CACHE.get(cacheKey);
+    if (!perRpc) CLMM_DECIMALS_CACHE.set(cacheKey, (perRpc = new Map()));
     let onChain = perRpc.get(addr);
     if (!onChain) {
       const toks = await callMany(rpc, [{ target: addr, fn: FN_POOL_TOKEN0 }, { target: addr, fn: FN_POOL_TOKEN1 }]);
@@ -2215,9 +2233,14 @@ export function buildSampleScenarios(nowMs = Date.now()) {
 // ---------------------------------------------------------------------------------------------------------------
 // 6. Multi-Chain Orchestrated Scanner Entry Point
 // ---------------------------------------------------------------------------------------------------------------
-async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs, { feePromise = null } = {}) {
+async function hydrateOnChainOpportunity(rawOpp, scanRpc, nowMs, { feePromise = null, pinPromise = null } = {}) {
   // The pool reads do not depend on the fee read: all start together, so a cycle costs one round trip on its critical
   // path instead of three (head -> tip -> pools). Promise.all owns every promise, so a failure rejects once, handled.
+  // W69 attack matrix: a client with >= 2 distinct providers first pins the scan block on them (pinQuorumScan), then
+  // every pool read runs at that block hash on every provider and is compared (one more round trip, never one witness).
+  const pinned = pinPromise ? await pinPromise : null;
+  const rpc = pinned ? pinned.view : scanRpc;
+  if (pinned) feePromise = pinned.feeData;
   const kind = rawOpp.routeKind;
   const reads = kind === "CURVE_CLMM_ARB"
     ? [fetchCurvePoolOnChain(rpc, rawOpp.curve), fetchClmmPoolOnChain(rpc, rawOpp.clmm, { chainId: rawOpp.chainId })]
@@ -2227,12 +2250,13 @@ async function hydrateOnChainOpportunity(rawOpp, rpc, nowMs, { feePromise = null
           rawOpp.dex?.kind === "curve_stableswap_ng" ? fetchCurvePoolOnChain(rpc, rawOpp.dex) : fetchClmmPoolOnChain(rpc, rawOpp.dex, { chainId: rawOpp.chainId }),
         ]
       : [];
-  const [feeData, first, second] = await Promise.all([feePromise ?? getEip1559FeeWei(rpc), ...reads]);
+  const [feeData, first, second] = await Promise.all([feePromise ?? getEip1559FeeWei(scanRpc), ...reads]);
   const blockTimestampMs = Number(feeData.blockTimestampS) * 1000;
   const hydrated = {
     ...rawOpp,
     timestampMs: blockTimestampMs > 0 ? blockTimestampMs : nowMs,
     scanBlockNumber: typeof feeData.blockNumber === "bigint" ? feeData.blockNumber : null,
+    scanBlockHash: typeof feeData.blockHash === "string" ? feeData.blockHash : null,
     baseFeeWei: feeData.baseFeeWei,
     priorityFeeWei: feeData.priorityFeeWei,
   };
@@ -2297,6 +2321,19 @@ export async function scanStableDepegs({
       curveQuoteHook: activeHook,
     };
 
+    // W69 attack matrix: one pinned quorum head per chain per scan (null: the client has one provider, legacy path)
+    const pinPromiseByChain = new Map();
+    const getChainPinPromise = (chainName, rpc) => {
+      if (!hasQuorumProviders(rpc)) return null;
+      if (!pinPromiseByChain.has(chainName)) {
+        // the scan tip is the chain's constant, never a provider's quote (see pinQuorumScan); an unknown chain refuses
+        const meta = Object.hasOwn(SUPPORTED_CHAINS, String(chainName)) ? SUPPORTED_CHAINS[chainName] : null;
+        const p = pinQuorumScan(rpc, { priorityFeeWei: meta?.defaultPriorityFeeWei });
+        p.catch(() => {}); // each pool awaits it and reports the refusal as its own skipReason
+        pinPromiseByChain.set(chainName, p);
+      }
+      return pinPromiseByChain.get(chainName);
+    };
     const feePromiseByChain = new Map();
     const getChainFeePromise = (chainName, rpc) => {
       if (!feePromiseByChain.has(chainName)) {
@@ -2351,7 +2388,7 @@ export async function scanStableDepegs({
           // before it is evaluated
           const [rpcChainId, hydrated] = await Promise.all([
             getRpcChainId(raw.chainName, rpc),
-            hydrateOnChainOpportunity(raw, rpc, nowMs, { feePromise: getChainFeePromise(raw.chainName, rpc) }),
+            hydrateOnChainOpportunity(raw, rpc, nowMs, hasQuorumProviders(rpc) ? { pinPromise: getChainPinPromise(raw.chainName, rpc) } : { feePromise: getChainFeePromise(raw.chainName, rpc) }),
           ]);
           if (rpcChainId !== raw.chainId) {
             throw new SafetyError("POOL_CHAIN_MISMATCH", `pool chainId ${raw.chainId} but the ${raw.chainName} RPC is chain ${rpcChainId}`);

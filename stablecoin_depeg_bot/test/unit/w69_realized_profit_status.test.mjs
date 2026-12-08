@@ -11,6 +11,7 @@ import path from "node:path";
 import * as S from "../../../keepers_evm/evm_live_signer.mjs";
 import * as E from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { GWEI, armedEnv, createMockEvm as createMockEvmAt, tempDir, writeKeyFile } from "../../../keepers_evm/test/unit/live_harness.mjs";
+import { scanBlockAt, stampScanBlock, twoSignerHosts } from "./two_provider_fixture.mjs";
 import { mineSwept } from "../../../keepers_evm/test/unit/realized_profit_fixture.mjs";
 import { depegLiveSpec } from "../../depeg_live_plans.mjs";
 import { buildConfig, openDepegLive, runCycle } from "../../depeg_runner.mjs";
@@ -55,19 +56,19 @@ describe("stablecoin_depeg_bot realized profit", () => {
     try {
       const keyFile = writeKeyFile(dir);
       const env = {
-        ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ 1: [USDC, USDS] }),
+        ...armedEnv("STABLE_DEPEG", { keyFile, executor: EXECUTOR }), ...twoSignerHosts(1), STABLE_DEPEG_NATIVE_USD: "3000", STABLE_DEPEG_TOKEN_ALLOWLIST_JSON: JSON.stringify({ 1: [USDC, USDS] }),
         STABLE_DEPEG_EXECUTION_ROUTES_JSON: JSON.stringify({ "eth-usds-usdc-sky-litepsm": psmRoute() }),
       };
       const cfg = buildConfig({ ...env, STABLE_DEPEG_LIVE_ARMED: "0" }, { stateDir: dir });
       const breaker = createCircuitBreaker({ stateDir: dir, ...cfg.breaker, now: () => NOW });
       const live = await openDepegLive({ env, cfg, armedConfig: S.resolveLiveArming(env, depegLiveSpec(env)).config, breaker, deps: { live: { fetchImpl: mock.fetchImpl, lockDir: path.join(dir, "locks"), haltFiles: [] } }, now: () => NOW });
       try {
-        const first = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, say: () => {}, live });
+        const first = await runCycle({ cfg, now: () => NOW, cycle: 1, sample: true, breaker, say: () => {}, live: stampScanBlock(live, mock) });
         assert.equal(first.liveExecution.broadcast, 1, JSON.stringify(first.liveExecution));
         assert.equal(bothBlocks(first).sweptTxs, 0, "a broadcast realizes nothing");
         const hash = S.parseSignedEip1559(mock.bundleTxs()[0]).hash;
         mineSwept(mock, hash, { token: USDC, profit: SWEPT });
-        const second = await runCycle({ cfg, now: () => NOW, cycle: 2, sample: true, breaker, say: () => {}, live });
+        const second = await runCycle({ cfg, now: () => NOW, cycle: 2, sample: true, breaker, say: () => {}, live: stampScanBlock(live, mock) });
         const realized = bothBlocks(second);
         assert.deepEqual([realized.sweptTxs, realized.sweptByToken, realized.gasPaidWei], [1, { [USDC]: SWEPT.toString() }, GAS.toString()]);
         // USDC is not 1:1 with wei: it stays in its own units (no price, no estimate) and the native leg is the gas paid
