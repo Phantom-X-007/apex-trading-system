@@ -307,3 +307,62 @@ test('round 9: history of exactly historyPages x historyPage rows completes; one
   }
   assert.deepEqual(small, { 4: 'complete', 5: 'CHAIN_HISTORY_TOO_LONG' });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Round 10 (OpenAI re-review of 805efe76): full-signature identity across providers, repeated rows, probe shape.
+// Out of model (documented, not tested as a pass): BOTH providers omitting the same successful transactions; the threat
+// model is at most one faulty provider of >= 2 distinct ones.
+// ---------------------------------------------------------------------------------------------------------------------
+test('round 10: a provider substituting a different full signature with the same 20-char prefix -> CHAIN_HISTORY_MISMATCH', async () => {
+  const w = world(curveAccount(DEV));
+  const frame = devFrame();
+  const [create] = onChain([CREATE]);
+  w.history = [create];
+  const substitute = { ...create, signature: create.signature.slice(0, -1) + (create.signature.endsWith('1') ? '2' : '1') };
+  assert.equal(substitute.signature.slice(0, 20), create.signature.slice(0, 20));
+  const r = await enrich([solPersona.honest(w), historyNode(w, [substitute])], frame);
+  assert.equal(r.frame.complete, false);
+  assert.equal(r.frame.enrichment.reason, 'CHAIN_HISTORY_MISMATCH');
+  assert.equal((await enrich([solPersona.honest(w), solPersona.honest(w)], frame)).frame.complete, true, 'control');
+});
+
+test('round 10: a repeated row (a failed one, or the before cursor served again on the next page) -> CHAIN_HISTORY_MALFORMED', async () => {
+  const frame = devFrame();
+  const [create] = onChain([CREATE]);
+  const failed = { ...create, signature: key(64), err: 'AccountInUse' };
+  const check = (entries) => enricherModule.chainHistoryRefusal(frame, { entries, complete: true, curveSlot: L + 2 });
+  assert.equal(check([failed, failed, create]), 'CHAIN_HISTORY_MALFORMED');
+  assert.equal(check([failed, create]), null, 'control');
+  const w = world(curveAccount(DEV));
+  const [a, b, c] = [0, 1, 2].map(() => ({ ...failed, signature: key(64) }));
+  w.history = [a, b, c, create];
+  const endpoint = createSolanaNode({ view: w.canon, hooks: { request: (m, p) => {
+    if (m !== 'getSignaturesForAddress') return undefined;
+    const cursor = p[1].before;
+    return { result: !cursor ? [a, b] : cursor === b.signature ? [b, c] : [create] }; // page 2 repeats its cursor b
+  } } });
+  const r = await enrich([solPersona.honest(w), endpoint], frame, { historyPage: 2, historyPages: 3 });
+  assert.equal(r.frame.enrichment.reason, 'CHAIN_HISTORY_MALFORMED');
+  assert.equal((await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 3 })).frame.complete, true, 'control');
+});
+
+test('round 10: probe replies -> empty completes; a malformed row or the cursor itself is MALFORMED; an older row is TOO_LONG', async () => {
+  const w = world(curveAccount(DEV));
+  const frame = devFrame();
+  const [create] = onChain([CREATE]);
+  w.history = [create];
+  const extra = { ...create, signature: key(64) };
+  const got = {};
+  for (const [name, reply] of [['empty', []], ['null row', [null]], ['cursor row', [create]], ['older row', [extra]], ['oversized', [extra, extra]]]) {
+    const endpoint = createSolanaNode({ view: w.canon, hooks: { request: (m, p) => {
+      if (m !== 'getSignaturesForAddress') return undefined;
+      return { result: p[1].before ? reply : [create] };
+    } } });
+    const { frame: out } = await enrich([solPersona.honest(w), endpoint], frame, { historyPage: 1, historyPages: 1 });
+    got[name] = out.complete || out.enrichment.reason;
+  }
+  assert.deepEqual(got, {
+    empty: true, 'null row': 'CHAIN_HISTORY_MALFORMED', 'cursor row': 'CHAIN_HISTORY_MALFORMED',
+    'older row': 'CHAIN_HISTORY_TOO_LONG', oversized: 'CHAIN_HISTORY_MALFORMED',
+  });
+});

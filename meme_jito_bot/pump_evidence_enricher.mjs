@@ -405,6 +405,15 @@ export function frameAlignment(frame, evidence) {
     const code = chainHistoryRefusal(frame, h);
     if (code) return code;
   }
+  const full = new Map(); // Round 10: one transaction is one full signature on every provider; a shared prefix is not identity
+  for (const h of histories) {
+    for (const row of h.entries) {
+      if (row.err !== null || row.slot > h.curveSlot) continue;
+      const p = row.signature.slice(0, 20);
+      if ((full.get(p) ?? row.signature) !== row.signature) return 'CHAIN_HISTORY_MISMATCH';
+      full.set(p, row.signature);
+    }
+  }
   return null;
 }
 
@@ -426,9 +435,11 @@ export function chainHistoryRefusal(frame, history) {
   for (const e of frame.events) if (e.kind === 'buy' || e.kind === 'sell') want.set(sig20(e.ref), e.at.slot);
   const got = new Map();
   let earliest = null;
+  const seen = new Set(); // Round 10: a repeated row (failed or not, e.g. the `before` cursor served again) is malformed
   for (const row of entries) {
     if (typeof row?.signature !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(row.signature) || !Number.isSafeInteger(row.slot) ||
-        !txErrShape(row.err)) return 'CHAIN_HISTORY_MALFORMED';
+        !txErrShape(row.err) || seen.has(row.signature)) return 'CHAIN_HISTORY_MALFORMED';
+    seen.add(row.signature);
     if (row.err !== null) continue;
     earliest = row;
     if (row.slot > curveSlot) continue; // after the evidence point
@@ -450,7 +461,8 @@ async function readCurveHistory(rpc, curve, minContextSlot, limits) {
     for (;;) {
       try {
         const rows = await rpc.call('getSignaturesForAddress', [curve, config]);
-        if (!Array.isArray(rows) || rows.length > limit) refuse('CHAIN_HISTORY_MALFORMED');
+        if (!Array.isArray(rows) || rows.length > limit ||
+            rows.some((r) => typeof r?.signature !== 'string' || r.signature === before)) refuse('CHAIN_HISTORY_MALFORMED');
         return rows;
       } catch (error) {
         if (error?.code !== RPC_BELOW_MIN_CONTEXT_SLOT) throw error;
