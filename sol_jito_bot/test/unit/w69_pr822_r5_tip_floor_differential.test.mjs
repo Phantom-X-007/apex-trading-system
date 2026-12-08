@@ -215,7 +215,6 @@ test("#822 r5 property: feed on never bids where feed off refuses unless the liv
         "[]",
         "not json",
       ]);
-      stats.invalidLive += 1;
     } else {
       text = nowBody(...live.map(sol));
     }
@@ -227,6 +226,10 @@ test("#822 r5 property: feed on never bids where feed off refuses unless the liv
       parsed = null;
     }
 
+    // Codex @ a8b78667: an "invalid"-shaped body the parser still accepts (a quoted "0.1") is a VALID live read; only a
+    // body the parser rejects must behave exactly as the feed off
+    const rejectedLive = shape === "invalid" && parsed === null;
+    if (rejectedLive) stats.invalidLive += 1;
     const off = await scanOne({ env, cfg, feed: null, opp });
     const on = await scanOne({ env, cfg, feed: await productionFeed(text), opp });
     stats.cases += 1;
@@ -251,7 +254,7 @@ test("#822 r5 property: feed on never bids where feed off refuses unless the liv
     }
     if (on.executable) assert.ok(on.netProfitLamports >= cfg.jitoConfig.minProfitLamports, ctx);
     // a live read equal to the fixed floors (or rejected) behaves exactly as the feed off
-    if (shape === "equal" || shape === "invalid" || shape === "jump" || invalidFixed) {
+    if (shape === "equal" || rejectedLive || shape === "jump" || invalidFixed) {
       assert.equal(on.executable, off.executable, ctx);
       assert.equal(on.reason, off.reason, ctx);
       if (on.executable) assert.equal(on.jito.optimalTipLamports, off.jito.optimalTipLamports, ctx);
