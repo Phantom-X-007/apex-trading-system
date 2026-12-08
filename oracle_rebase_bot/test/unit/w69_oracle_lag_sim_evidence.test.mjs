@@ -81,7 +81,13 @@ function simProbe(provider, o = {}) {
         return has ? { number: q(BLOCK), hash, timestamp: q(TS), ...(baseFee === null ? {} : { baseFeePerGas: q(baseFee) }) } : null;
       }
       const [tx, at] = params;
-      assert.equal(tx.to, EXECUTOR, "only the executor is called");
+      // #816 round 8: the pin check (Multicall3.getBlockNumber at the pinned hash) answers the block it executes at
+      if (method === "eth_call" && String(tx?.to).toLowerCase() === RS.MULTICALL3_ADDRESS) {
+        assert.deepEqual(at, TAG, "the pin check is pinned to the evidence block hash");
+        if (unknownBlock) throw new RS.RpcAnswerError("header not found", -32000);
+        return `0x${BLOCK.toString(16).padStart(64, "0")}`;
+      }
+      assert.equal(tx.to, EXECUTOR, "only the executor (and the Multicall3 pin check) is called");
       if (method === "eth_estimateGas") {
         assert.deepEqual(at, TAG, "eth_estimateGas is pinned by EIP-1898 to the evidence block hash too (#816 round 7)");
         executorAnswer(tx, o);
@@ -140,7 +146,7 @@ describe("W69 simulation supplier: a real eth_call of the exact plan at the atte
       blockNumber: BLOCK, blockHash: HASH, headBlock: BLOCK, simTsMs: NOW_MS, providers: ["a.example", "b.example"], from: OPERATOR, to: EXECUTOR,
     });
     for (const p of probes) {
-      assert.deepEqual([...p.calls].sort(), ["eth_blockNumber", "eth_call", "eth_call", "eth_call", "eth_estimateGas", "eth_getBlockByNumber"], "reads only, nothing sent");
+      assert.deepEqual([...p.calls].sort(), ["eth_blockNumber", "eth_call", "eth_call", "eth_call", "eth_call", "eth_estimateGas", "eth_getBlockByNumber"], "reads only, nothing sent");
       assert.deepEqual(p.froms, [OPERATOR, OPERATOR], "probe + exact calldata, both from the executor's operator");
     }
     const { missingEvidence, gated } = gateOf(world.plan, res);
@@ -314,6 +320,7 @@ function fetchStub(sim = {}) {
           return reply({ result: body.method === "eth_estimateGas" ? q(300_000n) : ret });
         }
         assert.equal(body.method, "eth_call");
+        if (tx.data === RS.FN_MC_GET_BLOCK_NUMBER.selector) return reply({ result: RS.abiEncode(["uint256"], [BLOCK]) }); // #816 round 8 pin check
         const [items] = RS.abiDecode(RS.FN_AGGREGATE3.inTypes, `0x${tx.data.slice(10)}`);
         return reply({ result: RS.abiEncode(RS.FN_AGGREGATE3.outTypes, [items.map(([target, , data]) => {
           const sel = data.slice(0, 10);

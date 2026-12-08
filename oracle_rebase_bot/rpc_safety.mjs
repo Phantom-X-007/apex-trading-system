@@ -724,7 +724,8 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
     }
     if (out.id !== id) throw new RpcTransportError(`RPC response id mismatch from ${redacted}`);
     // JSON-RPC 2.0: a response carries result XOR error; both is a malformed response (a transport fault), never an answer
-    if (out.error && Object.hasOwn(out, "result")) throw new RpcTransportError(`RPC malformed response (result and error) from ${redacted}`);
+    // (#816 round 8: presence, not truthiness: `result` with `error: null` is malformed too)
+    if (Object.hasOwn(out, "error") && Object.hasOwn(out, "result")) throw new RpcTransportError(`RPC malformed response (result and error) from ${redacted}`);
     if (out.error) throw new RpcAnswerError(out.error.message || "rpc error", out.error.code, out.error.data);
     if (!("result" in out) || out.result === undefined) {
       throw new RpcTransportError(`RPC missing result from ${redacted}`);

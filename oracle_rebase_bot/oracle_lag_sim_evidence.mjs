@@ -18,7 +18,8 @@
  * not the evidence block, a missing executor or route, or fewer than 2 providers each leave NO simulation record, only
  * `refusedReason` (+ `detail`). The record is stamped with block number, block hash and providers.
  */
-import { quantityToBig, toQuantity } from "./rpc_safety.mjs";
+import { FN_MC_GET_BLOCK_NUMBER, FN_MC_GET_BLOCK_TIMESTAMP, MULTICALL3_ADDRESS, quantityToBig, toQuantity } from "./rpc_safety.mjs";
+import { MULTICALL3_ATTESTATION_EXCEPTIONS } from "../keepers_evm/evm_rpc.mjs";
 import {
   MIN_ATTESTING_PROVIDERS, createLiveOracleLagEvidenceSource, decodeBlockHeader, guardExclusiveResult,
   readAttestedLatestHead, readAttestedOracleRounds,
@@ -142,7 +143,7 @@ function checkGas(built, gas) {
  * `attestedByProvider` is supplied (coalesced head attestation), skips redundant block/head RPCs. Returns
  * { simulation } or { refusedReason, detail? }. Never throws on provider faults.
  */
-export async function simulatePlanAtBlock({ probes = [], built, block, fromHint = null, attestedByProvider = null, minProviders = MIN_ATTESTING_PROVIDERS, maxBlockLag = 0n, now = () => Date.now() } = {}) {
+export async function simulatePlanAtBlock({ probes = [], built, block, fromHint = null, attestedByProvider = null, minProviders = MIN_ATTESTING_PROVIDERS, maxBlockLag = 0n, now = () => Date.now(), chainId = null } = {}) {
   const tag = { blockHash: block.hash, requireCanonical: true };
   const numTag = toQuantity(block.number);
   const excluded = [];
@@ -155,9 +156,16 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
   }));
   async function judgeProvider(p, out) {
     const ask = (method, params) => settled(() => p.call(method, params));
+    // #816 round 8 (Codex @ c4c19602: a public RPC answered eth_estimateGas for a hash it does not have): a provider
+    // attests only if it PROVES it executes at the pinned block. A pinned eth_call to Multicall3 in the same wave must
+    // return the pinned block's number (its timestamp on chains whose Multicall3 reports the parent chain's number);
+    // a provider that silently ignores the pin answers its own head instead and does not attest. The gas estimate is
+    // then combined by the maximum of attesting providers only: an unpinned estimate can only overstate cost.
+    const pinByTimestamp = chainId !== null && MULTICALL3_ATTESTATION_EXCEPTIONS.has(BigInt(chainId));
+    const pinCheckCall = () => ask("eth_call", [{ to: MULTICALL3_ADDRESS, data: (pinByTimestamp ? FN_MC_GET_BLOCK_TIMESTAMP : FN_MC_GET_BLOCK_NUMBER).selector }, tag]);
     const sim = (from) => {
       const tx = { from, to: built.to, data: built.data, value: "0x0" };
-      return Promise.all([ask("eth_call", [{ ...tx, data: built.v3.encode(MAX_UINT256) }, tag]), ask("eth_call", [tx, tag]), ask("eth_estimateGas", [tx, tag])]);
+      return Promise.all([ask("eth_call", [{ ...tx, data: built.v3.encode(MAX_UINT256) }, tag]), ask("eth_call", [tx, tag]), ask("eth_estimateGas", [tx, tag]), pinCheckCall()]);
     };
     const early = fromHint ? sim(fromHint) : null;
     const pre = attestedByProvider?.get(p.provider) ?? null;
@@ -185,7 +193,10 @@ export async function simulatePlanAtBlock({ probes = [], built, block, fromHint 
     const from = opRes.ok && WORD_RE.test(opRes.hex) ? `0x${opRes.hex.slice(26)}` : null;
     if (!from || !/^0x0{24}/.test(opRes.hex) || !isValidAddress(from)) return out("SIM_EXECUTOR_UNREADABLE operator() is not a non-zero address");
     // warm path: the early calls count only when they were sent from the operator this round reads
-    const [probe, exact, gas] = await (early && from === fromHint ? early : sim(from));
+    const [probe, exact, gas, pinned] = await (early && from === fromHint ? early : sim(from));
+    const pinRes = pinned.ok ? unwrapCallResult(pinned.value) : null;
+    const pinWord = pinRes?.ok && WORD_RE.test(pinRes.hex) ? BigInt(pinRes.hex) : null;
+    if (pinWord === null || pinWord !== (pinByTimestamp ? header.timestampS : block.number)) return out("PIN_NOT_HONOURED");
     const probeCheck = checkProbe(built, probe);
     const exactCheck = checkExact(built, exact);
     const gasCheck = checkGas(built, gas);
@@ -248,7 +259,7 @@ export function createCoalescedOracleLagSource({ cfg, probes = [], buildPlan, re
         const [oracleRead, ...simResults] = await Promise.all([
           readAttestedOracleRounds({ chainId: cfg.chainId, blockNumber: head.block.number, feeds: wanted, attestedHead: head }),
           ...jobs.map((j) => (j.built
-            ? simulatePlanAtBlock({ probes: head.attestingProbes, built: j.built, block: head.block, fromHint: operators.get(j.built.to) ?? null, attestedByProvider: head.attestedByProvider, maxBlockLag, now }).catch((e) => refuse("SIM_FAILED", e?.code || e?.message))
+            ? simulatePlanAtBlock({ probes: head.attestingProbes, built: j.built, block: head.block, fromHint: operators.get(j.built.to) ?? null, attestedByProvider: head.attestedByProvider, maxBlockLag, now, chainId: cfg.chainId }).catch((e) => refuse("SIM_FAILED", e?.code || e?.message))
             : Promise.resolve(j.refused))),
         ]);
         jobs.forEach((j, idx) => {
@@ -287,7 +298,7 @@ export function createLiveOracleLagSimulationSource({ probes = [], buildPlan, no
       try {
         const built = buildPlan({ scanner: scan.scanner, chainId: scan.chainId, plan });
         if (!built?.plan) return set(plan, refuse(built?.reason || "SIM_ROUTE_REFUSED", built?.detail));
-        res = await simulatePlanAtBlock({ probes, built: built.plan, block: { number: at.blockNumber, hash: at.blockHash }, fromHint: operators.get(built.plan.to) ?? null, maxBlockLag, now });
+        res = await simulatePlanAtBlock({ probes, built: built.plan, block: { number: at.blockNumber, hash: at.blockHash }, fromHint: operators.get(built.plan.to) ?? null, maxBlockLag, now, chainId: scan.chainId });
         if (res.simulation) operators.set(built.plan.to, res.simulation.from);
       } catch (e) {
         res = refuse("SIM_FAILED", e?.code || e?.message);

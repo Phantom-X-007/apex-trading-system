@@ -60,6 +60,8 @@ function probe(provider, { fault = null, faultOn = "exact" } = {}) {
       if (method === "eth_blockNumber") return q(BLOCK);
       if (method === "eth_getBlockByNumber") return { number: q(BLOCK), hash: hashOf(BLOCK), timestamp: q(TS), baseFeePerGas: q(GWEI) };
       const [tx] = params;
+      // #816 round 8: the pin check (Multicall3.getBlockNumber at the pinned hash) answers the pinned block
+      if (method === "eth_call" && String(tx?.to).toLowerCase() === RS.MULTICALL3_ADDRESS) { maybeFault("pin"); return `0x${BLOCK.toString(16).padStart(64, "0")}`; }
       if (method === "eth_estimateGas") { maybeFault("gas"); return q(300_000n); }
       if (tx.data === SEL_OPERATOR) { maybeFault("operator"); return word(OPERATOR); }
       const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${tx.data.slice(10)}`);
@@ -119,8 +121,9 @@ function shaped(provider, call, fn) {
       if (method === "eth_blockNumber" && call === "head") return fn();
       if (method === "eth_getBlockByNumber" && call === "block") return fn();
       if (method === "eth_estimateGas" && call === "gas") return fn();
+      if (method === "eth_call" && String(tx?.to).toLowerCase() === RS.MULTICALL3_ADDRESS && call === "pin") return fn();
       if (method === "eth_call" && tx?.data === SEL_OPERATOR && call === "operator") return fn();
-      if (method === "eth_call" && tx?.data !== SEL_OPERATOR) {
+      if (method === "eth_call" && tx?.data !== SEL_OPERATOR && String(tx?.to).toLowerCase() !== RS.MULTICALL3_ADDRESS) {
         const [, , minProfit] = E.abiDecode(BATCH_IN, `0x${tx.data.slice(10)}`);
         if (minProfit === Signer.MAX_UINT256 && call === "probe") return fn();
         if (minProfit !== Signer.MAX_UINT256 && call === "exact") return fn();
@@ -131,7 +134,7 @@ function shaped(provider, call, fn) {
 }
 
 describe("#816 round 6: one provider can neither veto nor pass; >= 2 agreeing well-formed successes decide", () => {
-  const CALLS = ["operator", "probe", "exact", "gas", "head", "block"];
+  const CALLS = ["operator", "probe", "exact", "gas", "pin", "head", "block"];
   for (const warm of [false, true]) {
     it(`sweep (${warm ? "warm" : "cold"}): ${Object.keys(SHAPES).length} shapes x ${CALLS.length} calls, 3 and 2 providers`, async () => {
       const bad = [];
@@ -226,6 +229,54 @@ describe("#816 round 6: one provider can neither veto nor pass; >= 2 agreeing we
     const res = await simulate([probe("a.example"), probe("b.example"), shaped("c.example", "operator", () => { throw RATE(); })], { fromHint: STALE });
     assert.equal(res.refusedReason, undefined, RS.safeJson(res));
     assert.deepEqual(res.simulation.providers, ["a.example", "b.example"]);
+  });
+
+  // Codex review of c4c19602 (round 8)
+  it("R8-1: a provider that ignores the block-hash pin (answers at its own head) never attests, whatever its gas says", async () => {
+    const atHead = () => `0x${(BLOCK + 7n).toString(16).padStart(64, "0")}`;
+    const lowGas = (p) => ({ provider: p.provider, async call(m, params) { return m === "eth_estimateGas" ? q(21_000n) : p.call(m, params); } });
+    const three = await simulate([probe("a.example"), probe("b.example"), lowGas(shaped("c.example", "pin", atHead))]);
+    assert.equal(three.refusedReason, undefined, RS.safeJson(three));
+    assert.deepEqual(three.simulation.providers, ["a.example", "b.example"]);
+    assert.equal(three.simulation.gasUsed, 300_000n, "an unpinned estimate never lowers the combined gas");
+    const two = await simulate([probe("a.example"), lowGas(shaped("c.example", "pin", atHead))]);
+    assert.equal(two.refusedReason, "SIM_UNATTESTED", RS.safeJson(two));
+    assert.match(two.detail, /c\.example:PIN_NOT_HONOURED/);
+  });
+
+  it("R8-2: on Arbitrum-family chains the pin is proven by the block timestamp (Multicall3 block.number is the L1 number there)", async () => {
+    const seen = [];
+    const arb = (name) => {
+      const base = probe(name);
+      return { provider: name, async call(m, params) {
+        const tx = params?.[0];
+        if (m === "eth_call" && String(tx?.to).toLowerCase() === RS.MULTICALL3_ADDRESS) {
+          seen.push(tx.data);
+          return tx.data === RS.FN_MC_GET_BLOCK_TIMESTAMP.selector ? `0x${TS.toString(16).padStart(64, "0")}` : `0x${(19_000_000n).toString(16).padStart(64, "0")}`;
+        }
+        return base.call(m, params);
+      } };
+    };
+    const ok = await S.simulatePlanAtBlock({ probes: [arb("a.example"), arb("b.example")], built: builtPlan(), block: { number: BLOCK, hash: hashOf(BLOCK) }, now: () => NOW_MS, chainId: 42161 });
+    assert.equal(ok.refusedReason, undefined, RS.safeJson(ok));
+    assert.ok(seen.length > 0 && seen.every((d) => d === RS.FN_MC_GET_BLOCK_TIMESTAMP.selector));
+    // the same answers on a chain WITHOUT the exception are checked by block number and refused (L1 number != pinned block)
+    const eth = await S.simulatePlanAtBlock({ probes: [arb("a.example"), arb("b.example")], built: builtPlan(), block: { number: BLOCK, hash: hashOf(BLOCK) }, now: () => NOW_MS, chainId: 1 });
+    assert.notEqual(eth.refusedReason, undefined);
+  });
+
+  it("R8-3: a JSON-RPC envelope carrying both result and error (even error:null) is a transport fault, never an answer", async () => {
+    for (const error of [null, false, 0, "", { code: 3 }]) {
+      const rpc = RS.makeRpc("https://c.example/rpc", { retries: 0, fetchImpl: async (_u, init) => ({
+        ok: true, status: 200, headers: { get: () => null },
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: "0x1", error }),
+      }) });
+      await assert.rejects(rpc.call("eth_blockNumber", []), (e) => e instanceof RS.RpcTransportError, `error=${JSON.stringify(error)}`);
+    }
+    const plain = RS.makeRpc("https://c.example/rpc", { retries: 0, fetchImpl: async (_u, init) => ({
+      ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: "0x1" }),
+    }) });
+    assert.equal(await plain.call("eth_blockNumber", []), "0x1");
   });
 
   it("scan path: makeRpc keeps retry/failover for provider-fault HTTP answers (round-5 regression)", async () => {
