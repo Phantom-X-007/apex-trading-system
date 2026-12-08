@@ -186,5 +186,6 @@ test('hot path: in-order honest stream -> one parallel round per provider, no wa
   assert.deepEqual(verdicts(r), ['complete']);
   assert.ok(ms < 300, `no stream wait / lag backoff on the honest path (${ms.toFixed(1)} ms)`);
   const reads = [...r.rpc.fetcher.requests.values()];
-  assert.deepEqual(reads, [4, 4], 'one frame x (accounts + largest + holders + curve history), each provider once');
+  // round 11: + getBlocks and one getBlock per slot of [create, read slot] (3 slots), each provider once
+  assert.deepEqual(reads, [7, 7], 'one frame x (accounts + largest + holders + getBlocks + 3 x getBlock), each provider once');
 });

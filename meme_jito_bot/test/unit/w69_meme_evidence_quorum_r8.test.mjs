@@ -2,9 +2,10 @@
  * W69 PR #821 round 8 (OpenAI re-review of 9c9518cb, two P1 + one P3), Lane B. Rounds 5-7 tried to prove a frame
  * complete from the relay's own bounded memory (market LRU, dedup FIFO, tombstones); any bound or drop path (eviction,
  * dedup ageing, tombstone pruning, STALE_SLOT) forgot a trade and a partial frame published complete. Now completeness is
- * proven from chain state: every provider's getSignaturesForAddress on the bonding curve (confirmed, pinned at its own
- * curve read slot) must list exactly the frame's transactions, the earliest being the create at the create slot. The
- * tombstones are deleted. Each repro below fails on 9c9518cb; each control passes on both heads. Disarmed.
+ * proven from chain state (round 11: from every provider's confirmed blocks, not the getSignaturesForAddress index;
+ * the address-index tests of rounds 8-10 are rewritten at block level in w69_meme_evidence_quorum_r11.test.mjs): the
+ * frame must hold exactly the chain's curve-writing transactions from the create. Each repro below fails on 9c9518cb;
+ * each control passes on both heads. Disarmed.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -12,9 +13,8 @@ import test from 'node:test';
 import { PumpCandidateSource } from '../../pump_candidate_source.mjs';
 import { base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
 import * as enricherModule from '../../pump_evidence_enricher.mjs';
-import { createSolanaNode, solPersona } from '../../../tests/node/live_input_attack_sim_solana.mjs';
 import {
-  C, CREATE, DEV, ENV0, FULL_SIG, MINT, at, chainOf, curveAccount, onChain, pct, reserves, rpcOver, stream, trade, world,
+  C, CREATE, DEV, ENV0, FULL_SIG, MINT, at, chainOf, historiesOf, onChain, pct, reserves, stream, trade,
 } from './w69_meme_stream_fixture.mjs';
 
 const L = C.slot;
@@ -103,93 +103,42 @@ test('honest controls: create + buy + offsetting sell complete with all 3 trades
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The check itself (pure)
+// The check itself (pure; round 11 shape: each provider's produced slots of [create slot, through] and, per slot, the
+// successful transactions holding the curve writable)
 // ---------------------------------------------------------------------------------------------------------------------
-test('chainHistoryRefusal: exactly the frame\'s transactions up to the curve slot, the create earliest', () => {
-  const { chainHistoryRefusal } = enricherModule;
-  assert.equal(typeof chainHistoryRefusal, 'function');
+test('chainHistoryRefusal: exactly the frame\'s transactions in [create slot, through], the create slot first', () => {
+  const { chainHistoryRefusal, frameAlignment } = enricherModule;
   const src = new PumpCandidateSource({ env: ENV0 });
   src.ingestLogs({ ...CREATE, err: null });
   const b1 = fresh(trade(DEV, S, { slot: L + 1 }));
   const frame = src.ingestLogs({ ...b1, err: null }).frames[0];
-  const rows = onChain([CREATE, b1]);
-  const h = (entries, over = {}) => ({ entries, complete: true, curveSlot: L + 1, ...over });
+  const rows = onChain([CREATE, b1]); // newest first: b1, create
+  const h = (rs, over = {}, from = L, through = L + 1) => ({ ...historiesOf(rs, from, through)[0], ...over });
   assert.equal(chainHistoryRefusal(frame, h(rows)), null);
   assert.deepEqual(chainOf(frame).map((r) => r.signature), rows.map((r) => r.signature), 'the fixture oracle agrees');
   const extra = onChain([fresh(trade(S, DEV, { slot: L + 1 }))], [...rows]);
   assert.equal(chainHistoryRefusal(frame, h(extra)), 'CHAIN_HISTORY_MISMATCH', 'a trade on chain the frame lacks');
-  assert.equal(chainHistoryRefusal(frame, h(rows.slice(1))), 'CHAIN_HISTORY_MISMATCH', 'the create missing');
-  assert.equal(chainHistoryRefusal(frame, h(rows.slice(0, 1).concat(rows.slice(2)))), 'CHAIN_HISTORY_MISMATCH');
-  assert.equal(chainHistoryRefusal(frame, h([{ ...rows[0], slot: L + 2 }, ...rows.slice(1)], { curveSlot: L + 2 })), 'CHAIN_HISTORY_MISMATCH', 'same signature, other slot');
-  assert.equal(chainHistoryRefusal(frame, h([...rows, { ...rows[0], signature: key(64), slot: L - 1 }])), 'CHAIN_HISTORY_MISMATCH', 'something before the create');
-  assert.equal(chainHistoryRefusal(frame, h([...rows, { ...rows[0], signature: key(64), slot: L - 1, err: { InstructionError: [0, 'Custom'] } }])), null, 'a failed tx changes no state');
-  assert.equal(chainHistoryRefusal(frame, h([{ ...rows[0], signature: key(64), slot: L + 3 }, ...rows])), null, 'after the curve read: not part of this point');
-  assert.equal(chainHistoryRefusal(frame, h(rows, { curveSlot: L })), 'CHAIN_HISTORY_MISMATCH', 'a carried trade after the read point');
-  assert.equal(chainHistoryRefusal(frame, h(rows, { complete: false })), 'CHAIN_HISTORY_TOO_LONG');
-  assert.equal(chainHistoryRefusal(frame, h([...rows, rows[0]])), 'CHAIN_HISTORY_MALFORMED', 'a signature listed twice');
-  assert.equal(chainHistoryRefusal(frame, h([{ ...rows[0], signature: 'x' }])), 'CHAIN_HISTORY_MALFORMED');
-  assert.equal(chainHistoryRefusal(frame, h([{ ...rows[0], err: undefined }])), 'CHAIN_HISTORY_MALFORMED');
+  assert.equal(chainHistoryRefusal(frame, h(rows.slice(0, 1))), 'CHAIN_HISTORY_MISMATCH', 'the create missing');
+  assert.equal(chainHistoryRefusal(frame, h(rows.slice(1))), 'CHAIN_HISTORY_MISMATCH', 'the trade missing');
+  assert.equal(chainHistoryRefusal(frame, h([{ ...rows[0], slot: L + 2 }, rows[1]], {}, L, L + 2)), 'CHAIN_HISTORY_MISMATCH', 'same signature, other slot');
+  assert.equal(chainHistoryRefusal(frame, h([...rows, { ...rows[1], signature: key(64) }])), 'CHAIN_HISTORY_MISMATCH', 'another curve write in the create slot');
+  assert.equal(chainHistoryRefusal(frame, h(rows, {}, L - 1)), 'CHAIN_HISTORY_MISMATCH', 'the range must start at the create slot');
+  assert.equal(chainHistoryRefusal(frame, h(rows, { through: L + 2 })), 'CHAIN_HISTORY_MISMATCH', 'the last produced slot is through');
+  assert.equal(chainHistoryRefusal(frame, h(rows, { curveSlot: L + 5 })), 'CHAIN_HISTORY_MISMATCH', 'the curve read slot must be produced');
+  assert.equal(chainHistoryRefusal(frame, h(rows, {}, L, L)), 'CHAIN_HISTORY_MISMATCH', 'a carried trade after through');
+  const good = h(rows);
+  assert.equal(chainHistoryRefusal(frame, { ...good, blocks: [...good.blocks].reverse() }), 'CHAIN_HISTORY_MALFORMED', 'slots out of order');
+  assert.equal(chainHistoryRefusal(frame, { ...good, blocks: [[L, [CREATE.signature, CREATE.signature]], good.blocks[1]] }), 'CHAIN_HISTORY_MALFORMED', 'a signature twice');
+  assert.equal(chainHistoryRefusal(frame, { ...good, blocks: [[L, ['x']], good.blocks[1]] }), 'CHAIN_HISTORY_MALFORMED');
+  assert.equal(chainHistoryRefusal(frame, { ...good, blocks: [[L, null], good.blocks[1]] }), 'CHAIN_HISTORY_MALFORMED');
   assert.equal(chainHistoryRefusal(frame, undefined), 'CHAIN_HISTORY_MISSING');
-  assert.equal(enricherModule.frameAlignment(frame, { minSlot: L + 1, summary: { curve: { virtualSolReserves: String(S.virtualSolReserves), virtualTokenReserves: String(S.virtualTokenReserves), realSolReserves: String(S.realSolReserves), realTokenReserves: String(S.realTokenReserves) } }, histories: [h(rows)] }), 'CHAIN_HISTORY_MISSING', 'one provider\'s history is not a quorum');
-});
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Providers: disagreement, silence, confirmation lag, paging bound
-// ---------------------------------------------------------------------------------------------------------------------
-async function enrich(nodes, frame, limits = {}, head = L + 2) {
-  const rpc = rpcOver(nodes);
-  const out = [];
-  let now = frame.decision.ms;
-  const enricher = new enricherModule.PumpEvidenceEnricher({ rpc, env: ENV0, nowFn: () => (now += 7), headSlotFn: () => head, onFrame: (f) => out.push(f), ...limits });
-  enricher.submit(frame);
-  await enricher.idle();
-  return { frame: out[0], rpc };
-}
-const devFrame = () => {
-  const src = new PumpCandidateSource({ env: ENV0 });
-  return src.ingestLogs({ ...CREATE, err: null }).frames[0];
-};
-const historyNode = (w, rows, { below = 0 } = {}) => {
-  let left = below;
-  return createSolanaNode({
-    view: w.canon,
-    hooks: {
-      request: (method) => {
-        if (method !== 'getSignaturesForAddress') return undefined;
-        if (left-- > 0) return { error: { code: -32016, message: 'Minimum context slot has not been reached' } };
-        return { result: rows };
-      },
-    },
-  });
-};
-
-test('providers: one provider listing an extra (unseen) trade, a silent history, or one that never confirms -> refused', async () => {
-  const w = world(curveAccount(DEV));
-  const frame = devFrame();
-  w.history = onChain([CREATE]);
-  assert.equal((await enrich([solPersona.honest(w), solPersona.honest(w)], frame)).frame.complete, true, 'control');
-  const more = onChain([fresh(trade(DEV, S)), fresh(trade(S, DEV))], onChain([CREATE]));
-  const lone = await enrich([historyNode(w, more), solPersona.honest(w)], frame);
-  assert.equal(lone.frame.enrichment.reason, 'CHAIN_HISTORY_MISMATCH', 'one provider sees a net-zero pair the other does not');
-  const silent = createSolanaNode({ view: w.canon, hooks: { request: (m) => (m === 'getSignaturesForAddress' ? { error: { code: -32000, message: 'history unavailable' } } : undefined) } });
-  assert.equal((await enrich([silent, solPersona.honest(w)], frame)).frame.enrichment.reason, 'EVIDENCE_QUORUM_UNMET');
-  const lagging = await enrich([historyNode(w, onChain([CREATE]), { below: 99 }), solPersona.honest(w)], frame, { confirmWaitMs: 20, confirmPollMs: 5 });
-  assert.equal(lagging.frame.enrichment.reason, 'CHAIN_HISTORY_UNCONFIRMED');
-  const catchesUp = await enrich([historyNode(w, onChain([CREATE]), { below: 2 }), solPersona.honest(w)], frame, { confirmWaitMs: 50, confirmPollMs: 5 });
-  assert.equal(catchesUp.frame.complete, true, 'confirmed one poll later');
-});
-
-test('paging: a history longer than one page is paged (bounded); past historyPages x historyPage it refuses TOO_LONG', async () => {
-  const w = world(curveAccount(DEV));
-  const frame = devFrame();
-  const failed = Array.from({ length: 5 }, () => ({ ...onChain([CREATE])[0], signature: key(64), err: { InstructionError: [0, 'Custom'] } }));
-  w.history = [...failed, ...onChain([CREATE])]; // five failed txs after the create, then the create
-  const paged = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 4 }); // 6 rows: 2 + 2 + 2, then an empty page ends it
-  assert.equal(paged.frame.complete, true, paged.frame.enrichment.reason);
-  const exact = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 3 }); // 6 = the cap (round 9)
-  assert.equal(exact.frame.complete, true, exact.frame.enrichment.reason);
-  const tooLong = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 2 });
-  assert.equal(tooLong.frame.enrichment.reason, 'CHAIN_HISTORY_TOO_LONG');
+  const ev = (histories) => ({ minSlot: L + 1, summary: { curve: Object.fromEntries(Object.entries(S).map(([k, v]) => [k, String(v)])) }, histories });
+  assert.equal(frameAlignment(frame, ev([good, good])), null);
+  assert.equal(frameAlignment(frame, ev([good])), 'CHAIN_HISTORY_MISSING', 'one provider\'s history is not a quorum');
+  const later = h(rows, {}, L, L + 2);
+  assert.equal(frameAlignment(frame, ev([good, later])), 'CHAIN_HISTORY_MISMATCH', 'one produced-slot set on every provider');
+  assert.equal(frameAlignment(frame, ev([{ ...later, curveSlot: L + 1 }, { ...later, curveSlot: L + 1 }])), 'CHAIN_HISTORY_MISMATCH', 'through is the highest curve read');
+  assert.equal(frameAlignment(frame, ev([later, { ...later, curveSlot: L + 1 }])), null, 'reads one slot apart: both histories reach the higher one');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -267,102 +216,3 @@ test('property: no partial frame is ever published complete (96 seeded mixes)', 
   assert.ok(tally.stale > 0 && tally.replays > 0 && tally.evictions > 0, 'every drop path is generated');
 });
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Round 9 (OpenAI re-review of 4445745c): a malformed `err` is never a failed transaction; a history of exactly the cap
-// completes (1-row probe), one past it refuses.
-// ---------------------------------------------------------------------------------------------------------------------
-test('round 9: a provider row whose err is not null / string / object -> CHAIN_HISTORY_MALFORMED, never dropped as failed', async () => {
-  const w = world(curveAccount(DEV));
-  const frame = devFrame();
-  const [create] = onChain([CREATE]);
-  w.history = [create];
-  for (const err of [false, 0, '', [], true]) {
-    const rows = [{ ...create, signature: key(64), err }, create];
-    const r = await enrich([solPersona.honest(w), historyNode(w, rows)], frame);
-    assert.equal(r.frame.complete, false, `err ${JSON.stringify(err)} published complete`);
-    assert.equal(r.frame.enrichment.reason, 'CHAIN_HISTORY_MALFORMED', `err ${JSON.stringify(err)}`);
-  }
-  for (const err of ['AccountInUse', { InstructionError: [0, { Custom: 6001 }] }]) { // real failed-tx shapes: ignored
-    w.history = [{ ...create, signature: key(64), err }, create];
-    assert.equal((await enrich([solPersona.honest(w), solPersona.honest(w)], frame)).frame.complete, true, JSON.stringify(err));
-  }
-});
-
-test('round 9: history of exactly historyPages x historyPage rows completes; one more refuses CHAIN_HISTORY_TOO_LONG', async () => {
-  const w = world(curveAccount(DEV));
-  const frame = devFrame();
-  const [create] = onChain([CREATE]);
-  const got = {};
-  for (const count of [1_999, 2_000, 2_001]) {
-    w.history = [...Array.from({ length: count - 1 }, () => ({ ...create, signature: key(64), err: 'AccountInUse' })), create];
-    const r = await enrich([solPersona.honest(w), solPersona.honest(w)], frame);
-    got[count] = r.frame.complete ? 'complete' : r.frame.enrichment.reason;
-  }
-  assert.deepEqual(got, { 1999: 'complete', 2000: 'complete', 2001: 'CHAIN_HISTORY_TOO_LONG' });
-  const small = {}; // the same boundary at a small page: 2 pages of 2
-  for (const count of [4, 5]) {
-    w.history = [...Array.from({ length: count - 1 }, () => ({ ...create, signature: key(64), err: 'AccountInUse' })), create];
-    const r = await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2 });
-    small[count] = r.frame.complete ? 'complete' : r.frame.enrichment.reason;
-  }
-  assert.deepEqual(small, { 4: 'complete', 5: 'CHAIN_HISTORY_TOO_LONG' });
-});
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Round 10 (OpenAI re-review of 805efe76): full-signature identity across providers, repeated rows, probe shape.
-// Out of model (documented, not tested as a pass): BOTH providers omitting the same successful transactions; the threat
-// model is at most one faulty provider of >= 2 distinct ones.
-// ---------------------------------------------------------------------------------------------------------------------
-test('round 10: a provider substituting a different full signature with the same 20-char prefix -> CHAIN_HISTORY_MISMATCH', async () => {
-  const w = world(curveAccount(DEV));
-  const frame = devFrame();
-  const [create] = onChain([CREATE]);
-  w.history = [create];
-  const substitute = { ...create, signature: create.signature.slice(0, -1) + (create.signature.endsWith('1') ? '2' : '1') };
-  assert.equal(substitute.signature.slice(0, 20), create.signature.slice(0, 20));
-  const r = await enrich([solPersona.honest(w), historyNode(w, [substitute])], frame);
-  assert.equal(r.frame.complete, false);
-  assert.equal(r.frame.enrichment.reason, 'CHAIN_HISTORY_MISMATCH');
-  assert.equal((await enrich([solPersona.honest(w), solPersona.honest(w)], frame)).frame.complete, true, 'control');
-});
-
-test('round 10: a repeated row (a failed one, or the before cursor served again on the next page) -> CHAIN_HISTORY_MALFORMED', async () => {
-  const frame = devFrame();
-  const [create] = onChain([CREATE]);
-  const failed = { ...create, signature: key(64), err: 'AccountInUse' };
-  const check = (entries) => enricherModule.chainHistoryRefusal(frame, { entries, complete: true, curveSlot: L + 2 });
-  assert.equal(check([failed, failed, create]), 'CHAIN_HISTORY_MALFORMED');
-  assert.equal(check([failed, create]), null, 'control');
-  const w = world(curveAccount(DEV));
-  const [a, b, c] = [0, 1, 2].map(() => ({ ...failed, signature: key(64) }));
-  w.history = [a, b, c, create];
-  const endpoint = createSolanaNode({ view: w.canon, hooks: { request: (m, p) => {
-    if (m !== 'getSignaturesForAddress') return undefined;
-    const cursor = p[1].before;
-    return { result: !cursor ? [a, b] : cursor === b.signature ? [b, c] : [create] }; // page 2 repeats its cursor b
-  } } });
-  const r = await enrich([solPersona.honest(w), endpoint], frame, { historyPage: 2, historyPages: 3 });
-  assert.equal(r.frame.enrichment.reason, 'CHAIN_HISTORY_MALFORMED');
-  assert.equal((await enrich([solPersona.honest(w), solPersona.honest(w)], frame, { historyPage: 2, historyPages: 3 })).frame.complete, true, 'control');
-});
-
-test('round 10: probe replies -> empty completes; a malformed row or the cursor itself is MALFORMED; an older row is TOO_LONG', async () => {
-  const w = world(curveAccount(DEV));
-  const frame = devFrame();
-  const [create] = onChain([CREATE]);
-  w.history = [create];
-  const extra = { ...create, signature: key(64) };
-  const got = {};
-  for (const [name, reply] of [['empty', []], ['null row', [null]], ['cursor row', [create]], ['older row', [extra]], ['oversized', [extra, extra]]]) {
-    const endpoint = createSolanaNode({ view: w.canon, hooks: { request: (m, p) => {
-      if (m !== 'getSignaturesForAddress') return undefined;
-      return { result: p[1].before ? reply : [create] };
-    } } });
-    const { frame: out } = await enrich([solPersona.honest(w), endpoint], frame, { historyPage: 1, historyPages: 1 });
-    got[name] = out.complete || out.enrichment.reason;
-  }
-  assert.deepEqual(got, {
-    empty: true, 'null row': 'CHAIN_HISTORY_MALFORMED', 'cursor row': 'CHAIN_HISTORY_MALFORMED',
-    'older row': 'CHAIN_HISTORY_TOO_LONG', oversized: 'CHAIN_HISTORY_MALFORMED',
-  });
-});

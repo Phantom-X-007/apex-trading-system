@@ -8,7 +8,7 @@ export const BPS = 10_000n;
 export const DAY_MS = 86_400_000;
 const METHODS = new Set([
   'getSlot', 'getLatestBlockhash', 'getAccountInfo', 'getMultipleAccounts', 'getTokenLargestAccounts',
-  'getRecentPrioritizationFees', 'simulateTransaction', 'getSignaturesForAddress',
+  'getRecentPrioritizationFees', 'simulateTransaction', 'getBlocks', 'getBlock',
 ]);
 const LAUNCHPADS = new Map([
   ['solana', new Set(['pump.fun', 'letsbonk'])],
@@ -204,7 +204,7 @@ export class ReadOnlyRpc {
     } catch {
       throw new Error('Invalid RPC parameters');
     }
-    let behind = false;
+    let [behind, rpcCode] = [false, null];
     for (let attempt = 0, start = prefer ? this.#preferred : 0; attempt < endpoints.length; attempt++) {
       assertDisarmed(this.#env);
       const index = (start + attempt) % endpoints.length;
@@ -215,7 +215,8 @@ export class ReadOnlyRpc {
         });
         if (!reply.ok) continue;
         const data = parseWire(await reply.text());
-        if (data?.jsonrpc === '2.0' && data.id === id && data.error?.code === -32016) behind = true; // below minContextSlot
+        if (data?.jsonrpc === '2.0' && data.id === id && Number.isSafeInteger(data.error?.code)) rpcCode = data.error.code;
+        if (rpcCode === -32016) behind = true; // below minContextSlot
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result')) continue;
         if (prefer) this.#preferred = index;
         return data.result;
@@ -225,7 +226,8 @@ export class ReadOnlyRpc {
     }
     // Typed, so a caller can tell a provider that is up but lagging (and re-read it) from one that is down.
     if (behind) throw Object.assign(new Error('Read-only RPC below minContextSlot'), { code: RPC_BELOW_MIN_CONTEXT_SLOT });
-    throw new Error('Read-only RPC failed on ' + endpoints.length + ' endpoints');
+    // The numeric JSON-RPC code only (never the message), so a caller can tell "block not written yet" from a failure.
+    throw Object.assign(new Error('Read-only RPC failed on ' + endpoints.length + ' endpoints'), rpcCode === null ? {} : { rpcCode });
   }
 }
 

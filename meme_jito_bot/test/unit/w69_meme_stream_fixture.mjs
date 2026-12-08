@@ -13,6 +13,7 @@ import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_de
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress } from '../../solana_pda.mjs';
 import { SolRpcError, createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
+import { rowLedger } from './w69_two_provider_mirror.mjs';
 
 export const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
 export const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -111,17 +112,18 @@ export function frameTo(state, { slot = C.slot + 1, createAtMs = at(), receivedA
 }
 
 /**
- * Round 8 chain history. FULL_SIG: every signature a fixture made, by its 20-char prefix (the frame's refs carry the
- * prefix). `chainOf(frame)`: the honest getSignaturesForAddress rows for a frame that IS the chain's whole history
+ * Chain rows (round 8; round 11: each is one transaction holding `curve` writable, or read-only when `readOnly`, served
+ * as blocks by the sim's getBlocks / getBlock via rowLedger). FULL_SIG: every signature a fixture made, by its 20-char
+ * prefix (the frame's refs carry the prefix). `chainOf(frame)`: the rows of a frame that IS the chain's whole history
  * (newest first). `onChain(notes)`: the rows for notes that landed on chain (the ones naming mint C).
  */
 export const FULL_SIG = new Map([[C.signature.slice(0, 20), C.signature]]);
-const row = (signature, slot) => ({ signature, slot, err: null, memo: null, blockTime: C.blockTime, confirmationStatus: 'confirmed' });
+const row = (signature, slot, curve = CURVE) => ({ signature, slot, err: null, memo: null, blockTime: C.blockTime, confirmationStatus: 'confirmed', curve });
 export function chainOf(frame) {
   const txs = new Map();
   for (const e of [frame.launch, ...frame.events.filter((x) => x.kind === 'buy' || x.kind === 'sell')]) {
     const p = e.ref.split(':')[2];
-    if (!txs.has(p)) txs.set(p, row(FULL_SIG.get(p) ?? p.padEnd(64, '1'), e.at.slot));
+    if (!txs.has(p)) txs.set(p, row(FULL_SIG.get(p) ?? p.padEnd(64, '1'), e.at.slot, frame.launch.bondingCurve));
   }
   return [...txs.values()].reverse().sort((a, b) => b.slot - a.slot);
 }
@@ -138,11 +140,18 @@ export function onChain(notes, ledger = []) {
  * enricher in this test file is the chain's whole history (a test-only wrapper; the enricher itself is unchanged).
  */
 export const HONEST = { frame: null };
-/** Two providers' honest histories for `frame` as the enricher hands them to frameAlignment (pure tests). */
-export const honestHistories = (frame, curveSlot = Number.MAX_SAFE_INTEGER) => {
-  const h = { entries: chainOf(frame), complete: true, curveSlot };
+/**
+ * Two providers' honest histories (frameAlignment's `histories`) of chain `rows` (newest first): every slot of
+ * [from, through] produced, each with its successful curve-writing rows' signatures, oldest first.
+ */
+export const historiesOf = (rows, from, through = Math.max(from, ...rows.map((r) => r.slot))) => {
+  const blocks = [];
+  for (let slot = from; slot <= through; slot++) blocks.push([slot, rows.filter((r) => r.slot === slot && !r.err && !r.readOnly).reverse().map((r) => r.signature)]);
+  const h = { through, curveSlot: through, blocks };
   return [h, h];
 };
+/** The honest histories of a frame that IS the chain's whole history. */
+export const honestHistories = (frame, through) => historiesOf(chainOf(frame), frame.launch.at.slot, through);
 const submit = PumpEvidenceEnricher.prototype.submit;
 PumpEvidenceEnricher.prototype.submit = function honestSubmit(frame) {
   HONEST.frame = frame;
@@ -154,11 +163,22 @@ export const world = (curve, headSlot = HEAD) => createSolanaWorld({
   accounts: new Map([[MINT, ACC.mint_v2_c.account], [CURVE, curve], ...ROWS.map(([a, owner, amount]) => [a, tokenAccount(owner, amount)])]),
 });
 /**
- * A node that also answers getSignaturesForAddress from its world's `history` (rows, or (node tip) => rows; mint C's
- * curve only; without one, HONEST.frame's own history for its curve), confirmed at the node's own tip, unless a node
- * hook answers the method itself: -32016 below minContextSlot, rows past the tip not yet listed.
+ * Round 11: unless the test set one, a world's blocks (`world.ledger`, served by the sim's getBlocks / getBlock) hold its
+ * `history` chain rows (without one, HONEST.frame's own rows) and skip the slots in `world.skippedSlots`.
+ */
+const withLedger = (w) => {
+  w.skippedSlots ??= new Set();
+  w.ledger ??= rowLedger(() => w.history ?? (HONEST.frame ? chainOf(HONEST.frame) : []), w.skippedSlots);
+};
+/**
+ * A node that also answers getSignaturesForAddress (the address index, which the enricher no longer reads since round 11;
+ * kept so the round-11 repros also run against d81fafc9) from its world's `index` ?? `history` rows (or (node tip) =>
+ * rows; mint C's curve only; without one, HONEST.frame's own rows), confirmed at the node's own tip, unless a node hook
+ * answers the method itself: -32016 below minContextSlot, rows past the tip not yet listed. `world.index`, when set, is
+ * what the address index lists instead of the chain (two honest providers omitting the same transactions).
  */
 export const withHistory = (node) => {
+  withLedger(node.view.world);
   let seen = 0; // the highest context slot this node has answered at: its history reaches at least that far
   return {
   ...node,
@@ -176,7 +196,7 @@ export const withHistory = (node) => {
     const tip = Math.max(seen, await node.rpc('getSlot', []));
     const [address, opts = {}] = params;
     if (opts.minContextSlot > tip) throw new SolRpcError(-32016, 'Minimum context slot has not been reached');
-    const h = node.view.world.history;
+    const h = node.view.world.index ?? node.view.world.history;
     let rows = h !== undefined ? (address === CURVE ? (typeof h === 'function' ? h(tip) : h) : [])
       : HONEST.frame?.launch.bondingCurve === address ? chainOf(HONEST.frame) : [];
     rows = rows.filter((r) => r.slot <= tip);

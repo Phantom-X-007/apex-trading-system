@@ -121,15 +121,16 @@ test('F3: the static burst replay uses at most 1 + lagRetries quorum rounds (4 r
   const r = await stream({ notes: [CREATE, b1, b2], curve: S1, enricherOptions: { lagRetryMs: 5 } });
   assert.deepEqual(verdicts(r), ['STALE_READ']);
   const { lagRetries } = enricherModule.ENRICHER_DEFAULTS;
-  assert.ok(requests(r) <= (1 + lagRetries) * 4 * 2, `${requests(r)} requests > ${(1 + lagRetries)} rounds`);
+  const bound = ((1 + lagRetries) * 4 + 3) * 2; // per round accounts + largest + holders + getBlocks; each block once (cached)
+  assert.ok(requests(r) <= bound, `${requests(r)} requests > ${(1 + lagRetries)} rounds`);
 
   const peer = await stream({ notes: [CREATE, midRead(trade(DEV, S1, { user: addr(98) }))], curve: DEV, enricherOptions: { lagRetryMs: 5 } });
-  assert.ok(requests(peer) <= (1 + lagRetries) * 4 * 2, `F2 path: ${requests(peer)} requests`);
+  assert.ok(requests(peer) <= bound, `F2 path: ${requests(peer)} requests`);
 });
 
 test('F3 control: an honest in-step frame still uses one round', async () => {
   const r = await stream({ notes: [CREATE], curve: DEV });
   assert.deepEqual(verdicts(r), ['complete']);
-  assert.equal(requests(r), 4 * 2); // accounts + largest + holders + curve history
+  assert.equal(requests(r), 7 * 2); // accounts + largest + holders + getBlocks + 3 x getBlock (round 11)
   assert.equal(r.frames[0].candidateSource.curveTip.state, curveStateKey(DEV));
 });

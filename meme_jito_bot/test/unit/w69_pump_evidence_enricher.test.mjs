@@ -403,14 +403,16 @@ test('disarmed-safe: armed env refused, only allowlisted read methods, no sign /
   const { frame } = await enrichOnce(world(), { rpc });
   assert.equal(frame.complete, true, 'the real ReadOnlyRpc wire path yields evidence');
   assert.deepEqual(bodies.map((b) => b.method).sort(), [
-    'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getSignaturesForAddress', 'getSignaturesForAddress',
-    'getTokenLargestAccounts', 'getTokenLargestAccounts',
+    'getBlock', 'getBlock', 'getBlock', 'getBlock', 'getBlocks', 'getBlocks',
+    'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getTokenLargestAccounts', 'getTokenLargestAccounts',
   ]);
-  for (const b of bodies.filter((x) => x.method === 'getSignaturesForAddress')) {
-    assert.equal(b.params[0], FRAME.launch.bondingCurve, 'round 8: the curve history, never another address');
-    assert.equal(b.params[1].commitment, 'confirmed', 'the only commitment getSignaturesForAddress serves');
-    assert.ok(b.params[1].minContextSlot >= CREATE.slot + 1, 'pinned at the curve read slot');
+  for (const b of bodies.filter((x) => x.method === 'getBlocks')) { // round 11: [create slot, curve read slot], confirmed
+    assert.deepEqual(b.params, [CREATE.slot, CREATE.slot + 1, { commitment: 'confirmed' }]);
   }
+  for (const b of bodies.filter((x) => x.method === 'getBlock')) {
+    assert.deepEqual(b.params[1], { commitment: 'confirmed', encoding: 'json', transactionDetails: 'accounts', rewards: false, maxSupportedTransactionVersion: 0 });
+  }
+  await assert.rejects(rpc.callProvider(0, 'getSignaturesForAddress', ['x']), /read-only allowlist/, 'round 11: the address index is never read');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -109,7 +109,10 @@ test('provider A vs provider B, never a field with itself: B alone (or A alone) 
 test('honest providers one slot apart are not refused (same state; or a change re-read at the leader slot)', async () => {
   const w = world();
   const ahead = createSolanaNode({ view: w.canon, name: 'ahead', hooks: { head: (v) => v.head + 1 } });
-  const f = await one(rpcOver([solPersona.honest(w), ahead]));
+  // round 11: the history reaches the higher read slot, so the node one slot behind confirms it (one slot later, as live)
+  let later = false;
+  const behind = createSolanaNode({ view: w.canon, name: 'behind', hooks: { head: (v) => v.head + (later ? 1 : 0), request: (m) => { later ||= m === 'getBlocks'; } } });
+  const f = await one(rpcOver([behind, ahead]));
   assert.equal(f.complete, true, f.enrichment.reason);
 
   // the curve changes at HEAD + 1; A answers at HEAD first, then catches up; B is already at HEAD + 1
@@ -215,14 +218,16 @@ test('providers are read in parallel: every provider\'s first round is in flight
   const w = world();
   const nodes = [solPersona.honest(w), solPersona.honest(w), solPersona.honest(w)];
   const inner = solanaFetch(new Map(nodes.map((n, i) => [URLS[i], withHistory(n)])));
-  let inFlight = 0;
-  let peak = 0;
+  const inFlight = { accounts: 0, blocks: 0 };
+  const peak = { accounts: 0, blocks: 0 };
   const fetcher = async (url, init) => {
-    peak = Math.max(peak, ++inFlight);
+    const k = JSON.parse(init.body).method === 'getBlock' ? 'blocks' : 'accounts';
+    peak[k] = Math.max(peak[k], ++inFlight[k]);
     await new Promise((r) => setTimeout(r, 5));
-    try { return await inner(url, init); } finally { inFlight--; }
+    try { return await inner(url, init); } finally { inFlight[k]--; }
   };
   const f = await one(new ReadOnlyRpc(URLS, { env: ENV0, fetcher }));
   assert.equal(f.complete, true, f.enrichment.reason);
-  assert.equal(peak, 6, '3 providers x (accounts + largest) in flight at once');
+  assert.equal(peak.accounts, 6, '3 providers x (accounts + largest) in flight at once');
+  assert.equal(peak.blocks, 9, 'round 11: 3 providers x 3 blocks (create slot .. read slot) in flight at once');
 });

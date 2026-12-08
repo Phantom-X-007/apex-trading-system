@@ -15,14 +15,13 @@ import test from 'node:test';
 import { PumpCandidateSource } from '../../pump_candidate_source.mjs';
 import { base58Encode } from '../../pump_event_decoder.mjs';
 import * as enricherModule from '../../pump_evidence_enricher.mjs';
-import { C, CREATE, DEV, ENV0, MINT, at, chainOf, honestHistories, onChain, pct, reserves, stream, trade, verdicts } from './w69_meme_stream_fixture.mjs';
+import { C, CREATE, DEV, ENV0, MINT, at, chainOf, historiesOf, honestHistories, onChain, pct, reserves, stream, trade, verdicts } from './w69_meme_stream_fixture.mjs';
 
 /** The gate with every provider's honest chain history for the frame (round 8). */
 const frameAlignment = (f, e) => enricherModule.frameAlignment(f, { ...e, histories: honestHistories(f) });
 /** The gate with the chain's true history: every note in `notes` landed on chain. */
 const onChainAlignment = (f, e, notes) => {
-  const h = { entries: onChain(notes.map((x) => ({ ...x, err: null }))), complete: true, curveSlot: Number.MAX_SAFE_INTEGER };
-  return enricherModule.frameAlignment(f, { ...e, histories: [h, h] });
+  return enricherModule.frameAlignment(f, { ...e, histories: historiesOf(onChain(notes.map((x) => ({ ...x, err: null }))), f.launch.at.slot) });
 };
 
 const L = C.slot;
