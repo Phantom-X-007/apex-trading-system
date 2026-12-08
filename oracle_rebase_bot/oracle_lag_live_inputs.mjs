@@ -268,8 +268,12 @@ export function createLiveOracleLagEvidenceSource({ cfg, probes = [], refStream 
     }
     const { block } = read;
     const badScanBlock = block.number === scanBlock ? block.timestampS !== scanBlockS : block.number < scanBlock || block.timestampS < scanBlockS;
+    // W69 #815 follow-up (N1): the coalesced source re-pins the evidence to a fresher attested head, so the attested block's
+    // age alone no longer bounds the scan's own block. A scan priced on a block older than maxHeadAgeS is refused even when
+    // the attested head is fresh (on the non-coalesced path block === scan block, so this is the same check as before).
     const headWhy = badScanBlock ? "SCAN_BLOCK_MISMATCH"
-      : block.timestampS > pcNowS + b.maxClockSkewS ? "CLOCK_SKEW" : pcNowS - block.timestampS > b.maxHeadAgeS ? "ONCHAIN_HEAD_STALE" : null;
+      : block.timestampS > pcNowS + b.maxClockSkewS ? "CLOCK_SKEW"
+        : pcNowS - block.timestampS > b.maxHeadAgeS || pcNowS - scanBlockS > b.maxHeadAgeS ? "ONCHAIN_HEAD_STALE" : null;
     const graceS = cfg.maxStaleGraceS ?? 60n;
     const atBlock = quotesAt(block.timestampS);
     for (const { key, feedAddress, f, asset, params } of wanted) {
