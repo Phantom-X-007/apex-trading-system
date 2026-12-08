@@ -41,7 +41,9 @@
  * eviction or refusal (`historyGap` false; the source counts it as delivered) else STREAM_HISTORY_DROPPED; no read
  * older than maxSlotLag behind the live head at publish
  * (STALE_READ); and (Round 5) the frame carries every trade the source has received for the mint, checked synchronously
- * with the publish, else STREAM_TIP_MOVED. Re-reads share ONE budget per frame: 1 + lagRetries quorum rounds in total,
+ * with the publish, else STREAM_TIP_MOVED (STREAM_HISTORY_DROPPED once the source no longer tracks the mint). Round 7: a
+ * frame (c) refuses, or whose mint the source no longer tracks, is refused before any read. Re-reads share ONE budget
+ * per frame: 1 + lagRetries quorum rounds in total,
  * across lag retries and realignment. Realignment is only a way to reach that gate: agreed state earlier than
  * the frame's tip -> the providers lag, re-read (bounded) then STALE_READ; otherwise wait (streamWaitMs; woken at once
  * when the chain becomes unclosable) for the stream to link the agreed state, then take the frame at the NEWEST tip
@@ -348,6 +350,13 @@ export function pumpReadFloor(frame) {
   return floor;
 }
 
+/** (c) from the frame alone, so it is decided before any read: its list is truncated, or the source dropped a delivered trade. */
+export function historyRefusal(frame) {
+  const cs = frame.candidateSource;
+  if (cs?.historyOverflow !== false) return 'TRADE_HISTORY_OVERFLOW';
+  return cs.historyGap !== false ? 'STREAM_HISTORY_DROPPED' : null; // round 6
+}
+
 /**
  * THE publish invariant (pure; see the header): null when `evidence` may complete `frame`, else the refusal code. (b) is
  * order-free (some closed order of the frame's own trades; see closedChainEnd), so it trusts no arrival order or link
@@ -355,8 +364,8 @@ export function pumpReadFloor(frame) {
  */
 export function frameAlignment(frame, evidence) {
   const cs = frame.candidateSource;
-  if (cs?.historyOverflow !== false) return 'TRADE_HISTORY_OVERFLOW'; // (c)
-  if (cs.historyGap !== false) return 'STREAM_HISTORY_DROPPED'; // (c), round 6: the source dropped a delivered trade
+  const history = historyRefusal(frame);
+  if (history) return history;
   if (typeof cs.curveRoot !== 'string' || !Array.isArray(cs.curvePosts)) return 'STREAM_TRADE_GAP';
   let posts = null; // the source lists posts in trade order; a lookup only if that ever differs
   const steps = [];
@@ -479,6 +488,10 @@ export class PumpEvidenceEnricher {
     try {
       assertDisarmed(this.env);
       const chain = this.streamChain;
+      // round 7: a history no read can complete is refused before the first read (the frame's own flags, or a mint the
+      // source no longer tracks: its market was evicted, so a trade since then may have gone uncounted)
+      const known = historyRefusal(frame) ?? (chain ? this.#currentCode(mint, frame) : null);
+      if (known === 'TRADE_HISTORY_OVERFLOW' || known === 'STREAM_HISTORY_DROPPED') refuse(known);
       const budget = { left: this.limits.lagRetries, used: 0 }; // ONE re-read budget per published frame (Round 5)
       const read = (f) => {
         const tip = f.candidateSource?.curveTip ?? null;
@@ -488,7 +501,7 @@ export class PumpEvidenceEnricher {
       result = await read(out);
       for (let round = 0; chain && round < this.limits.realignRounds; round++) { // #emit decides; this only tries to pass it
         const code = this.#align(out, result);
-        if (settled(code) && this.#current(mint, out)) break;
+        if (settled(code) && !this.#currentCode(mint, out)) break;
         const linked = settled(code) || await chain.whenChained(mint, curveStateKey(result.summary.curve), this.limits.streamWaitMs);
         const next = chain.frameNow(mint); // the NEWEST tip: never a prefix of trades already received
         if (!next && settled(code)) break; // a newer trade is unlinked: #emit refuses STREAM_TIP_MOVED, its own frame follows
@@ -526,7 +539,7 @@ export class PumpEvidenceEnricher {
     let result = inResult;
     if (result.events) { // THE publish gate: the only path to complete: true
       const code = this.#align(frame, result) ?? (this.headSlotFn() - result.minSlot > this.limits.maxSlotLag ? 'STALE_READ' : null)
-        ?? (this.streamChain && !this.#current(frame.launch.asset, frame) ? 'STREAM_TIP_MOVED' : null); // a received trade is missing
+        ?? (this.streamChain ? this.#currentCode(frame.launch.asset, frame) : null); // a received trade is missing
       if (code) result = { reason: code };
     }
     const ok = Boolean(result.events);
@@ -551,11 +564,17 @@ export class PumpEvidenceEnricher {
     return this.alignMemo.code;
   }
 
-  /** Synchronous, so nothing can arrive between this check and onFrame: the frame carries every trade the source received. */
-  #current(mint, frame) {
+  /**
+   * Synchronous, so nothing can arrive between this check and onFrame: null when the frame carries every trade the source
+   * received; STREAM_HISTORY_DROPPED once the source no longer tracks the mint (round 7: evicted, so a later trade may be
+   * uncounted); else STREAM_TIP_MOVED.
+   */
+  #currentCode(mint, frame) {
+    const delivered = this.streamChain.tradesDelivered(mint);
+    if (delivered === undefined) return 'STREAM_HISTORY_DROPPED';
     let carried = 0;
     for (const e of frame.events) if (e.kind === 'buy' || e.kind === 'sell') carried++;
-    return this.streamChain.tradesDelivered(mint) === carried;
+    return delivered === carried ? null : 'STREAM_TIP_MOVED';
   }
 
   #sample(name, value) {

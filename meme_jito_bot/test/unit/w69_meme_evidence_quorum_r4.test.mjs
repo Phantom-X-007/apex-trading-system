@@ -219,7 +219,8 @@ test('property: random chains (bursts, out-of-order, drops, provider lag / lead,
     const lateNote = !late.length ? [] : midReads
       ? [midRead(late[0], () => { show(prefixEnd(delivered)); })].map((n) => ({ ...n, when: (ctx) => n.when({ ...ctx, deliver: () => late.forEach(ctx.send) }) }))
       : [{ when: async (ctx) => {
-        await whenReads(ctx.rpc, 6, lateDelay);
+        // round 7: a gap-marked history (over the pre-create buffer) is refused before any read, so there are none to wait for
+        await (pre > 8 ? new Promise((resolve) => setTimeout(resolve, lateDelay)) : whenReads(ctx.rpc, 6, lateDelay));
         for (const n of late) ctx.send(n); // one synchronous burst
         show(prefixEnd(delivered));
       } }];

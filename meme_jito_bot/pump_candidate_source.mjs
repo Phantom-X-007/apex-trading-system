@@ -32,9 +32,13 @@
  *     MEME_JITO_RPC_URLS set, the relay stream factory passes every frame through pump_evidence_enricher.mjs (real mint /
  *     curve / holder reads) before the relay, feed and runner shield; a frame it cannot prove stays without evidence.
  *   - Memory is bounded: dedup FIFO (`dedupCapacity`), market LRU (`maxMarkets`), per-market trade cap
- *     (`maxEventsPerMarket`; never a ring: past it the frames say historyOverflow), pre-create buffer and lost-trade
- *     tombstones (a delivered trade any bound drops counts as delivered and sets historyGap; see #lost), latency ring (4096 samples),
- *     message / line caps in the transport and decoder.
+ *     (`maxEventsPerMarket`; never a ring: past it the frames say historyOverflow), pre-create buffer and mint
+ *     tombstones, latency ring (4096 samples), message / line caps in the transport and decoder.
+ *   - Round 7: a mint's completeness record (`delivered`, `gap`) outlives every bounded structure. A market evicted from
+ *     the LRU becomes a tombstone with its full count, like a trade lost before its create (see #tombstone), so a
+ *     replayed create (dedup aged out) re-opens it gap-marked and no complete frame for that mint can ever follow; a
+ *     tombstone itself evicted past its cap raises lostFloor (fail closed). An in-flight frame of an evicted market
+ *     has no tracked count (`tradesDelivered` undefined) and the enricher refuses it STREAM_HISTORY_DROPPED.
  *
  * Failure modes: disconnect -> reconnect with capped exponential backoff + jitter, `gaps` counted, nothing back-filled;
  * idle socket (no message for `idleTimeoutMs`) -> forced reconnect; malformed / partial / truncated -> tx refused;
@@ -76,7 +80,7 @@ const PROVIDERS = new Set(['yellowstone', 'helius-laserstream', 'relay']);
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const LATENCY_SAMPLES = 4_096;
 const [ORPHAN_MINTS, ORPHAN_TXS] = [1_024, 8]; // trades seen before their create: bounded FIFO by mint, txs per mint
-const LOST_MINTS = 8_192; // tombstones of untracked mints with a lost trade (pruned once no create could replay them)
+const LOST_MINTS = 8_192; // tombstones of untracked mints (lost trade or evicted market), pruned once no create could replay them
 /** Trades among decoded events (a zero-quantity trade moves nothing and is never carried). */
 const tradeCount = (events) => events.reduce((k, { name, fields: f }) =>
   k + ((name === 'TradeEvent' && f.token_amount !== 0n) || (name === 'PostCompleteBuyEvent' && f.base_out !== 0n) ? 1 : 0), 0);
@@ -166,7 +170,7 @@ export class PumpCandidateSource {
     this.onFrame = typeof onFrame === 'function' ? onFrame : null;
     this.seen = new BoundedSet(boundedInt(dedupCapacity, 'dedupCapacity', 16, 10_000_000));
     this.orphans = new Map(); // mint -> [{ note, receivedAtMs, events }] delivered before the mint's create
-    this.lostBefore = new Map(); // mint -> { trades, slot }: delivered before its create, then dropped (see #lost)
+    this.lostBefore = new Map(); // mint -> { trades, slot }: untracked mints the source delivered for (see #tombstone)
     this.lostFloor = -1; // a tombstone evicted while live: every create at or before this slot opens with a gap
     this.chainWaiters = new Set();
     this.markets = new Map(); // mint -> market (insertion order = LRU order)
@@ -367,8 +371,10 @@ export class PumpCandidateSource {
     this.markets.delete(mint);
     this.markets.set(mint, market);
     while (this.markets.size > this.maxMarkets) {
-      this.markets.delete(this.markets.keys().next().value);
+      const [old, gone] = this.markets.entries().next().value;
+      this.markets.delete(old);
       this.stats.marketsEvicted++;
+      this.#tombstone(old, gone.delivered, gone.lastSlot); // its count outlives the market (round 7)
     }
   }
 
@@ -405,12 +411,13 @@ export class PumpCandidateSource {
         market = {
           launch: change.create, supply: BigInt(change.create.supply), trades: [], liquidity: null, migration: null, completeRef: null,
           chain: { root: null, tip: null, tipSlot: 0, seq: 0, linked: new Map(), pending: [], broken: false }, overflow: false,
-          posts: [], delivered: lost?.trades ?? 0, gap: Boolean(lost) || change.create.at.slot <= this.lostFloor,
+          posts: [], delivered: lost?.trades ?? 0, gap: Boolean(lost) || change.create.at.slot <= this.lostFloor, lastSlot: 0,
         };
         this.orphans.delete(change.mint);
         this.lostBefore.delete(change.mint);
       } else if (!market) {
         this.stats.untrackedEvents++; // evicted by a create earlier in this same tx (only with a tiny maxMarkets)
+        this.#lost(change.mint, change.trade ? 1 : 0, note.slot); // onto its tombstone, never silently
         continue;
       }
       if (change.trade) { // never truncated: past the cap the market's frames carry historyOverflow and cannot complete
@@ -424,6 +431,7 @@ export class PumpCandidateSource {
       if (change.curveStep) this.#chain(market.chain, change.curveStep);
       if (change.complete) market.completeRef = change.complete.ref;
       if (change.migration) market.migration = change.migration;
+      market.lastSlot = Math.max(market.lastSlot, note.slot, change.trade?.at.slot ?? 0);
       this.#touch(change.mint, market);
       const entry = touched.get(change.mint) ?? { market, triggers: [], maxIndex: 0, newEvents: [] };
       entry.triggers.push(change.trigger);
@@ -561,9 +569,7 @@ export class PumpCandidateSource {
   /**
    * Round 6: a delivered trade (or any event) for `mint` that the source cannot carry: over a bounded buffer, evicted,
    * before its create, or refused. It counts as delivered, and the mint's history is incomplete for good (historyGap:
-   * frameAlignment refuses STREAM_HISTORY_DROPPED). Untracked: a tombstone, kept while a create could still replay it
-   * (a create is at or before its trades' slot, so past slot + maxSlotLag it is STALE_SLOT); evicting a live one past
-   * LOST_MINTS raises lostFloor, so every create at or before its slot opens with a gap (fail closed, O(1)).
+   * frameAlignment refuses STREAM_HISTORY_DROPPED). Untracked: onto the mint's tombstone.
    */
   #lost(mint, trades, slot) {
     this.stats.lostTrades += trades;
@@ -573,6 +579,16 @@ export class PumpCandidateSource {
       market.gap = true;
       return;
     }
+    this.#tombstone(mint, trades, slot);
+  }
+
+  /**
+   * Round 7: the completeness record of a mint the source no longer tracks (a trade lost before its create, or its
+   * evicted market with every trade it counted). A create for it opens gap-marked with that count. Kept while a create
+   * could still arrive (a create is at or before the mint's slot here, so past slot + maxSlotLag it is STALE_SLOT);
+   * evicting a live one past LOST_MINTS raises lostFloor, so every create at or before its slot opens with a gap.
+   */
+  #tombstone(mint, trades, slot) {
     const prev = this.lostBefore.get(mint);
     this.lostBefore.delete(mint);
     this.lostBefore.set(mint, { trades: (prev?.trades ?? 0) + trades, slot: Math.max(prev?.slot ?? 0, slot) });
