@@ -263,3 +263,16 @@ no solver-operation builder and no submit call (a test scans the source for them
   and replaced), bounded dedup by `auction_id` that survives reconnects, frames from a replaced socket or an old
   subscription id refused.
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
+
+## OEV P7 — Atlas SolverOperation builder and signer (Lane B, disarmed)
+
+`atlas_solver_op.mjs` turns a P6 auction, an evaluated V3 plan and a bid into an Atlas v1.6.4 `SolverOperation` and its
+EIP-712 digest (domain `AtlasVerification` / `1.6.4` / chainId / pinned AtlasVerification). It does no network I/O and
+nothing calls it yet (submission is P9).
+
+- **Rules (named refusals, `SOLVER_OP_REFUSAL`):** `to` = pinned Atlas, `value` = 0, `gas` ≤ the DAppControl solver gas
+  limit (6,000,000; a lower on-chain read binds), `maxFeePerGas` equal to the user op's, `deadline` ≤ the auction's, plan
+  calldata one of the four ApexOevSolver V3 selectors, `data = abi.encode(executorCalldata, minNetProfit)`.
+- **Signing:** `KEEPER_ATLAS_SIGN_ARMED=1` and `KEEPER_LIVE_ARMED=1` (both ship 0), with the dedicated
+  `KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE`; the funds, reputation and shared keys are refused.
+- **Golden tests:** #843's Base fork digest and ops from #838's captured auctions, matched against `getSolverPayload`.
