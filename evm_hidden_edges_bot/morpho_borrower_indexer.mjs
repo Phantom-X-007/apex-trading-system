@@ -54,7 +54,9 @@
  * requested range); a loaded file must match the configured chainId and Morpho address, and a corrupt, mismatched or
  * symlinked file is refused and left untouched.
  * Failure modes: crash mid-run -> the file holds the last completed chunk; RPC down -> status RPC_ERROR, cursor kept;
- * RPC head behind the index -> HEAD_BEHIND_INDEX, nothing read; a reorg deeper than the lookback -> an orphaned
+ * RPC head behind the index -> HEAD_BEHIND_INDEX, nothing read (W69 r2: with rewindBelowCursor and a quorum, a drop of at
+ * most reorgLookbackBlocks re-reads [head + 1 - lookback, head] and moves the cursor back to the head, dropping the
+ * sightings in the orphaned blocks); a reorg deeper than the lookback -> an orphaned
  * borrower can survive until a prune reads its zero borrow shares.
  */
 import fs from "node:fs";
@@ -211,6 +213,8 @@ export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit 
  */
 export function isRangeLimitError(err) {
   if (!err || typeof err !== "object") return false;
+  // W69 r2 (#830): a reply over the transport's byte cap (makeRpc maxResponseBytes) is a range too large: halve it
+  if (err.code === "RPC_RESPONSE_TOO_LARGE") return true;
   const msg = String(err.message || "");
   const answered = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport);
   if (answered) return err.code === -32005 || RANGE_LIMIT_RE.test(msg);
@@ -528,6 +532,8 @@ function normalizeRunConfig(o) {
     maxChunksPerMarket: reqInt("maxChunksPerMarket", o.maxChunksPerMarket ?? DEFAULT_MAX_CHUNKS_PER_MARKET, { min: 1, max: 100_000 }),
     maxBorrowersPerMarket: reqInt("maxBorrowersPerMarket", o.maxBorrowersPerMarket ?? DEFAULT_MAX_BORROWERS_PER_MARKET, { min: 1, max: MAX_BORROWERS_PER_MARKET_LIMIT }),
     pruneZeroBorrowShares: o.pruneZeroBorrowShares === true,
+    // W69 r2 (#830): only behind a quorum (>= 2 providers agree on the pin); one RPC's lagging head never rewinds
+    rewindBelowCursor: o.rewindBelowCursor === true && qo !== null,
     positionBatchSize: reqInt("positionBatchSize", o.positionBatchSize ?? 150, { min: 1, max: 500 }),
     multicallAddress: o.multicallAddress == null ? null : reqAddress("multicallAddress", o.multicallAddress),
     verifyChainId: o.verifyChainId !== false,
@@ -594,11 +600,17 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     res.status = "HEAD_BEFORE_START";
     return res;
   }
-  if (prevLast !== null && head < prevLast) {
+  // W69 r2 (#830): a quorum-agreed head below the cursor means the blocks (head, prevLast] left the canonical chain. With
+  // rewindBelowCursor and a drop of at most reorgLookbackBlocks, the reorg window is re-read from the head's side:
+  // [head + 1 - lookback, head] is read, every sighting in (head, prevLast] counts as orphaned (reconcileReorgWindow)
+  // and the cursor moves back to the head. A deeper drop (or no rewind) stays HEAD_BEHIND_INDEX, nothing read.
+  const rewind = prevLast !== null && head < prevLast && cfg.rewindBelowCursor && prevLast - head <= cfg.reorgLookbackBlocks;
+  if (prevLast !== null && head < prevLast && !rewind) {
     res.status = "HEAD_BEHIND_INDEX";
     return res;
   }
-  let from = prevLast === null ? st.startBlock : max(st.startBlock, prevLast + 1n - cfg.reorgLookbackBlocks);
+  if (rewind) res.rewoundFrom = prevLast;
+  let from = prevLast === null ? st.startBlock : max(st.startBlock, min(prevLast, head) + 1n - cfg.reorgLookbackBlocks);
   const winFrom = from;
   const winTo = prevLast === null ? from - 1n : prevLast; // empty window on a first run
   let windowDone = winTo < winFrom;
@@ -651,7 +663,8 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     }
     parsed.sort((a, b) => (a.blockNumber !== b.blockNumber ? (a.blockNumber < b.blockNumber ? -1 : 1) : a.borrower < b.borrower ? -1 : a.borrower > b.borrower ? 1 : 0));
     if (!windowDone) {
-      // reorgLookbackBlocks <= minChunkBlocks <= chunk, so this first chunk always reaches winTo.
+      // reorgLookbackBlocks <= minChunkBlocks <= chunk, so this first chunk always reaches winTo (on a rewind it reaches
+      // the head, and nothing past the head is canonical).
       const winObs = new Map();
       for (const p of parsed) {
         if (p.blockNumber > winTo) continue;
@@ -667,7 +680,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     for (const p of parsed) {
       if (p.blockNumber > winTo && mergeSighting(st, p.borrower, p.blockNumber)) res.newBorrowers += 1;
     }
-    st.lastIndexedBlock = max(to, prevLast ?? to);
+    st.lastIndexedBlock = rewind ? to : max(to, prevLast ?? to);
     res.evicted += applyBorrowerCap(st, cfg.maxBorrowersPerMarket);
     res.chunks += 1;
     res.logs += parsed.length;

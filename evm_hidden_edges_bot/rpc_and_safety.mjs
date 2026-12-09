@@ -526,9 +526,58 @@ export function quantityToBig(q, name = "quantity") {
 }
 export const toQuantity = (n) => `0x${n.toString(16)}`;
 
-export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, retries = 1, retryDelayMs = 150 } = {}) {
+/**
+ * W69 r2 (#830): the body of `res` as text, read as a stream that stops at `cap` bytes. A larger body (a
+ * content-length over the cap, or more streamed bytes than the cap) is refused with RPC_RESPONSE_TOO_LARGE after at
+ * most cap + one network chunk was read, and the rest is cancelled, so transient memory is bounded by the cap, not by
+ * the reply. RPC_RESPONSE_TOO_LARGE is an answer (never retried, never failed over: every URL of that provider holds
+ * the same data); the borrower index treats it as a range limit and halves the span (isRangeLimitError).
+ */
+export async function readBodyCapped(res, cap) {
+  const tooLarge = (what) => new SafetyError("RPC_RESPONSE_TOO_LARGE", `RPC response ${what} exceeds the ${cap}-byte cap`);
+  const declared = Number(res.headers?.get?.("content-length"));
+  const body = res.body;
+  if (Number.isFinite(declared) && declared > cap) {
+    try {
+      await body?.cancel?.();
+    } catch {
+      /* best effort */
+    }
+    throw tooLarge(`(content-length ${declared})`);
+  }
+  if (!body || typeof body.getReader !== "function") {
+    // a fetch without a stream body (test fixtures): the size is still checked before the text is parsed
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > cap) throw tooLarge("body");
+    return text;
+  }
+  const reader = body.getReader();
+  const dec = new TextDecoder("utf-8");
+  let n = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.byteLength;
+    if (n > cap) {
+      try {
+        await reader.cancel();
+      } catch {
+        /* best effort */
+      }
+      throw tooLarge("body");
+    }
+    text += dec.decode(value, { stream: true });
+  }
+  return text + dec.decode();
+}
+
+export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, retries = 1, retryDelayMs = 150, maxResponseBytes = null } = {}) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new SafetyError("RPC_URL_INVALID", "RPC URL must be http(s)");
   if (typeof fetchImpl !== "function") throw new SafetyError("RPC_NO_FETCH", "no fetch implementation");
+  if (maxResponseBytes !== null && !(Number.isSafeInteger(maxResponseBytes) && maxResponseBytes > 0)) {
+    throw new SafetyError("INVALID_INPUT", "maxResponseBytes must be null or a positive safe integer");
+  }
   const redacted = redactUrl(url);
   let nextId = 1;
   async function post(body) {
@@ -542,13 +591,14 @@ export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, r
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (!res || !res.ok) throw new RpcTransportError(`RPC HTTP ${res?.status ?? "?"} from ${redacted}`, { network: !res || res.status >= 500 || res.status === 429 });
-        const text = await res.text();
+        const text = maxResponseBytes === null ? await res.text() : await readBodyCapped(res, maxResponseBytes);
         try {
           return JSON.parse(text);
         } catch {
           throw new RpcTransportError(`RPC non-JSON response from ${redacted}`, { network: true });
         }
       } catch (e) {
+        if (e instanceof SafetyError && e.code === "RPC_RESPONSE_TOO_LARGE") throw e; // an answer: never re-read
         last = e instanceof RpcTransportError ? e : new RpcTransportError(`RPC request to ${redacted} failed: ${errText(e, 120)}`, { network: true });
         if (attempt < retries) await sleep(retryDelayMs);
       }
