@@ -500,11 +500,12 @@ def test_property_sweep_faults_crashes_and_switches(tmp_path, seed):
     _scenario(seed, tmp_path)
 
 
-@pytest.mark.parametrize("seed", [16, 114, 144, 266, 366])
+@pytest.mark.parametrize("seed", [114, 144, 266, 366])
 def test_property_sweep_regressions(tmp_path, seed):
-    """Seeds a wider local sweep (300 seeds x 60 passes) once failed on: a clip starting from a dust residual (16), and FLATTEN leaving
-    a real short beside a dust spot (114, 144, 266, 366). Kept at their original length."""
-    _scenario(seed, tmp_path, n_passes=60 if seed != 16 else 40)
+    """Seeds a wider local sweep (300 seeds x 60 passes) once failed on: a clip starting from a dust residual (seed 16, 40 passes: it is
+    one of the 24 seeds of test_property_sweep_faults_crashes_and_switches above, run identically there), and FLATTEN leaving a real
+    short beside a dust spot (114, 144, 266, 366). Kept at their original length."""
+    _scenario(seed, tmp_path, n_passes=60)
 
 
 # ------------------------------------------------------------------------------------------------ WS book cache (PR #5)

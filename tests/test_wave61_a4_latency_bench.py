@@ -108,8 +108,10 @@ def test_fast_mode_structure_and_budget(fast_report):
     r = fast_report
     assert r["schema"] == LB.SCHEMA and r["mode"] == "fast" and r["live_order_capable"] is False
     assert [p["path"] for p in r["paths"]] == list(LB.PATH_NAMES)
-    # a few seconds locally; the Linux Fast Gate runs this beside ~110 suites on parallel workers (55 s seen, W65 #637)
-    ceiling = 120 if (os.environ.get("CI") or os.environ.get("PYTEST_XDIST_WORKER")) else 30
+    # a few seconds locally; the Linux Fast Gate runs this beside ~110 suites on parallel workers (55 s seen, W65 #637). A wall-clock
+    # budget on a shared runner is a flake source, so on CI/xdist this only catches a hang (the bench's own stage timings are the
+    # measurement; w68's ratchets pin allocation, not time).
+    ceiling = 300 if (os.environ.get("CI") or os.environ.get("PYTEST_XDIST_WORKER")) else 30
     assert r["elapsed_s"] < ceiling, f"fast mode took {r['elapsed_s']} s (budget: a few seconds; {ceiling} s ceiling here)"
     ran = [p for p in r["paths"] if not p.get("skipped")]
     assert {p["path"] for p in ran} >= {"envelope", "rust_kernels", "binance", "okx", "bybit", "deribit", "solana_jito", "sui_ptb"}
