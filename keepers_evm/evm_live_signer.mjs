@@ -1603,6 +1603,18 @@ export function parseUrlList(raw) {
 export const DEFAULT_BUNDLE_BLOCKS = 1;
 
 /**
+ * OEV P4: why one eth_sendBundle element may not be sent, or null. eth_sendBundle carries signed raw transactions only;
+ * a `{hash}` reference (or a bare 32-byte hash) to a transaction the bundle does not carry is valid only in MEV-Share
+ * mev_sendBundle (submitBackrunBundle), never in eth_sendBundle.
+ */
+export function ethSendBundleTxProblem(tx) {
+  if (tx && typeof tx === "object" && Object.hasOwn(tx, "hash")) return "BUNDLE_HASH_NEEDS_MEVSHARE";
+  if (typeof tx !== "string" || !HEX_RE.test(tx) || tx.length <= 4) return "BUNDLE_TX_NOT_RAW";
+  if (HASH_RE.test(tx)) return "BUNDLE_HASH_NEEDS_MEVSHARE";
+  return null;
+}
+
+/**
  * The submission plane of one chain. mode "relays": the signed transaction goes ONLY to private builders
  * (eth_sendBundle per target block head+1..head+bundleBlocks, eth_sendPrivateTransaction with maxBlockNumber,
  * eth_sendPrivateRawTransaction, or a builder's private eth_sendRawTransaction), each request carrying
@@ -1654,9 +1666,13 @@ export function createSubmitter({
     const targetBlocks = Array.from({ length: blocks }, (_, i) => head + 1n + BigInt(i));
     const maxBlockNumber = head + BigInt(blocks);
     const attempts = [];
+    const bundleProblem = ethSendBundleTxProblem(rawTx);
     if (mode === "relays") {
       for (const r of relays) {
-        if (r.method === "eth_sendBundle") {
+        if (r.method === "eth_sendBundle" && bundleProblem) {
+          // OEV P4: refused before any I/O (only mev_sendBundle may reference a transaction it does not carry)
+          attempts.push({ name: r.name, endpoint: r.endpoint, method: r.method, ok: false, code: bundleProblem });
+        } else if (r.method === "eth_sendBundle") {
           for (const b of targetBlocks) {
             attempts.push((async () => {
               try {
@@ -1709,6 +1725,129 @@ export function createSubmitter({
     endpoints: mode === "relays" ? relays.map((r) => `${r.name}:${r.endpoint}`) : seq.map(redactUrl),
     submit,
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// OEV P4: MEV-Share backrun bundles (mev_sendBundle v0.1), DISARMED unless <armedKey>=1 AND <PREFIX>_BACKRUN_BUNDLE_ARMED=1
+// Sources: docs.flashbots.net/flashbots-auction/advanced/rpc-endpoint (mev_sendBundle, X-Flashbots-Signature),
+// docs.flashbots.net/flashbots-mev-share/searchers/understanding-bundles ({hash} bodies may not use `privacy`),
+// docs.flashbots.net/flashbots-mev-share/searchers/sending-bundles (one backrun tx per bundle since 2025-10-20).
+// ---------------------------------------------------------------------------------------------------------------
+/** Pinned submit endpoint (the Chainlink SVR searcher guide and the rpc-endpoint page; never configurable). */
+export const MEVSHARE_RELAY_URL = "https://relay.flashbots.net";
+export const MEVSHARE_CHAIN_ID = 1;
+export const MEVSHARE_BUNDLE_VERSION = "v0.1";
+/** block..maxBlock covers at most this many blocks (the Chainlink SVR sample targets the next 1-4 blocks). */
+export const MEVSHARE_MAX_BLOCK_SPAN = 4n;
+export const BACKRUN_BUNDLE_KIND = "MEVSHARE_BACKRUN";
+
+/** Deterministic bundle id: keccak256(targetTxHash || ourTxHash || uint256(block)). */
+export function backrunBundleId(targetTxHash, ourTxHash, block) {
+  return keccak256Hex(concatBytes(hexToBytes(lc(targetTxHash)), hexToBytes(lc(ourTxHash)), bigintToBytes(BigInt(block), 32)));
+}
+
+/** The exact mev_sendBundle params: the target first, our ONE signed tx after it (backrun only); no privacy, no validity. */
+export function mevShareBackrunParams({ targetTxHash, rawTx, block, maxBlock }) {
+  return {
+    version: MEVSHARE_BUNDLE_VERSION,
+    inclusion: { block: toQuantity(block), maxBlock: toQuantity(maxBlock) },
+    body: [{ hash: lc(targetTxHash) }, { tx: lc(rawTx), canRevert: false }],
+  };
+}
+
+/** Owner-set per-transaction bid cap of a bundle-only tx (integer wei; unset = 0, and 0 refuses every bundle). */
+export function bundleOnlyMaxBidWei(env, prefix, chainId) {
+  const raw = String(env?.[`${prefix}_BUNDLE_ONLY_MAX_BID_WEI_${chainId}`] ?? "").trim();
+  if (!raw) return 0n;
+  if (!/^\d{1,30}$/.test(raw)) throw new LiveSignerError("CONFIG_INVALID", `${prefix}_BUNDLE_ONLY_MAX_BID_WEI_${chainId} must be an integer (wei)`);
+  return BigInt(raw);
+}
+
+/**
+ * submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock, headBlock, coinbaseBidWei = 0n }): every check runs
+ * before any I/O and refuses by throwing LiveSignerError (nothing journaled, nothing sent): both arming flags read at
+ * call time, HALT probe, chain 1 only, a 32-byte target hash, a strict type-2 rawTx on chain 1 that is not the target,
+ * the reputation key never the tx sender, block > headBlock and a <= 4-block window, bid = gasLimit x maxPriorityFee +
+ * coinbaseBidWei <= <PREFIX>_BUNDLE_ONLY_MAX_BID_WEI_<chainId> (> 0), and the base-fee part gasLimit x (maxFee -
+ * priority) <= maxTxCostWei (the residual exposure if the tx ever landed alone). Then lookup first: the same bundle
+ * id after a restart is BACKRUN_ALREADY_SENT, any other unresolved record blocks; the journal record is durable BEFORE
+ * the one signed POST. A failed or unanswered send counts as spent: the record stays until reconciled, never resent.
+ */
+export function createBackrunBundleSubmitter({
+  env, prefix, armedKey, chainId, authSigner, journal, maxTxCostWei, haltFiles, fetchImpl = globalThis.fetch, timeoutMs = 2_500,
+  fsImpl = fs, now = () => Date.now(),
+}) {
+  if (!authSigner || typeof authSigner.signPersonalMessage !== "function" || !isValidAddress(authSigner.address)) {
+    throw new LiveSignerError("NO_RELAY_AUTH", "mev_sendBundle needs the dedicated X-Flashbots-Signature reputation key");
+  }
+  if (!journal || ["load", "record", "blockReason", "write", "update"].some((k) => typeof journal[k] !== "function")) {
+    throw new LiveSignerError("CONFIG_INVALID", "a pending journal is required");
+  }
+  if (!Array.isArray(haltFiles)) throw new LiveSignerError("CONFIG_INVALID", "haltFiles must be a list");
+  if (typeof maxTxCostWei !== "bigint" || maxTxCostWei <= 0n) throw new LiveSignerError("CONFIG_INVALID", "maxTxCostWei must be a positive BigInt");
+  if (!/^[A-Z][A-Z0-9_]{0,31}$/.test(String(prefix)) || typeof armedKey !== "string" || !armedKey) throw new LiveSignerError("CONFIG_INVALID", "prefix and armedKey");
+  const P = prefix;
+  const refuse = (code, msg) => { throw new LiveSignerError(code, msg); };
+  let id = 1;
+
+  async function submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock, headBlock, coinbaseBidWei = 0n } = {}) {
+    if (env?.[armedKey] !== "1" || env?.[`${P}_BACKRUN_BUNDLE_ARMED`] !== "1") {
+      refuse("BACKRUN_BUNDLE_DISARMED", `${armedKey} and ${P}_BACKRUN_BUNDLE_ARMED must both be 1`);
+    }
+    const halt = probeHalt(haltFiles, { fsImpl });
+    if (halt.halted) refuse("HALTED", halt.reason);
+    if (chainId !== MEVSHARE_CHAIN_ID) refuse("MEVSHARE_CHAIN_UNSUPPORTED", `chain ${chainId}`);
+    if (typeof targetTxHash !== "string" || !HASH_RE.test(targetTxHash) || /^0x0{64}$/.test(targetTxHash)) {
+      refuse("BACKRUN_TARGET_HASH_INVALID", "the target must be a non-zero 32-byte transaction hash");
+    }
+    if (typeof rawTx !== "string" || !HEX_RE.test(rawTx)) refuse("BACKRUN_TX_INVALID", "rawTx must be signed 0x hex");
+    let parsed;
+    try {
+      parsed = parseSignedEip1559(rawTx);
+    } catch (err) {
+      refuse("BACKRUN_TX_INVALID", err?.code ?? "unparseable");
+    }
+    const t = parsed.tx;
+    const target = lc(targetTxHash);
+    if (t.chainId !== BigInt(MEVSHARE_CHAIN_ID)) refuse("BACKRUN_TX_CHAIN_MISMATCH", `tx chain ${t.chainId}`);
+    if (lc(parsed.hash) === target) refuse("BACKRUN_TARGET_IS_OURS", "the target must be another transaction");
+    if (lc(parsed.from) === lc(authSigner.address)) refuse("RELAY_AUTH_IS_FUNDS_KEY", "the reputation key must never sign transactions");
+    for (const [n, v] of [["block", block], ["maxBlock", maxBlock], ["headBlock", headBlock], ["coinbaseBidWei", coinbaseBidWei]]) {
+      if (typeof v !== "bigint" || v < 0n) refuse("BACKRUN_INPUT_INVALID", `${n} must be a non-negative BigInt`);
+    }
+    if (block <= headBlock) refuse("BACKRUN_TARGET_BLOCK_STALE", `block ${block} <= head ${headBlock}`);
+    if (maxBlock < block || maxBlock - block >= MEVSHARE_MAX_BLOCK_SPAN) refuse("BACKRUN_BLOCK_WINDOW_INVALID", `${block}..${maxBlock}`);
+    const cap = bundleOnlyMaxBidWei(env, P, chainId);
+    const bidWei = t.gasLimit * t.maxPriorityFeePerGas + coinbaseBidWei;
+    if (cap === 0n) refuse("BUNDLE_BID_CAP_ZERO", `${P}_BUNDLE_ONLY_MAX_BID_WEI_${chainId} is 0 (owner-set; ships 0)`);
+    if (bidWei > cap) refuse("BUNDLE_BID_ABOVE_CAP", `bid ${bidWei} > cap ${cap}`);
+    if (t.gasLimit * (t.maxFeePerGas - t.maxPriorityFeePerGas) > maxTxCostWei) refuse("TX_COST_ABOVE_CAP", "base-fee exposure above maxTxCostWei");
+    const ourHash = lc(parsed.hash);
+    const bundleId = backrunBundleId(target, ourHash, block);
+    journal.load();
+    if (journal.record()?.bundleId === bundleId) refuse("BACKRUN_ALREADY_SENT", bundleId);
+    const blocked = journal.blockReason();
+    if (blocked) refuse("BACKRUN_JOURNAL_BLOCKED", blocked);
+    const ok = journal.write({
+      hash: ourHash, nonce: Number(t.nonce), from: parsed.from, chainId, kind: BACKRUN_BUNDLE_KIND, bundleId, targetTxHash: target,
+      block: block.toString(), maxBlock: maxBlock.toString(), bidWei: bidWei.toString(), journaledAtMs: now(), status: "SENDING",
+    });
+    if (!ok) refuse("JOURNAL_WRITE_FAILED", "nothing was sent");
+    const body = JSON.stringify({ jsonrpc: "2.0", id: id++, method: "mev_sendBundle", params: [mevShareBackrunParams({ targetTxHash: target, rawTx, block, maxBlock })] });
+    let outcome;
+    try {
+      const out = await postJson(MEVSHARE_RELAY_URL, body, { fetchImpl, timeoutMs, headers: { "X-Flashbots-Signature": flashbotsSignatureHeader(authSigner, body) } });
+      if (out?.error) throw new LiveSignerError("RELAY_ERROR", sanitizeText(out.error.message ?? "rpc error"));
+      const bh = out?.result?.bundleHash;
+      outcome = typeof bh === "string" && HASH_RE.test(bh) ? { ok: true, bundleHash: lc(bh) } : { ok: false, code: "BUNDLE_HASH_MISSING" };
+    } catch (err) {
+      outcome = { ok: false, code: submitErrorCode(err) };
+    }
+    journal.update({ status: outcome.ok ? "SENT" : "SEND_FAILED", ...(outcome.ok ? { bundleHash: outcome.bundleHash } : { code: outcome.code }) });
+    return Object.freeze({ ...outcome, bundleId, txHash: ourHash, targetTxHash: target, block, maxBlock, bidWei, endpoint: MEVSHARE_RELAY_URL });
+  }
+
+  return Object.freeze({ chainId, endpoint: MEVSHARE_RELAY_URL, capabilities: Object.freeze({ backrunBundle: true }), submitBackrunBundle });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

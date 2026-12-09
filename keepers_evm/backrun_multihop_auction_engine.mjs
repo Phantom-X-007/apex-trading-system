@@ -1254,7 +1254,8 @@ export function validateBuilderEndpoint(builder) {
 /**
  * Per-builder payload plans for one backrun bundle. Scans every caller input for secret-like fields, re-checks I11
  * for the bundle, builds an idempotent client id from the canonical (sorted-key, lowercase-hash) bundle content, and
- * returns DISARMED plans (our tx is an unsigned plan reference, never signed here).
+ * returns DISARMED plans (our tx is an unsigned plan reference, never signed here). Only the mev-share builder gets a
+ * payload (mev_sendBundle); every other builder is REFUSED with BUNDLE_HASH_NEEDS_MEVSHARE (OEV P4).
  */
 export function buildMultiBuilderFanoutPlan({ bundle, builders, targetBlock, bidSplit = null, maxBlocks = 1n }) {
   assertNoSecretFields(bundle, "bundle");
@@ -1276,24 +1277,19 @@ export function buildMultiBuilderFanoutPlan({ bundle, builders, targetBlock, bid
   const planRef = `plan-${sha256Hex(stableJson(bundle.txs[1].plan)).slice(0, 32)}`;
   const clientId = `apexbr-${sha256Hex(`${targetHash}|${planRef}|${block}`).slice(0, 32)}`;
   const plans = endpoints.map((ep) => {
-    const payload = ep.name === "mev-share"
-      ? {
-        method: "mev_sendBundle",
-        params: [{
-          version: "v0.1",
-          inclusion: { block: `0x${block.toString(16)}`, maxBlock: `0x${(block + span - 1n).toString(16)}` },
-          body: [{ hash: targetHash }, { unsignedPlanRef: planRef, canRevert: false }],
-        }],
-      }
-      : {
-        method: "eth_sendBundle",
-        params: [{
-          txs: [{ hash: targetHash }, { unsignedPlanRef: planRef }],
-          blockNumber: `0x${block.toString(16)}`,
-          revertingTxHashes: [],
-          replacementUuid: clientId,
-        }],
-      };
+    // OEV P4: eth_sendBundle carries signed raw transactions only, so a bundle that references the target by {hash}
+    // goes ONLY through MEV-Share mev_sendBundle; every other builder gets no payload (REFUSED), never a {hash} entry.
+    if (ep.name !== "mev-share") {
+      return Object.freeze({ builder: ep.name, url: ep.url, host: ep.host, clientId, payload: null, dispatch: "REFUSED", refusal: "BUNDLE_HASH_NEEDS_MEVSHARE" });
+    }
+    const payload = {
+      method: "mev_sendBundle",
+      params: [{
+        version: "v0.1",
+        inclusion: { block: `0x${block.toString(16)}`, maxBlock: `0x${(block + span - 1n).toString(16)}` },
+        body: [{ hash: targetHash }, { unsignedPlanRef: planRef, canRevert: false }],
+      }],
+    };
     // Every per-builder bundle keeps the exact [target, ours] order.
     assertBackrunOnlyOrder(bundle);
     return Object.freeze({ builder: ep.name, url: ep.url, host: ep.host, clientId, payload, dispatch: "DISARMED" });
