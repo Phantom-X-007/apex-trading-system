@@ -35,7 +35,7 @@ export const REFUSAL = Object.freeze(Object.fromEntries([
   "FRAME_TOO_LARGE", "MALFORMED_JSON", "MALFORMED_ENVELOPE", "UNKNOWN_METHOD", "UNKNOWN_RESPONSE", "UNKNOWN_TYPE", "RPC_ERROR",
   "NOT_SUBSCRIBED", "SUBSCRIPTION_MISMATCH", "UNKNOWN_FIELD", "MISSING_FIELD", "BAD_FIELD", "BAD_AUCTION_ID", "CHAIN_NOT_PINNED",
   "ATLAS_MISMATCH", "CONTROL_MISMATCH", "DAPP_MISMATCH", "HINTS_MISSING", "BAD_HINT", "STALE_DEADLINE", "STALE_SOCKET",
-  "STREAM_STALE", "DUPLICATE_AUCTION", "NOT_CHECKSUMMED",
+  "STREAM_STALE", "DUPLICATE_AUCTION", "BELOW_DEDUP_FLOOR", "NOT_CHECKSUMMED",
 ].map((k) => [k, k])));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -154,14 +154,28 @@ export async function queryAtlasResult(params, { fetchImpl = globalThis.fetch, t
 
 const pct = (arr, p) => { if (arr.length === 0) return null; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))]; };
 
-/** WS client: reconnect with capped backoff, data-silence staleness, bounded dedup + latency rings. Sends SUBSCRIBE_FRAME only. */
+/** WS client: reconnect with capped backoff, data-silence staleness, bounded dedup + latency rings. Sends SUBSCRIBE_FRAME only.
+ *
+ * Socket ownership: exactly one socket is current (`ws`). A socket stops being current in one place (`retire`), which
+ * clears the subscription and schedules the single reconnect; it never waits for that socket's close event (a half-open
+ * peer may never send one). A retired socket's late open, frames, error or close can then neither deliver an auction,
+ * resubscribe, clear a stall nor schedule a second reconnect.
+ *
+ * Dedup (at most once per auction_id per client, across reconnects, bounded memory): ids are kept per pinned chain up to
+ * `seenCap` each; beyond that the LOWEST deadline is evicted and becomes that chain's floor. An auction at or below its
+ * chain's floor can no longer be proven unseen, so it is refused BELOW_DEDUP_FLOOR (a live auction's deadline is near
+ * head, far above the floor of the seenCap-th older deadline). */
 export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = globalThis.WebSocket, onAuction = () => {}, onRefusal = () => {},
   headBlock = null, now = Date.now, reconnectDelayMs = 1_000, maxReconnectDelayMs = 30_000, staleAfterMs = 120_000,
   maxFrameBytes = 262_144, seenCap = 4_096, latencyCap = 2_048 } = {}) {
   if (typeof WebSocketImpl !== "function") throw new TypeError("WebSocketImpl required");
+  for (const [k, v] of Object.entries({ reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap })) {
+    if (!Number.isSafeInteger(v) || v < 1) throw new RangeError(`${k} must be a positive integer`);
+  }
+  if (maxReconnectDelayMs < reconnectDelayMs) throw new RangeError("maxReconnectDelayMs must be >= reconnectDelayMs");
   let ws = null; let subscriptionId = null; let closed = false; let retries = 0; let timer = null;
   let lastFrameMs = null; let aliveMs = now(); let stale = false; // aliveMs: last frame proving a live subscription
-  const seen = new Map(); const parseUs = []; const lagMs = [];
+  const seen = new Map(); const seenPerChain = new Map(); const dedupFloor = new Map(); const parseUs = []; const lagMs = [];
   const st = { frames: 0, auctions: 0, duplicates: 0, connects: 0, closes: 0, errors: 0, refusals: {} };
   const countRefusal = (r) => { st.refusals[r.code] = (st.refusals[r.code] ?? 0) + 1; onRefusal(r); };
   const ring = (arr, v, cap) => { arr.push(v); if (arr.length > cap) arr.shift(); };
@@ -171,8 +185,15 @@ export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = g
     timer = setTimeout(() => { timer = null; connect(); }, delay);
     timer.unref?.();
   }
+  /** The only way a socket stops being current. Idempotent; a no-op for a socket that is not current. */
+  function retire(sock, { reconnect = true } = {}) {
+    if (sock === null || sock !== ws) return;
+    ws = null; subscriptionId = null;
+    try { sock.close(); } catch { /* already closing */ }
+    if (reconnect) schedule();
+  }
   function connect() {
-    if (closed) return;
+    if (closed || ws !== null) return;
     subscriptionId = null; aliveMs = now(); stale = false;
     let sock;
     try { sock = new WebSocketImpl(url); } catch { st.errors++; schedule(); return; }
@@ -181,6 +202,15 @@ export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = g
     sock.onerror = () => { st.errors++; };
     sock.onclose = () => { st.closes++; if (sock !== ws) return; ws = null; subscriptionId = null; schedule(); };
     sock.onmessage = (ev) => handleFrame(sock, ev && typeof ev === "object" && "data" in ev ? ev.data : ev);
+  }
+  function remember(a) {
+    seen.set(a.auctionId, { chainId: a.chainId, deadline: a.deadline });
+    const n = (seenPerChain.get(a.chainId) ?? 0) + 1;
+    if (n <= seenCap) { seenPerChain.set(a.chainId, n); return; }
+    let lowId = null; let low = null;
+    for (const [id, e] of seen) if (e.chainId === a.chainId && (low === null || e.deadline < low)) { lowId = id; low = e.deadline; }
+    seen.delete(lowId); seenPerChain.set(a.chainId, n - 1);
+    if (!dedupFloor.has(a.chainId) || low > dedupFloor.get(a.chainId)) dedupFloor.set(a.chainId, low);
   }
   function handleFrame(sock, raw) {
     if (closed) return;
@@ -193,23 +223,28 @@ export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = g
     if (!r.ok) { countRefusal(r); return; }
     if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; } return; }
     if (seen.has(r.auctionId)) { st.duplicates++; countRefusal(refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId)); return; }
-    seen.set(r.auctionId, recvMs);
-    if (seen.size > seenCap) seen.delete(seen.keys().next().value);
+    const floor = dedupFloor.get(r.chainId);
+    if (floor !== undefined && r.deadline <= floor) {
+      st.duplicates++; countRefusal(refuse(REFUSAL.BELOW_DEDUP_FLOOR, `${r.auctionId} deadline ${r.deadline} <= ${floor}`)); return;
+    }
+    remember(r);
     st.auctions++;
     if (r.reportTimestamp !== null) ring(lagMs, recvMs - r.reportTimestamp * 1_000, latencyCap);
     onAuction(Object.freeze({ ...r, recvMs }));
   }
-  /** No live-subscription frame for staleAfterMs (silence, garbage or no ack): STREAM_STALE, and the socket is dropped to reconnect. */
+  /** No live-subscription frame for staleAfterMs (silence, garbage or no ack): STREAM_STALE once per stall, and the socket
+   * is retired and replaced at once (not on its close event). Each new connection gets a fresh window. */
   function checkStale() {
-    if (now() - aliveMs <= staleAfterMs) return Object.freeze({ ok: true });
-    if (!stale) { stale = true; countRefusal(refuse(REFUSAL.STREAM_STALE, `${now() - aliveMs} ms`)); try { ws?.close(); } catch { /* ignore */ } }
+    if (closed || now() - aliveMs <= staleAfterMs) return Object.freeze({ ok: true });
+    if (!stale) { stale = true; countRefusal(refuse(REFUSAL.STREAM_STALE, `${now() - aliveMs} ms`)); retire(ws); }
     return refuse(REFUSAL.STREAM_STALE);
   }
   connect();
   return Object.freeze({
     checkStale,
-    close() { closed = true; if (timer) clearTimeout(timer); try { ws?.close(); } catch { /* ignore */ } },
+    close() { closed = true; if (timer) clearTimeout(timer); timer = null; retire(ws, { reconnect: false }); },
     stats: () => ({ ...st, refusals: { ...st.refusals }, subscribed: subscriptionId !== null, stale, lastFrameMs, seen: seen.size,
+      dedupFloor: Object.fromEntries([...dedupFloor].map(([c, d]) => [c, d.toString()])),
       parseUsP50: pct(parseUs, 50), parseUsP99: pct(parseUs, 99), reportLagMsP50: pct(lagMs, 50), reportLagMsP99: pct(lagMs, 99) }),
   });
 }
@@ -222,6 +257,9 @@ export function startAtlasShadow({ env = process.env, stateDir = null, maxJsonlB
   const flag = env.KEEPER_ATLAS_SHADOW ?? "0";
   if (flag !== "0" && flag !== "1" && flag !== "") throw new RangeError("KEEPER_ATLAS_SHADOW must be 0 or 1");
   if (flag !== "1") return Object.freeze({ active: false, close: () => {}, stats: () => null });
+  for (const [k, v] of Object.entries({ maxJsonlBytes, statusEveryMs })) {
+    if (!Number.isSafeInteger(v) || v < 1) throw new RangeError(`${k} must be a positive integer`); // NaN: no rotation / 1 ms loop
+  }
   const dir = path.resolve(stateDir || env.KEEPER_STATE_DIR || DEFAULT_STATE_DIR);
   fs.mkdirSync(dir, { recursive: true });
   const logPath = path.join(dir, "atlas_svr_shadow.jsonl");

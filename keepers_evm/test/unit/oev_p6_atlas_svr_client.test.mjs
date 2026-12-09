@@ -236,7 +236,7 @@ test("stall => STREAM_STALE refusal, socket dropped and replaced; silence alone,
   c.close();
 });
 
-test("bounded: dedup set evicts the oldest auction id beyond its cap", () => {
+test("bounded: dedup set evicts the lowest-deadline auction id beyond its per-chain cap", () => {
   FakeWs.all = [];
   const got = [];
   const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, onAuction: (a) => got.push(a.auctionId), seenCap: 2 });
@@ -324,4 +324,161 @@ test("latency: parse p99 of captured frames is inside the 30 ms receipt->decoded
   const p50 = us[Math.floor(us.length * 0.5)]; const p99 = us[Math.floor(us.length * 0.99)];
   console.log(`atlas parse latency over ${us.length} parses: p50 ${p50.toFixed(1)} us, p99 ${p99.toFixed(1)} us`);
   assert.ok(p99 < 30_000, `p99 ${p99} us`);
+});
+
+// ---- Round 2: reproductions for the cut-off Codex review (each failed on head caf2dc37 before the fix) ----
+
+/** A half-open socket: close() is accepted but the close event never arrives (dead peer, no TCP FIN). */
+class HalfOpenWs extends FakeWs {
+  close() { this.closed = true; this.closeCalls = (this.closeCalls ?? 0) + 1; }
+  late() { this.onclose?.({ code: 1006 }); }
+}
+const auctionFrame = (id, subscription = SUB, deadlineDelta = 0n) => edit(BASE[0], (r, u, m) => {
+  r.auction_id = id; m.params.subscription = subscription;
+  if (deadlineDelta !== 0n) u.deadline = `0x${(BigInt(u.deadline) + deadlineDelta).toString(16)}`;
+});
+const uuid = (n) => `${n.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
+const SUB2 = "11111111-2222-4333-8444-555555555555";
+const ack = (id) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: id });
+
+test("R2 stale socket: a stall replaces a half-open socket without waiting for its close event", async () => {
+  FakeWs.all = [];
+  let t = 1_000_000;
+  const got = []; const refused = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2,
+    onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
+  const s1 = FakeWs.all[0];
+  s1.open(); s1.msg(ACK.raw);
+  t += 61_000;
+  assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE);
+  assert.equal(s1.closeCalls, 1, "the stale socket is closed");
+  await tick(20);
+  assert.equal(FakeWs.all.length, 2, "reconnected although the stale socket never fired close");
+  assert.equal(c.stats().subscribed, false, "the old subscription id is gone with the old socket");
+  // The stale socket keeps talking after it was replaced: none of it may count as live data.
+  s1.open();
+  s1.msg(auctionFrame(uuid(1)));
+  assert.deepEqual(got, [], "a late auction on the replaced socket is never delivered");
+  assert.equal(refused.at(-1), REFUSAL.STALE_SOCKET);
+  assert.deepEqual(s1.sent, [SUBSCRIBE_FRAME], "a late open on the replaced socket does not resubscribe it");
+  s1.late();
+  await tick(20);
+  assert.equal(FakeWs.all.length, 2, "the replaced socket's late close schedules no second reconnect");
+  const s2 = FakeWs.all[1];
+  s2.open(); s2.msg(ack(SUB2)); s2.msg(auctionFrame(uuid(1), SUB2));
+  assert.deepEqual(got, [uuid(1)], "the current socket delivers");
+  c.close();
+});
+
+test("R2 stale socket: a stall that outlives one reconnect is detected again (not latched after the first)", async () => {
+  FakeWs.all = [];
+  let t = 1_000_000;
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2 });
+  FakeWs.all[0].open();
+  for (let i = 1; i <= 3; i++) {
+    t += 61_000;
+    assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE);
+    await tick(15);
+    assert.equal(FakeWs.all.length, i + 1, `stall ${i} replaced the socket`);
+    assert.equal(FakeWs.all[i - 1].closeCalls, 1);
+  }
+  assert.equal(c.stats().refusals.STREAM_STALE, 3);
+  c.close();
+});
+
+test("R2 duplicate row: an auction id evicted from the dedup set and replayed after reconnect is never emitted twice", async () => {
+  FakeWs.all = [];
+  const got = []; const refused = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, seenCap: 2, reconnectDelayMs: 1, maxReconnectDelayMs: 2,
+    onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
+  const s1 = FakeWs.all[0];
+  s1.open(); s1.msg(ACK.raw);
+  for (let i = 1; i <= 4; i++) s1.msg(auctionFrame(uuid(i), SUB, BigInt(i))); // later ids carry later deadlines
+  assert.equal(c.stats().seen, 2, "memory stays bounded");
+  s1.serverClose();
+  await tick(15);
+  const s2 = FakeWs.all.at(-1);
+  s2.open(); s2.msg(ack(SUB2));
+  for (let i = 1; i <= 4; i++) s2.msg(auctionFrame(uuid(i), SUB2, BigInt(i))); // the server replays its open auctions
+  assert.deepEqual(got, [1, 2, 3, 4].map(uuid), "each auction id once per process");
+  assert.equal(refused.filter((x) => x === REFUSAL.DUPLICATE_AUCTION || x === REFUSAL.BELOW_DEDUP_FLOOR).length, 4);
+  s2.msg(auctionFrame(uuid(9), SUB2, 9n));
+  assert.equal(got.at(-1), uuid(9), "a genuinely new auction above the floor still flows");
+  c.close();
+});
+
+test("R2 duplicate row: eviction is by deadline per chain, so a busy chain never pushes the other chain's ids out", () => {
+  FakeWs.all = [];
+  const got = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, seenCap: 2, onAuction: (a) => got.push(a.auctionId) });
+  const s = FakeWs.all[0];
+  s.open(); s.msg(ACK.raw);
+  const arbId = uuid(100);
+  s.msg(edit(ARB[0], (r) => { r.auction_id = arbId; }));
+  for (let i = 1; i <= 5; i++) s.msg(auctionFrame(uuid(i), SUB, BigInt(i)));
+  s.msg(edit(ARB[0], (r) => { r.auction_id = arbId; }));
+  assert.equal(got.filter((x) => x === arbId).length, 1);
+  // Out-of-order arrival: the lowest deadline is evicted, not the oldest insertion.
+  s.msg(auctionFrame(uuid(50), SUB, 50n)); s.msg(auctionFrame(uuid(40), SUB, 40n));
+  s.msg(auctionFrame(uuid(45), SUB, 45n)); // evicts deadline+40 (lowest), keeps +45 and +50
+  s.msg(auctionFrame(uuid(50), SUB, 50n));
+  s.msg(auctionFrame(uuid(40), SUB, 40n));
+  assert.equal(got.filter((x) => x === uuid(50)).length, 1);
+  assert.equal(got.filter((x) => x === uuid(40)).length, 1);
+  c.close();
+});
+
+test("R2 duplicate row: the shadow JSONL holds each auction id once across reconnects", async () => {
+  FakeWs.all = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-shadow-r2-"));
+  const s = startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: dir, WebSocketImpl: FakeWs, statusEveryMs: 60_000,
+    seenCap: 2, reconnectDelayMs: 1, maxReconnectDelayMs: 2 });
+  const w1 = FakeWs.all[0];
+  w1.open(); w1.msg(ACK.raw);
+  for (let i = 1; i <= 3; i++) w1.msg(auctionFrame(uuid(i), SUB, BigInt(i)));
+  w1.serverClose();
+  await tick(15);
+  const w2 = FakeWs.all.at(-1);
+  w2.open(); w2.msg(ack(SUB2));
+  for (let i = 1; i <= 3; i++) w2.msg(auctionFrame(uuid(i), SUB2, BigInt(i)));
+  s.close();
+  const rows = fs.readFileSync(s.logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.ev === "auction");
+  assert.deepEqual(rows.map((r) => r.auctionId), [1, 2, 3].map(uuid));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("R2 backoff: non-finite or non-positive timing / cap options are refused, never a reconnect storm", async () => {
+  for (const bad of [{ reconnectDelayMs: NaN }, { reconnectDelayMs: 0 }, { maxReconnectDelayMs: Infinity }, { reconnectDelayMs: 10, maxReconnectDelayMs: 5 },
+    { staleAfterMs: 0 }, { seenCap: 0 }, { latencyCap: -1 }, { maxFrameBytes: NaN }]) {
+    FakeWs.all = [];
+    assert.throws(() => createAtlasSvrClient({ WebSocketImpl: FakeWs, ...bad }), RangeError, JSON.stringify(bad));
+    assert.equal(FakeWs.all.length, 0, "no socket is opened on a bad config");
+  }
+});
+
+test("R2 stale socket: once declared stale, the old socket's in-flight frames are refused at once (before any close event)", () => {
+  FakeWs.all = [];
+  let t = 1_000_000;
+  const got = []; const refused = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1_000,
+    onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
+  const s1 = FakeWs.all[0];
+  s1.open(); s1.msg(ACK.raw);
+  t += 61_000;
+  assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE);
+  s1.msg(auctionFrame(uuid(7)));
+  assert.deepEqual(got, [], "the stalled socket delivered an auction after it was declared stale");
+  assert.equal(refused.at(-1), REFUSAL.STALE_SOCKET);
+  assert.equal(c.stats().stale, true, "a late frame on the dropped socket does not clear the stall");
+  c.close();
+});
+
+test("R2 file cap: a non-finite JSONL cap or status period is refused (NaN would disable rotation / spin the status writer)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-shadow-cap-"));
+  for (const bad of [{ maxJsonlBytes: NaN }, { maxJsonlBytes: 0 }, { maxJsonlBytes: Infinity }, { statusEveryMs: NaN }, { statusEveryMs: 0 }]) {
+    FakeWs.all = [];
+    assert.throws(() => startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: dir, WebSocketImpl: FakeWs, ...bad }), RangeError, JSON.stringify(bad));
+    assert.equal(FakeWs.all.length, 0, "no socket is opened on a bad config");
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
 });
