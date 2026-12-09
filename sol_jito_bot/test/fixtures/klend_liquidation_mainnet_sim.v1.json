@@ -1,7 +1,8 @@
 {
  "schema": "apex.sol_jito.klend_liquidation_mainnet_sim.v1",
- "capturedAt": "2026-12-09T03:53:52.397Z",
+ "capturedAt": "2026-12-09T13:27:03.318Z",
  "pass": true,
+ "healthyPass": true,
  "encoder": {
   "klendCommit": "c3258aaab68c1820fb0e34cab33d0d5e09ebf118",
   "idlSha256": "8227dbd383940cb42f93cee9623f2127192b988f75aa5cb8dbc477b938930c62"
@@ -18,10 +19,10 @@
  },
  "read": {
   "slots": [
-   479251792,
-   479251793
+   479412957,
+   479412957
   ],
-  "clockUnixTs": "1796788431",
+  "clockUnixTs": "1796822821",
   "obligationAddressSha256": "8eda172ac4ca34061a91254cde735dd8b9e88d10bf227d19f539fa4ed7beac46",
   "repayReserve": "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q",
   "withdrawReserve": "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59",
@@ -36,7 +37,7 @@
    ]
   },
   "liquidatable": null,
-  "reason": "OFFCHAIN_REFUSED:ORACLE_PRICE_INVALID",
+  "reason": "OFFCHAIN_REFUSED:RESERVE_STALE",
   "bfDebtToUnhealthyBp": null
  },
  "tx": {
@@ -49,7 +50,7 @@
  "results": [
   {
    "provider": "api.mainnet-beta.solana.com",
-   "contextSlot": 479251793,
+   "contextSlot": 479412957,
    "err": {
     "InstructionError": [
      6,
@@ -58,7 +59,7 @@
      }
     ]
    },
-   "unitsConsumed": 145871,
+   "unitsConsumed": 126793,
    "verdict": {
     "ok": false,
     "index": 6,
@@ -66,11 +67,11 @@
     "code": 6016,
     "name": "ObligationHealthy"
    },
-   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.190840723065570361"
+   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.20027295506633521"
   },
   {
    "provider": "solana-rpc.publicnode.com",
-   "contextSlot": 479251793,
+   "contextSlot": 479412959,
    "err": {
     "InstructionError": [
      6,
@@ -79,7 +80,7 @@
      }
     ]
    },
-   "unitsConsumed": 145871,
+   "unitsConsumed": 126793,
    "verdict": {
     "ok": false,
     "index": 6,
@@ -87,7 +88,86 @@
     "code": 6016,
     "name": "ObligationHealthy"
    },
-   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.190840723065570361"
+   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.20027295506633521"
   }
- ]
+ ],
+ "farmPath": {
+  "verified": false,
+  "reason": "the V2 handler returns 6016 from process_impl before refresh_farms (handler_liquidate_obligation_and_redeem_reserve_collateral.rs:54-75); farm metas checked offline only; the executor refuses farmed reserves (FARM_PATH_UNVERIFIED)"
+ },
+ "nullSentinelProof": {
+  "pass": true,
+  "candidatesWithSentinel": 357,
+  "tried": 1,
+  "reserve": "149c9aYDsPycj2VnwTQ71pqfDiLvWbBwMXzyH7QMWnhW",
+  "lendingMarket": "GjY9kg9XTSErTqAAy4ikBWBxHrh6xh9GZnpLLTY33dXe",
+  "nullSlots": [
+   "switchboardPrice",
+   "switchboardTwap",
+   "pyth"
+  ],
+  "enabledSlots": [
+   "scope"
+  ],
+  "encodedOracleMetas": [
+   "KLEND_PROGRAM_ID(None)",
+   "KLEND_PROGRAM_ID(None)",
+   "KLEND_PROGRAM_ID(None)",
+   "3NJYftD5sjVfxSnUdZ1wVML8f3aC6mp1CXCL6L7TnU8C"
+  ],
+  "fixed": [
+   {
+    "provider": "api.mainnet-beta.solana.com",
+    "contextSlot": 479412961,
+    "err": null,
+    "unitsConsumed": 18364
+   },
+   {
+    "provider": "solana-rpc.publicnode.com",
+    "contextSlot": 479412961,
+    "err": null,
+    "unitsConsumed": 18364
+   }
+  ],
+  "control": [
+   {
+    "provider": "api.mainnet-beta.solana.com",
+    "contextSlot": 479412962,
+    "err": {
+     "InstructionError": [
+      0,
+      {
+       "Custom": 6054
+      }
+     ]
+    },
+    "verdict": {
+     "ok": false,
+     "index": 0,
+     "atLiquidate": false,
+     "code": 6054,
+     "name": "InvalidPythPriceAccount"
+    }
+   },
+   {
+    "provider": "solana-rpc.publicnode.com",
+    "contextSlot": 479412963,
+    "err": {
+     "InstructionError": [
+      0,
+      {
+       "Custom": 6054
+      }
+     ]
+    },
+    "verdict": {
+     "ok": false,
+     "index": 0,
+     "atLiquidate": false,
+     "code": 6054,
+     "name": "InvalidPythPriceAccount"
+    }
+   }
+  ]
+ }
 }

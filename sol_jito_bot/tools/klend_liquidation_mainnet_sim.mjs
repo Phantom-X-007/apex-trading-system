@@ -21,17 +21,24 @@
  *    borrow, encoder, a real Jupiter route collateral -> WSOL for the simulated payer [`--jupiter URL`], flash repay, Jito tip),
  *    compiled v0 with Kamino's published Main Market table + the route's Jupiter tables, all read byte-equal on both providers
  *    (the feed quorum), size-checked by `assertKlendLiquidationTxFits`. Pass = fits 1,232 bytes and still 6016 at liquidate.
+ * 6. NULL-sentinel proof (Codex round 2): klend treats both the zero key and NULL_PUBKEY ("nu11111...") as a DISABLED oracle
+ *    slot (state/token_info.rs:234-236,271-277,309-311) and requires `None` there (:145-182). No Main Market reserve uses
+ *    the sentinel, so up to 25 KLend reserves (any market) whose slots hold it are tried: `[refresh_reserve]` from the
+ *    encoder (program-id placeholder) must succeed (err null) on both providers, and the control that passes the sentinel
+ *    itself as the account must fail with 6054 / 6055 / 6056 on both.
+ *
+ * The liquidate plan is encoded with `simulationOnlyAllowUnverifiedFarms` (read-only simulation; the executor never passes it).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 
-import { createKlendFeedRpcClient, createKlendLiquidationFeed, decodeKlendLendingMarket, decodeKlendObligation, decodeKlendReserve, evaluateKlendObligation } from "../kamino_liquidation_feed.mjs";
+import { KLEND_NULL_PUBKEY, createKlendFeedRpcClient, createKlendLiquidationFeed, decodeKlendLendingMarket, decodeKlendObligation, decodeKlendReserve, evaluateKlendObligation, klendRefreshReserveIx } from "../kamino_liquidation_feed.mjs";
 import { KLEND_LIQUIDATION_ENCODER_PROVENANCE, encodeVerifiedKlendLiquidation, klendSimulationVerdict, verifyKlendProgramAccount } from "../klend_liquidation_encoder.mjs";
 import { KAMINO_MAIN_MARKET } from "../lending_liq_scanner.mjs";
 import { SYSVAR_CLOCK_ADDRESS, decodeClock } from "../live_pool_snapshot_writer.mjs";
 import { READ_ONLY_SOL_RPC_METHODS } from "../sol_rpc_safety.mjs";
 import { DEFAULT_LIQUIDATION_COMPUTE_UNIT_LIMIT, KAMINO_MAIN_MARKET_LOOKUP_TABLE, assertKlendLiquidationTxFits, composeKlendLiquidationInstructions, createAtaIdempotentIx, createJupiterSwapClient, fetchLookupTables } from "../sol_live_executor.mjs";
-import { ANCHOR_DISCRIMINATORS, JITO_TIP_ACCOUNTS, KLEND_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, WSOL_MINT, decodePubkey, findProgramAddress, getAssociatedTokenAddress, kaminoFlashBorrowIx, kaminoFlashRepayIx, compileV0Message, encodeShortVec, serializeV0Message } from "../sol_live_tx_signer.mjs";
+import { ANCHOR_DISCRIMINATORS, JITO_TIP_ACCOUNTS, KLEND_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, WSOL_MINT, base58Encode, decodePubkey, findProgramAddress, getAssociatedTokenAddress, kaminoFlashBorrowIx, kaminoFlashRepayIx, compileV0Message, encodeShortVec, serializeV0Message } from "../sol_live_tx_signer.mjs";
 
 const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const SOL_RESERVE = "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q";
@@ -107,7 +114,7 @@ try {
 
 const liquidator = obligation.owner;
 const [debt, coll] = [reserves.get(SOL_RESERVE), reserves.get(ob0.deposits[0].reserve)];
-const enc = encodeVerifiedKlendLiquidation({ market, liquidator, obligationAddress: chosen, obligation, reserves, repayReserve: SOL_RESERVE, withdrawReserve: ob0.deposits[0].reserve, liquidityAmount: 1_000n, minReceivedLiquidityAmount: 0n });
+const enc = encodeVerifiedKlendLiquidation({ market, simulationOnlyAllowUnverifiedFarms: true, liquidator, obligationAddress: chosen, obligation, reserves, repayReserve: SOL_RESERVE, withdrawReserve: ob0.deposits[0].reserve, liquidityAmount: 1_000n, minReceivedLiquidityAmount: 0n });
 const setup = [createAtaIdempotentIx({ payer: liquidator, mint: debt.mint, tokenProgram: debt.tokenProgram }), createAtaIdempotentIx({ payer: liquidator, mint: coll.collateralMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }), createAtaIdempotentIx({ payer: liquidator, mint: coll.mint, tokenProgram: coll.tokenProgram })];
 const fullV0 = process.argv.includes("--full-v0");
 const withFlash = fullV0 || process.argv.includes("--with-flash");
@@ -138,12 +145,53 @@ const tx = Buffer.concat([encodeShortVec(1), Buffer.alloc(64), message]);
 const sims = await all("simulateTransaction", [tx.toString("base64"), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }]);
 const results = sims.map((s, i) => ({ provider: host(urls[i]), contextSlot: s.context.slot, err: s.value.err, unitsConsumed: s.value.unitsConsumed ?? null,
   verdict: klendSimulationVerdict(s.value, liquidateIndex), healthLog: (s.value.logs ?? []).find((l) => l.includes("Obligation is healthy")) ?? null }));
-const pass = results.every((r) => r.verdict.atLiquidate === true && r.verdict.code === 6016 && r.healthLog) && (!v0 || tx.length <= 1232);
+const healthyPass = results.every((r) => r.verdict.atLiquidate === true && r.verdict.code === 6016 && r.healthLog) && (!v0 || tx.length <= 1232);
+
+// 6. NULL-sentinel oracle slot proof.
+const simulate = async (ixs) => {
+  const msg = serializeV0Message(compileV0Message({ payer: liquidator, instructions: ixs, recentBlockhash: ZERO_PK }));
+  const raw = Buffer.concat([encodeShortVec(1), Buffer.alloc(64), msg]).toString("base64");
+  return all("simulateTransaction", [raw, { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }]);
+};
+const SLOT_OFF = { scope: 0, switchboardPrice: 48, switchboardTwap: 80, pyth: 112 };
+const idxNull = await rpc(urls[0], "getProgramAccounts", [KLEND_PROGRAM_ID, { encoding: "base64", commitment: "confirmed", dataSlice: { offset: 5112, length: 144 }, filters: [{ dataSize: 8624 }] }]);
+const nullCands = idxNull.filter((v) => { const b = Buffer.from(v.account.data[0], "base64"); return Object.values(SLOT_OFF).some((o) => base58Encode(b.subarray(o, o + 32)) === KLEND_NULL_PUBKEY); }).map((v) => v.pubkey).sort();
+let nullProof = { pass: false, candidatesWithSentinel: nullCands.length, tried: 0 };
+for (const addr of nullCands.slice(0, 25)) {
+  nullProof.tried++;
+  const accs = await all("getMultipleAccounts", [[addr], { encoding: "base64", commitment: "confirmed" }]);
+  const decodedR = accs.map((a) => decodeKlendReserve(acc(a.value[0])));
+  const r = decodedR[0];
+  const nullSlots = Object.entries(r.oracles).filter(([, v]) => v === KLEND_NULL_PUBKEY).map(([k]) => k);
+  let fixedIx;
+  try {
+    fixedIx = klendRefreshReserveIx(addr, r);
+  } catch {
+    continue; // not refreshable by klend's own rules (e.g. no enabled oracle) -> the encoder refuses it; try the next
+  }
+  const fixedSims = await simulate([fixedIx]);
+  if (!fixedSims.every((x) => x.value.err === null)) continue; // e.g. the reserve's own oracle price is too old right now
+  // control: the c2930e66 encoder passed the sentinel itself as the account
+  const ctrlIx = { ...fixedIx, keys: fixedIx.keys.map((k, i) => (i >= 2 && i <= 5 ? { ...k, pubkey: [r.oracles.pyth, r.oracles.switchboardPrice, r.oracles.switchboardTwap, r.oracles.scope][i - 2] === KLEND_NULL_PUBKEY ? KLEND_NULL_PUBKEY : k.pubkey } : k)) };
+  const ctrlSims = await simulate([ctrlIx]);
+  const ctrl = ctrlSims.map((x) => klendSimulationVerdict(x.value, null));
+  nullProof = {
+    pass: ctrl.every((v) => [6054, 6055, 6056].includes(v.code)),
+    candidatesWithSentinel: nullCands.length, tried: nullProof.tried, reserve: addr, lendingMarket: r.lendingMarket, nullSlots,
+    enabledSlots: Object.entries(r.oracles).filter(([, v]) => v !== KLEND_NULL_PUBKEY && v !== ZERO_PK).map(([k]) => k),
+    encodedOracleMetas: fixedIx.keys.slice(2, 6).map((k) => (k.pubkey === KLEND_PROGRAM_ID ? "KLEND_PROGRAM_ID(None)" : k.pubkey)),
+    fixed: fixedSims.map((x, i) => ({ provider: host(urls[i]), contextSlot: x.context.slot, err: x.value.err, unitsConsumed: x.value.unitsConsumed ?? null })),
+    control: ctrlSims.map((x, i) => ({ provider: host(urls[i]), contextSlot: x.context.slot, err: x.value.err, verdict: ctrl[i] })),
+  };
+  break;
+}
+const pass = healthyPass && nullProof.pass;
 
 const evidence = {
   schema: "apex.sol_jito.klend_liquidation_mainnet_sim.v1",
   capturedAt: new Date().toISOString(),
   pass,
+  healthyPass,
   encoder: { klendCommit: KLEND_LIQUIDATION_ENCODER_PROVENANCE.klendCommit, idlSha256: KLEND_LIQUIDATION_ENCODER_PROVENANCE.idl.sha256 },
   providers: urls.map(host),
   program: { programId: KLEND_PROGRAM_ID, executable: true, programDataAddress: program[0].programDataAddress, programDataLastDeploySlot: pdHead[0].readBigUInt64LE(4).toString() },
@@ -153,6 +201,8 @@ const evidence = {
     bfDebtToUnhealthyBp: health.unhealthy > 0n ? ((health.bfDebt * 10_000n) / health.unhealthy).toString() : null },
   tx: { withFlash, fullV0, ...(v0 ? { v0, lookupTables: compiled.addressTableLookups.map((l) => ({ key: l.accountKey, writable: l.writableIndexes.length, readonly: l.readonlyIndexes.length })) } : {}), instructions: instructions.length, liquidateIndex, bytes: tx.length, messageSha256: crypto.createHash("sha256").update(message).digest("hex"), liquidator: "obligation owner (sigVerify false, address not recorded)" },
   results,
+  farmPath: { verified: false, reason: "the V2 handler returns 6016 from process_impl before refresh_farms (handler_liquidate_obligation_and_redeem_reserve_collateral.rs:54-75); farm metas checked offline only; the executor refuses farmed reserves (FARM_PATH_UNVERIFIED)" },
+  nullSentinelProof: nullProof,
 };
 const out = arg("--out", null);
 if (out) fs.writeFileSync(out, `${JSON.stringify(evidence, null, 1)}\n`);

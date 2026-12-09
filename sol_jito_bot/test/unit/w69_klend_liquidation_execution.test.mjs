@@ -46,7 +46,13 @@ const ENV = {
   SOL_JITO_KLEND_WSOL_LIQUIDITY_SUPPLY: pubkeyFor("w69-wsol-supply"),
   SOL_JITO_KLEND_WSOL_FEE_RECEIVER: pubkeyFor("w69-wsol-fee"),
 };
-const acc = (a) => ({ owner: a.owner, data: Buffer.from(a.data, "base64") });
+// The captured collateral reserve carries klend's `stale` flag (LastUpdate byte 24); the evaluator refuses it (RESERVE_STALE,
+// w69_klend_round2_fixes). These tests model the same bytes right after a refresh_reserve.
+const refreshed = (a) => {
+  if (a.data.length === 8624) a.data[24] = 0;
+  return a;
+};
+const acc = (a) => refreshed({ owner: a.owner, data: Buffer.from(a.data, "base64") });
 const raw = new Map(FIX.accounts.map((a) => [a.address, acc(a)]));
 const setU128 = (b, o, v) => {
   b.writeBigUInt64LE(v & ((1n << 64n) - 1n), o);

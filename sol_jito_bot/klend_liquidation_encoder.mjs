@@ -35,14 +35,22 @@ export const KLEND_LIQUIDATION_ENCODER_PROVENANCE = Object.freeze({
     priority: "programs/klend/src/state/liquidation_operations.rs:205-220; lending_operations.rs:1689,1745,1846,2259",
     minReceived: "programs/klend/src/lending_market/lending_operations.rs:2614-2685 (LiquidationRewardTooSmall)",
     permissioned: "programs/klend/src/utils/permissioning.rs:65-111",
+    oracleSlots: "programs/klend/src/state/token_info.rs:103-182,234-241,271-277,309-311; utils/consts.rs:95-99 (NULL_PUBKEY = disabled)",
+    staleness: "programs/klend/src/state/last_update.rs:115-126",
+    redeem: "programs/klend/src/state/liquidation_operations.rs:140-143,322-373,821-845; lending_market/lending_operations.rs:2323-2333,2614-2685; state/reserve.rs:396-405,565-585",
+    farms: "programs/klend/src/handlers/handler_liquidate_obligation_and_redeem_reserve_collateral.rs:48-77; handler_refresh_obligation_farms_for_reserve.rs:18-50",
   }),
+  // The farm CPI (refresh_farms) runs only AFTER a successful liquidation (V2 handler :54-75); the healthy-obligation mainnet
+  // proof returns 6016 before it, so the farm accounts are verified offline only (golden addresses / flags).
+  unverified: Object.freeze(["farm refresh CPI after a successful liquidation (refresh_obligation_farms_for_reserve)"]),
   idl: Object.freeze({ package: "@kamino-finance/klend-sdk@14.0.1", file: "src/idl/klend.json", version: "1.25.0", sha256: "8227dbd383940cb42f93cee9623f2127192b988f75aa5cb8dbc477b938930c62" }),
   programId: KLEND_PROGRAM_ID,
 });
 
 /** klend `LendingError` codes (Anchor 6000 + index; libs/klend-interface/src/errors.rs at the pinned commit). */
 export const KLEND_ERRORS = Object.freeze({
-  6003: "InvalidAmount", 6009: "ReserveStale", 6015: "LiquidationTooSmall", 6016: "ObligationHealthy", 6017: "ObligationStale",
+  6003: "InvalidAmount", 6008: "InsufficientLiquidity", 6009: "ReserveStale", 6015: "LiquidationTooSmall", 6016: "ObligationHealthy", 6017: "ObligationStale",
+  6029: "InvalidOracleConfig", 6054: "InvalidPythPriceAccount", 6055: "InvalidSwitchboardAccount", 6056: "InvalidScopePriceAccount",
   6066: "LiquidationRewardTooSmall", 6087: "CollateralNonLiquidatable", 6099: "LiquidationBorrowFactorPriority",
   6100: "LiquidationLowestLiquidationLtvPriority", 6121: "RepayTooSmallForFullLiquidation", 6183: "MissingPermissioner",
 });
@@ -65,8 +73,13 @@ export function verifyKlendProgramAccount(acc) {
 /**
  * Verified encoder entry point. Same inputs as `buildKlendLiquidationInstructions` plus the decoded `market`, which must be
  * Kamino Main Market's and non-permissioned. Returns `{ instructions, liquidateIndex, provenance }`.
+ *
+ * A withdraw reserve with a collateral farm or a repay reserve with a debt farm is refused (FARM_PATH_UNVERIFIED): the
+ * farm-state validation only runs after a successful liquidation, which no read-only proof has reached yet.
+ * `simulationOnlyAllowUnverifiedFarms: true` is for golden-byte tests and the read-only mainnet simulation only; nothing
+ * that signs or sends may pass it.
  */
-export function encodeVerifiedKlendLiquidation({ market, ...args }) {
+export function encodeVerifiedKlendLiquidation({ market, simulationOnlyAllowUnverifiedFarms = false, ...args }) {
   if (!market || typeof market !== "object") refuse("MARKET_FIELD_MISSING", "decoded lending market required");
   if (market.permissioningAuthority !== ZERO_PK) refuse("PERMISSIONED_MARKET", String(market.permissioningAuthority));
   if (market.emergencyMode !== 0) refuse("MARKET_EMERGENCY_MODE");
@@ -77,6 +90,12 @@ export function encodeVerifiedKlendLiquidation({ market, ...args }) {
     } catch (err) {
       refuse("INVALID_PUBKEY", errText(err, 40));
     }
+  }
+  if (simulationOnlyAllowUnverifiedFarms !== true) {
+    const wd = args.reserves?.get?.(args.withdrawReserve);
+    const rp = args.reserves?.get?.(args.repayReserve);
+    if (!wd || !rp) refuse("RESERVE_MISSING");
+    if (wd.farmCollateral !== ZERO_PK || rp.farmDebt !== ZERO_PK) refuse("FARM_PATH_UNVERIFIED", wd.farmCollateral !== ZERO_PK ? "collateral farm" : "debt farm");
   }
   const instructions = buildKlendLiquidationInstructions(args);
   const liquidateIndex = instructions.length - 1;
