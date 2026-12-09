@@ -179,8 +179,8 @@ def test_nothing_is_loaded_from_another_host(name):
             "/v2/chart.js", "/v2/depth.js", "/v2/ticker_tape.js", "/v2/pro_widgets.js",
             "/v2/cockpit_viz.js", "/v2/sim_studio.js", "/v2/war_room_viz.js", "/v2/admin_console.js",
             "/v2/arsenal_viz.js", "/v2/venue_hub.js", "/v2/predictions_viz.js", "/v2/frontier_viz.js",
-            "/v2/intel_workbench.js", "/v2/desk_feeds_viz.js", "/v2/alert_triage.js", "/v2/edition_studio.js", "/v2/atelier_gallery.js",
-            "/v2/liquidation.js", "/v2/app.js", "/v2/live.js",
+            "/v2/intel_workbench.js", "/v2/desk_feeds_viz.js", "/v2/liquidation.js", "/v2/alert_triage.js", "/v2/edition_studio.js",
+            "/v2/atelier_gallery.js", "/v2/app.js", "/v2/live.js",
         ]
         assert "<script>" not in text                                          # the server's policy allows no inline script
 

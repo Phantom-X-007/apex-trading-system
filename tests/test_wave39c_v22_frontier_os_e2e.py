@@ -76,7 +76,8 @@ def test_v22_version_lockstep_across_every_shell_module():
 def test_index_html_loads_frontier_last_and_the_studio_before_app():
     html = INDEX.read_text(encoding="utf-8")
     css = re.findall(r'<link rel="stylesheet" href="([^"]+)"', html)
-    assert css == ["/v2/app.css", "/v2/live.css", "/v2/terminal.css", "/v2/wow_skin.css", "/v2/frontier_os.css", "/v2/atelier_os.css"]
+    assert css == ["/v2/app.css", "/v2/live.css", "/v2/terminal.css", "/v2/wow_skin.css", "/v2/frontier_os.css", "/v2/atelier_os.css",
+                   "/v2/liquidation.css"]  # Scoped to .liq-desk, so it cannot restyle the design-system layers above.
     scripts = re.findall(r'<script[^>]*src="([^"]+)"', html)
     assert scripts[-5:] == ["/v2/alert_triage.js", "/v2/edition_studio.js", "/v2/atelier_gallery.js", "/v2/app.js", "/v2/live.js"]
     for s in ("/v2/chart.js", "/v2/depth.js", "/v2/frontier_viz.js", "/v2/intel_workbench.js"):

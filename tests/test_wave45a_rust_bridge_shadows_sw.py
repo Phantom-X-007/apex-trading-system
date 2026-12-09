@@ -787,7 +787,7 @@ def test_the_snapshot_without_state_has_an_empty_honest_ingestion_block():
 # ===========================================================================================================================
 SW = STATIC / "sw.js"
 REQUIRED_V2 = ["admin_console.js", "alert_triage.js", "arsenal_viz.js", "atelier_gallery.js", "atelier_os.css", "chart.js", "cockpit_viz.js", "depth.js", "desk_feeds_viz.js",
-               "edition_studio.js", "frontier_os.css", "frontier_viz.js", "intel_workbench.js", "live.css", "live.js", "predictions_viz.js", "pro_widgets.js",
+               "edition_studio.js", "frontier_os.css", "frontier_viz.js", "intel_workbench.js", "liquidation.css", "liquidation.js", "live.css", "live.js", "predictions_viz.js", "pro_widgets.js",
                "sim_studio.js", "terminal.css", "ticker_tape.js", "venue_hub.js", "war_room_viz.js", "wow_skin.css"]
 REQUIRED_ART = [                                                    # Wave 56: all 30 self-hosted artworks (7 heroes + 11 cards + 6 environments + 6 glass plates)
     "/static/art/hero-home-horizon.png",
