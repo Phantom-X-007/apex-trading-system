@@ -547,7 +547,10 @@ SIGNATURE_JS = r"""() => {
     }
   }
   const de = document.documentElement;
+  const imgBoxes = Array.from(document.querySelectorAll('img')).map((el) => { const r = el.getBoundingClientRect();
+    return [stem(el.getAttribute('src')), Math.round(r.x), Math.round(r.y + window.scrollY), Math.round(r.width), Math.round(r.height)]; });
   return { title: document.title, text, controls, images: Array.from(images).sort(), canvases: document.querySelectorAll('canvas').length,
+           img_boxes: imgBoxes, doc_height: de.scrollHeight,
            overflow: Math.max(de.scrollWidth, document.body ? document.body.scrollWidth : 0) - window.innerWidth,
            csp: (window.__csp || []).slice(0, 10), edition: document.body.dataset.edition || '', env: document.body.dataset.atEnv || '' };
 }"""
@@ -659,12 +662,15 @@ def compare(before: Path, after: Path) -> dict:
         sa, sb = _versionless(json.loads(a.read_text(encoding="utf-8"))), _versionless(json.loads(b.read_text(encoding="utf-8")))
         for k in ("title", "text", "controls", "images", "canvases", "edition", "env", "rail"):
             row[f"same_{k}"] = sa.get(k) == sb.get(k)
+        for k in ("img_boxes", "doc_height"):                        # layout, below the fold too (older captures lack it: not checked)
+            row[f"same_{k}"] = None if (k not in sa or k not in sb) else sa[k] == sb[k]
         row["overflow_after"] = sb.get("overflow")
         row["errors_after"] = len(sb.get("errors") or []) + len(sb.get("failed") or []) + len(sb.get("csp") or [])
         row["sse_after"] = sb.get("sse")
         pa, pb = a.with_suffix(".png"), b.with_suffix(".png")
         row["ssim"] = round(_ssim_luma(Image.open(pa), Image.open(pb)), 5) if pa.is_file() and pb.is_file() else None
         good = all(row[f"same_{k}"] for k in ("title", "text", "controls", "images", "canvases", "edition", "env", "rail")) \
+            and row["same_img_boxes"] is not False and row["same_doc_height"] is not False \
             and (row["overflow_after"] or 0) <= 0 and row["errors_after"] == 0 and (not row["sse_after"] or all(s == 200 for s in row["sse_after"]))
         row["ok"] = good
         ok = ok and good
