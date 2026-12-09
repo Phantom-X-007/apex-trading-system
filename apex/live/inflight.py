@@ -49,7 +49,11 @@ def _ms(now_ms: Optional[int]) -> int:
 # had appended whole lines to it and closed it. A file that still looks exactly so ends in the newline this process wrote, so nothing
 # is read. Any other file is read as before: one this process has not written (so a file cut by a power cut always is, as that process
 # is gone), one that another writer appended to, cut, rewrote or replaced, and one whose own append here failed part way.
+# A write that keeps the size must show too, on a file system whose clock ticks coarsely (4 ms on ext4) as on NTFS (100 ns): after
+# its own append this process sets the file's time BACKDATE_NS back, to before the write it has just made, and vouches for the file
+# only when the file system kept that. Every later write is stamped at or after the time of this one, so it never shows the kept time.
 _TAIL: Dict[str, tuple] = {}
+BACKDATE_NS = 1_000
 
 
 def path_key(path) -> str:
@@ -73,18 +77,23 @@ def torn_tail(path, pre: tuple) -> bool:
 
 
 def whole_tail(path, pre: tuple, data: bytes) -> None:
-    """After data (whole lines) was appended to the file that looked pre when it was opened, and the file was closed: how it looks now
-    is kept for torn_tail. A file that is not that one at that size any more (another writer got in between, or the path was
-    replaced) is not vouched for. Never raises."""
+    """After data (whole lines) was appended to the file that looked pre when it was opened, and the file was closed: its time is set
+    back one step and how it then looks is kept for torn_tail. A file that is not that one at that size any more (another writer got
+    in between, or the path was replaced) is not vouched for. Never raises."""
     key = path_key(path)
+    _TAIL.pop(key, None)
+    if not data:                                     # nothing was written here: nothing to vouch for
+        return
     try:
-        now = look(os.stat(path))
+        st = os.stat(path)
+        if look(st)[:3] != (pre[0], pre[1], pre[2] + len(data)):
+            return
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - BACKDATE_NS))
+        back = look(os.stat(path))
+        if back[:3] == look(st)[:3] and back[3] < st.st_mtime_ns:     # a file system that cannot keep the earlier time is never vouched for
+            _TAIL[key] = back
     except OSError:
-        now = None
-    if now is None or now[:3] != (pre[0], pre[1], pre[2] + len(data)):
-        _TAIL.pop(key, None)
-    else:
-        _TAIL[key] = now
+        pass
 
 
 def append_lines(path: Path, recs: Sequence[Mapping], header: Optional[Mapping] = None, sync: bool = True) -> None:

@@ -156,17 +156,29 @@ def test_a_line_torn_by_a_power_cut_is_given_its_end_even_when_this_process_wrot
     assert set(inflight.read(p)) == {"0x02", "0x03"}
 
 
-def test_the_last_byte_changed_in_place_at_the_same_size_is_seen(tmp_path):
-    """A rewrite that keeps the size still moves the file's time: the file is read back, and the next line does not join the torn one."""
+@pytest.mark.parametrize("n", range(25))
+def test_a_write_that_keeps_the_size_is_seen_at_once_whatever_the_clocks_tick(tmp_path, n):
+    """Straight after this process's own append, with no pause: the last byte rewritten in place. The file's time was set back by the
+    append, so the rewrite shows even inside one tick of a coarse clock; the file is read back and the next line does not join."""
     p = tmp_path / "inflight.jsonl"
     inflight.append_lines(p, [{"c": "0x01", "ev": "open"}])
-    st = p.stat()
+    vouched = inflight._TAIL.get(inflight.path_key(p))
     with open(p, "r+b") as f:
         f.seek(-1, os.SEEK_END)
         f.write(b"X")
-    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))                 # any clock, however coarse, moves the time on a write
+    assert vouched is None or inflight.look(os.stat(p)) != vouched
     inflight.append_lines(p, [{"c": "0x02", "ev": "open", "coin": "ETH"}])
     assert json.loads(p.read_bytes().split(b"\n")[-2])["c"] == "0x02"
+
+
+def test_a_file_system_that_cannot_keep_the_earlier_time_is_never_vouched_for(tmp_path, monkeypatch):
+    p = tmp_path / "inflight.jsonl"
+    monkeypatch.setattr(os, "utime", lambda *a, **k: None)                     # the time stays where the write put it
+    inflight.append_lines(p, [{"c": "0x01", "ev": "open"}])
+    assert inflight.path_key(p) not in inflight._TAIL
+    seen = _read_backs(monkeypatch, p)
+    inflight.append_lines(p, [{"c": "0x02", "ev": "open"}])
+    assert seen == ["rb"]                                                      # read back, as before this change
 
 
 def test_an_append_that_cannot_be_written_still_raises_and_a_close_record_still_never_does(tmp_path):
