@@ -31,7 +31,13 @@ const DEBT = "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp";
 const OBL = FIX.obligation.address;
 const OTHER = S.base58Encode(crypto.createHash("sha256").update("w69-other-borrow-reserve").digest());
 const SLOT = BigInt(FIX.slot);
-const acc = (a) => ({ owner: a.owner, data: Buffer.from(a.data, "base64") });
+// The captured collateral reserve carries klend's `stale` flag (LastUpdate byte 24, set by mark_stale after its last user op);
+// the evaluator refuses that (RESERVE_STALE, own test). These fixtures model the same bytes right after a refresh_reserve.
+const refreshed = (a) => {
+  if (a.data.length === 8624) a.data[24] = 0;
+  return a;
+};
+const acc = (a) => refreshed({ owner: a.owner, data: Buffer.from(a.data, "base64") });
 const raw = new Map(FIX.accounts.map((a) => [a.address, acc(a)]));
 const u128At = (b, o) => b.readBigUInt64LE(o) | (b.readBigUInt64LE(o + 8) << 64n);
 const setU128 = (b, o, v) => {
@@ -161,7 +167,8 @@ test("mainnet: simulateTransaction on 2 providers reached klend's health check (
     assert.ok(r.unitsConsumed > 50_000, "refresh_reserve x2 + refresh_obligation executed before the check");
   }
   assert.equal(SIM.read.repayReserve, "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q", "Main Market SOL reserve");
-  assert.equal(SIM.read.collateralFarm, true, "the collateral farm user-state PDA path was exercised on chain");
+  // Codex round 2: the farm metas were encoded but klend returns 6016 BEFORE refresh_farms, so the farm CPI is NOT verified.
+  assert.equal(SIM.farmPath.verified, false);
   assert.match(SIM.read.obligationAddressSha256, /^[0-9a-f]{64}$/);
   assert.ok(SIM.tx.bytes <= S.SOLANA_MAX_TX_BYTES);
   assert.doesNotMatch(JSON.stringify(SIM), /api[_-]?key|token=/i);
@@ -209,7 +216,7 @@ test("evaluator: permissioned market and KLend's liquidation priority rules fail
   const other = { ...twoBorrows.reserves.get(DEBT), borrowFactorPct: 150n };
   twoBorrows.reserves.set(COLL, { ...twoBorrows.reserves.get(COLL) });
   twoBorrows.reserves.set(OTHER, other);
-  twoBorrows.obligation = { ...twoBorrows.obligation, borrows: [...twoBorrows.obligation.borrows, { ...twoBorrows.obligation.borrows[0], reserve: OTHER, borrowedAmountSf: 1n << 60n }] };
+  twoBorrows.obligation = { ...twoBorrows.obligation, borrows: [...twoBorrows.obligation.borrows, { ...twoBorrows.obligation.borrows[0], reserve: OTHER, borrowedAmountSf: 1_000_000n << 60n }] }; // $1 (a 1-unit borrow would seize 0 shares: LIQUIDATION_TOO_SMALL)
   const row = evalOf(twoBorrows);
   assert.equal(row.kaminoLiquidation.repayReserve, OTHER, "the highest-borrow-factor reserve is chosen, not the largest");
   // missing decoded fields fail closed
