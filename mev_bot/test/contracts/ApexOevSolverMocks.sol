@@ -69,3 +69,12 @@ contract OevAtlasModel {
         return t == address(0) ? who.balance : IERC20O(t).balanceOf(who);
     }
 }
+
+/// Codex round-2 reproduction: a contract that self-bundles from its own (counterfactual, code-less) address while its
+/// constructor runs, so solverOpFrom == the bundler and Atlas v1.6.4 would skip the solverOp signature
+/// (AtlasVerification.sol L237). Here the Atlas model is called from the constructor with solverOpFrom = address(this).
+contract OevCtorSelfBundler {
+    constructor(OevAtlasModel atlas, address solver, address ee, uint256 bid, bytes memory data) {
+        atlas.solve(solver, address(this), ee, address(0), bid, data, 0);
+    }
+}

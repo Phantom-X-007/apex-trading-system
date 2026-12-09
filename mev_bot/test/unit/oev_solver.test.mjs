@@ -55,9 +55,27 @@ function liqPlan(debt, { extra = [], minProfitV3 = 1n } = {}) {
   return ex.interface.encodeFunctionData("executeFlashSteps", [FLASH_MORPHO, morpho.target, debt.target, X, steps, debt.target, minProfitV3]);
 }
 
-const opData = (execData, minNet) => abi.encode(["bytes", "uint256"], [execData, minNet]);
-const solve = (bidToken, bid, data, { from = hot.address, to = ee.target, signer = lp, value = 0n } = {}) =>
-  atlas.connect(signer).solve(sv.target, from, to, bidToken, bid, data, GAS_LIAB, { value });
+// solverOpData = abi.encode(execData, minNet, maxBid, validUntil, SolverAuth signature by solverOpFrom) (contract header A2)
+const opData = (execData, minNet) => ({ execData, minNet });
+const AUTH_TYPES = { SolverAuth: [
+  { name: "executionEnvironment", type: "address" }, { name: "bidToken", type: "address" }, { name: "maxBid", type: "uint256" },
+  { name: "execData", type: "bytes" }, { name: "minNetProfit", type: "uint256" }, { name: "validUntil", type: "uint256" },
+] };
+let authSeq = 0n;
+const authDomain = async (target = sv.target) => ({ name: "ApexOevSolver", version: "1", chainId: (await provider.getNetwork()).chainId, verifyingContract: target });
+/** Signs a SolverAuth with `by` (default the allowlisted hot key) and returns the encoded solverOpData + its parts. */
+async function signedData(plan, { bidToken = Z, maxBid, ee: eeAddr = ee.target, by = hot, validUntil = 4_000_000_000n + authSeq++, target } = {}) {
+  const msg = { executionEnvironment: eeAddr, bidToken, maxBid, execData: plan.execData, minNetProfit: plan.minNet, validUntil };
+  const sig = await by.signTypedData(await authDomain(target), AUTH_TYPES, msg);
+  return { msg, sig, data: encAuth(plan.execData, plan.minNet, maxBid, validUntil, sig) };
+}
+const encAuth = (execData, minNet, maxBid, validUntil, sig) =>
+  abi.encode(["bytes", "uint256", "uint256", "uint256", "bytes"], [execData, minNet, maxBid, validUntil, sig]);
+/** plan = opData(...) is signed by `auth.by` (hot) for this exact call; a hex string is sent as raw solverOpData. */
+const solve = async (bidToken, bid, plan, { from = hot.address, to = ee.target, signer = lp, value = 0n, auth = {} } = {}) => {
+  const data = typeof plan === "string" ? plan : (await signedData(plan, { bidToken, maxBid: bid, ee: to, ...auth })).data;
+  return atlas.connect(signer).solve(sv.target, from, to, bidToken, bid, data, GAS_LIAB, { value });
+};
 const coinbase = (execData, bid, minNet, deadline, signer = operator) =>
   sv.connect(signer).executeWithCoinbase(execData, bid, minNet, deadline, { maxPriorityFeePerGas: 0n });
 const blockNo = () => provider.getBlockNumber();
@@ -156,7 +174,8 @@ describe("build gate", () => {
     await expectCustomError(f([a[0], lp.address, a[2], a[3], a[4], a[5]]), I, "NotContract");
     await expectCustomError(f([lp.address, a[1], a[2], a[3], a[4], a[5]]), I, "NotContract");
     const noAtlas = await f([Z, a[1], a[2], a[3], a[4], a[5]]);          // Ethereum coinbase-only deployment
-    await expectCustomError(atlas.solve(noAtlas.target, hot.address, ee.target, Z, 1n, opData(liqPlan(W), E18 / 100n), 0n), I, "Unauthorized");
+    const d = (await signedData(opData(liqPlan(W), E18 / 100n), { maxBid: 1n, target: noAtlas.target })).data;
+    await expectCustomError(atlas.solve(noAtlas.target, hot.address, ee.target, Z, 1n, d, 0n), I, "Unauthorized");
   });
 });
 
@@ -204,10 +223,11 @@ describe("Atlas entry (solver phase of Atlas v1.6.4)", () => {
   test("unauthorized callers: EOA, fake Atlas, unlisted solverOpFrom, the owner as signer", async () => {
     const data = opData(liqPlan(W), E18 / 100n);
     const I = sv.interface;
-    await expectCustomError(sv.connect(attacker).atlasSolverCall(hot.address, ee.target, Z, 1n, data, "0x"), I, "Unauthorized");
-    await expectCustomError(sv.connect(hot).atlasSolverCall(hot.address, ee.target, Z, 1n, data, "0x"), I, "Unauthorized");
+    const raw = (await signedData(data, { maxBid: 1n })).data;
+    await expectCustomError(sv.connect(attacker).atlasSolverCall(hot.address, ee.target, Z, 1n, raw, "0x"), I, "Unauthorized");
+    await expectCustomError(sv.connect(hot).atlasSolverCall(hot.address, ee.target, Z, 1n, raw, "0x"), I, "Unauthorized");
     const fake = await deploy(attacker, O.OevAtlasModel);
-    await expectCustomError(fake.solve(sv.target, hot.address, attacker.address, Z, 1n, data, 0n), I, "Unauthorized");
+    await expectCustomError(fake.solve(sv.target, hot.address, attacker.address, Z, 1n, raw, 0n), I, "Unauthorized");
     await expectCustomError(solve(Z, 1n, data, { from: attacker.address }), I, "Unauthorized");
     await expectCustomError(solve(Z, 1n, data, { from: owner.address }), I, "Unauthorized");
     await expectCustomError(sv.setSolverFrom(owner.address, true), I, "Unauthorized");
@@ -235,7 +255,8 @@ describe("Atlas entry (solver phase of Atlas v1.6.4)", () => {
 
   test("reentrancy: a V3 step and the bid recipient both try to re-enter and are refused", async () => {
     const data = opData(liqPlan(W), E18 / 100n);
-    const reenterAtlas = sv.interface.encodeFunctionData("atlasSolverCall", [hot.address, fwd.target, Z, 1n, data, "0x"]);
+    const inner = (await signedData(data, { maxBid: 1n, ee: fwd.target })).data;
+    const reenterAtlas = sv.interface.encodeFunctionData("atlasSolverCall", [hot.address, fwd.target, Z, 1n, inner, "0x"]);
     const viaStep = step(fwd.target, Z, Z, fwd.interface.encodeFunctionData("tryForward", [sv.target, reenterAtlas]));
     await (await solve(Z, 1n, opData(liqPlan(W, { extra: [viaStep] }), E18 / 100n))).wait();
     assert.equal(errName(await fwd.lastRevert()), "Reentrancy");
@@ -255,6 +276,90 @@ describe("Atlas entry (solver phase of Atlas v1.6.4)", () => {
     await expectCustomError(sv.connect(attacker).setPaused(true), sv.interface, "Unauthorized");
     await (await sv.setPaused(false)).wait();
     await (await solve(Z, 1n, data)).wait();
+  });
+});
+
+// Codex REQUEST_CHANGES at 894a74cb: Atlas v1.6.4 skips the solverOp signature when the bundler is solverOp.from
+// (AtlasVerification.sol L237), so an allowlisted contract (or EIP-7702 delegate) could self-bundle unsigned ops.
+describe("solver authorization: EOA-only signers + in-contract ECDSA (Codex round 2)", () => {
+  const delegation = (to) => "0xef0100" + to.slice(2).toLowerCase();         // EIP-7702 delegation designator
+  const setCode = (a, code) => H.network.provider.request({ method: "hardhat_setCode", params: [a, code] });
+
+  test("reviewer repro: the owner cannot register a contract or an EIP-7702 delegated EOA; removal is never blocked", async () => {
+    const I = sv.interface;
+    assert.notEqual(await provider.getCode(fwd.target), "0x", "forwarder has deployed code");
+    assert.equal((await expectCustomError(sv.setSolverFrom.staticCall(fwd.target, true), I, "NotEoa"))[0], fwd.target);
+    await expectCustomError(sv.setSolverFrom(atlas.target, true), I, "NotEoa");
+    const delegated = ethers.Wallet.createRandom().address;
+    await setCode(delegated, delegation(fwd.target));
+    assert.equal(await provider.getCode(delegated), delegation(fwd.target));
+    await expectCustomError(sv.setSolverFrom(delegated, true), I, "NotEoa");
+    await (await sv.setSolverFrom(fwd.target, false)).wait();                       // de-listing never refused
+    assert.equal(await sv.allowedSolverFrom(fwd.target), false);
+  });
+
+  test("call time: code that appears after registration (CREATE2 deploy, 7702 delegation) is refused", async () => {
+    const I = sv.interface;
+    const k = ethers.Wallet.createRandom();
+    await (await sv.setSolverFrom(k.address, true)).wait();                        // code-less at registration
+    const plan = opData(liqPlan(W), E18 / 100n);
+    for (const code of [delegation(fwd.target), "0x00"]) {
+      await setCode(k.address, code);
+      const args = await expectCustomError(solve(Z, 1n, plan, { from: k.address, auth: { by: k } }), I, "NotEoa");
+      assert.equal(args[0], k.address);
+    }
+    await setCode(k.address, "0x");                                                // the code alone was the reason
+    await (await solve(Z, 1n, plan, { from: k.address, auth: { by: k } })).wait();
+    await assertNothingRests();
+  });
+
+  test("self-bundle from a constructor (counterfactual address registered by mistake) has no key: refused", async () => {
+    const I = sv.interface;
+    const ctorAddr = ethers.getCreateAddress({ from: lp.address, nonce: await provider.getTransactionCount(lp.address) });
+    await (await sv.setSolverFrom(ctorAddr, true)).wait();                        // A1 alone cannot see this coming
+    assert.equal(await provider.getCode(ctorAddr), "0x");
+    const plan = opData(liqPlan(W), E18 / 100n);
+    const hotSigned = (await signedData(plan, { maxBid: 1n })).data;               // a real key's auth, wrong signer
+    const unsigned = encAuth(plan.execData, plan.minNet, 1n, 4_000_000_000n, "0x");
+    for (const data of [hotSigned, unsigned]) {
+      const nonce = await provider.getTransactionCount(lp.address);
+      await expectCustomError(deploy(lp, O.OevCtorSelfBundler, [atlas.target, sv.target, ee.target, 1n, data]), I, "BadSolverAuth");
+      if (data === hotSigned) assert.equal(ethers.getCreateAddress({ from: lp.address, nonce }), ctorAddr, "the bundler was the registered address");
+    }
+    assert.equal(await pool.liquidations(), 0n);
+  });
+
+  test("signature rules: wrong key, any tampered field, malleated / malformed sig, expiry, bid > maxBid, replay", async () => {
+    const I = sv.interface;
+    const plan = opData(liqPlan(W), E18 / 100n);
+    const bid = E18 / 4n;
+    const send = (data, o = {}) => atlas.connect(lp).solve(sv.target, o.from ?? hot.address, o.ee ?? ee.target, o.token ?? Z, o.bid ?? bid, data, GAS_LIAB);
+    await expectCustomError(solve(Z, bid, plan, { auth: { by: attacker } }), I, "BadSolverAuth");   // signed by another key
+    const { msg, sig, data } = await signedData(plan, { maxBid: bid });
+    const re = (m) => encAuth(m.execData, m.minNetProfit, m.maxBid, m.validUntil, sig);
+    await expectCustomError(send(data, { ee: fwd.target }), I, "BadSolverAuth");                   // other EE
+    await expectCustomError(send(data, { token: A.target }), I, "BadSolverAuth");                  // other bid token
+    await expectCustomError(send(re({ ...msg, minNetProfit: msg.minNetProfit + 1n })), I, "BadSolverAuth");
+    await expectCustomError(send(re({ ...msg, maxBid: bid * 2n }), { bid: bid * 2n }), I, "BadSolverAuth");
+    await expectCustomError(send(re({ ...msg, validUntil: msg.validUntil + 1n })), I, "BadSolverAuth");
+    await expectCustomError(send(re({ ...msg, execData: liqPlan(W, { minProfitV3: 2n }) })), I, "BadSolverAuth");
+    const S = ethers.Signature.from(sig);
+    const N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
+    const high = ethers.concat([S.r, ethers.toBeHex(N - BigInt(S.s), 32), ethers.toBeHex(S.v === 27 ? 28 : 27, 1)]);
+    for (const bad of [high, ethers.concat([S.r, S.s, "0x1d"]), ethers.dataSlice(sig, 0, 64), "0x", ethers.concat([sig, "0x00"])]) {
+      await expectCustomError(send(encAuth(msg.execData, msg.minNetProfit, msg.maxBid, msg.validUntil, bad)), I, "BadSolverAuth");
+    }
+    await expectRevert(send(abi.encode(["bytes", "uint256"], [plan.execData, plan.minNet])));     // round-1 format refused
+    await expectCustomError(send(data, { bid: bid + 1n }), I, "BidOverCap");                       // bid above signed maxBid
+    const now = BigInt((await provider.getBlock("latest")).timestamp);
+    const late = await signedData(plan, { maxBid: bid, validUntil: now });
+    assert.deepEqual([...await expectCustomError(send(late.data), I, "Expired")], [now]);
+    const e0 = await nativeBal(ee);
+    await (await send(data, { bid: bid / 2n })).wait();                              // any bid <= maxBid (exPostBids)
+    assert.equal((await nativeBal(ee)) - e0, bid / 2n, "bid paid exactly");
+    assert.equal(await sv.usedAuth(ethers.TypedDataEncoder.hash(await authDomain(), AUTH_TYPES, msg)), true);
+    await expectCustomError(send(data, { bid: bid / 2n }), I, "AuthUsed");          // one-shot
+    await assertNothingRests();
   });
 });
 

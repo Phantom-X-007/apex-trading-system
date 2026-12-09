@@ -13,11 +13,25 @@ pragma solidity ^0.8.24;
  * Both entries pay the bid only out of the profit the V3 plan realised in this call and revert unless
  * profit >= bid + minNetProfit; the rest is swept to the cold treasury in the same transaction (nothing rests here).
  * Roles: owner (cold) sets operator, treasury, solver signers, bid caps, unpause; operator (hot EOA) may only call
- * executeWithCoinbase and pause; an Atlas solverOp is accepted only when its signer (solverOpFrom, verified by Atlas
- * against the EIP-712 solverOp signature) is an owner-allowlisted hot EOA, never the owner.
+ * executeWithCoinbase and pause; an Atlas solverOp runs only for an owner-allowlisted hot EOA signer (never the owner).
+ * Solver authorization (does NOT rely on Atlas alone). Atlas v1.6.4 (commit above) authenticates solverOp.from in
+ * src/contracts/atlas/AtlasVerification.sol L237 `if (bundler == solverOp.from || _verifySolverSignature(solverOp))`,
+ * with bundler = msg.sender of metacall (src/contracts/atlas/Atlas.sol L73) and the signature check an ECDSA tryRecover
+ * (AtlasVerification.sol L378-381). A SELF-BUNDLED op therefore carries no solver signature at all: any address that
+ * can make msg.sender == solverOp.from (a contract, a contract still in its constructor, an EIP-7702 delegate) passes.
+ * So atlasSolverCall itself requires, for solverOpFrom:
+ *   A1 allowlisted by the owner, and code-less both at registration and at call time (no contract, no CREATE2 code
+ *      deployed later, no EIP-7702 delegation designator 0xef0100||addr: a delegated hot key is refused until the
+ *      delegation is cleared, because its delegate code can make Atlas see msg.sender == solverOpFrom), and
+ *   A2 an EIP-712 SolverAuth signature, ECDSA-recovered in this contract (65 bytes, low-s, v 27/28, no ERC-1271), by
+ *      solverOpFrom over (executionEnvironment, bidToken, maxBid, execData, minNetProfit, validUntil); bidAmount <=
+ *      maxBid, block.timestamp <= validUntil, and each authorization executes at most once. A2 alone proves a private
+ *      key for solverOpFrom signed this exact plan, whoever bundled it; A1 is defence in depth (a constructor has no
+ *      code yet, so A1 alone could not stop a counterfactual address the owner registered by mistake).
  * Invariants (any failure reverts the whole transaction):
  *   S1 the only external calls are: EXECUTOR with one of four V3 execute* selectors, WETH.withdraw, ATLAS
- *      shortfall/reconcile, and value / bid-token transfers to the execution environment, coinbase or treasury
+ *      shortfall/reconcile, the ecrecover precompile, and value / bid-token transfers to the execution environment,
+ *      coinbase or treasury
  *   S2 bid <= perTx cap and spentToday + bid <= daily cap of that bid asset; caps default 0 (= no bids)
  *   S3 minNetProfit >= the owner's per-asset floor > 0; profit >= bid + minNetProfit
  *   S4 no approvals are ever granted; non-reentrant; ATLAS, WETH and EXECUTOR are immutable
@@ -52,6 +66,14 @@ contract ApexOevSolver {
         "executeBatchSteps((address,address,address,uint8,uint256,uint256,bytes)[],address,uint256)"));
     bytes4 public constant SEL_V4 = bytes4(keccak256("executeUniV4Unlock(address,bytes,address,uint256)"));
 
+    // EIP-712 solver authorization (A2); signed by solverOpFrom and carried inside solverOp.data
+    bytes32 public constant SOLVER_AUTH_TYPEHASH = keccak256(
+        "SolverAuth(address executionEnvironment,address bidToken,uint256 maxBid,bytes execData,uint256 minNetProfit,uint256 validUntil)");
+    bytes32 private constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    // secp256k1 order / 2 (EIP-2 low-s bound), in decimal
+    uint256 private constant HALF_N = 57896044618658097711785492504343953926418782139537452191302581570759080747168;
+
     address public immutable ATLAS;     // 0 = no Atlas entry on this deployment (e.g. Ethereum coinbase-only)
     address public immutable WETH;      // a native-bid plan may end in WETH; its gain is unwrapped before settlement
     address public immutable EXECUTOR;  // dedicated ApexAtomicFlashExecutorV3 (operator = treasury = this)
@@ -63,12 +85,14 @@ contract ApexOevSolver {
     bool public paused;
     mapping(address => bool) public allowedSolverFrom;
     mapping(address => BidCap) public bidCap;           // key = bid asset; address(0) = native (Atlas and coinbase)
+    mapping(bytes32 => bool) public usedAuth;           // EIP-712 SolverAuth digests already executed (one-shot)
     uint256 private _lock = 1;
 
     error Unauthorized(); error IsPaused(); error Reentrancy(); error ZeroAddress(); error NotContract(address account);
     error SelectorNotAllowed(bytes4 selector); error AssetNotAllowed(address asset); error BidOverCap(uint256 bid, uint256 cap);
     error MinNetBelowFloor(uint256 minNetProfit, uint256 floor); error InsufficientProfit(uint256 profit, uint256 required);
     error Expired(uint256 deadlineBlock); error TransferFailed(address token, address to);
+    error NotEoa(address account); error BadSolverAuth(); error AuthUsed(bytes32 digest);
 
     event Solved(address indexed bidAsset, address indexed bidRecipient, uint256 bid, uint256 profit, uint256 swept, bool atlas);
     event OperatorUpdated(address operator);
@@ -103,9 +127,11 @@ contract ApexOevSolver {
         emit TreasuryUpdated(treasury_);
     }
 
-    /// The bonded Atlas signer EOA(s). Never the owner: a hot key must not be able to govern.
+    /// The bonded Atlas signer EOA(s). Never the owner: a hot key must not be able to govern. Enabling refuses any
+    /// address with code (contract or EIP-7702 delegation); removing is never blocked.
     function setSolverFrom(address solverFrom, bool allowed) external onlyOwner {
         if (solverFrom == address(0) || solverFrom == owner) revert Unauthorized();
+        if (allowed && solverFrom.code.length != 0) revert NotEoa(solverFrom);
         allowedSolverFrom[solverFrom] = allowed;
         emit SolverFromUpdated(solverFrom, allowed);
     }
@@ -149,14 +175,16 @@ contract ApexOevSolver {
     }
 
     // ---------------------------------------------------------------- execution
-    /// solverOpData = abi.encode(bytes executorCalldata, uint256 minNetProfit). Non-payable: this solver never borrows
-    /// from Atlas (solverOp.value must be 0), so borrowLiability stays 0 and reconcile only approves bonded gas.
+    /// solverOpData = abi.encode(bytes executorCalldata, uint256 minNetProfit, uint256 maxBid, uint256 validUntil,
+    /// bytes solverAuthSignature) (A1, A2 in the header). Non-payable: this solver never borrows from Atlas
+    /// (solverOp.value must be 0), so borrowLiability stays 0 and reconcile only approves bonded gas.
     function atlasSolverCall(
         address solverOpFrom, address executionEnvironment, address bidToken, uint256 bidAmount,
         bytes calldata solverOpData, bytes calldata
     ) external whenNotPaused nonReentrant {
         if (ATLAS == address(0) || msg.sender != ATLAS || !allowedSolverFrom[solverOpFrom]) revert Unauthorized();
-        (bytes memory execData, uint256 minNet) = abi.decode(solverOpData, (bytes, uint256));
+        if (solverOpFrom.code.length != 0) revert NotEoa(solverOpFrom);
+        (bytes memory execData, uint256 minNet) = _authorize(solverOpFrom, executionEnvironment, bidToken, bidAmount, solverOpData);
         uint256 profit = _execute(execData, bidToken, bidAmount, minNet);
         _send(bidToken, executionEnvironment, bidAmount);
         (uint256 gasLiability,) = IAtlasSettlement(ATLAS).shortfall();
@@ -175,6 +203,34 @@ contract ApexOevSolver {
     }
 
     // ---------------------------------------------------------------- internals
+    /// A2: decodes solverOpData and requires solverOpFrom's one-shot EIP-712 SolverAuth signature over it.
+    function _authorize(address from, address ee, address bidToken, uint256 bidAmount, bytes calldata solverOpData)
+        internal returns (bytes memory execData, uint256 minNet)
+    {
+        uint256 maxBid; uint256 validUntil; bytes memory sig;
+        (execData, minNet, maxBid, validUntil, sig) = abi.decode(solverOpData, (bytes, uint256, uint256, uint256, bytes));
+        if (block.timestamp > validUntil) revert Expired(validUntil);
+        if (bidAmount > maxBid) revert BidOverCap(bidAmount, maxBid);
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), keccak256(abi.encode(
+            SOLVER_AUTH_TYPEHASH, ee, bidToken, maxBid, keccak256(execData), minNet, validUntil))));
+        if (_recover(digest, sig) != from) revert BadSolverAuth();
+        if (usedAuth[digest]) revert AuthUsed(digest);
+        usedAuth[digest] = true;
+    }
+
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256("ApexOevSolver"), keccak256("1"), block.chainid, address(this)));
+    }
+
+    /// Plain ECDSA (no ERC-1271): 65-byte r||s||v, v in {27, 28}, s in the lower half order; 0 on any malformed input.
+    function _recover(bytes32 digest, bytes memory sig) internal pure returns (address) {
+        if (sig.length != 65) return address(0);
+        bytes32 r; bytes32 s; uint8 v;
+        assembly { r := mload(add(sig, 32)) s := mload(add(sig, 64)) v := byte(0, mload(add(sig, 96))) }
+        if (uint256(s) > HALF_N || (v != 27 && v != 28)) return address(0);
+        return ecrecover(digest, v, r, s);
+    }
+
     /// Checks caps, runs the V3 plan, returns the realised profit in the bid asset (>= bid + minNet or revert).
     function _execute(bytes memory execData, address asset, uint256 bid, uint256 minNet) internal returns (uint256 profit) {
         bytes4 sel = bytes4(execData);

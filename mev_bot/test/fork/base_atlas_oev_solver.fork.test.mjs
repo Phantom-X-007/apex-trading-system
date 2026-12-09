@@ -14,7 +14,8 @@
 // requires it to be an authorized sender of the oracle forwarder. The user operation and its signature, the DAppControl,
 // the other solver's op and Atlas (verification, escrow, execution environment, bond, gas accounting) are real; so are
 // Morpho Blue (flash loan), WETH and the V3 executor bytecode. The liquidation leg itself is mocked (collateral token,
-// lending pool and router deployed on the fork).
+// lending pool and router deployed on the fork). Round 2 (Codex at 894a74cb) adds the reviewer's reproduction: contract /
+// EIP-7702 signers refused, and a self-bundled unsigned op that real Atlas accepts is refused by the solver itself.
 import { describe, test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -62,6 +63,7 @@ const VERIF_ABI = new ethers.Interface([
   `function getUserOperationHash(${U} userOp) view returns (bytes32)`,
   "function isDAppSignatory(address control, address signatory) view returns (bool)",
   "function addSignatory(address control, address signatory)",
+  `function verifySolverOp(${S} solverOp, bytes32 userOpHash, uint256 userMaxFeePerGas, address bundler, bool allowsTrustedOpHash) view returns (uint256)`,
 ]);
 const CONTROL_ABI = new ethers.Interface([
   "function getDAppSignatory() view returns (address)",
@@ -76,6 +78,12 @@ const SOLVER_TYPES = { SolverOperation: [
   { name: "solver", type: "address" }, { name: "control", type: "address" }, { name: "userOpHash", type: "bytes32" },
   { name: "bidToken", type: "address" }, { name: "bidAmount", type: "uint256" }, { name: "data", type: "bytes" },
 ] };
+// ApexOevSolver's own EIP-712 SolverAuth (contracts/ApexOevSolver.sol header A2), carried inside solverOp.data
+const AUTH_TYPES = { SolverAuth: [
+  { name: "executionEnvironment", type: "address" }, { name: "bidToken", type: "address" }, { name: "maxBid", type: "uint256" },
+  { name: "execData", type: "bytes" }, { name: "minNetProfit", type: "uint256" }, { name: "validUntil", type: "uint256" },
+] };
+const INVALID_SIGNATURE_BIT = 1n;               // 1 << SolverOutcome.InvalidSignature (= 0, Atlas v1.6.4 types/EscrowTypes.sol L34)
 const abi = ethers.AbiCoder.defaultAbiCoder();
 
 // Local proxy that retries the public RPC's rate-limit answers, so the fork's burst of state reads does not fail.
@@ -101,7 +109,7 @@ function startRetryProxy(upstream) {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` })));
 }
 
-let anvil, proxy, provider, owner, treasury, lp, hot, recorded, sv, ex, snap, M, O;
+let anvil, proxy, provider, owner, treasury, lp, hot, recorded, sv, ex, snap, M, O, eeAddr;
 const rpc = (method, params) => provider.send(method, params);
 const atlas = () => new ethers.Contract(ATLAS, ATLAS_ABI, provider);
 const verif = () => new ethers.Contract(ATLAS_VERIFICATION, VERIF_ABI, provider);
@@ -129,14 +137,31 @@ function liqPlan(pool, C, R) {
   return ex.interface.encodeFunctionData("executeFlashSteps", [0, MORPHO_BLUE, WETH, FLASH, steps, WETH, 1n]);
 }
 
-async function signedSolverOp(bid, data) {
-  const op = {
-    from: hot.address, to: ATLAS, value: 0n, gas: 1_500_000n, maxFeePerGas: recorded.userOp.maxFeePerGas,
+/** solverOp.data for ApexOevSolver: the liquidation plan + `by`'s SolverAuth signature (empty `sig` = unsigned). */
+async function solverData(maxBid, { by = hot, sig } = {}) {
+  const validUntil = BigInt((await provider.getBlock("latest")).timestamp) + 600n;
+  const msg = { executionEnvironment: eeAddr, bidToken: Z, maxBid, execData: recorded.plan, minNetProfit: MIN_NET, validUntil };
+  const s = sig ?? await by.signTypedData({ name: "ApexOevSolver", version: "1", chainId: CHAIN_ID, verifyingContract: sv.target }, AUTH_TYPES, msg);
+  return abi.encode(["bytes", "uint256", "uint256", "uint256", "bytes"], [recorded.plan, MIN_NET, maxBid, validUntil, s]);
+}
+
+function solverOp(from, bid, data) {
+  return {
+    from, to: ATLAS, value: 0n, gas: 1_500_000n, maxFeePerGas: recorded.userOp.maxFeePerGas,
     deadline: recorded.userOp.deadline, solver: sv.target, control: recorded.userOp.control,
     userOpHash: recorded.dAppOp.userOpHash, bidToken: Z, bidAmount: bid, data,
   };
+}
+
+async function signedSolverOp(bid, data) {
+  const op = solverOp(hot.address, bid, data);
   return { ...op, signature: await hot.signTypedData(DOMAIN, SOLVER_TYPES, op) };
 }
+
+/** Asserts the exact custom error our solver raises for these Atlas callback args (eth_call as Atlas, pre-settlement). */
+const expectAsAtlas = (from, data, name, bid = BID) => expectCustomError(
+  provider.call({ from: ATLAS, to: sv.target, data: sv.interface.encodeFunctionData("atlasSolverCall", [from, eeAddr, Z, bid, data, "0x"]) }),
+  sv.interface, name);
 
 /**
  * Replays the recorded metacall from the recorded DON bundler with `ours` first. The DApp operation is re-issued with
@@ -221,6 +246,7 @@ before(async () => {
   await (await sv.setSolverFrom(hot.address, true)).wait();
   await (await sv.setBidCap(Z, E18 / 20n, E18 / 10n, MIN_NET)).wait();
   recorded.plan = liqPlan(pool, C, R);
+  [eeAddr] = await atlas().getExecutionEnvironment(recorded.userOp.from, recorded.userOp.control);
 
   await rpc("anvil_setBalance", [hot.address, ethers.toQuantity(2n * BOND)]);
   await (await atlas().connect(hot).depositAndBond(BOND, { value: BOND })).wait();
@@ -259,7 +285,7 @@ describe("Base Atlas v1.6.4 (anvil fork, read-only upstream)", { skip: ANVIL_OK 
     assert.equal(await control.getBidFormat(userOp), Z, "SVR on Base bids in native ETH");
     assert.equal(await verif().getUserOperationHash(userOp), dAppOp.userOpHash);
     assert.equal(callChainHash(userOp, solverOps), dAppOp.callChainHash, "our call-chain hash encoding matches the recorded one");
-    const op = await signedSolverOp(BID, abi.encode(["bytes", "uint256"], [recorded.plan, MIN_NET]));
+    const op = await signedSolverOp(BID, await solverData(BID));
     const { signature, ...unsigned } = op;
     assert.equal(ethers.TypedDataEncoder.hash(DOMAIN, SOLVER_TYPES, unsigned), await verif().getSolverPayload(op), "EIP-712 domain + typehash");
     assert.equal(ethers.verifyTypedData(DOMAIN, SOLVER_TYPES, unsigned, signature), hot.address);
@@ -269,7 +295,7 @@ describe("Base Atlas v1.6.4 (anvil fork, read-only upstream)", { skip: ANVIL_OK 
     const [ee] = await atlas().getExecutionEnvironment(recorded.userOp.from, recorded.userOp.control);
     const t0 = await provider.getBalance(treasury.address);
     const b0 = await atlas().balanceOfBonded(hot.address);
-    const ours = await signedSolverOp(BID, abi.encode(["bytes", "uint256"], [recorded.plan, MIN_NET]));
+    const ours = await signedSolverOp(BID, await solverData(BID));
     const { rc, results, meta } = await replay(ours);
     const mine = results.find((e) => e.args.solverTo.toLowerCase() === sv.target.toLowerCase());
     assert.ok(mine, "Atlas tried our solverOp");
@@ -287,7 +313,7 @@ describe("Base Atlas v1.6.4 (anvil fork, read-only upstream)", { skip: ANVIL_OK 
 
   test("bid above realised profit: our op fails inside Atlas, nothing is paid from the solver, the next solver runs", async () => {
     const t0 = await provider.getBalance(treasury.address);
-    const ours = await signedSolverOp(PROFIT, abi.encode(["bytes", "uint256"], [recorded.plan, MIN_NET]));
+    const ours = await signedSolverOp(PROFIT, await solverData(PROFIT));
     await (await sv.setBidCap(Z, E18 / 10n, E18 / 10n, MIN_NET)).wait();
     const b0 = await atlas().balanceOfBonded(hot.address);
     const { results, meta } = await replay(ours);
@@ -303,5 +329,56 @@ describe("Base Atlas v1.6.4 (anvil fork, read-only upstream)", { skip: ANVIL_OK 
 
   test("a direct call (not from Atlas) is refused on the fork too", async () => {
     await expectCustomError(sv.connect(lp).atlasSolverCall(hot.address, lp.address, Z, 1n, "0x", "0x"), sv.interface, "Unauthorized");
+  });
+
+  // Codex REQUEST_CHANGES at 894a74cb, reproduced on real Base Atlas: Atlas skips the solverOp signature when the bundler
+  // is solverOp.from (AtlasVerification.sol L237), so the contract must refuse contracts and check its own ECDSA auth.
+  test("reviewer repro: contract signers and EIP-7702 delegated EOAs cannot be registered", async () => {
+    for (const c of [ATLAS, ex.target, sv.target]) {
+      assert.notEqual(await provider.getCode(c), "0x");
+      await expectCustomError(sv.setSolverFrom.staticCall(c, true), sv.interface, "NotEoa");
+    }
+    const code = await provider.getCode(lp.address);                                // real Base state at the fork block
+    assert.ok(code.startsWith("0xef0100") && code.length === 2 + 46, `anvil account carries a 7702 delegation: ${code}`);
+    await expectCustomError(sv.setSolverFrom(lp.address, true), sv.interface, "NotEoa");
+    assert.equal(await provider.getCode(hot.address), "0x", "the approved hot key is a plain EOA");
+  });
+
+  test("self-bundled unsigned op (bundler == solverOp.from): Atlas accepts it, our solver refuses it", async () => {
+    const don = recorded.tx.from;                                                   // the bundler the SVR control requires
+    assert.equal(await provider.getCode(don), "0x");
+    const unsigned = { ...solverOp(don, BID, await solverData(BID, { sig: "0x" })), signature: "0x" };
+    const v = (bundler) => verif().verifySolverOp(unsigned, recorded.dAppOp.userOpHash, recorded.userOp.maxFeePerGas, bundler, false);
+    assert.equal(await v(don), 0n, "Atlas: self-bundled op needs no solver signature");
+    assert.equal(await v(hot.address), INVALID_SIGNATURE_BIT, "Atlas: the same op relayed by anyone else is InvalidSignature");
+    const donSigner = await provider.getSigner(don);
+    await (await atlas().connect(donSigner).depositAndBond(BOND, { value: BOND })).wait();  // so Atlas does execute it
+    const t0 = await provider.getBalance(treasury.address);
+    const attempt = async (label) => {
+      const { results, meta } = await replay(unsigned);
+      const mine = results.find((e) => e.args.solverTo.toLowerCase() === sv.target.toLowerCase());
+      assert.deepEqual([mine.args.solverFrom, mine.args.executed, mine.args.success], [don, true, false], `${label}: Atlas called us, we reverted`);
+      assert.equal(meta.args.solverSuccessful, true, `${label}: the recorded solver won instead`);
+      assert.equal(await provider.getBalance(treasury.address), t0);
+      assert.equal(await provider.getBalance(sv.target), 0n);
+    };
+    // (1) unapproved sender
+    await expectAsAtlas(don, unsigned.data, "Unauthorized");
+    let snapX = await rpc("evm_snapshot", []);
+    await attempt("unapproved");
+    await rpc("evm_revert", [snapX]);
+    // (2) approved code-less address, no SolverAuth signature (A2 is checked by the contract, not left to Atlas)
+    await (await sv.setSolverFrom(don, true)).wait();
+    await expectAsAtlas(don, unsigned.data, "BadSolverAuth");
+    await expectAsAtlas(don, await solverData(BID), "BadSolverAuth");              // the hot key's auth is not the DON's
+    snapX = await rpc("evm_snapshot", []);
+    await attempt("approved, unsigned");
+    await rpc("evm_revert", [snapX]);
+    // (3) approved, then code appears at the address (CREATE2 deploy / 7702 delegation after registration)
+    // delegate to a code-less target so the bundler can still take Atlas's ETH refund (the metacall must not revert)
+    await rpc("anvil_setCode", [don, "0xef0100" + treasury.address.slice(2).toLowerCase()]);
+    await expectAsAtlas(don, unsigned.data, "NotEoa");
+    await attempt("approved, now has code");
+    await expectCustomError(sv.setSolverFrom.staticCall(don, true), sv.interface, "NotEoa");
   });
 });
