@@ -146,7 +146,7 @@ export function decodeSvrHint(event, table, { headBlock = null, blockSpan = DEFA
 }
 
 /** Incremental SSE parser (`data:` lines, `:` comments). An event over maxEventBytes is dropped whole, never buffered. */
-export function createSseParser({ onData, maxEventBytes = 262_144 }) {
+export function createSseParser({ onData, maxEventBytes = 1_048_576 }) {
   let buf = "", data = [], size = 0, oversize = false;
   const stats = { events: 0, comments: 0, oversize: 0 };
   const line = (l) => {
@@ -186,7 +186,7 @@ const pct = (arr, p) => {
 /** Reconnecting SSE client. The bounded dedup set outlives reconnects, so a repeated hint never triggers twice. */
 export function createSvrListener({
   feedTable, onTrigger, onRefusal = () => {}, fetchImpl = globalThis.fetch, nowMs = Date.now, staleMs = 45_000,
-  backoffBaseMs = 500, backoffMaxMs = 30_000, dedupMax = 4096, latencyWindow = 2048, maxEventBytes = 262_144,
+  backoffBaseMs = 500, backoffMaxMs = 30_000, dedupMax = 4096, latencyWindow = 2048, maxEventBytes = 1_048_576,
   random = Math.random, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
   const seen = new Set();

@@ -103,8 +103,8 @@ test("pinned table: a tampered table is refused, never partially loaded", () => 
   }
 });
 
-test("golden: 5 recorded MEV-Share SVR hints decode to the answer the aggregator then published on chain", () => {
-  assert.equal(FX.svr.length, 5);
+test("golden: 6 recorded MEV-Share SVR hints (5 history API, 1 live stream) decode to the answer the aggregator then published on chain", () => {
+  assert.equal(FX.svr.length, 6);
   for (const g of FX.svr) {
     const r = decodeSvrHint(g.hint, TABLE);
     assert.ok(r.ok, JSON.stringify(r));
@@ -120,7 +120,7 @@ test("golden: 5 recorded MEV-Share SVR hints decode to the answer the aggregator
     assert.equal(t.stateBlock, Number.parseInt(g.hint.stateBlock, 16));
     assert.deepEqual(t.blockTarget, { block: t.stateBlock + 1, maxBlock: t.stateBlock + 1 + DEFAULT_BLOCK_SPAN });
     assert.equal(t.decimals, 8);
-    assert.match(t.pair, /^(BTC|AAVE)\/USD$/);
+    assert.match(t.pair, /^(BTC|AAVE|COMP)\/USD$/);
     assert.deepEqual(t.hintFieldsPresent.event, ["hash", "logs", "stateBlock", "txs"]);
     assert.ok(t.hintFieldsPresent.tx.includes("callData") && t.hintFieldsPresent.tx.includes("functionSelector"));
   }
@@ -211,7 +211,7 @@ test("property: truncation / byte flips / random hints never throw and always gi
   const hex = "0123456789abcdef";
   let refused = 0, ok = 0;
   for (let k = 0; k < 600; k++) {
-    const g = clone(FX.svr[k % FX.svr.length].hint);
+    const g = clone(FX.svr[k % FX.svr.length].hint); // 6 real hints
     const cd = g.txs[0].callData;
     const mode = k % 3;
     if (mode === 0) g.txs[0].callData = cd.slice(0, 10 + 2 * Math.floor(rand() * ((cd.length - 10) / 2)));
