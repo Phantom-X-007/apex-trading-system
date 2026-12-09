@@ -8,6 +8,7 @@ research/ passed; older rules put the full key in the snippet; the no-git walk r
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -165,7 +166,7 @@ def test_every_reviewed_hex_pin_matches_the_real_tree() -> None:
 
 
 # --------------------------------------------------------------------------- #662 review P1: a file that names a key
-_K = secrets.token_hex(32)           # random synthetic 64-hex, regenerated every run
+_K = hashlib.sha256(b"apex-w66-synthetic-key-fixture").hexdigest()   # synthetic 64-hex, STABLE across processes (pytest-xdist workers must collect identical test ids; a per-process random key broke -n >1)
 
 
 def _stable_ids(cases: list[tuple]) -> list[str]:
