@@ -40,6 +40,12 @@
  *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
  *   entry, which replaces the stored market only once its first chunk completes.
  *
+ *   Event profile (`event`, default MORPHO_BORROW_EVENT): the Borrow topic0, whether topic1 names the market
+ *   (`byMarket`; false = one index entry for every log of that topic0, whatever topic1 says) and the prune read
+ *   (`positionFn`, `positionArgs(marketId, borrower)`, `debtOf(row)` -> BigInt, 0n = no debt). The borrower is always
+ *   topic2 (Morpho `onBehalf`, Aave v3 `onBehalfOf`), and `morpho` is the emitting contract (an Aave v3 Pool for
+ *   keepers_evm/aave_v3_borrower_scan.mjs, whose stored "borrowShares" is the last pinned totalDebtBase).
+ *
  * Invariants: only READ_ONLY_METHODS reach the RPC (assertReadOnlyMethod runs before every call, whatever client is
  * passed in); every log is checked (emitting contract, Borrow topic, market topic, clean onBehalf word, block inside the
  * requested range); a loaded file must match the configured chainId and Morpho address, and a corrupt, mismatched or
@@ -64,6 +70,15 @@ export const LIVE_BROADCAST_CAPABLE = BROADCAST_CAPABLE; // strictly false: noth
 export const BORROW_EVENT_SIG = "Borrow(bytes32,address,address,address,uint256,uint256)";
 export const BORROW_TOPIC0 = eventTopic(BORROW_EVENT_SIG);
 export const POSITION_FN = defineFn("position(bytes32,address)", ["bytes32", "address"], ["uint256", "uint128", "uint128"]);
+/** The default event profile: Morpho Blue Borrow, topic1 = market id, prune on position().borrowShares. */
+export const MORPHO_BORROW_EVENT = Object.freeze({ topic0: BORROW_TOPIC0, byMarket: true, positionFn: POSITION_FN, positionArgs: (id, a) => [id, a], debtOf: (v) => v[1] });
+function normalizeEvent(e) {
+  if (e === undefined || e === null) return MORPHO_BORROW_EVENT;
+  const ok = e && typeof e === "object" && typeof e.byMarket === "boolean" && typeof e.positionFn?.data === "function"
+    && typeof e.positionFn?.decode === "function" && typeof e.positionArgs === "function" && typeof e.debtOf === "function";
+  if (!ok) throw new SafetyError("INVALID_INPUT", "event needs { topic0, byMarket, positionFn, positionArgs, debtOf }");
+  return { ...e, topic0: reqBytes32("event.topic0", e.topic0) };
+}
 
 export const MAX_CHUNK_BLOCKS = 10_000n;
 export const MIN_CHUNK_BLOCKS = 500n;
@@ -368,14 +383,14 @@ export function borrowersForMarket(index, marketId) {
 // Pure state transitions (exported for tests)
 // ---------------------------------------------------------------------------------------------------------------
 /** Validate one Borrow log against the request it answers. Returns null for a removed log. */
-export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock }) {
+export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock, event = MORPHO_BORROW_EVENT }) {
   if (!log || typeof log !== "object" || Array.isArray(log)) throw malformed("log is not an object");
   if (log.removed === true) return null;
   if (typeof log.address !== "string" || log.address.toLowerCase() !== morpho) throw malformed("log was emitted by another contract");
   const t = log.topics;
   if (!Array.isArray(t) || t.length !== 4) throw malformed("Borrow log needs 4 topics");
-  if (String(t[0]).toLowerCase() !== BORROW_TOPIC0) throw malformed("topic0 is not Borrow");
-  if (String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
+  if (String(t[0]).toLowerCase() !== event.topic0) throw malformed("topic0 is not Borrow");
+  if (event.byMarket && String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
   if (typeof t[2] !== "string" || !ONBEHALF_WORD_RE.test(t[2])) throw malformed("onBehalf topic is not a clean address word");
   const blockNumber = quantityToBig(log.blockNumber, "log.blockNumber");
   if (blockNumber < fromBlock || blockNumber > toBlock) throw malformed("log block is outside the requested range");
@@ -475,6 +490,7 @@ function normalizeRunConfig(o) {
   }
   if (qo !== null && o.headBlock != null && blockBig("headBlock", o.headBlock) > qo.head) throw new SafetyError("INVALID_INPUT", "headBlock is past the quorum's pin");
   return {
+    event: normalizeEvent(o.event),
     quorum: qo,
     file: o.file,
     chainId: reqInt("chainId", o.chainId, { min: 1 }),
@@ -497,26 +513,27 @@ function normalizeRunConfig(o) {
  * Read every borrower's position at the head block, then apply the result all at once: zero borrow shares -> dropped,
  * changed borrow shares -> stored. Any failed batch throws before anything is applied (no half-pruned market).
  */
-async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress, quorumMany = null }) {
+async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress, quorumMany = null, event = MORPHO_BORROW_EVENT }) {
   const addrs = [...market.borrowers.keys()].sort();
   const toDelete = [];
   const shareUpdates = [];
   let unreadable = 0;
   for (let i = 0; i < addrs.length; i += batch) {
     const slice = addrs.slice(i, i + batch);
-    const items = slice.map((a) => ({ target: morpho, fn: POSITION_FN, args: [marketId, a] }));
+    const items = slice.map((a) => ({ target: morpho, fn: event.positionFn, args: event.positionArgs(marketId, a) }));
     // (armed: the scan quorum's pinned batch, every row agreed by >= 2 providers, so one provider's zero drops nobody)
     const rows = quorumMany
       ? await quorumMany(items)
       : await callMany(ro, items, { blockTag: toQuantity(head), chunkSize: batch, ...(multicallAddress ? { address: multicallAddress } : {}) });
     if (rows.length !== slice.length) throw malformed("position batch length mismatch");
     rows.forEach((r, j) => {
-      if (!r.ok || !Array.isArray(r.value) || typeof r.value[1] !== "bigint") {
+      const debt = r.ok && Array.isArray(r.value) ? event.debtOf(r.value) : null;
+      if (typeof debt !== "bigint" || debt < 0n) {
         unreadable++;
         return;
       }
-      if (r.value[1] === 0n) toDelete.push(slice[j]);
-      else shareUpdates.push([slice[j], r.value[1]]);
+      if (debt === 0n) toDelete.push(slice[j]);
+      else shareUpdates.push([slice[j], debt]);
     });
   }
   for (const a of toDelete) market.borrowers.delete(a);
@@ -565,12 +582,12 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
 
   while (from <= head && res.chunks < cfg.maxChunksPerMarket) {
     const to = min(head, from + chunk - 1n);
-    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: [BORROW_TOPIC0, m.marketId] };
+    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: cfg.event.byMarket ? [cfg.event.topic0, m.marketId] : [cfg.event.topic0] };
     const parseAll = (logs, skipForeign) => {
       if (!Array.isArray(logs)) throw malformed("eth_getLogs did not return an array");
       // (quorum, #823: a log another contract emitted names no Morpho borrower on any provider; it is not a sighting)
       const own = skipForeign ? logs.filter((l) => typeof l?.address !== "string" || l.address.toLowerCase() === cfg.morpho) : logs;
-      return own.map((l) => parseBorrowLog(l, { morpho: cfg.morpho, marketId: m.marketId, fromBlock: from, toBlock: to })).filter(Boolean);
+      return own.map((l) => parseBorrowLog(l, { morpho: cfg.morpho, marketId: m.marketId, fromBlock: from, toBlock: to, event: cfg.event })).filter(Boolean);
     };
     let logs;
     try {
@@ -641,7 +658,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
   if (committed && cfg.pruneZeroBorrowShares && st.borrowers.size > 0) {
     try {
       const p = await pruneZeroShareBorrowers(ro, st, {
-        morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress, quorumMany: q?.callMany ?? null,
+        morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress, quorumMany: q?.callMany ?? null, event: cfg.event,
       });
       res.pruned = p.pruned;
       res.sharesUpdated = p.updated;

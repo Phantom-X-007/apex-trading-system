@@ -1,0 +1,215 @@
+/**
+ * APEX W69 (Lane B) — Aave v3 borrower discovery + 2-provider health scan on Ethereum (1), Base (8453) and Arbitrum
+ * (42161). READ-ONLY: nothing here reads a key, signs or sends (LIVE_BROADCAST_CAPABLE = false).
+ *
+ * Discovery reuses the W69 durable Morpho borrower index (evm_hidden_edges_bot/morpho_borrower_indexer.mjs) with the
+ * Aave v3 event profile: every Pool `Borrow` log (topic2 = onBehalfOf, the account that owes the debt; Aave v3 debt can
+ * only be opened by executeBorrow, which emits it) is one sighting, read on >= 2 distinct providers that must agree
+ * (quorumBorrowLogs, confirmPin before and after each range), with the durable cursor and the reorg re-read of that
+ * module. Its prune drops a borrower whose pinned, quorum-agreed getUserAccountData().totalDebtBase is 0.
+ *
+ * Per cycle, per chain (state transitions):
+ *   LOAD    the stored borrower set (local file; a corrupt / foreign / symlinked file -> INDEX_ERROR, nothing scanned)
+ *   PIN     openScanQuorum: every provider's head in ONE parallel round; < 2 fresh answers, a stale or future head, a
+ *           hash disagreement or a stale pin -> that code, no candidates (fail closed)
+ *   SCAN    getUserAccountData for every stored borrower in ONE parallel Multicall3 round per provider (all chunks in
+ *           flight at once, up to 64 x 146 = 9,344 borrowers), pinned to the pin's hash, each batch attesting chain id,
+ *           block number, timestamp and BASEFEE; any row that differs between providers -> SCAN_STATE_MISMATCH, no
+ *           candidates
+ *   CLASSIFY exact BigInt: liquidatable iff totalDebtBase > 0 and healthFactor < 1e18 (ValidationLogic: HF == 1e18 is
+ *           NOT liquidatable); a row that reverted or does not decode to 6 uint256 is `unreadable`, never a candidate
+ *   INDEX   in the background (never awaited by the cycle, at most one run in flight per chain, at most one start per
+ *           indexEveryMs): advance the log index to the same pin and prune zero-debt borrowers. A borrower it finds
+ *           is health-scanned from the next cycle on.
+ * Latency: the scan adds exactly 2 parallel rounds per provider (head, then one multicall round) for up to 9,344
+ * borrowers (ceil(n / 9,344) multicall rounds beyond); the log index never sits on the cycle's path. `timing` reports
+ * headMs / healthMs / healthRounds per chain.
+ * Output: candidates (a disarmed target list: no livePlan, so nothing reaches the signer; the keeper runner records
+ * them in keeper_status.json only). Close factor: `closeFactorBpsMin` is the Aave v3.3 rule at ACCOUNT level (100 %
+ * when HF <= 0.95e18 or the account's whole debt or collateral is under $2,000, so every reserve's is); a reserve pair
+ * can still allow 100 % where this says 50 % (its own debt or collateral under $2,000), so it is a lower bound.
+ * Failure modes: provider down / lying / lagging -> no candidates this cycle (never a guess); crash mid-index -> the
+ * file holds the last agreed range; index behind head (backfill) -> `indexComplete: false` (known borrowers only).
+ */
+import path from "node:path";
+
+import {
+  borrowersForMarket, loadBorrowerIndex, reorgLookbackBlocksFor, runBorrowerIndexer,
+} from "../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
+import { SafetyError, defineFn, errText, eventTopic, makeFailoverRpc, openScanQuorum } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { HEALTH_FACTOR_LIQUIDATION_THRESHOLD, aaveCloseFactor } from "./flashloan_cascade_planner.mjs";
+
+export const AAVE_V3_SCAN_SCHEMA = "apex.keepers_evm.aave_v3_borrower_scan.v1";
+export const LIVE_BROADCAST_CAPABLE = false;
+
+/**
+ * Aave v3 Core Pools. Sources (checked 2026-12-09): bgd-labs/aave-address-book src/AaveV3{Ethereum,Base,Arbitrum}.sol
+ * (POOL, POOL_ADDRESSES_PROVIDER), and on chain: PoolAddressesProvider.getPool() returns exactly this Pool on two
+ * public RPCs per chain; every Pool answers POOL_REVISION() = 12. startBlock = the Pool proxy's creation block:
+ *   1      Pool proxy creation tx 0xf2089a3c…723525d (Blockscout creation tx; its receipt on 2 RPCs): 16291127
+ *   8453   first block with Pool proxy code (eth_getCode bisection on mainnet.base.org): 2357134
+ *   42161  PoolAddressesProvider ProxyCreated(POOL, pool) log (tx 0xf73ad5eb…d236b5a9): 7742429
+ * A Borrow log cannot predate its Pool, so no borrower lies before startBlock.
+ */
+export const AAVE_V3_DEPLOYMENTS = Object.freeze({
+  1: Object.freeze({ pool: "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2", addressesProvider: "0x2f39d218133afab8f2b819b1066c7e434ad94e9e", startBlock: 16_291_127n, blockTimeMs: 12_000n }),
+  8453: Object.freeze({ pool: "0xa238dd80c259a72e81d7e4664a9801593f98d1c5", addressesProvider: "0xe20fcbdbffc4dd138ce8b2e6fbb6cb49777ad64d", startBlock: 2_357_134n, blockTimeMs: 2_000n }),
+  42161: Object.freeze({ pool: "0x794a61358d6845594f94dc1db02a252b5b4814ad", addressesProvider: "0xa97684ead0e402dc232d5a977953df7ecbab3cdb", startBlock: 7_742_429n, blockTimeMs: 250n }),
+});
+
+/** IPool (aave-dao/aave-v3-origin): Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256
+ * amount, InterestRateMode interestRateMode, uint256 borrowRate, uint16 indexed referralCode); the enum is uint8. */
+export const AAVE_V3_BORROW_TOPIC0 = eventTopic("Borrow(address,address,address,uint256,uint8,uint256,uint16)");
+export const GET_USER_ACCOUNT_DATA_FN = defineFn("getUserAccountData(address)", ["address"], ["uint256", "uint256", "uint256", "uint256", "uint256", "uint256"]);
+/** One index entry for every reserve: topic1 (the reserve) is not filtered, the borrower is topic2. */
+export const ALL_RESERVES_MARKET = `0x${"00".repeat(32)}`;
+export const AAVE_V3_BORROW_EVENT = Object.freeze({
+  topic0: AAVE_V3_BORROW_TOPIC0, byMarket: false, positionFn: GET_USER_ACCOUNT_DATA_FN, positionArgs: (_id, a) => [a], debtOf: (v) => v[1],
+});
+const MC3_ROWS_PER_CALL = 146; // openScanQuorum's chunkSize 150 minus its 4 attested header views
+export const MAX_SCAN_CONCURRENCY = 64;
+export const MAX_CANDIDATES = 64;
+
+export function aaveV3Deployment(chainId) {
+  const d = AAVE_V3_DEPLOYMENTS[chainId];
+  if (!d) throw new SafetyError("CHAIN_UNSUPPORTED", `no verified Aave v3 Pool for chain ${String(chainId).slice(0, 12)}`);
+  return d;
+}
+
+/** Multicall chunks for n borrowers, all in flight at once (one round) up to MAX_SCAN_CONCURRENCY. */
+export const scanConcurrencyFor = (n) => Math.min(MAX_SCAN_CONCURRENCY, Math.max(1, Math.ceil(n / MC3_ROWS_PER_CALL)));
+
+/** One getUserAccountData row -> exact classification, or null when it is not 6 non-negative BigInts (unreadable). */
+export function classifyAaveV3Account(v) {
+  if (!Array.isArray(v) || v.length !== 6 || v.some((x) => typeof x !== "bigint" || x < 0n)) return null;
+  const [totalCollateralBase, totalDebtBase, , currentLiquidationThreshold, ltv, healthFactor] = v;
+  const liquidatable = totalDebtBase > 0n && healthFactor < HEALTH_FACTOR_LIQUIDATION_THRESHOLD;
+  const closeFactorBpsMin = liquidatable
+    ? aaveCloseFactor({ debt: { userDebt: totalDebtBase, price: 1n, unit: 1n }, collateral: { userBalance: totalCollateralBase, price: 1n, unit: 1n }, hf: healthFactor }).closeFactorBps
+    : null;
+  return { totalCollateralBase, totalDebtBase, currentLiquidationThreshold, ltv, healthFactor, liquidatable, closeFactorBpsMin };
+}
+
+/**
+ * Health of `borrowers` through `quorum` (an openScanQuorum of this chain): one pinned callMany. Throws the quorum's
+ * code on any disagreement or unattested batch. Candidates: largest totalDebtBase first (address on ties), at most
+ * MAX_CANDIDATES.
+ */
+export async function scanAaveV3Health({ quorum, chainId, borrowers }) {
+  const { pool } = aaveV3Deployment(chainId);
+  const rows = await quorum.callMany(borrowers.map((a) => ({ target: pool, fn: GET_USER_ACCOUNT_DATA_FN, args: [a] })));
+  if (rows.length !== borrowers.length) throw new SafetyError("MULTICALL_LENGTH_MISMATCH", "health rows do not match borrowers");
+  let unreadable = 0;
+  const liquidatable = [];
+  rows.forEach((r, i) => {
+    const c = r.ok ? classifyAaveV3Account(r.value) : null;
+    if (!c) unreadable += 1;
+    else if (c.liquidatable) liquidatable.push({ borrower: borrowers[i], ...c });
+  });
+  liquidatable.sort((a, b) => (a.totalDebtBase !== b.totalDebtBase ? (a.totalDebtBase > b.totalDebtBase ? -1 : 1) : a.borrower < b.borrower ? -1 : 1));
+  return {
+    block: quorum.head.number, blockHash: quorum.head.hash, scanned: borrowers.length, unreadable,
+    liquidatableCount: liquidatable.length, candidates: liquidatable.slice(0, MAX_CANDIDATES),
+  };
+}
+
+const flag01 = (env, k) => {
+  const v = String(env[k] ?? "0").trim();
+  if (v !== "0" && v !== "1") throw new RangeError(`${k} must be "0" or "1"`);
+  return v === "1";
+};
+const intEnv = (env, k, dflt, min, max) => {
+  const raw = String(env[k] ?? "").trim();
+  if (raw === "") return dflt;
+  const v = /^\d{1,12}$/.test(raw) ? Number(raw) : NaN;
+  if (!(v >= min && v <= max)) throw new RangeError(`${k} must be an integer in [${min}, ${max}]`);
+  return v;
+};
+
+/**
+ * Env -> config, or null when KEEPER_AAVE_V3_DISCOVERY is not "1" (default 0: nothing is built or read). Each chain in
+ * KEEPER_AAVE_V3_CHAINS (default 1,8453,42161) needs KEEPER_AAVE_V3_RPC_URLS_<chainId> naming >= 2 distinct providers
+ * (registrable domains), else RangeError (main exits 2 before any I/O). KEEPER_AAVE_V3_START_BLOCK_<chainId> may only
+ * move the backfill start LATER than the Pool's creation (it then misses older borrowers, by the operator's choice).
+ */
+export function aaveV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = (urls, chainId) => makeFailoverRpc(urls, { expectChainId: chainId }) } = {}) {
+  if (!flag01(env, "KEEPER_AAVE_V3_DISCOVERY")) return null;
+  const ids = String(env.KEEPER_AAVE_V3_CHAINS ?? "1,8453,42161").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!ids.length || new Set(ids).size !== ids.length) throw new RangeError("KEEPER_AAVE_V3_CHAINS must list distinct chain ids");
+  const chains = ids.map((id) => {
+    const chainId = Number(id);
+    const d = AAVE_V3_DEPLOYMENTS[chainId];
+    if (!/^\d+$/.test(id) || !d) throw new RangeError(`KEEPER_AAVE_V3_CHAINS: no verified Aave v3 Pool for chain ${id.slice(0, 12)}`);
+    const urls = String(env[`KEEPER_AAVE_V3_RPC_URLS_${chainId}`] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const rpc = urls.length ? rpcFactory(urls, chainId) : null;
+    if (!rpc || !Array.isArray(rpc.providers) || rpc.providers.length < 2) {
+      throw new RangeError(`KEEPER_AAVE_V3_RPC_URLS_${chainId} must name >= 2 distinct providers`);
+    }
+    const sb = String(env[`KEEPER_AAVE_V3_START_BLOCK_${chainId}`] ?? "").trim();
+    const startBlock = sb === "" ? d.startBlock : /^\d{1,12}$/.test(sb) && BigInt(sb) >= d.startBlock ? BigInt(sb) : null;
+    if (startBlock === null) throw new RangeError(`KEEPER_AAVE_V3_START_BLOCK_${chainId} must be a block >= ${d.startBlock}`);
+    return { chainId, ...d, startBlock, rpc, file: path.join(stateDir, `aave_v3_borrowers_${chainId}.json`) };
+  });
+  return {
+    chains,
+    maxHeadLagS: intEnv(env, "KEEPER_AAVE_V3_MAX_HEAD_LAG_S", 30, 1, 600),
+    indexEveryMs: intEnv(env, "KEEPER_AAVE_V3_INDEX_EVERY_S", 60, 1, 86_400) * 1000,
+    chunksPerRun: intEnv(env, "KEEPER_AAVE_V3_INDEX_CHUNKS_PER_RUN", 32, 1, 100_000),
+    // the index cap evicts the borrowers seen least recently (whatever their debt), so it defaults to the limit; the
+    // prune keeps it at the accounts that still owe. Past 9,344 the health scan takes ceil(n / 9,344) rounds.
+    maxBorrowers: intEnv(env, "KEEPER_AAVE_V3_MAX_BORROWERS", 100_000, 1, 100_000),
+  };
+}
+
+/**
+ * The runner's per-cycle source: ({ nowMs }) -> { schema, liveBroadcastCapable: false, chains: [...] }. Never throws
+ * for one chain's trouble (that chain reports its code and no candidates); chains run in parallel.
+ */
+export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now() } = {}) {
+  const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null }]));
+  const kickIndex = (c, q, nowMs) => {
+    const s = st.get(c.chainId);
+    if (s.running || (s.lastStartMs !== null && nowMs - s.lastStartMs < cfg.indexEveryMs)) return;
+    s.lastStartMs = nowMs;
+    s.running = runBorrowerIndexer({
+      rpc: c.rpc, file: c.file, chainId: c.chainId, morpho: c.pool, event: AAVE_V3_BORROW_EVENT,
+      markets: [{ marketId: ALL_RESERVES_MARKET, startBlock: c.startBlock }],
+      quorum: { providers: q.scanProviders, callMany: q.callMany, confirmPin: q.confirmPin, head: q.head.number },
+      reorgLookbackBlocks: reorgLookbackBlocksFor(c.blockTimeMs), maxChunksPerMarket: cfg.chunksPerRun,
+      maxBorrowersPerMarket: cfg.maxBorrowers, pruneZeroBorrowShares: true,
+    }).then((r) => {
+      const m = r.markets[ALL_RESERVES_MARKET];
+      s.last = { status: m.status, error: m.error, lastIndexedBlock: m.lastIndexedBlock, complete: m.complete, borrowers: m.borrowers, newBorrowers: m.newBorrowers, pruned: m.pruned };
+    }, (e) => {
+      s.last = { status: e?.code ?? "INDEX_ERROR", error: errText(e, 160) };
+    }).finally(() => {
+      s.running = null;
+    });
+  };
+  const scanChain = async (c, nowMs) => {
+    const s = st.get(c.chainId);
+    const out = { chainId: c.chainId, pool: c.pool, status: "OK", error: null, candidates: [], index: s.last, indexRunning: s.running !== null };
+    let borrowers;
+    try {
+      borrowers = borrowersForMarket(loadBorrowerIndex(c.file, { chainId: c.chainId, morpho: c.pool }), ALL_RESERVES_MARKET);
+    } catch (e) {
+      return { ...out, status: "INDEX_ERROR", error: errText(e, 160) };
+    }
+    try {
+      const t0 = clock();
+      const q = await openScanQuorum(c.rpc, { chainId: c.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS, concurrency: scanConcurrencyFor(borrowers.length) });
+      const t1 = clock();
+      kickIndex(c, q, nowMs);
+      const h = await scanAaveV3Health({ quorum: q, chainId: c.chainId, borrowers });
+      return { ...out, ...h, providers: q.providers, timing: { headMs: t1 - t0, healthMs: clock() - t1, healthRounds: Math.ceil(Math.ceil(borrowers.length / MC3_ROWS_PER_CALL) / scanConcurrencyFor(borrowers.length)) } };
+    } catch (e) {
+      return { ...out, status: e?.code ?? "SCAN_ERROR", error: errText(e, 160) };
+    }
+  };
+  const source = async ({ nowMs }) => ({
+    schema: AAVE_V3_SCAN_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    chains: await Promise.all(cfg.chains.map((c) => scanChain(c, nowMs))),
+  });
+  source.indexing = () => Promise.all([...st.values()].map((s) => s.running)); // tests / shutdown: wait for the index
+  return source;
+}

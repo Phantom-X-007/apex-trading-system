@@ -208,14 +208,38 @@ npm run watch:keepers
 - **Not wired (owner asks, no feed exists):**
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the signer would
     still refuse them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`);
-  - cascade `aaveV3` / `compoundV3` candidates need a borrower-discovery feed (an indexer or event-log backfill of
-    positions near liquidation) and per-asset swap pools; the runner reads neither;
+  - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
+    accounts, but the per-reserve planner input (reserve balances, decimals, liquidation bonus, oracle prices), the
+    per-asset swap pools and an Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
+    `compoundV3` has no discovery feed;
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
     capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
     EOA take without one needs DAI already in the Vat, i.e. capital);
   - V3 pools beyond one tick interval (tick-bitmap reads), Curve / Fluid pools and USD-stable anchors (an attested
     per-token price) for the multi-hop source.
+
+## W69 Aave v3 borrower discovery (Lane B, read-only)
+
+`aave_v3_borrower_scan.mjs`, behind `KEEPER_AAVE_V3_DISCOVERY=1` (default 0), for the verified Aave v3 Core Pools on
+Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and how each was checked are in the module).
+
+- **Discovery:** the W69 Morpho borrower index (`evm_hidden_edges_bot/morpho_borrower_indexer.mjs`) with an Aave event
+  profile: every Pool `Borrow` log (borrower = `onBehalfOf`, any reserve), each range read on >= 2 distinct providers
+  that must agree and confirm the pin, durable cursor, reorg re-read; zero-debt borrowers are pruned by a pinned,
+  quorum-agreed `getUserAccountData`. It runs in the background (at most one run per chain, at most one start per
+  `KEEPER_AAVE_V3_INDEX_EVERY_S`), never on the cycle's path.
+- **Health scan, per cycle:** `openScanQuorum` (one parallel head round on every provider) and then `getUserAccountData`
+  of every indexed borrower in ONE parallel Multicall3 round per provider (up to 9,344 borrowers; more take
+  ceil(n / 9,344) rounds), pinned to the agreed block hash and attested. Liquidatable iff `totalDebtBase > 0` and
+  `healthFactor < 1e18` (exact BigInt; 1e18 is not liquidatable). `closeFactorBpsMin` is the v3.3 close-factor rule at
+  account level (a lower bound per reserve pair).
+- **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement, an unattested batch
+  or an unreadable index file give that chain a status code and no candidates. One chain's failure never touches
+  another's.
+- **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
+  candidates, index status, timing). It is a disarmed target list: nothing is sized, planned or signed from it.
+  Next PRs: reserve / price reads into `sizeEvmFlashloanLiquidation` input, then an Aave liquidation livePlan.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 
