@@ -1,6 +1,6 @@
 """Fast Gate's Wave 58+ pytest suites, discovered at run time.
 
-`python tests/fast_gate_suites.py` prints one path per line: every tests/test_waveNN_*.py and tests/test_wNN_*.py with NN >= 58,
+`python tests/fast_gate_suites.py [--shard I/N]` prints one path per line: every tests/test_waveNN_*.py and tests/test_wNN_*.py with NN >= 58,
 minus the reasoned EXEMPT entries, plus the non-wave-named suites pinned to the same step. The "Wave 58+ live money-path suite"
 step of .github/workflows/tests.yml runs exactly that list, so a new Wave 58+ test file is gated by Fast Gate the moment it lands
 and an ordinary Lane A PR never has to edit `.github/` (Lane B) to add one. It exits non-zero on an empty list or a missing
@@ -9,6 +9,7 @@ MUST_RUN suite, so the step fails closed. tests/test_fast_gate_coverage.py pins 
 from __future__ import annotations
 
 import ast
+import json
 import re
 import sys
 from pathlib import Path
@@ -64,6 +65,37 @@ def suites(root: Path | None = None) -> list[str]:
     """The Wave 58+ step's pytest arguments: discovered wave files minus EXEMPT, then EXTRA."""
     found = [t for t in wave_files(root) if t not in EXEMPT]
     return found + [t for t in EXTRA if t not in found]
+
+
+WEIGHTS_FILE = ROOT / "tests" / "fast_gate_weights.json"
+DEFAULT_WEIGHT_S = 3.0   # a file with no recorded weight
+
+
+def _weights(root: Path | None = None) -> dict[str, float]:
+    path = (root or ROOT) / "tests" / "fast_gate_weights.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))["seconds"]
+        return {str(k): float(v) for k, v in data.items()}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}   # missing or corrupt weights only unbalance the shards; they never drop a suite
+
+
+def shard(tests: list[str], index: int, count: int, weights: dict[str, float] | None = None) -> list[str]:
+    """The `index`-th (1-based) of `count` shards of `tests`: longest-processing-time-first onto the lightest shard.
+
+    Deterministic (ties broken by path) and a true partition: the union of the shards is `tests` and no file is in two shards,
+    whatever the weights say. tests/test_fast_gate_coverage.py pins that.
+    """
+    if count < 1 or not 1 <= index <= count:
+        raise ValueError(f"shard {index}/{count} is out of range")
+    w = _weights() if weights is None else weights
+    loads = [0.0] * count
+    bins: list[list[str]] = [[] for _ in range(count)]
+    for t in sorted(tests, key=lambda t: (-w.get(t, DEFAULT_WEIGHT_S), t)):
+        i = loads.index(min(loads))
+        bins[i].append(t)
+        loads[i] += w.get(t, DEFAULT_WEIGHT_S)
+    return sorted(bins[index - 1])
 
 
 def _lane_guard():
@@ -151,13 +183,30 @@ def lane_b_targets(test: str, root: Path | None = None, _seen: set[str] | None =
     return sorted(hits)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(argv or [])
+    which = None
+    if args:
+        m = args[0] == "--shard" and len(args) == 2 and re.fullmatch(r"(\d+)/(\d+)", args[1])
+        if not m:
+            print("usage: fast_gate_suites.py [--shard I/N]", file=sys.stderr)
+            return 2
+        which = (int(m.group(1)), int(m.group(2)))
     found = suites()
     missing = [t for t in MUST_RUN if t not in found or not (ROOT / t).is_file()]
     if not found or missing:
         print(f"fast_gate_suites: empty suite list or missing audit suites: {', '.join(missing) or '(none found)'}",
               file=sys.stderr)
         return 1
+    if which is not None:
+        try:
+            found = shard(found, *which)
+        except ValueError as exc:
+            print(f"fast_gate_suites: {exc}", file=sys.stderr)
+            return 2
+        if not found:
+            print(f"fast_gate_suites: shard {which[0]}/{which[1]} is empty", file=sys.stderr)
+            return 1
     # Bytes with LF endings on every OS, so `mapfile -t` never keeps a trailing CR on a path.
     sys.stdout.buffer.write(("\n".join(found) + "\n").encode("utf-8"))
     sys.stdout.flush()
@@ -165,4 +214,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

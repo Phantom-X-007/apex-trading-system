@@ -188,7 +188,7 @@ test("keeper_runner armed SIGTERM mid-cycle: the lock is held until the cycle fi
       stderr: { write: () => {} },
       live: { fetchImpl: signerFetch, lockDir, haltFiles: [path.join(dir, "GLOBAL_HALT")] },
     });
-    assert.equal(await settlesWithin(hold.started, 10_000), true, "the armed cycle reached eth_estimateGas"); // between its scan and its sign
+    assert.equal(await settlesWithin(hold.started, 60_000), true, "the armed cycle reached eth_estimateGas"); // between its scan and its sign (waits only on failure: 10 s flaked twice on a cold shared runner, FAILED run 47766215879 / 47767864071)
     const lockFile = S.signerLockPath(1, mock.signer.address, lockDir);
     assert.equal(fs.existsSync(lockFile), true, "the running process holds the signer lock");
     process.emit("SIGTERM");
@@ -276,7 +276,7 @@ test("EVM pre-sign gate: a session closed while its pass awaits eth_estimateGas 
   let live2 = null;
   try {
     const p1 = live1.executePlans([plan("pk-old")]);
-    assert.equal(await settlesWithin(hold.started, 10_000), true, "the pass reached eth_estimateGas");
+    assert.equal(await settlesWithin(hold.started, 60_000), true, "the pass reached eth_estimateGas");
     live1.close(); // Gemini: close during the in-flight eth_estimateGas
     live2 = await S.openEvmLiveSession({ config: arming.config, env, stateDir, deps: { fetchImpl: mock.fetchImpl, lockDir, haltFiles: [] } });
     const r2 = (await live2.executePlans([plan("pk-new")])).results[0];

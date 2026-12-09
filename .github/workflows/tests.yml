@@ -32,15 +32,19 @@ env:
   PYARROW_NUM_THREADS: "1"
 
 jobs:
-  fast-gate:
-    name: Fast Gate (Security, JS, Live & UI)
+  # Fast Gate is a fan-out of parallel component jobs (static, node, pytest shards) joined by the single `fast-gate` job below, whose
+  # name is the check Ruleset #28159516 requires. The component jobs run concurrently, so wall time is the slowest one, not their sum
+  # (it was one 15-minute serial job). `fast-gate` fails unless EVERY component job succeeded (skipped, cancelled and failed all
+  # fail it), so a shard that silently never ran cannot turn the gate green. tests/test_fast_gate_coverage.py pins all of this.
+  static:
+    name: Fast Gate / static (lane guard, security audit, launch lock, doctor, JS)
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 0        # the lane guard diffs base...head
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2   # v10.3.3
         with:
@@ -53,15 +57,6 @@ jobs:
         run: |
           uv venv --python 3.13 .venv
           uv pip install --python .venv/bin/python -r requirements.lock
-
-      - name: Install pytest-xdist (optional parallel runner, locked deps preserved)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! .venv/bin/python -c "import xdist" 2>/dev/null; then
-            uv pip install --python .venv/bin/python --constraint requirements.lock pytest-xdist \
-              || echo "::warning::pytest-xdist unavailable under requirements.lock; falling back to sequential pytest"
-          fi
 
       # From here on every check step runs once setup succeeded, even after an earlier check failed (`!cancelled()`), so one
       # red step does not hide the others' results; the job still fails if any step failed.
@@ -86,66 +81,6 @@ jobs:
             node mev_bot/verify_launch_lock.mjs
           else
             echo "mev_bot/ not yet on branch; skipping until sealed MEV kit PR lands."
-          fi
-
-      # The sealed bytecode must be reproducible from source with the pinned solc, and the contract + keeper
-      # unit/adversarial suite (in-process EVM, no network) must pass. Fork and live-node suites stay manual.
-      # W62 J-4: no dependency install scripts run (only keccak, which loads its prebuilds / JS twin, and macOS-only fsevents have one).
-      - name: MEV kit - pinned compile, bytecode seal, unit + adversarial tests
-        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -d mev_bot ]; then
-            cd mev_bot
-            npm ci --ignore-scripts --no-audit --no-fund
-            npm run compile
-            node verify_launch_lock.mjs --require-artifact
-            npm test
-          else
-            echo "mev_bot/ not on this branch."
-          fi
-
-      # W65 (audit R-006): the live-signing bots' own unit suites (EVM, Solana, Sui signers, key isolation, fixes), the fleet
-      # supervisor tests (tests/node) and deploy/test (fleet_supervisor.mjs GLOBAL_HALT, multichain_route_cache_engine.mjs,
-      # soak, relay) ran on no PR. Pure node:test, no network, no dependencies of their own; the keepers_evm Keccak cross-check
-      # loads ethers from the mev_bot `npm ci` above. Every suite runs even after one fails; the step fails at the end if any
-      # did. Pinned in tests/test_fast_gate_coverage.py.
-      - name: Live-signing bot unit suites + fleet supervisor tests (node)
-        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
-        shell: bash
-        env:
-          APEX_ETHERS_MODULE: ${{ github.workspace }}/mev_bot/node_modules/ethers/lib.esm/index.js
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          node --version
-          failed=()
-          run_suite() {  # run_suite <label> <dir> <test files relative to dir...>
-            local label=$1 dir=$2
-            shift 2
-            echo "::group::$label ($# files)"
-            if [ "$#" -eq 0 ]; then
-              echo "::error::$label has no *.test.mjs suites"
-              failed+=("$label (no suites)")
-            elif ! (cd "$dir" && node --test "$@"); then
-              echo "::error::$label node suites failed"
-              failed+=("$label")
-            fi
-            echo "::endgroup::"
-          }
-          for bot in keepers_evm evm_hidden_edges_bot oracle_rebase_bot stablecoin_depeg_bot univ4_fluid_bot \
-                     sol_jito_bot meme_jito_bot sui_mev_bot hypercore_evm_arb pga_gas_optimizer; do
-            files=("$bot"/test/unit/*.test.mjs)
-            run_suite "$bot" "$bot" "${files[@]#"$bot"/}"
-          done
-          node_files=(tests/node/*.test.mjs)
-          run_suite "tests/node" . "${node_files[@]}"
-          deploy_files=(deploy/test/*.test.mjs)
-          run_suite "deploy/test" . "${deploy_files[@]}"
-          if [ "${#failed[@]}" -gt 0 ]; then
-            echo "::error::node suites failed: ${failed[*]}"
-            exit 1
           fi
 
       # W65 (audit R-029): the go-live doctor must not say BLOCKED on a merged tree. The verdict must be in the allowlist below
@@ -194,168 +129,357 @@ jobs:
           done
           echo "Checked ${#js_files[@]} JavaScript files cleanly."
 
-      - name: Targeted live-path, reachability, lane-guard, risk & UI test suite
-        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          XDIST_ARGS=()
-          if .venv/bin/python -c "import xdist" 2>/dev/null; then
-            XDIST_ARGS=(-n auto --dist loadscope)
-          fi
-          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" \
-            tests/test_lane_guard.py \
-            tests/test_live_reachability.py \
-            tests/test_mainnet.py \
-            tests/test_mainnet_e2e.py \
-            tests/test_stress_committee.py \
-            tests/test_app_cache_roles.py \
-            tests/test_app_v2.py \
-            tests/test_war_room_viz.py \
-            tests/test_admin_control_plane.py \
-            tests/test_wow_ui_polish.py \
-            tests/test_wave20_uncapped_and_v18_ui.py \
-            tests/test_frontier_v20_unified_launch.py \
-            tests/test_phone_app.py \
-            tests/test_sprint5_audits.py
+  node:
+    name: Fast Gate / node (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # node-a: the sealed MEV kit + the EVM bots + the fleet supervisor tests. node-b: the Solana/Sui bots + deploy/test.
+          # Every bot folder with a test/unit suite must be in exactly one entry (tests/test_fast_gate_coverage.py).
+          - name: node-a
+            mev_kit: "true"
+            bots: "keepers_evm evm_hidden_edges_bot oracle_rebase_bot stablecoin_depeg_bot univ4_fluid_bot"
+            globs: "tests/node"
+          - name: node-b
+            mev_kit: "false"
+            bots: "sol_jito_bot meme_jito_bot sui_mev_bot hypercore_evm_arb pga_gas_optimizer"
+            globs: "deploy/test"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
+        with:
+          persist-credentials: false
 
-      # The 16 Lane B core money-path files (AGENTS.md) and their direct guards. Until this step a PR that changed stack_exec.py,
-      # exch_stops.py, the ledger or the carry executor went green without one of its own tests running (they ran nightly only).
-      # Wave 2 catch-up (after #165-#177): singleton locks, rate-limit metering, OMS fail-closed, NaN/Inf mainnet reads and controls,
-      # broker SL modify, ops sentinel, data catalog and replay harness. The duckdb cases importorskip (duckdb is not in requirements.lock).
-      # Wave 12-CI: the 17 Wave 7-11 institutional engine suites are pinned here and mirrored in tests/test_fast_gate_coverage.py.
-      # Wave 12-16 CI Lock #2: the 27 mainnet-readiness, live-security, Monday MEV & zero-capital extraction suites are pinned here too.
-      - name: Lane B core money-path suite (execution, stops, OMS, risk, ledger, carry)
-        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+      # W62 J-4: no dependency install scripts run (only keccak, which loads its prebuilds / JS twin, and macOS-only fsevents have one).
+      # mev_bot's node_modules also supplies ethers to the keepers_evm Keccak cross-check (APEX_ETHERS_MODULE below).
+      - name: mev_bot dependencies (npm ci, no install scripts)
+        id: deps
         shell: bash
         run: |
           set -euo pipefail
-          XDIST_ARGS=()
-          if .venv/bin/python -c "import xdist" 2>/dev/null; then
-            XDIST_ARGS=(-n auto --dist loadscope)
+          if [ -d mev_bot ]; then
+            cd mev_bot
+            npm ci --ignore-scripts --no-audit --no-fund
+          else
+            echo "mev_bot/ not on this branch."
           fi
-          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" \
-            tests/test_stack_exec.py \
-            tests/test_fast_watch.py \
-            tests/test_exch_stops.py \
-            tests/test_testnet_exch_stops.py \
-            tests/test_order_gate.py \
-            tests/test_inflight.py \
-            tests/test_reconcile.py \
-            tests/test_hl_core_exec.py \
-            tests/test_dynamic.py \
-            tests/test_restart_on_boot.py \
-            tests/test_twin_exec.py \
-            tests/test_testnet_check.py \
-            tests/test_risk_guardrails.py \
-            tests/test_fsutil.py \
-            tests/test_ledger.py \
-            tests/test_ledger_fills.py \
-            tests/test_carry_exec_engine.py \
-            tests/test_carry_exec_hl.py \
-            tests/test_carry_exec_binance.py \
-            tests/test_carry_exec_margin_defense.py \
-            tests/test_carry_exec_sim.py \
-            tests/test_core_bridge.py \
-            tests/test_runtime_controls.py \
-            tests/test_server_viewer_hardening.py \
-            tests/test_order_recovery_controls.py \
-            tests/test_unified_nav.py \
-            tests/test_singleton.py \
-            tests/test_e08_ratelimit_metering.py \
-            tests/test_oms_core_failclosed.py \
-            tests/test_mainnet_finite_reads.py \
-            tests/test_controls_hardening.py \
-            tests/test_ccxt_broker_modify_sl.py \
-            tests/test_ops_sentinel.py \
-            tests/test_data_catalog.py \
-            tests/test_replay_harness.py \
-            tests/test_mainnet_decimal_and_transfers.py \
-            tests/test_shared_root_loops.py \
-            tests/test_quiet_alert.py \
-            tests/test_script_singleton_locks.py \
-            tests/test_installers.py \
-            tests/test_telemetry_spine.py \
-            tests/test_app_sentinel_hud.py \
-            tests/test_portfolio_router.py \
-            tests/test_arb_router.py \
-            tests/test_oev_oracle_engine.py \
-            tests/test_tenant_entitlements.py \
-            tests/test_multi_exec_orchestrator.py \
-            tests/test_vol_surface_engine.py \
-            tests/test_tca_microstructure.py \
-            tests/test_portfolio_risk_engine.py \
-            tests/test_onchain_flow_engine.py \
-            tests/test_intel_aggregator.py \
-            tests/test_live_public_feeds.py \
-            tests/test_sor_planner.py \
-            tests/test_sql_workbench.py \
-            tests/test_liq_squeeze_radar.py \
-            tests/test_prediction_arb_engine.py \
-            tests/test_prime_admin_suite.py \
-            tests/test_alpha_combiner_engine.py \
-            tests/test_regime_detector_engine.py \
-            tests/test_compliance_surveillance.py \
-            tests/test_treasury_yield_engine.py \
-            tests/test_funding_basis_engine.py \
-            tests/test_mm_quoting_engine.py \
-            tests/test_margin_tier_engine.py \
-            tests/test_factor_hedge_engine.py \
-            tests/test_venue_sla_engine.py \
-            tests/test_counterparty_credit_engine.py \
-            tests/test_options_hedger_engine.py \
-            tests/test_mainnet_warmup_and_testnet_gate.py \
-            tests/test_security_audit_hardening.py \
-            tests/test_dr_drill_verifier.py \
-            tests/test_tuesday_golive_preflight.py \
-            tests/test_mev_liquidation_queue.py \
-            tests/test_capital_scaling_engine.py \
-            tests/test_infra_resilience_monitor.py \
-            tests/test_mev_profit_optimizer.py \
-            tests/test_redstone_atom_oev_sim.py \
-            tests/test_execution_alpha_optimizer.py \
-            tests/test_live_edge_validator.py \
-            tests/test_zero_capital_orchestrator.py \
-            tests/test_redstone_atom_bid_optimizer.py \
-            tests/test_mev_ops_telemetry.py \
-            tests/test_tuesday_strategy_certifier.py \
-            tests/test_multichain_mev_venue_scorer.py \
-            tests/test_felix_cdp_liquidation_watcher.py \
-            tests/test_hyperevm_arb_telemetry.py \
-            tests/test_multichain_dropin_pack.py \
-            tests/test_quiet_day_yield_extractors.py \
-            tests/test_avalanche_xlayer_scanner.py \
-            tests/test_mev_gas_and_pga_game_theory.py \
-            tests/test_zero_cap_meta_orchestrator.py \
-            tests/test_univ4_and_fluid_flash_engine.py \
-            tests/test_oracle_lag_and_rebase_arb_engine.py \
-            tests/test_sui_ptb_zero_contract_engine.py \
-            tests/test_firepit_preliq_evc_engine.py \
-            tests/test_fast_gate_coverage.py
 
-      # W62 J-1 + W65 (audit R-006/R-029): the Wave 58+ live signers (EVM, Solana, Sui), the kill switch (Telegram, phone,
-      # GLOBAL_HALT), the readiness doctor and the Wave 60+ Lane B transport, relay, carry, fleet and status-feed suites ran
-      # weekly only. tests/fast_gate_suites.py DISCOVERS the list at run time: every tests/test_waveNN_*.py and
-      # tests/test_wNN_*.py (NN >= 58) minus its reasoned EXEMPT dict, so a new Wave 58+ suite is gated the day it lands and a
-      # Lane A PR adding one never edits .github/. It exits non-zero on an empty list or a missing audit-named (MUST_RUN) suite;
-      # tests/test_fast_gate_coverage.py pins the rules (Lane B suites may be exempted only for a browser).
-      - name: Wave 58+ live money-path suite (signers, kill switch, doctor, transports, relays, carry, fleet, status feeds)
-        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+      # The sealed bytecode must be reproducible from source with the pinned solc, and the contract + keeper
+      # unit/adversarial suite (in-process EVM, no network) must pass. Fork and live-node suites stay manual.
+      - name: MEV kit - pinned compile, bytecode seal, unit + adversarial tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && matrix.mev_kit == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
-          XDIST_ARGS=()
-          if .venv/bin/python -c "import xdist" 2>/dev/null; then
-            XDIST_ARGS=(-n auto --dist loadscope)
+          if [ -d mev_bot ]; then
+            cd mev_bot
+            npm run compile
+            node verify_launch_lock.mjs --require-artifact
+            npm test
+          else
+            echo "mev_bot/ not on this branch."
           fi
-          listing=$(.venv/bin/python -B tests/fast_gate_suites.py)
-          mapfile -t SUITES <<< "$listing"
-          if [ -z "$listing" ] || [ "${#SUITES[@]}" -eq 0 ]; then
-            echo "::error::tests/fast_gate_suites.py discovered no Wave 58+ suites" >&2
+
+      # W65 (audit R-006): the live-signing bots' own unit suites (EVM, Solana, Sui signers, key isolation, fixes), the fleet
+      # supervisor tests (tests/node) and deploy/test (fleet_supervisor.mjs GLOBAL_HALT, multichain_route_cache_engine.mjs,
+      # soak, relay) ran on no PR. Pure node:test, no network, no dependencies of their own. Every suite of this entry runs even
+      # after one fails; the step fails at the end if any did. Pinned in tests/test_fast_gate_coverage.py.
+      - name: Live-signing bot unit suites + fleet supervisor tests (node)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        shell: bash
+        env:
+          APEX_ETHERS_MODULE: ${{ github.workspace }}/mev_bot/node_modules/ethers/lib.esm/index.js
+          NODE_BOTS: ${{ matrix.bots }}
+          NODE_GLOBS: ${{ matrix.globs }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          node --version
+          failed=()
+          run_suite() {  # run_suite <label> <dir> <test files relative to dir...>
+            local label=$1 dir=$2
+            shift 2
+            echo "::group::$label ($# files)"
+            if [ "$#" -eq 0 ]; then
+              echo "::error::$label has no *.test.mjs suites"
+              failed+=("$label (no suites)")
+            elif ! (cd "$dir" && node --test "$@"); then
+              echo "::error::$label node suites failed"
+              failed+=("$label")
+            fi
+            echo "::endgroup::"
+          }
+          for bot in $NODE_BOTS; do
+            files=("$bot"/test/unit/*.test.mjs)
+            run_suite "$bot" "$bot" "${files[@]#"$bot"/}"
+          done
+          for dir in $NODE_GLOBS; do
+            files=("$dir"/*.test.mjs)
+            run_suite "$dir" . "${files[@]}"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::node suites failed: ${failed[*]}"
             exit 1
           fi
-          echo "Running ${#SUITES[@]} discovered Wave 58+ suites"
-          .venv/bin/python -B -u -m pytest -q -p no:cacheprovider "${XDIST_ARGS[@]}" "${SUITES[@]}"
+
+  pytest:
+    name: Fast Gate / pytest (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # core-1..3: the 111 explicit suites (Lane B core money path, live-path/reachability/lane-guard/UI, institutional engines).
+          # Balanced by tests/fast_gate_weights.json; a file moves between entries freely, but each must stay in exactly one.
+          # The Lane B core money-path files (AGENTS.md) and their direct guards. Until Wave 1 a PR that changed stack_exec.py,
+          # exch_stops.py, the ledger or the carry executor went green without one of its own tests running (they ran nightly only).
+          # Wave 2 catch-up (after #165-#177): singleton locks, rate-limit metering, OMS fail-closed, NaN/Inf mainnet reads and controls,
+          # broker SL modify, ops sentinel, data catalog and replay harness. The duckdb cases importorskip (duckdb is not in requirements.lock).
+          # Wave 12-CI: the 17 Wave 7-11 institutional engine suites; Wave 12-16 CI Lock #2: the mainnet-readiness, live-security,
+          # Monday MEV & zero-capital extraction suites.
+          - name: core-1
+            files: |
+              tests/test_admin_control_plane.py
+              tests/test_app_sentinel_hud.py
+              tests/test_arb_router.py
+              tests/test_capital_scaling_engine.py
+              tests/test_carry_exec_binance.py
+              tests/test_carry_exec_engine.py
+              tests/test_core_bridge.py
+              tests/test_e08_ratelimit_metering.py
+              tests/test_exch_stops.py
+              tests/test_factor_hedge_engine.py
+              tests/test_fast_gate_coverage.py
+              tests/test_fsutil.py
+              tests/test_hl_core_exec.py
+              tests/test_lane_guard.py
+              tests/test_ledger_fills.py
+              tests/test_live_edge_validator.py
+              tests/test_mainnet.py
+              tests/test_mainnet_e2e.py
+              tests/test_margin_tier_engine.py
+              tests/test_multichain_mev_venue_scorer.py
+              tests/test_order_gate.py
+              tests/test_order_recovery_controls.py
+              tests/test_portfolio_risk_engine.py
+              tests/test_prime_admin_suite.py
+              tests/test_regime_detector_engine.py
+              tests/test_risk_guardrails.py
+              tests/test_sor_planner.py
+              tests/test_sprint5_audits.py
+              tests/test_stress_committee.py
+              tests/test_telemetry_spine.py
+              tests/test_tenant_entitlements.py
+              tests/test_tuesday_golive_preflight.py
+              tests/test_tuesday_strategy_certifier.py
+              tests/test_unified_nav.py
+              tests/test_venue_sla_engine.py
+              tests/test_wave20_uncapped_and_v18_ui.py
+              tests/test_zero_capital_orchestrator.py
+          - name: core-2
+            files: |
+              tests/test_carry_exec_margin_defense.py
+              tests/test_carry_exec_sim.py
+              tests/test_counterparty_credit_engine.py
+              tests/test_data_catalog.py
+              tests/test_dynamic.py
+              tests/test_execution_alpha_optimizer.py
+              tests/test_fast_watch.py
+              tests/test_felix_cdp_liquidation_watcher.py
+              tests/test_funding_basis_engine.py
+              tests/test_hyperevm_arb_telemetry.py
+              tests/test_inflight.py
+              tests/test_installers.py
+              tests/test_intel_aggregator.py
+              tests/test_ledger.py
+              tests/test_mainnet_warmup_and_testnet_gate.py
+              tests/test_mev_liquidation_queue.py
+              tests/test_multi_exec_orchestrator.py
+              tests/test_multichain_dropin_pack.py
+              tests/test_oev_oracle_engine.py
+              tests/test_oms_core_failclosed.py
+              tests/test_options_hedger_engine.py
+              tests/test_phone_app.py
+              tests/test_quiet_alert.py
+              tests/test_replay_harness.py
+              tests/test_runtime_controls.py
+              tests/test_script_singleton_locks.py
+              tests/test_security_audit_hardening.py
+              tests/test_singleton.py
+              tests/test_stack_exec.py
+              tests/test_sui_ptb_zero_contract_engine.py
+              tests/test_testnet_check.py
+              tests/test_testnet_exch_stops.py
+              tests/test_twin_exec.py
+              tests/test_univ4_and_fluid_flash_engine.py
+              tests/test_vol_surface_engine.py
+              tests/test_wow_ui_polish.py
+              tests/test_zero_cap_meta_orchestrator.py
+          - name: core-3
+            files: |
+              tests/test_alpha_combiner_engine.py
+              tests/test_app_cache_roles.py
+              tests/test_app_v2.py
+              tests/test_avalanche_xlayer_scanner.py
+              tests/test_carry_exec_hl.py
+              tests/test_ccxt_broker_modify_sl.py
+              tests/test_compliance_surveillance.py
+              tests/test_controls_hardening.py
+              tests/test_dr_drill_verifier.py
+              tests/test_firepit_preliq_evc_engine.py
+              tests/test_frontier_v20_unified_launch.py
+              tests/test_infra_resilience_monitor.py
+              tests/test_liq_squeeze_radar.py
+              tests/test_live_public_feeds.py
+              tests/test_live_reachability.py
+              tests/test_mainnet_decimal_and_transfers.py
+              tests/test_mainnet_finite_reads.py
+              tests/test_mev_gas_and_pga_game_theory.py
+              tests/test_mev_ops_telemetry.py
+              tests/test_mev_profit_optimizer.py
+              tests/test_mm_quoting_engine.py
+              tests/test_onchain_flow_engine.py
+              tests/test_ops_sentinel.py
+              tests/test_oracle_lag_and_rebase_arb_engine.py
+              tests/test_portfolio_router.py
+              tests/test_prediction_arb_engine.py
+              tests/test_quiet_day_yield_extractors.py
+              tests/test_reconcile.py
+              tests/test_redstone_atom_bid_optimizer.py
+              tests/test_redstone_atom_oev_sim.py
+              tests/test_restart_on_boot.py
+              tests/test_server_viewer_hardening.py
+              tests/test_shared_root_loops.py
+              tests/test_sql_workbench.py
+              tests/test_tca_microstructure.py
+              tests/test_treasury_yield_engine.py
+              tests/test_war_room_viz.py
+          # wave58-1..3: the Wave 58+ live money-path suites (signers, kill switch, doctor, transports, relays, carry, fleet, status
+          # feeds). W62 J-1 + W65 (audit R-006/R-029): tests/fast_gate_suites.py DISCOVERS the list at run time: every
+          # tests/test_waveNN_*.py and tests/test_wNN_*.py (NN >= 58) minus its reasoned EXEMPT dict, split into balanced shards, so a
+          # new Wave 58+ suite is gated the day it lands and a Lane A PR adding one never edits .github/. It exits non-zero on an
+          # empty list or a missing audit-named (MUST_RUN) suite; tests/test_fast_gate_coverage.py pins the rules.
+          - name: wave58-1
+            shard: "1/3"
+          - name: wave58-2
+            shard: "2/3"
+          - name: wave58-3
+            shard: "3/3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1    # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0        # tests shell out to git (rev-parse, `git show <old sha>`, delivery metrics); the serial job had full history too
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2   # v10.3.3
+        with:
+          version: "0.13.6"
+          enable-cache: true
+          cache-dependency-glob: "requirements.lock"
+
+      - name: Packages from requirements.lock
+        id: venv
+        run: |
+          uv venv --python 3.13 .venv
+          uv pip install --python .venv/bin/python -r requirements.lock
+
+      - name: Install pytest-xdist (optional parallel runner, locked deps preserved)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! .venv/bin/python -c "import xdist" 2>/dev/null; then
+            uv pip install --python .venv/bin/python --constraint requirements.lock pytest-xdist \
+              || echo "::warning::pytest-xdist unavailable under requirements.lock; falling back to sequential pytest"
+          fi
+
+      # tests/test_wave60_b2_multibuilder_and_v3_deploy.py and tests/test_wave60_b6_rust_stage1_7_kernels.py `skipif` mev_bot/node_modules/ethers
+      # is missing, so without this step a shard would silently SKIP them (they ran after `npm ci` in the old serial job).
+      - name: mev_bot dependencies (npm ci, no install scripts)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d mev_bot ]; then
+            cd mev_bot
+            npm ci --ignore-scripts --no-audit --no-fund
+          fi
+
+      # `-n logical`, not `-n auto`: with psutil installed (it is in requirements.lock) auto counts PHYSICAL cores, which is half of
+      # the runner's vCPUs. --dist loadscope keeps a module on one worker. PYTEST_DESELECT is the COMPLETE list of tests this gate
+      # does not run, each one only a pytest wrapper that re-runs, with the same environment and the same files, a node suite the
+      # node jobs above already run (exit 0, `# fail 0`). tests/test_fast_gate_coverage.py proves each entry exists and that the node
+      # file it wraps is run by a node job. The weekly full suite still runs them. Prefix match: a bare function id covers its params.
+      - name: pytest shard (xdist, one process per vCPU)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        shell: bash
+        env:
+          SHARD_FILES: ${{ matrix.files }}
+          DISCOVER_SHARD: ${{ matrix.shard }}
+          APEX_ETHERS_MODULE: ${{ github.workspace }}/mev_bot/node_modules/ethers/lib.esm/index.js
+          PYTEST_DESELECT: |
+            tests/test_wave58_evm_live_signers.py::test_bot_node_suites_pass_including_live_signer_suites
+            tests/test_wave58_sui_live_signer.py::test_node_unit_suite_wave58_sui_live_signer_passes
+            tests/test_w62_evm_child_key_env.py::test_node_evm_child_key_env_suite
+            tests/test_w62_meme_child_key_env.py::test_node_meme_child_key_env_suite
+            tests/test_w62_supervisor_state_root.py::test_node_state_root_suite
+            tests/test_wave61_b10_supervisor_soak_counters.py::test_node_counter_suite
+            tests/test_wave61_b10_soak_status_counters.py::test_node_suites_for_helper_and_meme_heartbeat
+        run: |
+          set -euo pipefail
+          XDIST_ARGS=()
+          if .venv/bin/python -c "import xdist" 2>/dev/null; then
+            XDIST_ARGS=(-n logical --dist loadscope)
+          fi
+          echo "vCPUs: $(nproc)"
+          DESELECT_ARGS=()
+          while IFS= read -r id; do
+            if [ -n "$id" ]; then
+              DESELECT_ARGS+=(--deselect "$id")
+            fi
+          done <<< "$PYTEST_DESELECT"
+          if [ -n "$DISCOVER_SHARD" ]; then
+            listing=$(.venv/bin/python -B tests/fast_gate_suites.py --shard "$DISCOVER_SHARD")
+          else
+            listing=$(printf '%s\n' "$SHARD_FILES" | sed '/^[[:space:]]*$/d')
+          fi
+          mapfile -t SUITES <<< "$listing"
+          if [ -z "$listing" ] || [ "${#SUITES[@]}" -eq 0 ]; then
+            echo "::error::no suites for pytest shard ${{ matrix.name }}" >&2
+            exit 1
+          fi
+          echo "Running ${#SUITES[@]} suites in shard ${{ matrix.name }}"
+          .venv/bin/python -B -u -m pytest -q -rfE -p no:cacheprovider --durations=10 "${XDIST_ARGS[@]}" \
+            "${DESELECT_ARGS[@]}" "${SUITES[@]}"
+
+  fast-gate:
+    name: Fast Gate (Security, JS, Live & UI)
+    needs: [static, node, pytest]
+    # Always run, so a failed or cancelled component job turns THIS check red instead of leaving it unreported (a skipped
+    # required check would read as "expected" and block the merge queue forever).
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every Fast Gate component job must have succeeded
+        shell: bash
+        env:
+          STATIC: ${{ needs.static.result }}
+          NODE: ${{ needs.node.result }}
+          PYTEST: ${{ needs.pytest.result }}
+        run: |
+          set -euo pipefail
+          bad=0
+          for pair in "static=$STATIC" "node=$NODE" "pytest=$PYTEST"; do
+            echo "${pair%%=*}: ${pair#*=}"
+            if [ "${pair#*=}" != "success" ]; then
+              echo "::error::Fast Gate component job '${pair%%=*}' did not succeed (${pair#*=})"
+              bad=1
+            fi
+          done
+          exit "$bad"
 
   full-suite:
     name: Full Offline Research Suite (Nightly / Manual)
