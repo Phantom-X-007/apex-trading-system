@@ -256,9 +256,10 @@ export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = (ur
 
 /**
  * The runner's per-cycle source: ({ nowMs }) -> { schema, liveBroadcastCapable: false, chains: [...] }. Never throws
- * for one chain's trouble (that chain reports its code and no candidates); chains run in parallel.
+ * for one chain's trouble (that chain reports its code and no candidates); chains run in parallel. `exec` (PR 2,
+ * compound_v3_liquidation_exec.mjs) plans the candidates on the same quorum and pin: `candidate.execution`.
  */
-export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now() } = {}) {
+export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now(), exec = null } = {}) {
   const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null }]));
   const kickIndex = (c, q, nowMs) => {
     const s = st.get(c.chainId);
@@ -301,7 +302,10 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
       const t1 = clock();
       kickIndex(c, q, nowMs);
       const h = await scanCompoundV3Health({ quorum: q, markets: c.markets, borrowers });
-      return { ...out, ...h, providers: q.providers, timing: { headMs: t1 - t0, healthMs: clock() - t1, healthRounds: 1 + h.collateralRounds } };
+      const t2 = clock();
+      const x = exec && h.candidates.length ? await exec({ quorum: q, chainId: c.chainId, candidates: h.candidates }) : null;
+      if (x) h.candidates.forEach((y, i) => (y.execution = x.results[i]));
+      return { ...out, ...h, providers: q.providers, timing: { headMs: t1 - t0, healthMs: t2 - t1, healthRounds: 1 + h.collateralRounds, ...(x?.timing ?? {}) } };
     } catch (e) {
       return { ...out, status: e?.code ?? "SCAN_ERROR", error: errText(e, 160) };
     }

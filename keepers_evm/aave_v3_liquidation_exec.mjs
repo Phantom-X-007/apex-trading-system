@@ -104,7 +104,7 @@ async function estimateOn(p, tx, blockNumber) {
 }
 
 /** Simulate one bound call on every pinned provider -> { actual, gasEstimate } or throws its refusal. */
-async function simulate(quorum, { executor, operator, binding }) {
+export async function simulate(quorum, { executor, operator, binding }) {
   const { head, scanProviders } = quorum;
   const probe = { from: operator, to: executor, data: binding.encode(MAXU), gas: SIM_GAS };
   const live = { from: operator, to: executor, data: binding.encode(1n) };

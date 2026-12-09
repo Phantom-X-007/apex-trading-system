@@ -140,6 +140,7 @@ import { keeperLiveOverdriveSources } from "./multihop_live_source.mjs";
 import { AAVE_V3_SCAN_SCHEMA, aaveV3DiscoveryConfig, createAaveV3DiscoverySource } from "./aave_v3_borrower_scan.mjs";
 import { aaveV3ExecutorsFromEnv, aaveV3LivePlans, createAaveV3ExecPlanner } from "./aave_v3_liquidation_exec.mjs";
 import { COMPOUND_V3_SCAN_SCHEMA, compoundV3DiscoveryConfig, createCompoundV3DiscoverySource } from "./compound_v3_borrower_scan.mjs";
+import { compoundV3LivePlans, createCompoundV3ExecPlanner } from "./compound_v3_liquidation_exec.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
 import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
@@ -1508,6 +1509,8 @@ export async function runKeeperCycle({
         // W69 PR 3: Aave v3 liquidations already simulated on >= 2 providers and bid by the cascade rule (status only
         // unless KEEPER_CASCADE_LIVE_PLANS=1); the session re-simulates and journals them like every cascade plan
         if (config.cascade?.liveForwarding === true && aaveV3P) cascadePlans = [...cascadePlans, ...aaveV3LivePlans(await aaveV3P.catch(() => null))];
+        // W69 Compound v3: absorb + buyCollateral plans simulated on >= 2 providers, same rule (status only unless forwarding)
+        if (config.cascade?.liveForwarding === true && compoundV3P) cascadePlans = [...cascadePlans, ...compoundV3LivePlans(await compoundV3P.catch(() => null))];
         // W68 scan price trust: the hash of every scan block, and the block the ETH/USD price was read at (the armed
         // boundary proves it canonical before the price prices a plan or the breaker); STATIC: an operator override
         const scanBlocks = new Map();
@@ -4423,7 +4426,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg, { exec }) : null;
     // W69: null unless KEEPER_COMPOUND_V3_DISCOVERY=1 (then >= 2 distinct providers per chain, else exit 2 before any I/O)
     const compCfg = compoundV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.compoundV3RpcFactory ? { rpcFactory: deps.compoundV3RpcFactory } : {}) });
-    liveSources.compoundV3Discovery = compCfg ? createCompoundV3DiscoverySource(compCfg) : null;
+    // W69 PR 2: each Comet with candidates is quoted and simulated on the executor (FLASH_MORPHO); a plan reaches the
+    // signer only when armed AND KEEPER_CASCADE_LIVE_PLANS=1, else it is recorded in keeper_status.json only
+    const compExec = compCfg ? createCompoundV3ExecPlanner({ executors: aaveV3ExecutorsFromEnv(env, compCfg.chains.map((c) => c.chainId)), settings: config.cascade }) : null;
+    liveSources.compoundV3Discovery = compCfg ? createCompoundV3DiscoverySource(compCfg, { exec: compExec }) : null;
   } catch (err) {
     stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
     return 2;

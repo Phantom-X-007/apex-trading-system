@@ -211,7 +211,7 @@ npm run watch:keepers
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
     accounts and sizes them (planner input + an oracle-marked plan, status only), but the per-asset swap pools and an
     Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
-    `compoundV3`: the discovery feed exists (W69 Compound v3 below, status only); no plan is built from it yet;
+    `compoundV3`: discovery and an absorb + buyCollateral execution plan exist (W69 Compound v3 below);
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
     capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
@@ -296,7 +296,28 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   `KEEPER_COMPOUND_V3_START_BLOCK_<chainId>` (only later than each Comet's creation) and
   `KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN` (default 32 ranges of 10,000 blocks per Comet per run; Arbitrum's backfill is
   ~44k ranges for its oldest Comet, so raise it or set a later start block).
-- **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list; nothing is planned or signed.
+- **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list (PR 1).
+- **Execution plan (PR 2, `compound_v3_liquidation_exec.mjs`, no new env var):** per Comet with candidates, one sealed
+  `ApexAtomicFlashExecutorV3.executeFlashSteps` call with `FLASH_MORPHO` (Morpho Blue, 0 fee): step 0
+  `Comet.absorb(executor, accounts)` (up to 8 liquidatable accounts; the absorber earns nothing), step 1
+  `Comet.buyCollateral(asset, out, baseAmount, executor)` at the storefront price, step 2 SwapRouter02
+  `exactInputSingle` back to the base token at the live amount; profit token = the base token. Neither selector is on
+  the executor's forbidden list. On the scan's quorum and pin, three parallel rounds:
+  - STOREFRONT: `storeFrontPriceFactor`, `targetReserves`, `getReserves`, `baseScale`, `getPrice` (base and every
+    asset), `getCollateralReserves`, Morpho's base balance, and `quoteCollateral(asset, 1e30)`, which must equal the
+    exact model (comet `CometWithExtendedAssetList.sol`:1149-1161, else `MODEL_MISMATCH`). Reserves after the absorb
+    (:1056-1112, `reserves - max(debt, deltaBalance)` per account) at or above `targetReserves` -> `NOT_FOR_SALE`
+    (:1126): nothing is quoted. An asset whose views revert is not bought (live: deUSD, sdeUSD and pumpBTC on Ethereum
+    revert `quoteCollateral`); a Comet that prices no WETH (and whose base is not WETH) is `NO_NATIVE_PRICE`.
+  - QUOTE: QuoterV2 of all / half / a quarter of each asset's buyable collateral (the Comet's inventory plus the absorbed
+    amount, capped by the flash capacity; a leg worth under the minimum net profit is skipped), one batch per leg at fee
+    tiers 100 / 500 / 3000 / 10000; best leg must return >= baseAmount + 1, else `QUOTE_SHORTFALL`.
+  - SIMULATE: the Aave plan's 2-provider `eth_call` (minProfit = MAX -> `InsufficientProfit(actual)`) and
+    `eth_estimateGas`, then net = profit (wei at the Comet's own WETH / base prices) - gas x 1.2 x pinned base fee and
+    the cascade bid rule. Executor: `KEEPER_EXECUTOR_V3_ADDRESS_<chainId>` (else `APEX_EXECUTOR_V3_ADDRESS_<chainId>`).
+  Only with `KEEPER_LIVE_ARMED=1` AND `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer
+  (re-simulated, capped, journaled before send). The executor's owner must allowlist Morpho Blue as a flash provider and
+  each Comet plus SwapRouter02 as targets; until then the simulation reverts `ProviderNotAllowed` / `TargetNotAllowed`.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 
