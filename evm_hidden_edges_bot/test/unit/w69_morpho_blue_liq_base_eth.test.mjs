@@ -339,7 +339,8 @@ describe("W69 Morpho Blue in the runner: status only, flags at 0 => no sends", (
     const cfg = R.buildConfig(env, { stateDir });
     const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
     const rpc = rpcOver([node(), node(), node()]);
-    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: () => rpc, lastAlerts: new Map(), say: () => {}, morphoState: {} };
+    // r3: the continuous loop never waits for this scan; a one-shot run (--once) waits for it, bounded: that path here
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: () => rpc, lastAlerts: new Map(), say: () => {}, morphoState: {}, blueLiqWaitMs: 5000 };
     await R.runCycle({ ...ctx, cycle: 1 });
     const doc = await R.runCycle({ ...ctx, cycle: 2 });
     assert.equal(doc.armed, false);
@@ -397,7 +398,7 @@ describe("W69 Morpho Blue r2 P1: the status-only scan is never in the live.execu
     const h = heldBlueRpc();
     const calls = { n: 0 };
     const safety = setTimeout(h.release, 3000); // on c107c764 the cycle would wait here; release so the assertion reports
-    const cycle = R.runCycle({ cfg, now: () => NOW_MS, sample: false, breaker, cycle: 1, lastAlerts: new Map(), say: () => {}, morphoState: {},
+    const cycle = R.runCycle({ cfg, now: () => NOW_MS, sample: false, breaker, cycle: 1, lastAlerts: new Map(), say: () => {}, morphoState: {}, blueLiqWaitMs: 5000,
       rpcFor: (name) => (name === "morpho_blue_liq" ? h.blue : h.mock), live: stubLive(calls) });
     await h.headStarted;
     await new Promise((r) => setTimeout(r, 100));
@@ -409,7 +410,7 @@ describe("W69 Morpho Blue r2 P1: the status-only scan is never in the live.execu
     assert.equal(calls.n, 1);
     assert.equal(doc.scanners.morpho_blue_liq.status, "BACKFILL_IN_PROGRESS"); // first cycle: market found, index next cycle
   });
-  it("a scan that never answers is TIMEOUT after its own budget; the next cycle is BUSY (no second scan on the same state)", async () => {
+  it("a one-shot wait that runs out is TIMEOUT; the next cycle is BUSY (no second scan on the same state)", async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r2-timeout-"));
     tmpDirs.push(stateDir);
     const cfg = runnerCfg(stateDir);
@@ -418,10 +419,10 @@ describe("W69 Morpho Blue r2 P1: the status-only scan is never in the live.execu
     const calls = { n: 0 };
     const morphoState = {};
     const safety = setTimeout(h.release, 3000);
-    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, lastAlerts: new Map(), say: () => {}, morphoState, blueLiqTimeoutMs: 50,
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, lastAlerts: new Map(), say: () => {}, morphoState, blueLiqWaitMs: 50,
       rpcFor: (name) => (name === "morpho_blue_liq" ? h.blue : h.mock), live: stubLive(calls) };
     const first = await R.runCycle({ ...ctx, cycle: 1 });
-    const second = await R.runCycle({ ...ctx, cycle: 2 });
+    const second = await R.runCycle({ ...ctx, cycle: 2, blueLiqWaitMs: 0 });
     h.release();
     clearTimeout(safety);
     assert.equal(first.scanners.morpho_blue_liq.status, "TIMEOUT");
@@ -429,7 +430,7 @@ describe("W69 Morpho Blue r2 P1: the status-only scan is never in the live.execu
     assert.equal(second.scanners.morpho_blue_liq.status, "BUSY");
     assert.equal(calls.n, 2);
     await new Promise((r) => setTimeout(r, 50)); // the background scan settles and frees the slot
-    const third = await R.runCycle({ ...ctx, cycle: 3, blueLiqTimeoutMs: 5000 });
+    const third = await R.runCycle({ ...ctx, cycle: 3, blueLiqWaitMs: 5000 });
     assert.notEqual(third.scanners.morpho_blue_liq.status, "BUSY");
   });
 });
@@ -541,5 +542,132 @@ describe("W69 Morpho Blue r2 P2: a budget-limited backfill is BACKFILL_IN_PROGRE
     assert.equal(second.status, "BACKFILL_IN_PROGRESS");
     assert.equal(second.summary.coverage.indexRemainingBlocks, row.remainingBlocks);
     assert.equal(second.candidates.length, 1); // what the partial index found is real (quorum-read at the pin)
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 3 (Codex REQUEST_CHANGES at 58b46eea): each test below fails on 58b46eea and passes after the fix.
+// The round-1 fix assumed that once live.execute no longer waited on the Blue scan, awaiting it (bounded by its 30 s
+// timeout) at the end of runCycle was harmless bookkeeping; but main()'s scheduler awaits runCycle, so the next cycle
+// waited too. The first test pins the scheduler itself, not runCycle in isolation.
+// ---------------------------------------------------------------------------------------------------------------
+describe("W69 Morpho Blue r3 P1: a pending status-only scan never delays the next keeper cycle", () => {
+  it("main() with --poll-ms 500: cycle 2 starts on schedule while cycle 1's Blue read is held; it reports BUSY and starts no second scan", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r3-loop-"));
+    tmpDirs.push(stateDir);
+    const env = {
+      HIDDEN_EDGES_STATE_DIR: stateDir, HIDDEN_EDGES_LIVE_ARMED: "0", FIREPIT_ENABLED: "0", EULER_ENABLED: "0", MORPHO_CHAIN_ID: "8453", MORPHO_BLOCK_TIME_MS: "2000",
+      MORPHO_RPC_URLS: HOSTS.join(","), HIDDEN_EDGES_MORPHO_INDEX_PATH: path.join(stateDir, "morpho_index.json"),
+    };
+    const h = heldBlueRpc();
+    const safety = setTimeout(h.release, 5000); // on 58b46eea cycle 1 would wait here (30 s timeout); release so the assertion reports
+    const starts = [];
+    const blueStarts = [];
+    const docs = [];
+    const t0 = performance.now();
+    const statusNow = () => JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8"));
+    const code = await R.main(["--poll-ms", "500", "--state-dir", stateDir], {
+      env, loadDotenv: false, now: () => NOW_MS, maxCycles: 2, stdout: { write: () => {} },
+      rpcFactory: (name) => {
+        if (name === "morpho") {
+          starts.push(performance.now() - t0);
+          if (starts.length === 2) docs.push(statusNow()); // cycle 1's document, written before cycle 2 began
+        }
+        if (name === "morpho_blue_liq") { blueStarts.push(performance.now() - t0); return h.blue; }
+        return h.mock;
+      },
+    });
+    const releasedAt = performance.now() - t0;
+    docs.push(statusNow()); // cycle 2's document
+    h.release();
+    clearTimeout(safety);
+    assert.equal(code, 0);
+    assert.equal(starts.length, 2);
+    assert.ok(starts[1] - starts[0] < 1500, `cycle 2 started ${Math.round(starts[1] - starts[0])} ms after cycle 1 (poll 500 ms)`);
+    assert.ok(releasedAt < 4000, "main() returned while the Blue read was still held");
+    assert.equal(blueStarts.length, 1, "one Blue scan in flight per state: cycle 2 starts none");
+    const blue = docs.map((d) => d.scanners.morpho_blue_liq);
+    assert.equal(blue.length, 2);
+    assert.equal(blue[0].status, "PENDING");
+    assert.deepEqual(blue[0].candidates, []);
+    assert.equal(blue[1].status, "BUSY");
+    assert.equal(blue[1].error, "PREVIOUS_SCAN_IN_FLIGHT");
+    assert.deepEqual(blue[1].candidates, []);
+  });
+});
+
+describe("W69 Morpho Blue r3 P1: results that settle after their cycle are reported once, late", () => {
+  it("cycle 1 PENDING; cycle 2 (its own scan held) reports cycle 1's result late; cycle 3 BUSY with lastCompleted; nothing waits", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r3-late-"));
+    tmpDirs.push(stateDir);
+    const cfg = runnerCfg(stateDir);
+    const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
+    const h1 = heldBlueRpc();
+    const h2 = heldBlueRpc();
+    const blues = [h1, h2];
+    let n = 0;
+    const calls = { n: 0 };
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, lastAlerts: new Map(), say: () => {}, morphoState: {}, live: stubLive(calls),
+      rpcFor: (name) => (name === "morpho_blue_liq" ? blues[n++].blue : h1.mock) };
+    const timed = async (c) => {
+      const t = performance.now();
+      const doc = await R.runCycle({ ...ctx, cycle: c });
+      assert.ok(performance.now() - t < 1000, `cycle ${c} waited on the held scan`);
+      return doc.scanners.morpho_blue_liq;
+    };
+    const first = await timed(1);
+    assert.equal(first.status, "PENDING");
+    assert.equal(first.summary.startedCycle, 1);
+    h1.release();
+    await new Promise((r) => setTimeout(r, 100)); // cycle 1's scan settles after its document was written
+    const second = await timed(2);
+    assert.equal(second.late, true);
+    assert.equal(second.scanCycle, 1);
+    assert.equal(second.status, "BACKFILL_IN_PROGRESS"); // cycle 1's real result: market found, index next cycle
+    const third = await timed(3);
+    assert.equal(third.status, "BUSY");
+    assert.equal(third.summary.startedCycle, 2);
+    assert.equal(third.summary.lastCompleted.scanCycle, 1);
+    assert.equal(third.late, undefined, "a late result is reported once");
+    assert.equal(n, 2, "cycle 3 started no scan");
+    assert.equal(calls.n, 3);
+    h2.release();
+  });
+});
+
+describe("W69 Morpho Blue r3 P2: an unreadable borrower index never claims complete coverage", () => {
+  it("discovery at the pin, then the index file is replaced with invalid JSON: completeThroughPin false, remaining blocks unknown, status consistent", async () => {
+    const cfg = cfgFor();
+    const file = path.join(path.dirname(cfg.index.path), "morpho_blue_liq_index_8453.json");
+    const rpc = rpcOver([node(), node()]);
+    const morphoState = {};
+    await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 1, morphoState });
+    const warm = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 2, morphoState });
+    assert.equal(warm.status, "OK");
+    assert.equal(warm.summary.discovery.complete, true);
+    assert.equal(warm.summary.coverage.completeThroughPin, true);
+    fs.writeFileSync(file, "{ not json");
+    const r = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 3, morphoState });
+    assert.equal(r.status, "DEGRADED");
+    assert.equal(r.summary.index.status, "ERROR");
+    assert.match(r.summary.index.error, /INDEX_CORRUPT/);
+    assert.equal(r.summary.markets[MKT].status, "INDEX_INCOMPLETE");
+    assert.equal(r.candidates.length, 0);
+    assert.equal(r.summary.coverage.completeThroughPin, false);
+    assert.equal(r.summary.coverage.indexRemainingBlocks, null, "unknown remaining work is not zero");
+    assert.equal(r.summary.coverage.indexState, "ERROR");
+    assert.deepEqual(r.summary.coverage.incompleteMarkets, [MKT]);
+  });
+  it("coverage agrees with the market rows: every INDEX_INCOMPLETE market is listed and makes completeThroughPin false", async () => {
+    const cfg = cfgFor();
+    const rpc = rpcOver([node(), node()]);
+    const morphoState = {};
+    for (let cycle = 1; cycle <= 2; cycle++) {
+      const r = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle, morphoState });
+      const bad = Object.entries(r.summary.markets ?? {}).filter(([, m]) => m.status === "INDEX_INCOMPLETE").map(([id]) => id);
+      for (const id of bad) assert.ok(r.summary.coverage.incompleteMarkets.includes(id));
+      if (r.summary.coverage.completeThroughPin) assert.equal(r.summary.coverage.incompleteMarkets.length, 0);
+      assert.equal(r.status === "OK", r.summary.coverage.completeThroughPin && r.summary.coverage.indexState === "OK");
+    }
   });
 });
