@@ -300,15 +300,23 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     // r2 coverage: OK only when discovery and every selected market's index are complete through the pin and no market
     // this read found borrowing is still waiting for its first index run; a budget-limited backfill is
     // BACKFILL_IN_PROGRESS (candidates found so far are real, the list is not exhaustive); any failure is DEGRADED.
-    const indexRows = s.index?.status === "ERROR" ? [] : Object.values(s.index ?? {});
+    // r3: derived per selected market from the same index result the market rows use: an index-wide error (corrupt or
+    // unloadable file), a missing row or a market row INDEX_INCOMPLETE is incomplete, never vacuously complete, and
+    // remaining work that cannot be known (index-wide error, a row without a cursor) is null, never 0.
+    const indexState = idx?.error ? "ERROR" : "OK";
+    const rowOf = (id) => (idx?.error ? null : s.index?.[id] ?? null);
+    const incompleteMarkets = selected.filter((id) => !rowOf(id)?.complete || markets[id]?.status === "INDEX_INCOMPLETE");
+    const indexRows = selected.map(rowOf);
+    const remainingKnown = indexState === "OK" && indexRows.every((x) => x && (x.complete || typeof x.remainingBlocks === "bigint"));
     const pendingMarkets = selectMarkets(st, maxMarkets).filter((id) => !selected.includes(id)).length;
     s.coverage = {
-      completeThroughPin: discovery.complete && indexRows.every((x) => x.complete) && pendingMarkets === 0,
+      completeThroughPin: discovery.complete === true && indexState === "OK" && incompleteMarkets.length === 0 && pendingMarkets === 0,
+      indexState, incompleteMarkets,
       discoveryRemainingBlocks: discovery.behindBlocks, pendingMarkets,
-      indexRemainingBlocks: indexRows.reduce((a, x) => a + (x.complete ? 0n : x.remainingBlocks ?? 0n), 0n),
+      indexRemainingBlocks: remainingKnown ? indexRows.reduce((a, x) => a + (x.complete ? 0n : x.remainingBlocks), 0n) : null,
     };
     const inProgress = (x) => x === "OK" || x === "BACKFILL_IN_PROGRESS";
-    const indexBad = s.index?.status === "ERROR" || indexRows.some((x) => !inProgress(x.status));
+    const indexBad = indexState === "ERROR" || indexRows.some((x) => !x || !inProgress(x.status));
     if (!inProgress(discovery.status) || indexBad || Object.values(markets).some((x) => x.status !== "OK")) out.status = "DEGRADED";
     else if (!s.coverage.completeThroughPin) out.status = "BACKFILL_IN_PROGRESS";
   } catch (e) {

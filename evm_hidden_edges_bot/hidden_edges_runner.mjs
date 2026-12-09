@@ -746,27 +746,62 @@ export {
 };
 
 /**
- * W69 r2: the Morpho Blue liquidation scan's own budget. It runs detached from the execution path; on timeout the cycle
- * reports TIMEOUT and the scan keeps running in the background, and until it settles later cycles report BUSY instead of
- * starting a second scan over the same caller-owned state and index file (one scan in flight per morphoState).
+ * W69 r3: the Morpho Blue liquidation scan is status-only and never on any scheduling path. runCycle starts it (at most
+ * one in flight per morphoState: one caller-owned state and index file) and never awaits it or a timeout for it, so a
+ * stalled read delays neither live.execute nor the next cycle (main's scheduler awaits runCycle). The status document
+ * carries, without waiting: this cycle's own result if it has already settled (the scan runs in parallel with the other
+ * scanners and live.execute); else a result that settled after its cycle's document was written and was never reported
+ * (late: true, scanCycle = the cycle that started it); else PENDING (this cycle's scan is running) or BUSY (an earlier
+ * cycle's scan is still in flight: no second scan starts; overdue once it has run BLUE_LIQ_SCAN_OVERDUE_MS). Only a
+ * one-shot run (--once, no next cycle to delay) waits for its own scan, bounded by BLUE_LIQ_SCAN_TIMEOUT_MS (TIMEOUT).
  */
 export const BLUE_LIQ_SCAN_TIMEOUT_MS = 30_000;
-const blueLiqInflight = new WeakMap();
-export function detachedBlueLiqScan(start, { holder = null, timeoutMs = BLUE_LIQ_SCAN_TIMEOUT_MS } = {}) {
-  const stub = (status, error, detail = null) => ({ scanner: "morpho_blue_liq", status, error, evaluated: 0, candidates: [], summary: detail ? { detail } : {} });
-  const key = holder && typeof holder === "object" ? holder : null;
-  if (key && blueLiqInflight.has(key)) return Promise.resolve(stub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT"));
-  const scan = Promise.resolve().then(start).catch((e) => stub("ERROR", e?.code ?? "SCAN_FAILED", errText(e, 200)));
-  if (key) {
-    blueLiqInflight.set(key, scan);
-    scan.then(() => blueLiqInflight.get(key) === scan && blueLiqInflight.delete(key));
+export const BLUE_LIQ_SCAN_OVERDUE_MS = 30_000;
+const blueLiqSlots = new WeakMap();
+const blueLiqStub = (status, error, detail = {}) => ({ scanner: "morpho_blue_liq", status, error, evaluated: 0, candidates: [], summary: detail });
+export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = Date.now(), overdueMs = BLUE_LIQ_SCAN_OVERDUE_MS } = {}) {
+  const key = holder && typeof holder === "object" ? holder : {};
+  let slot = blueLiqSlots.get(key);
+  if (!slot) blueLiqSlots.set(key, (slot = { inflight: null, unreported: null, last: null }));
+  const lastCompleted = () => (slot.last ? { scanCycle: slot.last.cycle, status: slot.last.result.status, error: slot.last.result.error ?? null, candidates: slot.last.result.candidates?.length ?? 0 } : null);
+  // a settled result no cycle has reported yet goes out once, marked late; reporting a newer one supersedes it
+  const takeUnreported = () => {
+    const u = slot.unreported;
+    slot.unreported = null;
+    return u ? { ...u.result, late: true, scanCycle: u.cycle } : null;
+  };
+  if (slot.inflight) {
+    const ageMs = Math.max(0, nowMs - slot.inflight.startedMs);
+    const busy = () => takeUnreported() ?? blueLiqStub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT", { startedCycle: slot.inflight?.cycle ?? null, ageMs, overdue: ageMs >= overdueMs, lastCompleted: lastCompleted() });
+    return { started: false, snapshot: busy, wait: async () => busy() };
   }
-  let timer = null;
-  const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(stub("TIMEOUT", "SCAN_TIMEOUT", `no result within ${timeoutMs} ms; still running`)), timeoutMs);
-    timer.unref?.();
+  const run = { cycle, startedMs: nowMs, settled: false, result: null, reported: false };
+  slot.inflight = run;
+  const promise = Promise.resolve().then(start).catch((e) => blueLiqStub("ERROR", e?.code ?? "SCAN_FAILED", { detail: errText(e, 200) })).then((result) => {
+    Object.assign(run, { settled: true, result });
+    slot.last = { cycle, result };
+    if (slot.inflight === run) slot.inflight = null;
+    if (!run.reported) slot.unreported = { cycle, result };
+    return result;
   });
-  return Promise.race([scan, timeout]).finally(() => clearTimeout(timer));
+  const snapshot = () => {
+    if (run.settled) {
+      run.reported = true;
+      slot.unreported = null; // this run is the newest: an older unreported result is superseded
+      return run.result;
+    }
+    return takeUnreported() ?? blueLiqStub("PENDING", "SCAN_IN_FLIGHT", { startedCycle: cycle, lastCompleted: lastCompleted() });
+  };
+  const wait = async (timeoutMs) => {
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    });
+    await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    return run.settled ? snapshot() : blueLiqStub("TIMEOUT", "SCAN_TIMEOUT", { detail: `no result within ${timeoutMs} ms; still running`, startedCycle: cycle });
+  };
+  return { started: true, snapshot, wait, promise };
 }
 
 /** One cycle. Returns the status document that was (atomically) written. */
@@ -788,7 +823,7 @@ export async function runCycle(ctx) {
     live = null,
     soakMetrics = HIDDEN_EDGES_SOAK_METRICS,
     morphoState = null,
-    blueLiqTimeoutMs = BLUE_LIQ_SCAN_TIMEOUT_MS,
+    blueLiqWaitMs = 0, // r3: 0 in the continuous loop (never waits); main passes BLUE_LIQ_SCAN_TIMEOUT_MS for --once
   } = ctx;
   const nowMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -857,10 +892,10 @@ export async function runCycle(ctx) {
   };
   // W69: Morpho Blue standard-liquidation discovery on Base / Ethereum (MORPHO_CHAIN_ID 8453 or 1 + the index path).
   // Status output only: it never reaches alerts, live.execute or the gate telemetry below.
-  // r2: started now, in parallel, but detached: nothing between the scans and live.execute waits on it (a hung RPC in
-  // this status-only scan never delays an execution); it is awaited with its own timeout only for the status document.
+  // r3: started now, in parallel, and never awaited by the cycle (startBlueLiqScan): a hung RPC in this status-only scan
+  // delays neither live.execute nor the next cycle; the status document takes whatever has settled when it is written.
   const blueLiqRun = !sample && morphoBlueLiqEnabled(cfg.morpho)
-    ? detachedBlueLiqScan(() => run("morpho_blue_liq", scanMorphoBlueLiq, cfg.morpho), { holder: morphoState, timeoutMs: blueLiqTimeoutMs })
+    ? startBlueLiqScan(() => run("morpho_blue_liq", scanMorphoBlueLiq, cfg.morpho), { holder: morphoState, cycle, nowMs })
     : null;
   const [firepit, morpho, euler] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
@@ -898,9 +933,11 @@ export async function runCycle(ctx) {
     scanners[scan.scanner] = { status: scan.status, error: scan.error ?? null, evaluated: scan.results.length, plans: scan.plans.length, summary: scan.summary };
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
   }
-  const blueLiq = blueLiqRun ? await blueLiqRun : null; // after live.execute: bookkeeping only
+  // after live.execute: bookkeeping only; the continuous loop never waits here (blueLiqWaitMs 0), --once waits bounded
+  const blueLiq = !blueLiqRun ? null : blueLiqWaitMs > 0 ? await blueLiqRun.wait(blueLiqWaitMs) : blueLiqRun.snapshot();
   if (blueLiq) {
-    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, summary: blueLiq.summary };
+    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, summary: blueLiq.summary,
+      ...(blueLiq.late ? { late: true, scanCycle: blueLiq.scanCycle } : {}) };
   }
   const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };
   const nextgenRevmMultiBuilder = hiddenEdgesRevmGateTelemetry({
@@ -2191,6 +2228,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         fsImpl: deps.fsImpl ?? fs,
         live,
         morphoState,
+        blueLiqWaitMs: args.once ? BLUE_LIQ_SCAN_TIMEOUT_MS : 0, // r3: only a one-shot run (no next cycle) waits
       });
     }, { onError: (e) => {
       failed = true;
