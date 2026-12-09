@@ -45,6 +45,7 @@ import {
 import { isWrappedNativeToken, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { checkMorphoTargetsFile, createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import { morphoBlueLiqEnabled, scanMorphoBlueLiq } from "./morpho_blue_liq_scanner.mjs";
+import { morphoBlueExecutorFromEnv, morphoBlueLiqLivePlans } from "./morpho_blue_liq_exec.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
 } from "./euler_evc_scanner.mjs";
@@ -631,7 +632,9 @@ export function buildConfig(env, args) {
     min: 1_000,
     max: 86_400_000,
   });
-  const morpho = morphoConfigFromEnv(env);
+  // W69: the Morpho Blue liquidation execution plan simulates against the signer's own V3 executor variable
+  const morpho = { ...morphoConfigFromEnv(env), blueLiqExec: null };
+  morpho.blueLiqExec = { executor: morphoBlueExecutorFromEnv(env, morpho.chainId), maxExec: 8 };
   // W69: an enabled Morpho scanner's MORPHO_TARGETS_FILE is loaded and validated once here, before any I/O (a missing,
   // symlinked, oversized or malformed file, or one for another chain / MORPHO_BLUE, is a SafetyError: exit 2). Each
   // cycle still re-reads it, so an edited file takes effect without a restart (and an edit that breaks it fails that
@@ -831,7 +834,7 @@ export async function runCycle(ctx) {
     return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState, quorum, onPin });
   };
   // W69: Morpho Blue standard-liquidation discovery on Base / Ethereum (MORPHO_CHAIN_ID 8453 or 1 + the index path).
-  // Status output only: it never reaches alerts, live.execute or the gate telemetry below.
+  // Never alerts or gate telemetry; only an armed session (live) forwards its SIMULATED_READY plans to the signer.
   const [firepit, morpho, euler, blueLiq] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
     run("morpho", scanMorpho, cfg.morpho),
@@ -844,7 +847,7 @@ export async function runCycle(ctx) {
   let liveExecution = null;
   if (live) {
     try {
-      liveExecution = await live.execute({ morpho, euler, nowMs });
+      liveExecution = await live.execute({ morpho, euler, blueLiq, nowMs });
     } catch (e) {
       liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
       appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
@@ -2007,7 +2010,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     scanOnlyChains,
     session,
     eulerCooldown,
-    async execute({ morpho, euler, nowMs }) {
+    async execute({ morpho, euler, blueLiq = null, nowMs }) {
       executeCycle += 1;
       const cycle = executeCycle;
       // Each builder is given the chain its scan ran on (the scan RPC must answer that chain id before any read) and
@@ -2019,8 +2022,11 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       // parallel with the Euler build (0 added round trips there); the scan read every price on >= 2 providers itself.
       // r2: each targets the scan's newest head (the plan's minBlockNumber; Euler: the summary's freshBlock)
       const eulerFresh = euler?.summary?.freshBlock;
+      // W69: Morpho Blue standard liquidations (simulated on the scan quorum; executor must be this chain's armed one)
+      const b = morphoBlueLiqLivePlans(blueLiq, executorByChain);
       const scanBlocks = [
         ...m.plans.map(planBlock),
+        ...b.plans.map(planBlock),
         ...(cfg.euler?.enabled && (euler?.plans ?? []).length ? [{ chainId: cfg.euler.chainId, number: euler.summary?.block, hash: euler.summary?.blockHash, target: eulerFresh }] : []),
       ];
       // (a block whose hashes a scan already started reading with proveEarly this cycle is not read again)
@@ -2051,7 +2057,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       // plain integer the signer has an L1 fee model for never leaves this function.
       const forward = [];
       const refused = [];
-      for (const plan of [...m.plans, ...e.plans]) {
+      for (const plan of [...m.plans, ...b.plans, ...e.plans]) {
         const reason = (plan.source === "euler_evc" ? eulerChainRefusal(plan.chainId) : armedChainRefusal(plan.chainId))
           ?? scanBlockRefusal(proven, plan);
         if (reason) refused.push({ id: plan.id, reason });
@@ -2060,7 +2066,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       }
       const res = await session.executePlans(forward);
       eulerCooldown.record(res?.results, cycle, e.cooldownKeys);
-      return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...e.skipped, ...refused] };
+      return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...b.skipped, ...e.skipped, ...refused] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
