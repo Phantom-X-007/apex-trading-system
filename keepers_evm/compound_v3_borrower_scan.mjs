@@ -15,9 +15,19 @@
  * (it emits Transfer(src, 0, ...) only when src had a supply). Such an account is found once it emits any of the three.
  *
  * Per cycle, per chain (state transitions):
- *   LOAD     the stored borrowers of every Comet (local files; a corrupt / foreign / symlinked file -> INDEX_ERROR)
+ *   CONFIG   (r2) a chain whose provider list (KEEPER_COMPOUND_V3_RPC_URLS_<id>, else KEEPER_AAVE_V3_RPC_URLS_<id>) names
+ *            < 2 distinct providers (or a URL its client refuses) is refused ALONE: RPC_PROVIDERS_INSUFFICIENT (or the
+ *            client's code) every cycle, no I/O, no candidates; the other chains and the rest of the keeper run
+ *   LOAD     the stored borrowers and index cursor of every Comet (local files; a corrupt / foreign / symlinked file ->
+ *            INDEX_ERROR)
  *   PIN      openScanQuorum: every provider's head in ONE parallel round; < 2 fresh answers, a stale or future head, a
  *            hash disagreement or a stale pin -> that code, no candidates (fail closed for the whole chain)
+ *   CURSOR   (r2, the Aave scan's check per Comet) the agreed pin must contain every Comet's durable index cursor: a pin
+ *            below one -> INDEX_AHEAD_OF_HEAD; a cursor block whose hash (known once that Comet's index run ended at its
+ *            own pin) differs at the pin, or on both scan providers' canonical chain when the pin is past it (one
+ *            eth_getBlockByNumber per provider per distinct cursor, in the same round as the health batch) ->
+ *            REORG_BELOW_CURSOR. Either: no candidates on the chain, and the index run starts at once, which rewinds
+ *            each Comet through the reorg lookback (rewindBelowCursor) and re-reads; candidates return once it lands
  *   HEALTH   ONE pinned callMany: per Comet baseToken() (must equal the verified one, else COMET_WIRING_CHANGED for that
  *            Comet), baseTokenPriceFeed(), numAssets() and getAssetInfo(0..23) (MAX_ASSETS_FOR_ASSET_LIST, CWEAL:109; i >= numAssets reverts
  *            BadAsset, AssetList.sol:175); per borrower isLiquidatable (CWEAL:418) + borrowBalanceOf. Any row that
@@ -31,13 +41,19 @@
  * never sits on the cycle's path. Output: candidates (a disarmed target list with no livePlan: the keeper runner records
  * them in keeper_status.json only). Failure modes: provider down / lying / lagging -> no candidates this cycle; crash
  * mid-index -> the file holds the last agreed range; index behind head (backfill) -> known borrowers only.
+ * Memory (r2): every RPC reply is stream-read under COMPOUND_V3_MAX_RPC_RESPONSE_BYTES (the Aave scan's capped client,
+ * aaveV3Rpc); a larger Withdraw / Supply / AbsorbDebt log reply is refused (RPC_RESPONSE_TOO_LARGE) and its range halved
+ * down to the indexer's floor (RANGE_LIMIT_AT_FLOOR, cursor unchanged), so transient memory is bounded by the cap x
+ * in-flight replies, never by the reply size. After a restart a cursor hash is unknown until that Comet's first index
+ * run lands (the number check still applies).
  */
 import path from "node:path";
 
 import {
   borrowersForMarket, loadBorrowerIndex, reorgLookbackBlocksFor, runBorrowerIndexer,
 } from "../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
-import { SafetyError, defineFn, errText, eventTopic, makeFailoverRpc, openScanQuorum } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { SafetyError, defineFn, errText, eventTopic, openScanQuorum } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { AAVE_V3_MAX_RPC_RESPONSE_BYTES, aaveV3Rpc, cursorOnChain } from "./aave_v3_borrower_scan.mjs";
 
 export const COMPOUND_V3_SCAN_SCHEMA = "apex.keepers_evm.compound_v3_borrower_scan.v1";
 export const LIVE_BROADCAST_CAPABLE = false;
@@ -115,6 +131,10 @@ export const MAX_CANDIDATES = 64;
 export const MAX_HEAD_LAG_S = 30;
 export const INDEX_EVERY_MS = 60_000;
 export const MAX_BORROWERS_PER_COMET = 100_000;
+/** r2: the Aave scan's per-reply byte cap and client (shared, not copied). A health chunk is ~150 rows; 2 MiB holds
+ * ~6,000 Comet logs, far above a 500-block (indexer floor) range of one Comet on every listed chain. */
+export const COMPOUND_V3_MAX_RPC_RESPONSE_BYTES = AAVE_V3_MAX_RPC_RESPONSE_BYTES;
+export const compoundV3Rpc = aaveV3Rpc;
 
 export function compoundV3Deployment(chainId) {
   const d = COMPOUND_V3_DEPLOYMENTS[chainId];
@@ -224,11 +244,15 @@ const intEnv = (env, k, dflt, min, max) => {
 /**
  * Env -> config, or null when KEEPER_COMPOUND_V3_DISCOVERY is not "1" (default 0: nothing is built or read). Each chain
  * in KEEPER_COMPOUND_V3_CHAINS (default 1,8453,42161) reads KEEPER_COMPOUND_V3_RPC_URLS_<chainId>, else the Aave scan's
- * KEEPER_AAVE_V3_RPC_URLS_<chainId>, which must name >= 2 distinct providers (registrable domains), else RangeError
- * (main exits 2 before any I/O). KEEPER_COMPOUND_V3_START_BLOCK_<chainId> only moves each Comet's backfill start LATER
- * (max(creation block, value): older borrowers are then missed, by the operator's choice).
+ * KEEPER_AAVE_V3_RPC_URLS_<chainId>, which should name >= 2 distinct providers (registrable domains). r2: a chain
+ * without them (or with a URL its client refuses) is refused alone: its entry carries `refused`
+ * (RPC_PROVIDERS_INSUFFICIENT, or the client's code) and no rpc, and reports that status every cycle with no I/O, while
+ * the other chains scan. A malformed flag, chain list, start block or chunk count is still a RangeError (main exits 2
+ * before any I/O): those are typos in static config, not one chain's providers. KEEPER_COMPOUND_V3_START_BLOCK_<chainId>
+ * only moves each Comet's backfill start LATER (max(creation block, value): older borrowers are then missed, by the
+ * operator's choice).
  */
-export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = (urls, chainId) => makeFailoverRpc(urls, { expectChainId: chainId }) } = {}) {
+export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = compoundV3Rpc } = {}) {
   if (!flag01(env, "KEEPER_COMPOUND_V3_DISCOVERY")) return null;
   const ids = String(env.KEEPER_COMPOUND_V3_CHAINS ?? "1,8453,42161").split(",").map((s) => s.trim()).filter(Boolean);
   if (!ids.length || new Set(ids).size !== ids.length) throw new RangeError("KEEPER_COMPOUND_V3_CHAINS must list distinct chain ids");
@@ -236,12 +260,6 @@ export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = (ur
     const chainId = Number(id);
     const d = COMPOUND_V3_DEPLOYMENTS[chainId];
     if (!/^\d+$/.test(id) || !d) throw new RangeError(`KEEPER_COMPOUND_V3_CHAINS: no verified Comet for chain ${id.slice(0, 12)}`);
-    const raw = String(env[`KEEPER_COMPOUND_V3_RPC_URLS_${chainId}`] ?? "").trim() || String(env[`KEEPER_AAVE_V3_RPC_URLS_${chainId}`] ?? "").trim();
-    const urls = raw.split(",").map((s) => s.trim()).filter(Boolean);
-    const rpc = urls.length ? rpcFactory(urls, chainId) : null;
-    if (!rpc || !Array.isArray(rpc.providers) || rpc.providers.length < 2) {
-      throw new RangeError(`KEEPER_COMPOUND_V3_RPC_URLS_${chainId} (or KEEPER_AAVE_V3_RPC_URLS_${chainId}) must name >= 2 distinct providers`);
-    }
     const sb = String(env[`KEEPER_COMPOUND_V3_START_BLOCK_${chainId}`] ?? "").trim();
     if (sb !== "" && !/^\d{1,12}$/.test(sb)) throw new RangeError(`KEEPER_COMPOUND_V3_START_BLOCK_${chainId} must be a block number`);
     const floor = sb === "" ? 0n : BigInt(sb);
@@ -249,7 +267,23 @@ export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = (ur
       name, ...mk, startBlock: mk.startBlock > floor ? mk.startBlock : floor,
       file: path.join(stateDir, `compound_v3_borrowers_${chainId}_${mk.comet}.json`),
     }));
-    return { chainId, blockTimeMs: d.blockTimeMs, markets, rpc };
+    const base = { chainId, blockTimeMs: d.blockTimeMs, markets };
+    const raw = String(env[`KEEPER_COMPOUND_V3_RPC_URLS_${chainId}`] ?? "").trim() || String(env[`KEEPER_AAVE_V3_RPC_URLS_${chainId}`] ?? "").trim();
+    const urls = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    let rpc = null;
+    try {
+      rpc = urls.length ? rpcFactory(urls, chainId) : null;
+    } catch (e) {
+      return { ...base, rpc: null, refused: { status: e?.code ?? "RPC_PROVIDERS_INSUFFICIENT", error: errText(e, 160) } };
+    }
+    if (!rpc || !Array.isArray(rpc.providers) || rpc.providers.length < 2) {
+      const n = Array.isArray(rpc?.providers) ? rpc.providers.length : 0;
+      return {
+        ...base, rpc: null,
+        refused: { status: "RPC_PROVIDERS_INSUFFICIENT", error: `KEEPER_COMPOUND_V3_RPC_URLS_${chainId} (or KEEPER_AAVE_V3_RPC_URLS_${chainId}) must name >= 2 distinct providers (${n} configured)` },
+      };
+    }
+    return { ...base, rpc, refused: null };
   });
   return { chains, indexEveryMs: INDEX_EVERY_MS, chunksPerRun: intEnv(env, "KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN", 32, 1, 100_000) };
 }
@@ -260,11 +294,13 @@ export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = (ur
  * compound_v3_liquidation_exec.mjs) plans the candidates on the same quorum and pin: `candidate.execution`.
  */
 export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now(), exec = null } = {}) {
-  const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null }]));
-  const kickIndex = (c, q, nowMs) => {
+  // cursors (r2): Comet -> { block, hash } of its index cursor when its last index run ended exactly at its own pin
+  const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null, cursors: new Map() }]));
+  const kickIndex = (c, q, nowMs, now = false) => {
     const s = st.get(c.chainId);
-    if (s.running || (s.lastStartMs !== null && nowMs - s.lastStartMs < cfg.indexEveryMs)) return;
+    if (s.running || (!now && s.lastStartMs !== null && nowMs - s.lastStartMs < cfg.indexEveryMs)) return;
     s.lastStartMs = nowMs;
+    const pin = { block: q.head.number, hash: q.head.hash };
     s.running = (async () => {
       const last = {};
       for (const mk of c.markets) { // one Comet after another: a chain's index never holds more than one log range in flight
@@ -274,11 +310,17 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
             markets: [{ marketId: ALL_ACCOUNTS_MARKET, startBlock: mk.startBlock }],
             quorum: { providers: q.scanProviders, callMany: q.callMany, confirmPin: q.confirmPin, head: q.head.number },
             reorgLookbackBlocks: reorgLookbackBlocksFor(c.blockTimeMs), maxChunksPerMarket: cfg.chunksPerRun,
-            maxBorrowersPerMarket: MAX_BORROWERS_PER_COMET, pruneZeroBorrowShares: true,
+            maxBorrowersPerMarket: MAX_BORROWERS_PER_COMET, pruneZeroBorrowShares: true, rewindBelowCursor: true,
           });
           const x = r.markets[ALL_ACCOUNTS_MARKET];
-          last[mk.name] = { status: x.status, error: x.error, lastIndexedBlock: x.lastIndexedBlock, complete: x.complete, borrowers: x.borrowers, newBorrowers: x.newBorrowers, pruned: x.pruned };
+          if (x.lastIndexedBlock === pin.block) s.cursors.set(mk.comet, pin);
+          else s.cursors.delete(mk.comet);
+          last[mk.name] = {
+            status: x.status, error: x.error, lastIndexedBlock: x.lastIndexedBlock, complete: x.complete, borrowers: x.borrowers, newBorrowers: x.newBorrowers, pruned: x.pruned,
+            ...(x.rewoundFrom !== undefined ? { rewoundFrom: x.rewoundFrom } : {}),
+          };
         } catch (e) {
+          s.cursors.delete(mk.comet);
           last[mk.name] = { status: e?.code ?? "INDEX_ERROR", error: errText(e, 160) };
         }
       }
@@ -288,11 +330,17 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
     });
   };
   const scanChain = async (c, nowMs) => {
-    const s = st.get(c.chainId);
-    const out = { chainId: c.chainId, status: "OK", error: null, candidates: [], index: s.last, indexRunning: s.running !== null };
+    const s = c.refused ? null : st.get(c.chainId);
+    const out = { chainId: c.chainId, status: "OK", error: null, candidates: [], index: s?.last ?? null, indexRunning: s ? s.running !== null : false };
+    if (c.refused) return { ...out, ...c.refused }; // r2: this chain alone, no I/O
     const borrowers = new Map();
+    const cursorOf = new Map(); // Comet -> its durable index cursor (null before its first range)
     try {
-      for (const mk of c.markets) borrowers.set(mk.comet, borrowersForMarket(loadBorrowerIndex(mk.file, { chainId: c.chainId, morpho: mk.comet }), ALL_ACCOUNTS_MARKET));
+      for (const mk of c.markets) {
+        const index = loadBorrowerIndex(mk.file, { chainId: c.chainId, morpho: mk.comet });
+        borrowers.set(mk.comet, borrowersForMarket(index, ALL_ACCOUNTS_MARKET));
+        cursorOf.set(mk.comet, index.markets.get(ALL_ACCOUNTS_MARKET)?.lastIndexedBlock ?? null);
+      }
     } catch (e) {
       return { ...out, status: "INDEX_ERROR", error: errText(e, 160) };
     }
@@ -300,9 +348,33 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
       const t0 = clock();
       const q = await openScanQuorum(c.rpc, { chainId: c.chainId, nowMs, maxHeadLagS: MAX_HEAD_LAG_S, concurrency: MAX_SCAN_CONCURRENCY });
       const t1 = clock();
+      const pinned = { block: q.head.number, blockHash: q.head.hash };
+      const ahead = c.markets.find((mk) => cursorOf.get(mk.comet) !== null && q.head.number < cursorOf.get(mk.comet));
+      if (ahead) {
+        kickIndex(c, q, nowMs, true); // rewind now (through the reorg lookback), not on the interval
+        return { ...out, ...pinned, status: "INDEX_AHEAD_OF_HEAD", error: `the agreed pin ${q.head.number} is below the ${ahead.name} Comet's index cursor ${cursorOf.get(ahead.comet)}` };
+      }
+      // a cursor hash counts only while it still describes the stored cursor (same block)
+      const known = c.markets.map((mk) => ({ mk, k: s.cursors.get(mk.comet) ?? null })).filter(({ mk, k }) => k !== null && k.block === cursorOf.get(mk.comet));
+      const changed = known.find(({ k }) => q.head.number === k.block && q.head.hash !== k.hash);
+      if (changed) {
+        kickIndex(c, q, nowMs, true);
+        return { ...out, ...pinned, status: "REORG_BELOW_CURSOR", error: `block ${changed.k.block} changed hash under the ${changed.mk.name} Comet's index cursor` };
+      }
       kickIndex(c, q, nowMs);
-      const h = await scanCompoundV3Health({ quorum: q, markets: c.markets, borrowers });
+      // the cursors behind the pin, one ancestry read per distinct { block, hash } (Comets indexed together share one)
+      const past = [...new Map(known.filter(({ k }) => q.head.number > k.block).map(({ k }) => [`${k.block}:${k.hash}`, k])).values()];
+      const [h, onChain] = await Promise.all([
+        scanCompoundV3Health({ quorum: q, markets: c.markets, borrowers }),
+        Promise.all(past.map(async (k) => ((await cursorOnChain(q.scanProviders, k)) ? null : k))),
+      ]);
+      const gone = onChain.find((k) => k !== null);
+      if (gone) {
+        kickIndex(c, q, nowMs, true);
+        return { ...out, ...pinned, status: "REORG_BELOW_CURSOR", error: `block ${gone.block} is not an index cursor's block on the scan providers' chain` };
+      }
       const t2 = clock();
+      // EXECUTE (PR 2): only after the CURSOR check passed, on the same quorum and pin
       const x = exec && h.candidates.length ? await exec({ quorum: q, chainId: c.chainId, candidates: h.candidates }) : null;
       if (x) h.candidates.forEach((y, i) => (y.execution = x.results[i]));
       return { ...out, ...h, providers: q.providers, timing: { headMs: t1 - t0, healthMs: t2 - t1, healthRounds: 1 + h.collateralRounds, ...(x?.timing ?? {}) } };

@@ -4424,7 +4424,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     // AND KEEPER_CASCADE_LIVE_PLANS=1 (runKeeperCycle), else it is recorded in keeper_status.json only
     const exec = aaveCfg ? createAaveV3ExecPlanner({ executors: aaveV3ExecutorsFromEnv(env, aaveCfg.chains.map((c) => c.chainId)), settings: config.cascade }) : null;
     liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg, { exec }) : null;
-    // W69: null unless KEEPER_COMPOUND_V3_DISCOVERY=1 (then >= 2 distinct providers per chain, else exit 2 before any I/O)
+    // W69: null unless KEEPER_COMPOUND_V3_DISCOVERY=1 (a chain without >= 2 distinct providers is refused alone, r2)
     const compCfg = compoundV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.compoundV3RpcFactory ? { rpcFactory: deps.compoundV3RpcFactory } : {}) });
     // W69 PR 2: each Comet with candidates is quoted and simulated on the executor (FLASH_MORPHO); a plan reaches the
     // signer only when armed AND KEEPER_CASCADE_LIVE_PLANS=1, else it is recorded in keeper_status.json only

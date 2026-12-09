@@ -298,8 +298,16 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
 - **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement (`isLiquidatable`,
   balances, collateral) or an unattested batch give that chain a code and no candidates. A reverted row is
   `unreadable`; `isLiquidatable` true with zero debt is `inconsistent`; neither is ever a candidate.
+- **Round 2 (same fixes as the Aave scan's round 2, shared code):** a chain with fewer than 2 distinct providers is
+  refused alone (`RPC_PROVIDERS_INSUFFICIENT` every cycle, no I/O, no candidates); the other chains and the keeper keep
+  running. The agreed pin must contain every Comet's index cursor: a pin below one is `INDEX_AHEAD_OF_HEAD`, a cursor
+  block with another hash (at the pin, or on both scan providers via the Aave scan's `cursorOnChain`, in the health
+  round) is `REORG_BELOW_CURSOR`; either publishes no candidates and starts the index at once, which rewinds through
+  the reorg lookback (`rewindBelowCursor`; a deeper drop stays refused). Every RPC reply is stream-read under the Aave
+  scan's 2 MiB cap (`aaveV3Rpc`): a larger log reply is `RPC_RESPONSE_TOO_LARGE`, its range is halved down to the
+  500-block floor, then `RANGE_LIMIT_AT_FLOOR` with the cursor unchanged.
 - **Settings:** `KEEPER_COMPOUND_V3_CHAINS` (default `1,8453,42161`), `KEEPER_COMPOUND_V3_RPC_URLS_<chainId>` (else the
-  Aave scan's `KEEPER_AAVE_V3_RPC_URLS_<chainId>`; >= 2 distinct providers or exit 2 before any I/O),
+  Aave scan's `KEEPER_AAVE_V3_RPC_URLS_<chainId>`; >= 2 distinct providers, else that chain alone is refused),
   `KEEPER_COMPOUND_V3_START_BLOCK_<chainId>` (only later than each Comet's creation) and
   `KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN` (default 32 ranges of 10,000 blocks per Comet per run; Arbitrum's backfill is
   ~44k ranges for its oldest Comet, so raise it or set a later start block).

@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
+import * as A from "../../aave_v3_borrower_scan.mjs";
 import * as C from "../../compound_v3_borrower_scan.mjs";
 import { main } from "../../keeper_runner.mjs";
 import { BORROW_TOPIC0, borrowersForMarket, loadBorrowerIndex, parseBorrowLog, runBorrowerIndexer } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
@@ -116,7 +117,10 @@ function node({ chainId = 1, head = HEADS[chainId], comets = truth(chainId) } = 
       n.methods.push(method);
       if (method === "eth_chainId") return toQuantity(BigInt(chainId));
       if (method === "eth_blockNumber") return toQuantity(n.head);
-      if (method === "eth_getBlockByNumber") return { number: toQuantity(n.head), hash: n.hashAt(n.head), timestamp: toQuantity(n.tsOf(n.head)), baseFeePerGas: "0x7" };
+      if (method === "eth_getBlockByNumber") {
+        const b = params[0] === "latest" ? n.head : BigInt(params[0]); // r2: the cursor-ancestry read names a number
+        return b > n.head ? null : { number: toQuantity(b), hash: n.hashAt(b), timestamp: toQuantity(n.tsOf(b)), baseFeePerGas: "0x7" };
+      }
       if (method === "eth_call") {
         await new Promise((r) => setTimeout(r, 2));
         let at = null;
@@ -417,7 +421,7 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
 });
 
 describe("W69 Compound v3: config and the disarmed runner", () => {
-  it("flag default 0 builds nothing; only \"0\"/\"1\"; unknown chain, one provider and bad numbers are refused; Aave URLs are the fallback", () => {
+  it("flag default 0 builds nothing; only \"0\"/\"1\"; unknown chain and bad numbers throw, a provider shortfall refuses that chain alone; Aave URLs are the fallback", () => {
     assert.equal(C.compoundV3DiscoveryConfig({}, { stateDir: tmpDir() }), null);
     assert.equal(C.compoundV3DiscoveryConfig({ KEEPER_COMPOUND_V3_DISCOVERY: "0" }, { stateDir: tmpDir() }), null);
     for (const bad of ["yes", "true", "2", " 1x"]) assert.throws(() => C.compoundV3DiscoveryConfig({ KEEPER_COMPOUND_V3_DISCOVERY: bad }, { stateDir: tmpDir() }), /KEEPER_COMPOUND_V3_DISCOVERY/);
@@ -425,9 +429,24 @@ describe("W69 Compound v3: config and the disarmed runner", () => {
     const real = (u, id) => makeFailoverRpc(u, { expectChainId: id });
     assert.throws(() => C.compoundV3DiscoveryConfig(envFor([10]), { stateDir: tmpDir(), rpcFactory: f }), /no verified Comet for chain 10/);
     assert.throws(() => C.compoundV3DiscoveryConfig(envFor([1, 1]), { stateDir: tmpDir(), rpcFactory: f }), /distinct chain ids/);
-    assert.throws(() => C.compoundV3DiscoveryConfig({ ...envFor([1]), KEEPER_COMPOUND_V3_RPC_URLS_1: HOSTS[0] }, { stateDir: tmpDir(), rpcFactory: real }), /must name >= 2 distinct providers/);
+    // r2: a provider shortfall (one URL, one registrable domain, none, or a URL the client refuses) refuses that chain
+    // alone (status, no rpc), never a throw that stops the keeper; the production client is the capped one
     const sameProvider = "https://eth-mainnet.g.alchemy.com/v2/k1,https://eth-us.g.alchemy.com/v2/k2";
-    assert.throws(() => C.compoundV3DiscoveryConfig({ ...envFor([1]), KEEPER_COMPOUND_V3_RPC_URLS_1: sameProvider }, { stateDir: tmpDir(), rpcFactory: real }), /must name >= 2 distinct providers/);
+    const short = [HOSTS[0], sameProvider, "", "ftp://a.invalid,ftp://b.invalid"];
+    for (const urls of short) {
+      for (const rpcFactory of [real, undefined]) {
+        const cfg = C.compoundV3DiscoveryConfig({ ...envFor([1, 8453]), KEEPER_COMPOUND_V3_RPC_URLS_1: urls }, { stateDir: tmpDir(), ...(rpcFactory ? { rpcFactory } : {}) });
+        const [c, b] = cfg.chains;
+        assert.equal(c.rpc, null, urls);
+        assert.equal(c.refused.status, urls.startsWith("ftp") ? "RPC_URL_INVALID" : "RPC_PROVIDERS_INSUFFICIENT", urls);
+        if (!urls.startsWith("ftp")) assert.match(c.refused.error, /KEEPER_COMPOUND_V3_RPC_URLS_1 \(or KEEPER_AAVE_V3_RPC_URLS_1\) must name >= 2 distinct providers \([01] configured\)/);
+        assert.equal(c.markets.length, 6, "the refused chain keeps its Comet list (status per chain)");
+        assert.equal(b.refused, null, "Base still configured");
+        assert.equal(b.rpc.providers.length, 2);
+      }
+    }
+    assert.equal(C.compoundV3Rpc, A.aaveV3Rpc, "the Aave scan's capped client, shared");
+    assert.equal(C.COMPOUND_V3_MAX_RPC_RESPONSE_BYTES, 2 * 1024 * 1024);
     assert.throws(() => C.compoundV3DiscoveryConfig(envFor([1], { KEEPER_COMPOUND_V3_START_BLOCK_1: "-5" }), { stateDir: tmpDir(), rpcFactory: f }), /START_BLOCK_1/);
     assert.throws(() => C.compoundV3DiscoveryConfig(envFor([1], { KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN: "0" }), { stateDir: tmpDir(), rpcFactory: f }), /INDEX_CHUNKS_PER_RUN/);
     // the start block only moves a Comet LATER than its creation block
@@ -464,13 +483,230 @@ describe("W69 Compound v3: config and the disarmed runner", () => {
     for (const m of methods) assert.ok(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_getLogs"].includes(m), m);
   });
 
-  it("main refuses (exit 2, before any cycle) a discovery chain without two distinct providers", async () => {
+  it("r2 finding 1: Base with ONE provider is refused alone; Ethereum keeps scanning and the keeper cycle still runs", async () => {
+    const eth = [node(), node()];
+    const baseNode = node({ chainId: 8453 });
     const dir = tmpDir();
-    let err = "";
-    const env = { KEEPER_LIVE_ARMED: "0", KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0", ...envFor([1]), KEEPER_COMPOUND_V3_RPC_URLS_1: HOSTS[0] };
-    const code = await main(["--once", "--state-dir", dir], env, { stdout: { write: () => true }, stderr: { write: (s) => ((err += s), true) } });
-    assert.equal(code, 2);
-    assert.match(err, /KEEPER_COMPOUND_V3_RPC_URLS_1 \(or KEEPER_AAVE_V3_RPC_URLS_1\) must name >= 2 distinct providers/);
-    assert.equal(fs.existsSync(path.join(dir, "keeper_status.json")), false);
+    const env = {
+      KEEPER_LIVE_ARMED: "0", KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0",
+      ...envFor([1, 8453]), KEEPER_COMPOUND_V3_RPC_URLS_8453: HOSTS[0],
+    };
+    let clock = NOW_MS;
+    const deps = { stdout: { write: () => true }, stderr: { write: () => true }, now: () => clock, compoundV3RpcFactory: factoryOf({ 1: eth, 8453: [baseNode] }) };
+    assert.equal(await main(["--once", "--state-dir", dir], env, deps), 0, "one chain's providers never exit the keeper");
+    const first = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    clock = NOW_MS + 1_000;
+    let out = "";
+    assert.equal(await main(["--once", "--state-dir", dir], env, { ...deps, stdout: { write: (s) => ((out += s), true) } }), 0);
+    const status = JSON.parse(fs.readFileSync(path.join(dir, "keeper_status.json"), "utf8"));
+    assert.notEqual(status.updatedUtc, first.updatedUtc, "keeper_status.json is rewritten every cycle");
+    for (const doc of [status, JSON.parse(out)]) {
+      assert.equal(doc.mode, "DRY_RUN_SIMULATION_ONLY");
+      assert.equal(doc.liveBroadcastCapable, false);
+      const by = Object.fromEntries(doc.compoundV3Discovery.chains.map((c) => [c.chainId, c]));
+      assert.equal(by[1].status, "OK", by[1].error);
+      assert.deepEqual(by[1].candidates.map((x) => x.borrower), [LIQ, LIQW, LIQ2]);
+      assert.equal(by[8453].status, "RPC_PROVIDERS_INSUFFICIENT");
+      assert.match(by[8453].error, /KEEPER_COMPOUND_V3_RPC_URLS_8453 \(or KEEPER_AAVE_V3_RPC_URLS_8453\) must name >= 2 distinct providers \(1 configured\)/);
+      assert.deepEqual(by[8453].candidates, []);
+    }
+    assert.deepEqual(baseNode.methods, [], "the refused chain does no I/O at all");
+    assert.ok(eth.every((n) => n.methods.includes("eth_call")), "Ethereum scanned on both providers");
+    assert.equal(fs.readdirSync(dir).some((f) => f.startsWith("compound_v3_borrowers_8453_")), false, "no Base index file");
+  });
+
+  it("static config typos still exit 2 before any cycle (flag / chain list / start block / chunk count are not provider outages)", async () => {
+    for (const extra of [{ KEEPER_COMPOUND_V3_START_BLOCK_1: "-5" }, { KEEPER_COMPOUND_V3_CHAINS: "1,10" }, { KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN: "0" }]) {
+      const dir = tmpDir();
+      let err = "";
+      const env = { KEEPER_LIVE_ARMED: "0", KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0", ...envFor([1]), ...extra };
+      const code = await main(["--once", "--state-dir", dir], env, { stdout: { write: () => true }, stderr: { write: (s) => ((err += s), true) }, compoundV3RpcFactory: factoryOf({ 1: [node(), node()] }) });
+      assert.equal(code, 2, JSON.stringify(extra));
+      assert.match(err, /KEEPER_COMPOUND_V3_(START_BLOCK_1|CHAINS|INDEX_CHUNKS_PER_RUN)/);
+      assert.equal(fs.existsSync(path.join(dir, "keeper_status.json")), false);
+    }
+  });
+});
+
+describe("W69 Compound v3 r2: reorg below the durable index cursor (the Aave scan's check, per Comet)", () => {
+  const HEAD = HEADS[1];
+  const seeded = async () => {
+    const eth = [node(), node()];
+    const base = [node({ chainId: 8453 }), node({ chainId: 8453 })];
+    const { dir, src } = sourceFor({ 1: eth, 8453: base });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    const ok = await src({ nowMs: NOW_MS + 100 });
+    assert.equal(ok.chains[0].status, "OK", ok.chains[0].error);
+    for (const x of Object.values(ok.chains[0].index)) assert.equal(x.lastIndexedBlock, HEAD, "every Ethereum Comet's cursor is at HEAD");
+    return { eth, base, dir, src };
+  };
+  const by = (out) => Object.fromEntries(out.chains.map((c) => [c.chainId, c]));
+
+  it("reviewer's fixture: both providers agree on HEAD - 1 (fork from HEAD - 3) -> INDEX_AHEAD_OF_HEAD, no candidate; rewind through the lookback, then OK", async () => {
+    const { eth, src } = await seeded();
+    for (const n of eth) {
+      n.head = HEAD - 1n;
+      n.forkFrom = HEAD - 3n;
+    }
+    const r1 = by(await src({ nowMs: NOW_MS + 200 })); // within the index interval of the last start
+    assert.equal(r1[1].status, "INDEX_AHEAD_OF_HEAD");
+    assert.deepEqual(r1[1].candidates, []);
+    assert.equal(r1[1].block, HEAD - 1n);
+    assert.deepEqual(SORTED(r1[8453].candidates.map((c) => c.borrower)), SORTED([LIQ, LIQW, LIQ2]), "Base unaffected");
+    await src.indexing(); // started at once by the refusal, not on the interval
+    const r2 = by(await src({ nowMs: NOW_MS + 1_500 }));
+    for (const x of Object.values(r2[1].index)) {
+      assert.equal(x.rewoundFrom, HEAD, "every Comet's cursor was rewound");
+      assert.equal(x.lastIndexedBlock, HEAD - 1n);
+      assert.equal(x.status, "OK");
+    }
+    assert.equal(r2[1].status, "OK", r2[1].error);
+    assert.equal(r2[1].block, HEAD - 1n);
+    assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ, LIQW, LIQ2], "candidates only once the index matches the agreed chain");
+  });
+
+  it("a drop deeper than the reorg lookback is never rewound: INDEX_AHEAD_OF_HEAD every cycle, never OK + candidate", async () => {
+    const { eth, src } = await seeded();
+    for (const n of eth) n.head = HEAD - 20n; // Ethereum lookback is 12 blocks
+    for (const t of [200, 1_500, 2_500]) { // each refusal starts the index run at once (no interval wait)
+      const r = by(await src({ nowMs: NOW_MS + t }));
+      await src.indexing();
+      assert.equal(r[1].status, "INDEX_AHEAD_OF_HEAD");
+      assert.deepEqual(r[1].candidates, []);
+    }
+    const last = by(await src({ nowMs: NOW_MS + 3_000 }));
+    assert.equal(last[1].status, "INDEX_AHEAD_OF_HEAD");
+    assert.equal(last[1].index.usdc.status, "HEAD_BEHIND_INDEX");
+    assert.equal(last[1].index.usdc.lastIndexedBlock, HEAD);
+  });
+
+  it("a pin past the cursor whose ancestry does not contain the cursor block -> REORG_BELOW_CURSOR, no candidate; re-read, then OK", async () => {
+    const { eth, src } = await seeded();
+    for (const n of eth) {
+      n.head = HEAD + 2n;
+      n.forkFrom = HEAD - 3n; // block HEAD (every Comet's cursor) now has another hash on both providers
+    }
+    const r1 = by(await src({ nowMs: NOW_MS + 200 }));
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR");
+    assert.deepEqual(r1[1].candidates, []);
+    assert.deepEqual(SORTED(r1[8453].candidates.map((c) => c.borrower)), SORTED([LIQ, LIQW, LIQ2]));
+    await src.indexing();
+    const r2 = by(await src({ nowMs: NOW_MS + 1_500 }));
+    assert.equal(r2[1].status, "OK", r2[1].error);
+    assert.equal(r2[1].index.usdc.lastIndexedBlock, HEAD + 2n);
+    assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ, LIQW, LIQ2]);
+  });
+
+  it("same number, another hash at the cursor -> REORG_BELOW_CURSOR; an honest chain moving past the cursor stays OK (one ancestry read per provider)", async () => {
+    const { eth, src } = await seeded();
+    for (const n of eth) n.forkFrom = HEAD;
+    const r1 = by(await src({ nowMs: NOW_MS + 200 }));
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR");
+    assert.deepEqual(r1[1].candidates, []);
+    await src.indexing();
+    for (const n of eth) {
+      n.head = HEAD + 3n;
+      n.methods = [];
+    }
+    const r2 = by(await src({ nowMs: NOW_MS + 1_000 }));
+    assert.equal(r2[1].status, "OK", r2[1].error);
+    assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ, LIQW, LIQ2]);
+    for (const n of eth) assert.equal(n.methods.filter((m) => m === "eth_getBlockByNumber").length, 2, "head + the one shared cursor block of all 6 Comets, same round as the health batch");
+  });
+});
+
+describe("W69 Compound v3 r2: RPC reply memory is bounded by the byte cap (the Aave scan's capped client)", () => {
+  const PIECE = 64 * 1024;
+  const enc = new TextEncoder();
+  /** A lazily generated streamed body: `parts` yields strings; nothing past what the reader pulls is ever built. */
+  function streamOf(parts, meter) {
+    const iter = parts[Symbol.iterator]();
+    let pending = "";
+    return new ReadableStream({
+      pull(ctl) {
+        while (pending.length < PIECE) {
+          const nx = iter.next();
+          if (nx.done) break;
+          pending += nx.value;
+        }
+        if (!pending.length) return ctl.close();
+        const bytes = enc.encode(pending.slice(0, PIECE));
+        pending = pending.slice(PIECE);
+        meter.pulled += bytes.byteLength;
+        ctl.enqueue(bytes);
+      },
+    }, { highWaterMark: 0 });
+  }
+  const S0 = HEADS[1] - 999n;
+  function* logsReply(id, comet, from, to, total) {
+    yield `{"jsonrpc":"2.0","id":${id},"result":[`;
+    let first = true;
+    for (let i = 0; comet === USDC_C && i < total; i++) {
+      const block = S0 + BigInt(i % 1000);
+      if (block < from || block > to) continue;
+      yield `${first ? "" : ","}{"address":"${comet}","topics":["${C.COMET_TOPICS.Withdraw}","${word(addr(0x100000 + i))}","${word(OTHER)}"],"blockNumber":"${toQuantity(block)}","data":"0x"}`;
+      first = false;
+    }
+    yield "]}";
+  }
+  /** The reviewer's shape: the production transport (default rpcFactory, real makeRpc) over a fixture fetch. */
+  async function run(total) {
+    const comets = truth(1);
+    comets.get(USDC_C).accounts = { get: () => ({ liq: false, debt: 5n * E6, coll: {} }) }; // every indexed account owes
+    const nodes = Object.fromEntries(HOSTS.slice(0, 2).map((h) => [h, node({ comets })]));
+    const replies = [];
+    const fetchImpl = async (url, init) => {
+      const req = JSON.parse(init.body);
+      const meter = { method: req.method, address: req.params?.[0]?.address ?? null, pulled: 0 };
+      replies.push(meter);
+      const host = HOSTS.find((h) => url.startsWith(h.replace(/\/k$/, "")));
+      const parts = req.method === "eth_getLogs"
+        ? logsReply(req.id, req.params[0].address, BigInt(req.params[0].fromBlock), BigInt(req.params[0].toBlock), total)
+        : [JSON.stringify({ jsonrpc: "2.0", id: req.id, result: await nodes[host].call(req.method, req.params) })];
+      return new Response(streamOf(parts, meter), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const dir = tmpDir();
+    const saved = globalThis.fetch;
+    globalThis.fetch = fetchImpl; // the default client reads globalThis.fetch when it is built
+    let cfg;
+    try {
+      cfg = C.compoundV3DiscoveryConfig(envFor([1]), { stateDir: dir }); // production rpcFactory
+    } finally {
+      globalThis.fetch = saved;
+    }
+    const src = C.createCompoundV3DiscoverySource(cfg); // production interval: cycle 2 starts no second index run
+    const c1 = (await src({ nowMs: NOW_MS })).chains[0];
+    await src.indexing();
+    const c2 = (await src({ nowMs: NOW_MS + 1_000 })).chains[0];
+    await src.indexing();
+    const logReplies = replies.filter((r) => r.method === "eth_getLogs" && r.address === USDC_C);
+    return { c1, c2, dir, logReplies, maxPulled: Math.max(...replies.map((r) => r.pulled)), logBytes: logReplies.reduce((a, r) => a + r.pulled, 0) };
+  }
+
+  it("500 Withdraw logs per provider: under the cap, OK, 500 accounts kept and scanned", async () => {
+    const { c2, dir, maxPulled } = await run(500);
+    assert.equal(c2.index.usdc.status, "OK", c2.index.usdc.error);
+    assert.equal(stored(dir).length, 500);
+    assert.equal(c2.status, "OK", c2.error);
+    assert.equal(c2.markets.find((x) => x.market === "usdc").scanned, 500);
+    assert.ok(maxPulled < C.COMPOUND_V3_MAX_RPC_RESPONSE_BYTES);
+  });
+
+  it("25,000 Withdraw logs per provider: every reply refused at the cap (RPC_RESPONSE_TOO_LARGE), range halved to the floor, nothing kept", async () => {
+    const cap = C.COMPOUND_V3_MAX_RPC_RESPONSE_BYTES;
+    const { c1, c2, dir, logReplies, maxPulled, logBytes } = await run(25_000);
+    assert.equal(c1.status, "OK", "the health scan is unaffected");
+    assert.equal(c2.status, "OK", c2.error);
+    assert.equal(c2.index.usdc.status, "RANGE_LIMIT_AT_FLOOR");
+    assert.match(c2.index.usdc.error, /RPC_RESPONSE_TOO_LARGE|exceeds the 2097152-byte cap/);
+    assert.equal(c2.index.usdc.lastIndexedBlock ?? null, null, "cursor did not move");
+    assert.deepEqual(stored(dir), []);
+    assert.equal(c2.index.weth.status, "OK", "the other Comets of the chain still index");
+    assert.equal(logReplies.length, 4, "1000-block range, then the 500-block floor, on both providers");
+    assert.ok(maxPulled <= cap + PIECE, `at most cap + one network chunk read per reply (read ${maxPulled})`);
+    // the full replies are ~7.3 MB (1000 blocks) and ~3.6 MB (500 blocks) each: ~22 MB if buffered whole
+    assert.ok(logBytes <= 4 * (cap + PIECE), `log bytes read ${logBytes}`);
+    console.log(`[w69 compound memory] 25,000 logs/provider: max bytes read per reply ${maxPulled}, USDC Comet log bytes read ${logBytes}`);
   });
 });
