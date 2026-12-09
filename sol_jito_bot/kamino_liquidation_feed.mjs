@@ -490,5 +490,23 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
     const t2 = process.hrtime.bigint();
     return { ok: true, observedSlot, obligations, stats: { indexed: index.length, fetched: window.length, decoded: decoded.length, liquidatable: obligations.length, refused, fetchDecodeMs: Number(t1 - t0) / 1e6, evaluateMs: Number(t2 - t1) / 1e6 } };
   }
-  return Object.freeze({ scan });
+  /**
+   * W69 execution slice: one obligation re-read at build time with the same quorum rules as `scan` (every provider byte-equal,
+   * reserves + market + Clock at or after the obligation read, within `maxSlotSpread`). Any refusal throws (fail closed).
+   */
+  async function readObligation(address, { headSlot = null } = {}) {
+    const ob = await multiple([address]);
+    const obligation = decodeKlendObligation(ob.accounts[0] ?? {});
+    const keys = [...new Set([...obligation.deposits, ...obligation.borrows].map((x) => x.reserve))];
+    const got = await multiple([KAMINO_MAIN_MARKET, SYSVAR_CLOCK_ADDRESS, ...keys], ob.slot);
+    if (got.slot < ob.slot || got.slot - ob.slot > maxSlotSpread) refuse("STALE_SLOT", "reserve read vs obligation read");
+    const market = decodeKlendLendingMarket(got.accounts[0] ?? {});
+    if (market.emergencyMode !== 0) refuse("MARKET_EMERGENCY_MODE");
+    const clock = decodeClock(got.accounts[1]);
+    if (clock.slot > got.slot || got.slot - clock.slot > maxSlotSpread) refuse("STALE_SLOT", "clock sysvar vs reserve read");
+    if (headSlot !== null && BigInt(headSlot) - got.slot > maxSlotSpread) refuse("STALE_SLOT", "reserve read behind head");
+    const reserves = new Map(keys.map((k, i) => [k, decodeKlendReserve(got.accounts[i + 2] ?? {})]));
+    return { slot: got.slot, obligationSlot: ob.slot, obligation, market, clock, reserves };
+  }
+  return Object.freeze({ scan, readObligation });
 }
