@@ -1,0 +1,327 @@
+// OEV P6: Chainlink SVR Atlas shadow client (keepers_evm/atlas_svr_client.mjs). Offline: golden frames come from the
+// read-only capture of 2026-12-09 (test/fixtures/atlas_svr_capture_2026-12-09.jsonl); the client runs on a fake socket.
+// Run: node --test keepers_evm/test/unit/oev_p6_atlas_svr_client.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  ATLAS_PINS, ATLAS_RESULT_QUERY_URL, REFUSAL, SUBSCRIBE_FRAME, buildResultQuery, createAtlasSvrClient, parseAtlasFrame,
+  parseAuctionResult, parseResultResponse, queryAtlasResult, startAtlasShadow,
+} from "../../atlas_svr_client.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const MODULE_PATH = path.join(HERE, "..", "..", "atlas_svr_client.mjs");
+const CAPTURE = fs.readFileSync(path.join(HERE, "..", "fixtures", "atlas_svr_capture_2026-12-09.jsonl"), "utf8")
+  .trim().split("\n").map((l) => JSON.parse(l));
+const ACK = CAPTURE.find((c) => JSON.parse(c.raw).id === 1);
+const SUB = JSON.parse(ACK.raw).result;
+const NOTES = CAPTURE.filter((c) => JSON.parse(c.raw).method === "solver_subscription");
+const chainOf = (c) => Number(BigInt(JSON.parse(c.raw).params.result.partial_user_operation.chainId));
+const BASE = NOTES.filter((c) => chainOf(c) === 8453);
+const ARB = NOTES.filter((c) => chainOf(c) === 42161);
+const FOREIGN = NOTES.filter((c) => !ATLAS_PINS[chainOf(c)]);
+
+/** A captured notification as an object, edited by `fn(result, uop)`. */
+function edit(note, fn) {
+  const m = JSON.parse(note.raw);
+  fn(m.params.result, m.params.result.partial_user_operation, m);
+  return JSON.stringify(m);
+}
+const parse = (raw, ctx = {}) => parseAtlasFrame(raw, { subscriptionId: SUB, ...ctx });
+
+test("fixture covers both pinned chains, a foreign chain and the subscribe ack", () => {
+  assert.ok(ACK, "subscribe ack captured");
+  assert.ok(BASE.length >= 1 && ARB.length >= 1 && FOREIGN.length >= 1, `base ${BASE.length} arb ${ARB.length} foreign ${FOREIGN.length}`);
+});
+
+test("golden: every captured Base / Arbitrum auction parses to a typed object; foreign chains are refused", () => {
+  assert.deepEqual(parse(ACK.raw, { subscriptionId: null }), { ok: true, kind: "subscribed", subscriptionId: SUB });
+  for (const n of [...BASE, ...ARB]) {
+    const r = parse(n.raw);
+    assert.equal(r.ok, true, `${r.code} ${r.detail}`);
+    const u = JSON.parse(n.raw).params.result.partial_user_operation;
+    const pin = ATLAS_PINS[r.chainId];
+    assert.equal(r.kind, "auction");
+    assert.equal(r.atlas, pin.atlas);
+    assert.equal(r.control, pin.dAppControl);
+    assert.equal(r.deadline, BigInt(u.deadline));
+    assert.equal(r.maxFeePerGas, BigInt(u.maxFeePerGas));
+    assert.equal(r.medianPrice, BigInt(u.hints.medianPrice));
+    assert.equal(r.aggregator, u.hints.aggregator.toLowerCase());
+    assert.equal(typeof r.reportTimestamp, "number");
+    assert.ok(Math.abs(n.recvMs / 1000 - r.reportTimestamp) < 600, "report timestamp is a unix time near receipt");
+    assert.ok(Object.isFrozen(r));
+  }
+  for (const n of FOREIGN) assert.equal(parse(n.raw).code, REFUSAL.CHAIN_NOT_PINNED);
+});
+
+test("parallel auctions (docs: bid on both) are two auctions: dedup is by auction_id, never by feed or price", () => {
+  const ok = [...BASE, ...ARB].map((n) => parse(n.raw));
+  const byFeed = new Map();
+  for (const a of ok) byFeed.set(`${a.chainId}:${a.aggregator}:${a.medianPrice}`, [...(byFeed.get(`${a.chainId}:${a.aggregator}:${a.medianPrice}`) ?? []), a.auctionId]);
+  const pair = [...byFeed.values()].find((ids) => new Set(ids).size > 1);
+  assert.ok(pair, "the capture holds a live parallel pair");
+  FakeWs.all = [];
+  const got = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, onAuction: (a) => got.push(a.auctionId) });
+  FakeWs.all[0].open(); FakeWs.all[0].msg(ACK.raw);
+  for (const n of [...BASE, ...ARB]) FakeWs.all[0].msg(n.raw);
+  for (const id of pair) assert.ok(got.includes(id));
+  c.close();
+});
+
+test("pins: frozen, the docs / on-chain values, and lower-case", () => {
+  assert.ok(Object.isFrozen(ATLAS_PINS) && Object.isFrozen(ATLAS_PINS[8453]) && Object.isFrozen(ATLAS_PINS[42161]));
+  assert.deepEqual(Object.keys(ATLAS_PINS).sort(), ["42161", "8453"]);
+  assert.equal(ATLAS_PINS[8453].atlas, "0x583dcFef0D240DC80753F0F0B26513feE27D9B77".toLowerCase());
+  assert.equal(ATLAS_PINS[8453].dAppControl, "0xa5E1a36938769cbd5a26f5e19D8FCB379f597c83".toLowerCase());
+  assert.equal(ATLAS_PINS[42161].atlas, "0x8ad1aE9D97C79aA68A0a151E83ff3942f68F86C1".toLowerCase());
+  assert.equal(ATLAS_PINS[42161].dAppControl, "0xe15BBa987C002ecc3586e81244517877D294d291".toLowerCase());
+  assert.equal(ATLAS_PINS[8453].escrowBlocks, 64);
+  assert.equal(ATLAS_PINS[42161].escrowBlocks, 128);
+  for (const p of Object.values(ATLAS_PINS)) {
+    assert.equal(p.solverGasLimit, 6_000_000n);
+    assert.equal(p.eip712Version, "1.6.4");
+  }
+});
+
+test("chain / address mismatch is refused", () => {
+  const b = BASE[0];
+  assert.equal(parse(edit(b, (_r, u) => { u.control = ATLAS_PINS[42161].dAppControl; })).code, REFUSAL.CONTROL_MISMATCH);
+  assert.equal(parse(edit(b, (_r, u) => { u.to = ATLAS_PINS[42161].atlas; })).code, REFUSAL.ATLAS_MISMATCH);
+  assert.equal(parse(edit(b, (_r, u) => { u.dapp = `0x${"11".repeat(20)}`; })).code, REFUSAL.DAPP_MISMATCH);
+  assert.equal(parse(edit(b, (_r, u) => { u.chainId = "0xa4b1"; })).code, REFUSAL.ATLAS_MISMATCH, "Base op relabelled as Arbitrum");
+  assert.equal(parse(edit(b, (_r, u) => { u.chainId = "0x1"; })).code, REFUSAL.CHAIN_NOT_PINNED);
+  // The docs' example notification predates the v1.6.4 deployment (its `to` is not the pinned Atlas): refused.
+  const docs = { jsonrpc: "2.0", method: "solver_subscription", params: { subscription: SUB, result: {
+    auction_id: "1bc9a4ce-4fcf-4eb1-8632-959e2273953e", partial_user_operation: { chainId: "0x2105",
+      userOpHash: `0x21d03d618fa4fb9166ae91f199b774b64390b8bf6ecdd2ae4637096e7b60e5e${"3"}`, to: "0xb15BdDC2180cF83B3ECb1eDE074a177c9C7Acc5f",
+      gas: "0x4e20", maxFeePerGas: "0x4c4b40", deadline: "0x19d8c75", dapp: "0x43b4aae0f98fc9ebd86a1e9496cdb9d7208ee55b",
+      control: "0x43b4aae0f98fc9ebd86a1e9496cdb9d7208ee55b", value: "0x0", data: "0x1ad6fbc3", from: "0xfc8b8974fc3adb8281a6c4c38d7cc895769a8568" } } } };
+  assert.equal(parse(JSON.stringify(docs)).code, REFUSAL.ATLAS_MISMATCH);
+});
+
+test("malformed and partial frames are refused by name", () => {
+  const b = BASE[0];
+  assert.equal(parse(b.raw.slice(0, 200)).code, REFUSAL.MALFORMED_JSON);
+  assert.equal(parse("null").code, REFUSAL.MALFORMED_ENVELOPE);
+  assert.equal(parse(JSON.stringify({ method: "solver_subscription" })).code, REFUSAL.MALFORMED_ENVELOPE);
+  assert.equal(parse(edit(b, (_r, _u, m) => { delete m.params.subscription; })).code, REFUSAL.MALFORMED_ENVELOPE);
+  assert.equal(parse(123).code, REFUSAL.MALFORMED_ENVELOPE);
+  assert.equal(parse(b.raw, { maxFrameBytes: 100 }).code, REFUSAL.FRAME_TOO_LARGE);
+  for (const k of ["chainId", "userOpHash", "to", "gas", "maxFeePerGas", "deadline", "dapp", "control"]) {
+    assert.equal(parse(edit(b, (_r, u) => { delete u[k]; })).code, REFUSAL.MISSING_FIELD, k);
+  }
+  assert.equal(parse(edit(b, (r) => { delete r.partial_user_operation; })).code, REFUSAL.MISSING_FIELD);
+  assert.equal(parse(edit(b, (_r, u) => { u.gas = "0x00ff"; })).code, REFUSAL.BAD_FIELD, "leading zero quantity");
+  assert.equal(parse(edit(b, (_r, u) => { u.deadline = 12345; })).code, REFUSAL.BAD_FIELD, "number, not a hex quantity");
+  assert.equal(parse(edit(b, (_r, u) => { u.maxFeePerGas = "0x0"; })).code, REFUSAL.BAD_FIELD);
+  assert.equal(parse(edit(b, (_r, u) => { u.userOpHash = "0x1234"; })).code, REFUSAL.BAD_FIELD);
+  assert.equal(parse(edit(b, (_r, u) => { u.from = "0xzz"; })).code, REFUSAL.BAD_FIELD);
+  assert.equal(parse(edit(b, (_r, u) => { u.data = "0xabc"; })).code, REFUSAL.BAD_FIELD);
+  assert.equal(parse(edit(b, (r) => { r.auction_id = "not-a-uuid"; })).code, REFUSAL.BAD_AUCTION_ID);
+  assert.equal(parse(edit(b, (_r, u) => { u.surprise = "1"; })).code, REFUSAL.UNKNOWN_FIELD);
+  assert.equal(parse(edit(b, (r) => { r.extra = 1; })).code, REFUSAL.UNKNOWN_FIELD);
+  assert.equal(parse(edit(b, (_r, u) => { delete u.hints; })).code, REFUSAL.HINTS_MISSING);
+  assert.equal(parse(edit(b, (_r, u) => { u.hints.medianPrice = "0x0"; })).code, REFUSAL.BAD_HINT);
+  assert.equal(parse(edit(b, (_r, u) => { delete u.hints.aggregator; })).code, REFUSAL.BAD_HINT);
+  assert.equal(parse(edit(b, (_r, u) => { u.hints.rawReport = "0x1"; })).code, REFUSAL.BAD_HINT);
+  // Hints are an open map (SDK map[string]interface{}): an unknown hint key is tolerated; optional uop keys may be absent.
+  assert.equal(parse(edit(b, (_r, u) => { u.hints.newHint = { a: 1 }; delete u.from; delete u.hints.forwardData; })).ok, true);
+  assert.equal(parseAuctionResult(null).code, REFUSAL.MALFORMED_ENVELOPE);
+});
+
+test("unknown message types and RPC errors are refused", () => {
+  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", method: "solver_other", params: {} })).code, REFUSAL.UNKNOWN_METHOD);
+  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", hello: 1 })).code, REFUSAL.UNKNOWN_TYPE);
+  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 7, result: SUB })).code, REFUSAL.UNKNOWN_RESPONSE);
+  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "null" })).code, REFUSAL.UNKNOWN_RESPONSE);
+  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "nope" } })).code, REFUSAL.RPC_ERROR);
+});
+
+test("out of order: before the ack, under another subscription, or past its deadline", () => {
+  const b = BASE[0];
+  assert.equal(parseAtlasFrame(b.raw).code, REFUSAL.NOT_SUBSCRIBED);
+  assert.equal(parse(b.raw, { subscriptionId: "00000000-0000-4000-8000-000000000000" }).code, REFUSAL.SUBSCRIPTION_MISMATCH);
+  const deadline = BigInt(JSON.parse(b.raw).params.result.partial_user_operation.deadline);
+  assert.equal(parse(b.raw, { headBlock: () => deadline }).code, REFUSAL.STALE_DEADLINE);
+  assert.equal(parse(b.raw, { headBlock: deadline + 5n }).code, REFUSAL.STALE_DEADLINE);
+  assert.equal(parse(b.raw, { headBlock: () => deadline - 1n }).ok, true);
+  assert.equal(parse(b.raw, { headBlock: () => null }).ok, true, "no head known: not judged here");
+});
+
+class FakeWs {
+  static all = [];
+  constructor(url) { this.url = url; this.sent = []; this.closed = false; FakeWs.all.push(this); }
+  send(x) { this.sent.push(x); }
+  close() { if (this.closed) return; this.closed = true; queueMicrotask(() => this.onclose?.({ code: 1000 })); }
+  open() { this.onopen?.(); }
+  msg(data) { this.onmessage?.({ data }); }
+  serverClose() { this.closed = true; this.onclose?.({ code: 1006 }); }
+}
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+
+test("client: subscribes, emits each auction once, refuses duplicates and replays after reconnect", async () => {
+  FakeWs.all = [];
+  const got = []; const refused = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, onAuction: (a) => got.push(a), onRefusal: (r) => refused.push(r.code), reconnectDelayMs: 1, maxReconnectDelayMs: 4 });
+  const s1 = FakeWs.all[0];
+  s1.open();
+  assert.deepEqual(s1.sent, [SUBSCRIBE_FRAME]);
+  s1.msg(BASE[0].raw);
+  assert.deepEqual(refused, [REFUSAL.NOT_SUBSCRIBED], "a notification before the ack is refused");
+  s1.msg(ACK.raw);
+  for (const n of [...BASE, ...ARB, ...FOREIGN]) s1.msg(n.raw);
+  s1.msg(BASE[0].raw);
+  assert.equal(got.length, BASE.length + ARB.length);
+  assert.equal(c.stats().duplicates, 1);
+  s1.serverClose();
+  await tick(20);
+  const s2 = FakeWs.all.at(-1);
+  assert.notEqual(s2, s1, "reconnected");
+  s2.open();
+  assert.deepEqual(s2.sent, [SUBSCRIBE_FRAME]);
+  s1.msg(ARB[0].raw); // a late frame on the old socket
+  assert.equal(refused.at(-1), REFUSAL.STALE_SOCKET);
+  s2.msg(BASE[0].raw);
+  assert.equal(refused.at(-1), REFUSAL.NOT_SUBSCRIBED, "the new socket must be re-subscribed first");
+  s2.msg(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "11111111-2222-4333-8444-555555555555" }));
+  s2.msg(BASE[0].raw);
+  assert.equal(refused.at(-1), REFUSAL.SUBSCRIPTION_MISMATCH, "a frame under the old subscription id");
+  s2.msg(edit(BASE[0], (_r, _u, m) => { m.params.subscription = "11111111-2222-4333-8444-555555555555"; }));
+  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION, "a replay after reconnect is never emitted twice");
+  assert.equal(got.length, BASE.length + ARB.length);
+  assert.equal(new Set(got.map((a) => a.auctionId)).size, got.length);
+  for (const ws of FakeWs.all) for (const f of ws.sent) assert.equal(f, SUBSCRIBE_FRAME, "the only frame ever sent");
+  c.close();
+});
+
+test("client: backoff grows and is capped; close() stops reconnecting", async () => {
+  FakeWs.all = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, reconnectDelayMs: 2, maxReconnectDelayMs: 8 });
+  for (let i = 0; i < 4; i++) { FakeWs.all.at(-1).serverClose(); await tick(15); }
+  assert.equal(FakeWs.all.length, 5);
+  c.close();
+  FakeWs.all.at(-1).serverClose();
+  await tick(20);
+  assert.equal(FakeWs.all.length, 5);
+});
+
+test("stall => STREAM_STALE refusal, socket dropped and replaced; silence alone, not quiet chains", async () => {
+  FakeWs.all = [];
+  let t = 1_000_000;
+  const refused = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, onRefusal: (r) => refused.push(r.code) });
+  const s1 = FakeWs.all[0];
+  s1.open(); s1.msg(ACK.raw);
+  t += 50_000; s1.msg(FOREIGN[0].raw); // a foreign-chain frame still proves the subscription is alive
+  t += 50_000;
+  assert.equal(c.checkStale().ok, true);
+  t += 20_000;
+  assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE);
+  assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE);
+  assert.equal(refused.filter((x) => x === REFUSAL.STREAM_STALE).length, 1, "counted once per stall");
+  assert.equal(c.stats().stale, true);
+  await tick(20);
+  assert.equal(FakeWs.all.length, 2, "stale socket closed and reconnected");
+  assert.equal(c.checkStale().ok, true, "a fresh connection gets a fresh window");
+  FakeWs.all[1].open();
+  t += 61_000;
+  FakeWs.all[1].msg("garbage");
+  assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE, "garbage frames do not keep an unsubscribed socket alive");
+  c.close();
+});
+
+test("bounded: dedup set evicts the oldest auction id beyond its cap", () => {
+  FakeWs.all = [];
+  const got = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, onAuction: (a) => got.push(a.auctionId), seenCap: 2 });
+  const s = FakeWs.all[0];
+  s.open(); s.msg(ACK.raw);
+  const ids = ["a", "b", "c"].map((x) => `${x.repeat(8)}-0000-4000-8000-000000000000`);
+  for (const id of ids) s.msg(edit(BASE[0], (r) => { r.auction_id = id; }));
+  assert.equal(c.stats().seen, 2);
+  s.msg(edit(BASE[0], (r) => { r.auction_id = ids[2]; }));
+  assert.equal(got.length, 3);
+  c.close();
+});
+
+test("shadow: KEEPER_ATLAS_SHADOW ships 0 (no socket), rejects junk, and logs to a bounded JSONL + status file", async () => {
+  FakeWs.all = [];
+  assert.equal(startAtlasShadow({ env: {}, WebSocketImpl: FakeWs }).active, false);
+  assert.equal(startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "0" }, WebSocketImpl: FakeWs }).active, false);
+  assert.equal(FakeWs.all.length, 0, "off means no connection at all");
+  assert.throws(() => startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "yes" }, WebSocketImpl: FakeWs }), /0 or 1/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-shadow-"));
+  const s = startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: dir, WebSocketImpl: FakeWs, maxJsonlBytes: 2_000, statusEveryMs: 60_000 });
+  assert.equal(s.active, true);
+  const ws = FakeWs.all[0];
+  ws.open(); ws.msg(ACK.raw);
+  for (const n of [...BASE, ...ARB, ...FOREIGN]) ws.msg(n.raw);
+  s.close();
+  await tick(5);
+  const lines = fs.readFileSync(s.logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(fs.statSync(s.logPath).size <= 2_000 && fs.existsSync(`${s.logPath}.1`), "rotated at the byte cap");
+  assert.ok(lines.every((l) => l.ev === "auction" && typeof l.deadline === "string"));
+  const st = JSON.parse(fs.readFileSync(s.statusPath, "utf8"));
+  assert.equal(st.mode, "SHADOW_READ_ONLY");
+  assert.equal(st.bidCapable, false);
+  assert.equal(st.auctions, BASE.length + ARB.length);
+  assert.equal(st.refusals.CHAIN_NOT_PINNED, FOREIGN.length);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("structural: the module cannot sign or bid", async () => {
+  const src = fs.readFileSync(MODULE_PATH, "utf8");
+  const forbidden = ["solver_" + "submitSolverOperation", "sign" + "TypedData", "sign" + "Message", "sign" + "Transaction",
+    "eth_send" + "RawTransaction", "eth_send" + "Bundle", "mev_send" + "Bundle", "evm_live_" + "signer", "keeper_" + "runner", "PRIVATE_" + "KEY",
+    "secp" + "256k1", "auction_" + "solution"];
+  for (const f of forbidden) assert.ok(!src.includes(f), `module must not contain ${f}`);
+  const sends = [...src.matchAll(/\.send\(([^)]*)\)/g)].map((m) => m[1]);
+  assert.deepEqual(sends, ["SUBSCRIBE_FRAME"], "the socket only ever receives the subscribe constant");
+  const imports = [...src.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]).sort();
+  assert.deepEqual(imports, ["node:crypto", "node:fs", "node:path", "node:url"]);
+  const mod = await import("../../atlas_svr_client.mjs");
+  for (const name of Object.keys(mod)) assert.ok(!/submit|sign|bid/i.test(name), `export ${name}`);
+  assert.deepEqual(JSON.parse(SUBSCRIBE_FRAME), { jsonrpc: "2.0", id: 1, method: "solver_subscribe", params: ["userOperations"] });
+});
+
+test("result query (read-only): request shape, EIP-55 shape gate, response parsing", async () => {
+  const ok = { auctionId: "89599d40-decb-4f1c-97bb-c3e101d790af", userOperationHash: `0x${"ab".repeat(32)}`,
+    solverOperationFrom: "0x5003676390dfe662Af408Eb0bf13e182aDcaCE0a", signature: `0x${"cd".repeat(65)}` };
+  const q = buildResultQuery(ok);
+  assert.equal(q.ok, true);
+  assert.equal(JSON.parse(q.body).method, "solver_getSolverOperationResult");
+  assert.equal(buildResultQuery({ ...ok, solverOperationFrom: ok.solverOperationFrom.toLowerCase() }).code, REFUSAL.NOT_CHECKSUMMED);
+  assert.equal(buildResultQuery({ ...ok, signature: "0x12" }).code, REFUSAL.BAD_FIELD);
+  assert.equal(buildResultQuery({ ...ok, auctionId: "x" }).code, REFUSAL.BAD_AUCTION_ID);
+  const docsResp = { jsonrpc: "2.0", id: "sample-id", result: { auctionId: "abcd-1234", solverOperationFrom: "0xabcd...", result: "included" } };
+  assert.deepEqual(parseResultResponse(docsResp), { ok: true, auctionId: "abcd-1234", solverOperationFrom: "0xabcd...", outcome: "included", included: true });
+  assert.equal(parseResultResponse({ ...docsResp, result: { ...docsResp.result, result: "solver operation not found" } }).included, false);
+  assert.equal(parseResultResponse({ jsonrpc: "2.0", id: 1, error: { code: -1, message: "x" } }).code, REFUSAL.RPC_ERROR);
+  assert.equal(parseResultResponse({ jsonrpc: "2.0", id: 1, result: {} }).code, REFUSAL.MISSING_FIELD);
+  const calls = [];
+  const fetchImpl = async (url, init) => { calls.push([url, init]); return { json: async () => docsResp }; };
+  assert.equal((await queryAtlasResult(ok, { fetchImpl })).included, true);
+  assert.equal(calls[0][0], ATLAS_RESULT_QUERY_URL);
+  assert.equal(calls[0][1].method, "POST");
+  assert.equal((await queryAtlasResult({ ...ok, auctionId: "x" }, { fetchImpl })).code, REFUSAL.BAD_AUCTION_ID);
+  assert.equal(calls.length, 1, "an invalid query never reaches the network");
+});
+
+test("latency: parse p99 of captured frames is inside the 30 ms receipt->decoded budget (spec 2.5)", () => {
+  const us = [];
+  for (let i = 0; i < 200; i++) for (const n of NOTES) {
+    const t0 = process.hrtime.bigint();
+    parse(n.raw);
+    us.push(Number(process.hrtime.bigint() - t0) / 1_000);
+  }
+  us.sort((a, b) => a - b);
+  const p50 = us[Math.floor(us.length * 0.5)]; const p99 = us[Math.floor(us.length * 0.99)];
+  console.log(`atlas parse latency over ${us.length} parses: p50 ${p50.toFixed(1)} us, p99 ${p99.toFixed(1)} us`);
+  assert.ok(p99 < 30_000, `p99 ${p99} us`);
+});

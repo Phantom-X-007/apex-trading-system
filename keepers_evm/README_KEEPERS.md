@@ -246,3 +246,20 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   transaction, a log from another address and a malformed log record nothing. Gas burned by reverted transactions is
   not in this block (the circuit breaker counts it). If the file is unreadable the next sweep is not settled until the
   file is moved aside (`realizedProfit.chains.<id>.problem` says so).
+
+## OEV P6 — Chainlink SVR Atlas shadow client (Lane B, read-only)
+
+`atlas_svr_client.mjs` subscribes to the SVR Atlas solver WebSocket and parses auction-open frames for Base (8453) and
+Arbitrum (42161). It only logs. The one frame it can write is `solver_subscribe ["userOperations"]`; it has no signing,
+no solver-operation builder and no submit call (a test scans the source for them).
+
+- **Switch:** `KEEPER_ATLAS_SHADOW=1` (ships 0), `node keepers_evm/atlas_svr_client.mjs`. Not wired into `keeper_runner`.
+- **Pins (`ATLAS_PINS`):** Atlas v1.6.4, AtlasVerification and DAppControl per chain, from the Chainlink docs table and
+  `FastLane-Labs/atlas-config` @ `8f3c6871`, each checked on chain on two public providers per chain on 2026-12-09
+  (cross-links, EIP-712 domain `AtlasVerification` / `1.6.4`, `getSolverGasLimit()` 6,000,000, escrow 64 / 128 blocks).
+- **Parser:** pure, named refusals (`REFUSAL`). Required userOp fields are the SDK's `UserOperationPartialRaw`; `hints`
+  (an open map) must carry `aggregator` + `medianPrice`. Other chains on the shared stream refuse `CHAIN_NOT_PINNED`.
+- **Client:** capped exponential reconnect, `STREAM_STALE` after 120 s without a live-subscription frame (socket dropped
+  and replaced), bounded dedup by `auction_id` that survives reconnects, frames from a replaced socket or an old
+  subscription id refused.
+- **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
