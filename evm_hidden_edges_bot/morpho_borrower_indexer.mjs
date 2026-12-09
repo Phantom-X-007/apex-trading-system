@@ -27,6 +27,15 @@
  *   adds it back) and a non-zero value is stored as borrowShares. Every batch is read first and the result applied
  *   all at once, then saved; a failed batch applies nothing. A position that cannot be read keeps the borrower: an
  *   unread position is never a zero.
+ *   W69 quorum (armed scans of armed chains, `quorum` = the watcher's openScanQuorum: its providers at or past the pin
+ *   and its pinned callMany): each chunk is read on every one of those providers in one parallel round
+ *   (quorumBorrowLogs, the #823 discovery rule). It is applied and the cursor moves only when >= 2 distinct providers
+ *   answer the same sightings (removed logs and other contracts' logs are not sightings); otherwise the market stops
+ *   at DISCOVERY_BEHIND with the cursor at the last agreed chunk, and the range is read again next run. Reads stay at
+ *   or below the pinned head, and a provider's logs count only once its own pinned batch confirms the pin's hash
+ *   (confirmPin, r2) after those logs landed (r3: once per range, before its cursor is saved), so every committed range
+ *   rests on >= 2 providers on that branch; a reorg between providers is a disagreement, so a
+ *   range is retried, never lost, and the reorg lookback above still re-reads the tail. Prune reads the pinned quorum.
  *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
  *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
  *   entry, which replaces the stored market only once its first chunk completes.
@@ -109,14 +118,52 @@ function blockBig(name, v) {
 export function readOnlyRpc(rpc) {
   if (!rpc || typeof rpc.call !== "function") throw new SafetyError("INVALID_INPUT", "rpc needs a call(method, params) function");
   const calls = {};
-  return {
-    calls,
-    call(method, params = []) {
-      assertReadOnlyMethod(method);
-      calls[method] = (calls[method] ?? 0) + 1;
-      return rpc.call(method, params);
-    },
+  // `guard(client)`: the same allowlist and counter in front of another client (each armed quorum provider)
+  const guard = (client) => (method, params = []) => {
+    assertReadOnlyMethod(method);
+    calls[method] = (calls[method] ?? 0) + 1;
+    return client.call(method, params);
   };
+  return { calls, call: guard(rpc), guard };
+}
+
+/** Canonical text of Borrow sightings (Map: BigInt block -> Set(lower-case borrower)): equal sightings, equal text. */
+export function sightingsKey(m) {
+  return [...m].map(([b, set]) => `${b}:${[...set].sort().join(",")}`).sort().join("|");
+}
+
+/**
+ * W69 (#823 rule), shared by the watcher's Borrow-log discovery and this index: one log window from EVERY distinct
+ * provider (`provider` = rpcProviderKey; a repeated key counts once) in parallel, each answer parsed by `parse` into
+ * canonical sightings (BigInt blocks, lower-case borrowers, so letter case and quantity spelling never differ). Fewer
+ * than 2 answers, or two that differ, is DISCOVERY_BEHIND: the window is incomplete and read again, never "no
+ * borrower" (a provider that drops, invents or marks removed a Borrow log can only stall it; a missing answer never
+ * agrees). A range-limit answer (`isRangeLimit`: the caller halves the span) or a malformed one is thrown as is.
+ * r2: a provider with `pinned` (the index's pin witness) counts only once pinned() resolves (asked in the same
+ * parallel round as its logs): one that cannot confirm the pin's hash is no answer, never a disagreement.
+ * r3: with `reconfirm`, that provider's answer counts only once reconfirm() resolves, asked after its own logs landed,
+ * so a confirmation brackets every read it vouches for (a branch switch after an earlier confirmation is no answer).
+ */
+export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit = isRangeLimitError, what = "Borrow logs" } = {}) {
+  const keys = new Set();
+  const distinct = (Array.isArray(providers) ? providers : []).filter((p, i) => !keys.has(p?.provider ?? i) && keys.add(p?.provider ?? i));
+  const witness = (fn, when) => fn?.().catch((e) => {
+    throw new SafetyError("SCAN_PIN_UNCONFIRMED", `${when}, a scan provider does not confirm the pin (${e?.code ?? errText(e, 60)})`);
+  });
+  const got = await Promise.allSettled(distinct.map(async (p) => {
+    const sightings = parse((await Promise.all([p.call("eth_getLogs", [filter]), witness(p.pinned, "before its logs")]))[0]);
+    await witness(p.reconfirm, "after its logs");
+    return sightings;
+  }));
+  const capped = got.find((r) => r.status === "rejected" && isRangeLimit(r.reason));
+  if (capped) throw capped.reason;
+  const bad = got.find((r) => r.status === "rejected" && r.reason?.code === "RPC_MALFORMED");
+  if (bad) throw bad.reason;
+  const ok = got.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  const why = got.find((r) => r.status === "rejected")?.reason;
+  if (ok.length < 2) throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required${why ? ` (${errText(why, 90)})` : ""}`);
+  if (ok.some((m) => sightingsKey(m) !== sightingsKey(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the ${what}`);
+  return ok[0];
 }
 
 /**
@@ -335,6 +382,13 @@ export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock }) {
   return { borrower: `0x${t[2].slice(26)}`.toLowerCase(), blockNumber };
 }
 
+/** Parsed Borrow logs -> canonical sightings (BigInt block -> Set(lower-case borrower)), the form quorumBorrowLogs compares. */
+export function sightingsOf(parsed) {
+  const out = new Map();
+  for (const { borrower, blockNumber } of parsed) (out.get(blockNumber) ?? out.set(blockNumber, new Set()).get(blockNumber)).add(borrower);
+  return out;
+}
+
 /** Merge one canonical sighting. Returns true when the borrower is new to the index. */
 export function mergeSighting(market, borrower, blockNumber) {
   const rec = market.borrowers.get(borrower);
@@ -411,7 +465,17 @@ function normalizeRunConfig(o) {
     return { marketId, startBlock: blockBig(`markets[${i}].startBlock`, m?.startBlock) };
   });
   if (typeof o.file !== "string" || o.file.length === 0) throw new SafetyError("INVALID_INPUT", "file path required");
+  // r2: a quorum is the whole openScanQuorum (pinned batch reader, pin witness and pin), never providers alone: without
+  // callMany a prune would fall back to one provider's zero shares, without confirmPin / head a range could pass a
+  // pin that only one provider vouches for. Refused before anything is read or written (loud, not a silent skip).
+  const qo = o.quorum ?? null;
+  if (qo !== null && (!Array.isArray(qo.providers) || qo.providers.some((p) => typeof p?.call !== "function")
+    || typeof qo.callMany !== "function" || typeof qo.confirmPin !== "function" || typeof qo.head !== "bigint")) {
+    throw new SafetyError("INVALID_INPUT", "quorum needs openScanQuorum's { providers, callMany, confirmPin, head }");
+  }
+  if (qo !== null && o.headBlock != null && blockBig("headBlock", o.headBlock) > qo.head) throw new SafetyError("INVALID_INPUT", "headBlock is past the quorum's pin");
   return {
+    quorum: qo,
     file: o.file,
     chainId: reqInt("chainId", o.chainId, { min: 1 }),
     morpho: reqAddress("morpho", o.morpho),
@@ -433,18 +497,18 @@ function normalizeRunConfig(o) {
  * Read every borrower's position at the head block, then apply the result all at once: zero borrow shares -> dropped,
  * changed borrow shares -> stored. Any failed batch throws before anything is applied (no half-pruned market).
  */
-async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress }) {
+async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress, quorumMany = null }) {
   const addrs = [...market.borrowers.keys()].sort();
   const toDelete = [];
   const shareUpdates = [];
   let unreadable = 0;
   for (let i = 0; i < addrs.length; i += batch) {
     const slice = addrs.slice(i, i + batch);
-    const rows = await callMany(
-      ro,
-      slice.map((a) => ({ target: morpho, fn: POSITION_FN, args: [marketId, a] })),
-      { blockTag: toQuantity(head), chunkSize: batch, ...(multicallAddress ? { address: multicallAddress } : {}) },
-    );
+    const items = slice.map((a) => ({ target: morpho, fn: POSITION_FN, args: [marketId, a] }));
+    // (armed: the scan quorum's pinned batch, every row agreed by >= 2 providers, so one provider's zero drops nobody)
+    const rows = quorumMany
+      ? await quorumMany(items)
+      : await callMany(ro, items, { blockTag: toQuantity(head), chunkSize: batch, ...(multicallAddress ? { address: multicallAddress } : {}) });
     if (rows.length !== slice.length) throw malformed("position batch length mismatch");
     rows.forEach((r, j) => {
       if (!r.ok || !Array.isArray(r.value) || typeof r.value[1] !== "bigint") {
@@ -467,7 +531,7 @@ async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, bat
   return { pruned: toDelete.length, updated, unreadable };
 }
 
-async function indexMarket(ro, index, cfg, m, head) {
+async function indexMarket(ro, index, cfg, m, head, q = null) {
   const stored = index.markets.get(m.marketId);
   const startBlockChanged = stored !== undefined && stored.startBlock !== m.startBlock;
   // A new market, or one whose deployment block changed, is rebuilt in a staged entry that replaces the stored one only
@@ -501,9 +565,21 @@ async function indexMarket(ro, index, cfg, m, head) {
 
   while (from <= head && res.chunks < cfg.maxChunksPerMarket) {
     const to = min(head, from + chunk - 1n);
+    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: [BORROW_TOPIC0, m.marketId] };
+    const parseAll = (logs, skipForeign) => {
+      if (!Array.isArray(logs)) throw malformed("eth_getLogs did not return an array");
+      // (quorum, #823: a log another contract emitted names no Morpho borrower on any provider; it is not a sighting)
+      const own = skipForeign ? logs.filter((l) => typeof l?.address !== "string" || l.address.toLowerCase() === cfg.morpho) : logs;
+      return own.map((l) => parseBorrowLog(l, { morpho: cfg.morpho, marketId: m.marketId, fromBlock: from, toBlock: to })).filter(Boolean);
+    };
     let logs;
     try {
-      logs = await ro.call("eth_getLogs", [{ address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: [BORROW_TOPIC0, m.marketId] }]);
+      // W69 armed: this range from every pinned scan provider in one parallel round (r3: each then re-confirms the pin);
+      // it is applied (and the cursor moves) only when >= 2 distinct confirmed providers answer the same sightings,
+      // else DISCOVERY_BEHIND and it is read again.
+      logs = q
+        ? await quorumBorrowLogs(q.providers, filter, (raw) => sightingsOf(parseAll(raw, true)), { what: `Borrow logs [${from}, ${to}]` })
+        : await ro.call("eth_getLogs", [filter]);
     } catch (e) {
       if (isRangeLimitError(e)) {
         // Halve the span actually requested (it can be far below chunk near the head), so every retry is a strictly
@@ -517,15 +593,14 @@ async function indexMarket(ro, index, cfg, m, head) {
         }
         res.status = "RANGE_LIMIT_AT_FLOOR";
       } else {
-        res.status = "RPC_ERROR";
+        res.status = q && (e?.code === "DISCOVERY_BEHIND" || e?.code === "RPC_MALFORMED") ? e.code : "RPC_ERROR";
       }
       res.error = errText(e, 160);
       break;
     }
     let parsed;
     try {
-      if (!Array.isArray(logs)) throw malformed("eth_getLogs did not return an array");
-      parsed = logs.map((l) => parseBorrowLog(l, { morpho: cfg.morpho, marketId: m.marketId, fromBlock: from, toBlock: to })).filter(Boolean);
+      parsed = q ? [...logs].flatMap(([blockNumber, set]) => [...set].map((borrower) => ({ borrower, blockNumber }))) : parseAll(logs, false);
     } catch (e) {
       res.status = "RPC_MALFORMED";
       res.error = errText(e, 160);
@@ -565,7 +640,9 @@ async function indexMarket(ro, index, cfg, m, head) {
 
   if (committed && cfg.pruneZeroBorrowShares && st.borrowers.size > 0) {
     try {
-      const p = await pruneZeroShareBorrowers(ro, st, { morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress });
+      const p = await pruneZeroShareBorrowers(ro, st, {
+        morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress, quorumMany: q?.callMany ?? null,
+      });
       res.pruned = p.pruned;
       res.sharesUpdated = p.updated;
       res.pruneUnreadable = p.unreadable;
@@ -593,10 +670,25 @@ export async function runBorrowerIndexer(opts = {}) {
     const got = quantityToBig(await ro.call("eth_chainId", []), "chainId");
     if (got !== BigInt(cfg.chainId)) throw new SafetyError("RPC_WRONG_CHAIN", `RPC answers chain ${got}, expected ${cfg.chainId}`);
   }
-  const head = cfg.headBlock ?? quantityToBig(await ro.call("eth_blockNumber", []), "blockNumber");
+  const head = cfg.headBlock ?? cfg.quorum?.head ?? quantityToBig(await ro.call("eth_blockNumber", []), "blockNumber");
   const index = loadBorrowerIndex(cfg.file, { chainId: cfg.chainId, morpho: cfg.morpho });
+  // W69 armed: every log range read through the quorum's pinned providers, each behind the same read-only allowlist.
+  // r2: each counts only as a witness of the pin's hash (confirmPin, once per run, in the same round as its first range)
+  // r3: and, for every range, only once a fresh confirmPin asked after its logs landed resolves (before that range's
+  // cursor is saved): an earlier confirmation never vouches for a later read (a mid-run branch switch is no answer).
+  const q = cfg.quorum && {
+    providers: cfg.quorum.providers.map((p) => {
+      let w = null;
+      return {
+        provider: p.provider, call: ro.guard(p),
+        pinned: () => (w ??= Promise.resolve().then(() => cfg.quorum.confirmPin(p))),
+        reconfirm: () => Promise.resolve().then(() => cfg.quorum.confirmPin(p)),
+      };
+    }),
+    callMany: cfg.quorum.callMany,
+  };
   const markets = {};
-  for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head);
+  for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head, q || null);
   return {
     schema: RUN_SCHEMA,
     chainId: cfg.chainId,

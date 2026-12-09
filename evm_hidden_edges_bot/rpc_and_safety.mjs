@@ -797,6 +797,7 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
   const batchOn = async (p, items) => {
     const chunks = [];
     for (let i = 0; i < items.length; i += step) chunks.push(items.slice(i, i + step));
+    if (!chunks.length) chunks.push([]); // (confirmPin: the pinned header views alone)
     const parts = await mapLimit(chunks, concurrency, async (chunk) => {
       const data = FN_AGGREGATE3.data([[...MC3_HEADER, ...chunk.map((it) => [reqAddress("call.target", it.target), true, it.fn.data(it.args ?? [])])]]);
       const tx = { to: MULTICALL3_ADDRESS, data, gas: "0x1c9c380", gasPrice: toQuantity(head.baseFeePerGas) };
@@ -837,7 +838,13 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
       }
     });
   };
-  return { head, freshHead, gasPriceWei: withGasPrice ? head.baseFeePerGas : null, providers: heads.length, callMany };
+  // scanProviders (W69 indexer quorum): the providers at or past the pin, the only ones asked for its ranges' logs.
+  // The pin's hash is the second-highest head's own word until a pinned batch confirms it: callMany does on every
+  // answering provider; a raw read (eth_getLogs by number) does not, so its caller asks confirmPin(p) of each provider
+  // it counts (r2: one header-only pinned batch, the same EIP-1898 requireCanonical + header check; a provider on
+  // another branch at the pin refuses SCAN_BLOCK_NOT_CANONICAL or SCAN_HEADER_MISMATCH).
+  const confirmPin = (p) => batchOn(p, []).then(() => true);
+  return { head, freshHead, gasPriceWei: withGasPrice ? head.baseFeePerGas : null, providers: heads.length, scanProviders: heads.map(({ p }) => p), callMany, confirmPin };
 }
 
 /**
