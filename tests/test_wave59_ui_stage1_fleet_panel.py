@@ -1,8 +1,8 @@
-"""Wave 59 PR-A2 (Pure Lane A, v26.9.0 / apex-shell-v26-9) — Control Center Stage 1
+"""Wave 59 PR-A2 (Pure Lane A, v26.10.1 / apex-shell-v26-10-1) — Control Center Stage 1
 Zero-Collateral Live Fleet & Liquidation Command Panel + Drifted UI Regression Tests.
 
 Verifies offline (no network, no private keys, zero live orders):
-  1. Version/SW lockstep (`26.9.0` / `apex-shell-v26-9`, canonical patch=='0' format),
+  1. Version/SW lockstep (`26.10.1` / `apex-shell-v26-10-1`, canonical patch=='0' format),
      `node --check` on all modified JS files, CSP 'self' invariants, security audit 7/7,
      and Pure Lane A path guard.
   2. Node VM verification of `ApexWarRoom.renderStage1FleetCommand(fleet, opts)`:
@@ -327,10 +327,10 @@ def _run_node(script: str, payload: Any = None) -> Any:
 
 # ------------------------------------------------------------------ 1. Lockstep Version, JS Syntax, CSP & Security Audit
 def test_wave59_version_shell_js_syntax_security_and_lane_a():
-    assert V.VERSION == "26.9.0"
-    assert V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.1"
+    assert V.SHELL == "apex-shell-v26-10-1"
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-9";' in sw
+    assert 'const SHELL = "apex-shell-v26-10-1";' in sw
 
     assert NODE is not None, "Node.js is required for JS syntax verification"
     for js_file in (

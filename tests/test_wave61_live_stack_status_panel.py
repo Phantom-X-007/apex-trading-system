@@ -1,7 +1,7 @@
 """Wave 61 Control Center Wave 60 live stack status panel (Pure Lane A).
 
-PR-A3 (v26.3.0) added the read-only panel at Capital > Go live, one card per Wave 60 live component. A14 (v26.9.0 /
-apex-shell-v26-9) wires each card to its dedicated read-only endpoint (GET /api/live/*, Wave 61 B8 #530/#531): every answer carries
+PR-A3 (v26.3.0) added the read-only panel at Capital > Go live, one card per Wave 60 live component. A14 (v26.10.1 /
+apex-shell-v26-10-1) wires each card to its dedicated read-only endpoint (GET /api/live/*, Wave 61 B8 #530/#531): every answer carries
 status OK|UNKNOWN, a reason and age_s. Rules verified here:
   * OK -> LIVE FEED from the dedicated endpoint, labelled with the endpoint and the source's age (relay_fanout: the newest record's
     age_s, never board_age_s).
@@ -194,9 +194,9 @@ def _never_green_unless_ok(model: dict[str, Any]) -> None:
 
 # ------------------------------------------------------------------ 1. Lockstep, syntax, CSP, the seven feeds, audit, lane
 def test_wave61_version_shell_syntax_csp_audit_and_lane_a():
-    assert V.VERSION == "26.9.0"
-    assert V.SHELL == "apex-shell-v26-9"
-    assert 'const SHELL = "apex-shell-v26-9";' in SW_JS.read_text(encoding="utf-8")
+    assert V.VERSION == "26.10.1"
+    assert V.SHELL == "apex-shell-v26-10-1"
+    assert 'const SHELL = "apex-shell-v26-10-1";' in SW_JS.read_text(encoding="utf-8")
     assert NODE is not None, "Node.js is required for JS syntax verification"
     for js in (SW_JS, WAR_ROOM_JS, APP_JS):
         r = subprocess.run([NODE, "--check", str(js)], capture_output=True, text=True, timeout=30)

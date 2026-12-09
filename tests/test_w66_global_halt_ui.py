@@ -1,4 +1,4 @@
-"""W66 (Pure Lane A, v26.9.0 / apex-shell-v26-9): the Control Center shows the fleet's GLOBAL_HALT on the funded mainnet loop.
+"""W66 (Pure Lane A, v26.10.1 / apex-shell-v26-10-1): the Control Center shows the fleet's GLOBAL_HALT on the funded mainnet loop.
 
 Since #665 the funded mainnet loop holds on state/paper/GLOBAL_HALT (the phone / fleet kill) as on its own state/mainnet/HALT
 (apex.live.mainnet.halt_in_place). /api/mainnet used to report only the loop's own HALT, so the Control Center said "not halted" while
@@ -63,7 +63,7 @@ def test_both_front_ends_carry_the_owner_note_and_never_offer_lift_while_global_
         assert "mn.global_halt && !VIEWER" in js or "m.global_halt && !VIEWER" in js, rel        # the owner only
         assert 'act("mainnet.halt", { value: !m.halt }, m.halt ? "Lift halt"' not in js, rel   # the old blind toggle is gone
         assert 'own ? "" : act("mainnet.halt", { value: true }' in js, rel                     # no Lift while GLOBAL_HALT holds
-    assert V.VERSION == "26.9.0" and V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.1" and V.SHELL == "apex-shell-v26-10-1"
     assert f'const SHELL = "{V.SHELL}";' in (STATIC / "sw.js").read_text(encoding="utf-8")
 
 

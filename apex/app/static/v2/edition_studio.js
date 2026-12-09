@@ -1,4 +1,4 @@
-/* APEX Frontier Command OS: 3-Edition Studio (window.ApexEditionStudio), Wave 39-B, v26.9.0.
+/* APEX Frontier Command OS: 3-Edition Studio (window.ApexEditionStudio), Wave 39-B, v26.10.1.
 
    Three editions of one OS:
      prime      APEX PRIME      full internal fund & asset-management OS (every desk, engine, control)
@@ -22,7 +22,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "26.9.0";
+  const VERSION = "26.10.1";
   const SAFE_HASH_ROUTE_RE = /^#\/[a-z0-9/_-]*$/i;
   const SLUG_RE = /^[a-z0-9_-]{1,32}$/;
   const EDITION_IDS = Object.freeze(["prime", "intafaced", "terminal"]);

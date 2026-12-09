@@ -1,0 +1,172 @@
+.liq-desk {
+  --liq-panel: #111614;
+  --liq-line: #2b352c;
+  --liq-ink: #eef2e8;
+  --liq-muted: #a0ada2;
+  --liq-signal: #d6fb3e;
+  --liq-cyan: #88d8d7;
+  /* One inset for card content and the section headings above the cards. */
+  --liq-gutter: clamp(13px, 2.4vw, 24px);
+  display: grid;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+  color: var(--liq-ink);
+  line-height: 1.45;
+}
+.liq-desk *, .liq-desk *::before, .liq-desk *::after { box-sizing: border-box; }
+.liq-desk h1, .liq-desk h2, .liq-desk h3, .liq-desk p { margin: 0; }
+.liq-desk h2 { color: var(--liq-ink); font-size: 18px; font-weight: 650; letter-spacing: -.025em; }
+.liq-desk h3 { color: var(--liq-cyan); font-size: 13px; margin-top: 18px; }
+.liq-hero {
+  padding: clamp(24px, 5vw, 62px);
+  min-height: 250px;
+  display: grid;
+  align-items: center;
+  border: 1px solid var(--liq-line);
+  border-radius: 20px;
+  background: linear-gradient(90deg, #101611 16%, #101611ed 43%, #111e1eb3 68%, #10171526),
+    url("/static/art/card-mev-flashloan-reactor.png") right 48% / min(72%, 850px) auto no-repeat, #101611;
+}
+.liq-hero-content { display: grid; justify-items: start; gap: 12px; }
+.liq-hero h1 { font-size: clamp(33px, 5vw, 66px); line-height: 1; letter-spacing: -.062em; color: var(--liq-ink); }
+.liq-hero p:not(.liq-kicker) { max-width: 44ch; color: #c7d6ca; font-size: clamp(13px, 2vw, 16px); }
+.liq-kicker, .liq-badge, .liq-status, .liq-chart-axis, .liq-refusals, .liq-row-head time,
+.liq-census b, .liq-fleet small {
+  font-family: var(--mono, "JetBrains Mono", Consolas, monospace);
+}
+.liq-kicker { color: var(--liq-cyan); letter-spacing: .16em; font-size: 10px; font-weight: 700; }
+.liq-badge {
+  display: inline-block;
+  color: var(--liq-signal);
+  border: 1px solid #626e36;
+  background: #242b15;
+  padding: 6px 9px;
+  border-radius: 5px;
+  font-size: 10px;
+  letter-spacing: .06em;
+}
+#liq-live, .liq-section-head { display: grid; gap: 10px; min-width: 0; }
+.liq-section-head { padding: 13px calc(var(--liq-gutter) + 1px) 3px; }
+.liq-section-head h2 { font-size: clamp(21px, 3.2vw, 30px); line-height: 1.08; }
+.liq-status { font-size: 11px; color: var(--liq-muted); }
+.liq-status::before { content: ""; display: inline-block; margin-right: 7px; width: 7px; height: 7px; background: #78867b; border-radius: 50%; }
+.liq-status-active::before { background: var(--liq-signal); box-shadow: 0 0 9px var(--liq-signal); }
+.liq-live-grid, .liq-split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; }
+.liq-split { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.liq-card { min-width: 0; padding: var(--liq-gutter); background: var(--liq-panel); border: 1px solid var(--liq-line); border-radius: 14px; }
+.liq-card > h2 { margin-bottom: 10px; }
+.liq-note { color: var(--liq-muted); font-size: 12px; }
+.liq-flow + .liq-note, .liq-note + .liq-facts { margin-top: 12px; }
+.liq-empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 7px;
+  min-height: 155px;
+  text-align: center;
+  border: 1px dashed #3b4a3c;
+  border-radius: 9px;
+  padding: 18px;
+  margin-top: 9px;
+  background: radial-gradient(ellipse at 50% 0, #263323a3, transparent 72%), #141b16;
+}
+.liq-empty i {
+  display: block; width: 24px; height: 24px; border: 1px solid #829765; border-radius: 50%;
+  background: radial-gradient(circle, var(--liq-signal) 2px, transparent 3px);
+}
+.liq-empty strong { font-size: 13px; }
+.liq-empty p { color: var(--liq-muted); font-size: 12px; max-width: 42ch; }
+.liq-feed, .liq-trades, .liq-flow { margin: 0; padding: 0; list-style: none; }
+.liq-feed { max-height: 370px; overflow: auto; scrollbar-color: #546451 #151b16; }
+.liq-trades { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 8px; max-height: 560px; overflow: auto; }
+.liq-feed > li, .liq-trades > li { min-width: 0; padding: 9px; border: 1px solid var(--liq-line); border-radius: 7px; background: #151d17; }
+.liq-feed > li + li { margin-top: 6px; }
+.liq-row-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; row-gap: 2px; font-size: 12px; }
+.liq-row-head span, .liq-row-head time { color: var(--liq-muted); font-size: 10px; }
+.liq-row-head time { margin-left: auto; }
+.liq-row-head b { color: var(--liq-cyan); font-size: 10px; font-weight: 550; }
+.liq-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 95px), 1fr)); gap: 6px; margin: 8px 0 0; }
+.liq-facts > div { min-width: 0; background: #1a231c; padding: 6px; border-radius: 5px; }
+.liq-facts dt { margin: 0 0 2px; color: var(--liq-muted); font-size: 10px; }
+.liq-facts dd { margin: 0; overflow-wrap: anywhere; font-size: 12px; font-variant-numeric: tabular-nums; }
+.liq-row-head .liq-count {
+  color: var(--liq-signal); font-style: normal; font-size: 10px; font-weight: 700;
+  font-family: var(--mono, "JetBrains Mono", Consolas, monospace);
+  padding: 1px 6px; border: 1px solid #4d5a2c; border-radius: 9px; background: #222a14;
+}
+.liq-facts dd code, .liq-burst code { font-size: 11px; color: var(--liq-ink); overflow-wrap: anywhere; }
+.liq-facts dd small { color: var(--liq-muted); font-size: 10px; }
+.liq-counters {
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 1px; margin: 0;
+  border: 1px solid var(--liq-line); border-radius: 14px; overflow: hidden; background: var(--liq-line);
+}
+.liq-counters > div { min-width: 0; display: grid; align-content: start; gap: 2px; padding: 10px 12px; background: var(--liq-panel); }
+.liq-counters dt { color: var(--liq-muted); font-size: 10px; letter-spacing: .02em; }
+.liq-counters > div:last-child dd { color: var(--liq-signal); }
+.liq-counters dd {
+  margin: 0; font-size: clamp(17px, 2vw, 22px); font-weight: 650; letter-spacing: -.03em;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.liq-counters small { color: #7e8c80; font-size: 9.5px; overflow-wrap: anywhere; }
+.liq-chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 9px; }
+.liq-chip {
+  min-height: 28px; padding: 4px 10px; color: var(--liq-muted); font: inherit; font-size: 11px;
+  border: 1px solid var(--liq-line); border-radius: 14px; background: #151d17; cursor: pointer;
+}
+.liq-chip:hover { color: var(--liq-ink); border-color: #4a5c4b; }
+.liq-chip[aria-pressed="true"] { color: #10150c; border-color: var(--liq-signal); background: var(--liq-signal); font-weight: 650; }
+.liq-chip:focus-visible, .liq-burst summary:focus-visible { outline: 2px solid var(--liq-cyan); outline-offset: 2px; }
+.liq-burst { margin-top: 7px; font-size: 11px; }
+.liq-burst summary { color: var(--liq-cyan); cursor: pointer; width: fit-content; max-width: 100%; }
+.liq-burst ol { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 3px; }
+.liq-burst li {
+  display: flex; flex-wrap: wrap; column-gap: 10px; row-gap: 1px; min-width: 0; padding: 4px 6px;
+  border-radius: 4px; background: #1a231c; color: #c7d3c8; font-variant-numeric: tabular-nums;
+}
+.liq-burst time { color: var(--liq-muted); font-family: var(--mono, "JetBrains Mono", Consolas, monospace); font-size: 10px; }
+.liq-refusals { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.liq-refusals code { color: #f5c766; font-size: 10px; overflow-wrap: anywhere; }
+.liq-trade-pair { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px; margin-top: 8px; overflow-wrap: anywhere; }
+.liq-trade-pair strong, .liq-chart-value { color: var(--liq-signal); }
+.liq-chart-value { margin-top: 10px; font-size: clamp(19px, 3vw, 32px); letter-spacing: -.04em; overflow-wrap: anywhere; }
+.liq-chart { display: block; width: 100%; margin-top: 5px; background: #151d17; border: 1px solid var(--liq-line); border-radius: 7px; }
+.liq-zero { stroke: #829374; stroke-dasharray: 4 5; }
+.liq-chart-axis { display: flex; justify-content: space-between; gap: 8px; color: var(--liq-muted); font-size: 10px; }
+.liq-capture { display: block; margin-top: 12px !important; color: var(--liq-muted); font-size: 12px; }
+.liq-capture strong { color: var(--liq-cyan); }
+.liq-capture small { display: block; margin-top: 3px; }
+.liq-flow { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 9px; }
+.liq-flow li { flex: 1 1 86px; padding: 8px 6px; text-align: center; border: 1px solid #394d3f; border-radius: 6px; background: #1a2720; font-size: 11px; }
+.liq-pipeline li { animation: liq-stage 5s infinite; }
+.liq-pipeline li:nth-child(2) { animation-delay: 1s; }
+.liq-pipeline li:nth-child(3) { animation-delay: 2s; }
+.liq-pipeline li:nth-child(4) { animation-delay: 3s; }
+.liq-pipeline li:nth-child(5) { animation-delay: 4s; }
+@keyframes liq-stage {
+  0%, 16% { border-color: #a6c237; color: var(--liq-signal); background: #2b391a; }
+  23%, 100% { border-color: #394d3f; color: var(--liq-ink); background: #1a2720; }
+}
+.liq-fleet { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 9px; }
+.liq-fleet article { display: grid; gap: 2px; min-width: 0; padding: 8px; border: 1px solid var(--liq-line); border-radius: 6px; font-size: 12px; }
+.liq-fleet span, .liq-fleet small { color: var(--liq-cyan); font-size: 9.5px; }
+.liq-fleet p { color: var(--liq-muted); font-size: 11px; }
+.liq-census { display: grid; gap: 8px; margin-top: 10px; font-size: 11px; }
+.liq-census > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; }
+.liq-census b { color: var(--liq-cyan); }
+.liq-census meter { grid-column: 1 / -1; width: 100%; height: 8px; }
+.liq-census meter::-webkit-meter-bar { border: 0; background: #273329; }
+.liq-census meter::-webkit-meter-optimum-value { background: var(--liq-cyan); border-radius: 8px; }
+.liq-census meter::-moz-meter-bar { background: var(--liq-cyan); border-radius: 8px; }
+@media (max-width: 1180px) {
+  .liq-counters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .liq-counters > div:last-child { grid-column: span 2; }
+}
+@media (max-width: 770px) {
+  .liq-counters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .liq-live-grid, .liq-split { grid-template-columns: minmax(0, 1fr); }
+  .liq-hero { min-height: 225px; background-size: auto, auto 125%; background-position: center, right center; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .liq-pipeline li { animation: none; }
+}

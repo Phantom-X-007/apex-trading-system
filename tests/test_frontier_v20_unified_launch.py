@@ -226,8 +226,8 @@ def _seed_v20_state(base: Path) -> Path:
 
 # ------------------------------------------------------------------------------------------------ 1. Version & Shell
 def test_v20_version_shell_and_assets():
-    assert V.VERSION == "26.9.0"
-    assert V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.1"
+    assert V.SHELL == "apex-shell-v26-10-1"
     assert ST._app_version() == S.VERSION      # the stream reports the version the server runs
     sw = SW_JS.read_text(encoding="utf-8")
     assert f'const SHELL = "{V.SHELL}";' in sw
@@ -492,7 +492,7 @@ sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 vm.runInNewContext(fvCode, sandbox);
 const AF = sandbox.window.ApexFrontier;
-if (AF.version !== "26.9.0") throw new Error("Expected version 26.9.0, got " + AF.version);
+if (AF.version !== "26.10.1") throw new Error("Expected version 26.10.1, got " + AF.version);
 
 // 1. Capital Allocator recalculation across modes & profiles
 const allocEl = makeHost();
