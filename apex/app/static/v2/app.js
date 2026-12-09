@@ -1806,7 +1806,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.10.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.10.1</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -6159,7 +6159,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–61 v26.10.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–61 v26.10.1 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "LIQDESKS", label: "Liquidation & Rate Desks (O4 Manipulation Radar, O2 Liq Map, O1 Shadow Log, O3 Oracle Lag, R1 Rate Map, R2 Paper Book)", hint: "LIQDESKS · RISK", go: "#/risk/desks", focusSel: '[data-desk-feeds="1"]' });
   out.push({ mnemonic: "LIVESTACK", label: "Wave 60 Live Stack Status (MT5 Bridge, Stage 5–7 Executors, Reconciler, WSS, Carry Runner, Relay Fanout, Rust Kernels)", hint: "LIVESTACK · GO LIVE", go: "#/treasury/golive", focusSel: '[data-live-stack="1"]' });
   out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });

@@ -13,6 +13,9 @@ LEDGER = Path("state/paper/liq_shadow")
 TAIL_BYTES = 512 * 1024
 MAX_ROWS = 1500
 DISPLAY_ROWS = 60
+BOT_GROUPS = 24  # Per-bot group floor so a filter chip still has rows when another bot bursts.
+GROUP_ROWS = 12  # Newest member rows carried inside one grouped feed entry.
+LENDERS = ("aave", "morpho", "compound", "kamino")
 FILES = ("scans", "opportunities", "outcomes")
 BOT_CHAINS = {
     "aave": {"1", "8453", "42161"},
@@ -26,8 +29,10 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
 _CODE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 _QUANTITY = re.compile(r"[0-9]{1,22}")
 _AMOUNT = re.compile(r"-?[0-9]{1,78}(?:\.[0-9]{1,36})?")
+_EVM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 _ADDRESS = re.compile(r"(?:0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})")
 _ASSET = re.compile(r"[a-zA-Z0-9._-]{1,44}")
+_FEED = re.compile(r"[A-Za-z0-9._-]{1,44}(?:/[A-Za-z0-9._-]{1,44})?")
 _MAX_DATE = 253402300799999
 
 
@@ -59,8 +64,23 @@ def _codes(value):
     return isinstance(value, list) and len(value) <= 32 and all(_pattern(_CODE)(x) for x in value)
 
 
+# Scan schema v2 adds observed auction and hint detail. Only v2 hint/auction rows may carry it.
+AUCTION_FIELDS = {
+    "feed": _pattern(_FEED),
+    "pair": _pattern(_FEED),
+    "dapp_control": _pattern(_EVM_ADDRESS),
+    "aggregator": _pattern(_EVM_ADDRESS),
+    "source_id": _pattern(_ID),
+    "deadline_block": _pattern(_QUANTITY),
+    "target_block": _pattern(_QUANTITY),
+    "max_target_block": _pattern(_QUANTITY),
+    "receipt_lag_ms": lambda x: type(x) is int and abs(x) <= _MAX_DATE,
+    "parsed": lambda x: type(x) is bool,
+}
+SCHEMA = {"scans": (1, 2), "opportunities": (1,), "outcomes": (1,)}
 _FIELDS = {
     "scans": {
+        **AUCTION_FIELDS,
         "event": lambda x: x in ("scan", "hint", "auction", "refusal"),
         "block": _pattern(_QUANTITY),
         "scanned": _count,
@@ -100,7 +120,7 @@ _FIELDS = {
 
 def validate(kind: str, row: object) -> bool:
     """Strict schema allowlist. Unknown fields never enter the projection."""
-    if not isinstance(row, dict) or type(row.get("v")) is not int or row["v"] != 1:
+    if not isinstance(row, dict) or type(row.get("v")) is not int or row["v"] not in SCHEMA[kind]:
         return False
     bot, chain = row.get("bot"), row.get("chain")
     if not isinstance(bot, str) or not isinstance(chain, str) or chain not in BOT_CHAINS.get(bot, ()):
@@ -119,6 +139,8 @@ def validate(kind: str, row: object) -> bool:
             return (payload == coverage and row["window_start_ms"] < row["window_end_ms"] <= row["at_ms"]
                     and row["detected"] <= row["actual"])
         return {"opportunity_id", "verdict"} <= payload
+    if payload & AUCTION_FIELDS.keys() and (row["v"] < 2 or row.get("event") not in ("hint", "auction")):
+        return False
     return row.get("event") in ("hint", "auction") or bool(payload - {"event"})
 
 
@@ -162,15 +184,81 @@ def read_rows(folder: Path, kind: str) -> tuple[list[dict], int, bool, bool]:
     return ordered[-MAX_ROWS:], invalid, truncated or len(ordered) > MAX_ROWS, error
 
 
-def _mask_row(row):
+def _mask_row(row, *, keep_id=False):
     masked = {}
     for key, value in row.items():
-        if key in {"id", "opportunity_id"}:
+        if key == "opportunity_id" or key == "id" and not keep_id:
             continue
         if key in {"borrower", "liquidator", "debt", "collateral"} and _pattern(_ADDRESS)(value):
-            value = ("0x" if value.startswith("0x") else value[:4]) + "\u2026" + value[-4:]
+            value = ("0x" if value.startswith("0x") else value[:4]) + "…" + value[-4:]
         masked[key] = value
     return masked
+
+
+def _group_key(row):
+    """Consecutive rows with the same key collapse into one feed entry.
+
+    Auction and hint bursts collapse per bot across chains. Scans and refusals
+    collapse only per bot and chain, so every lender keeps its own entries.
+    """
+    event = row.get("event", "scan")
+    if event in ("hint", "auction"):
+        return row["bot"], event
+    return row["bot"], event, row["chain"], tuple(row.get("refusals", ())) if event == "refusal" else ()
+
+
+def _screening_groups(scans, *, viewer):
+    """Group newest-first before applying the display limit.
+
+    The newest DISPLAY_ROWS groups are kept, plus up to BOT_GROUPS per bot, so
+    a burst from one bot cannot push every other bot out of the payload.
+    """
+    groups, previous = [], None
+    for row in reversed(scans):
+        key = _group_key(row)
+        if key != previous:
+            groups.append({"bot": row["bot"], "event": row.get("event", "scan"), "chains": [],
+                           "count": 0, "last_ms": row["at_ms"], "rows": []})
+            previous = key
+        group = groups[-1]
+        group["count"] += 1
+        group["first_ms"] = row["at_ms"]
+        group["key"] = row["id"]  # Oldest member keeps the entry stable while newer rows join it.
+        if row["chain"] not in group["chains"]:
+            group["chains"].append(row["chain"])
+        if len(group["rows"]) < GROUP_ROWS:
+            group["rows"].append(_mask_row(row))
+    kept, per_bot = [], {}
+    for index, group in enumerate(groups):
+        per_bot[group["bot"]] = per_bot.get(group["bot"], 0) + 1
+        if index < DISPLAY_ROWS or per_bot[group["bot"]] <= BOT_GROUPS:
+            if viewer:
+                group["key"] = str(index)
+            kept.append(group)
+    return kept
+
+
+def _screening_totals(scans, opportunities):
+    latest = {}
+    counts = {"scans": 0, "auctions": 0, "hints": 0, "would_take": len(opportunities),
+              "window_start_ms": scans[0]["at_ms"] if scans else None,
+              "window_end_ms": scans[-1]["at_ms"] if scans else None}
+    for row in scans:
+        event = row.get("event", "scan")
+        if event == "scan":
+            counts["scans"] += 1
+            if row["bot"] in LENDERS:
+                for metric in ("scanned", "liquidatable"):
+                    if metric in row:
+                        latest[row["bot"], row["chain"], metric] = row[metric]
+        elif event in ("auction", "hint"):
+            counts[event + "s"] += 1
+    # Latest measured value per lender and chain. Absent everywhere stays None, never zero.
+    for metric in ("scanned", "liquidatable"):
+        values = [value for (_, _, name), value in latest.items() if name == metric]
+        counts[metric] = sum(values) if values else None
+    counts["lender_chains"] = len({(bot, chain) for bot, chain, _ in latest})
+    return counts
 
 
 def snapshot(root: Path, *, viewer: bool = False) -> dict:
@@ -207,8 +295,10 @@ def snapshot(root: Path, *, viewer: bool = False) -> dict:
         public_row["outcome"] = _mask_row(outcome) if outcome else None
         items.append(public_row)
     return {
-        "v": 1, "as_of_ms": now_ms,
+        "v": 2, "as_of_ms": now_ms,
         "scans": [_mask_row(row) if viewer else row for row in reversed(scans[-DISPLAY_ROWS:])],
+        "screening_groups": _screening_groups(scans, viewer=viewer),
+        "screening_totals": _screening_totals(scans, opportunities),
         "opportunities": items, "pnl": pnl,
         "totals": {bot: format(value, "f") for bot, value in totals.items()},
         "capture": _mask_row(coverage) if coverage else None,

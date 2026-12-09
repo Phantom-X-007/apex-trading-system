@@ -23,23 +23,102 @@ window.ApexLiquidation = (() => {
   const facts = (pairs) => '<dl class="liq-facts">' + pairs.map(([key, value]) =>
     '<div><dt>' + key + '</dt><dd>' + value + '</dd></div>').join("") + '</dl>';
 
-  function screening(rows) {
-    if (!rows.length) return empty("Waiting for a shadow capture",
+  const DISPLAY = 60;
+  const order = ["aave", "morpho", "compound", "kamino", "svr", "atlas"];
+  const eventNames = { scan: "Scan", hint: "Oracle hint", auction: "Auction received", refusal: "Refused" };
+  const plural = { scan: "scans", hint: "oracle hints", auction: "auctions", refusal: "refusals" };
+  const state = { filter: "all", open: new Set(), last: null };
+  const slot = (row) => row.chain === "solana" ? "Slot" : "Block";
+  const qty = (value) => esc(integer.format(BigInt(value)));
+  const short = (value) => esc(value.length > 14 ? value.slice(0, 6) + "…" + value.slice(-4) : value);
+  const lag = (ms) => esc(Math.abs(ms) >= 1000 ? (ms / 1000).toFixed(1) + " s" : ms + " ms");
+  const has = (value) => value != null && value !== "";
+  // A fact is listed only when the ledger row carries it. Absent evidence is omitted, never shown as a dash.
+  const present = (pairs) => pairs.filter(([, value]) => has(value));
+
+  function details(row) {
+    if (row.event === "auction") return present([
+      ["DAppControl", has(row.dapp_control) ? '<code>' + short(row.dapp_control) + '</code>' : null],
+      ["Feed", has(row.feed) || has(row.pair) ? esc(row.pair || row.feed) :
+        has(row.aggregator) ? '<code>' + short(row.aggregator) + '</code>' : null],
+      ["Auction", has(row.source_id) ? '<code>' + esc(row.source_id.slice(0, 8)) + '</code>' : null],
+      ["Deadline block", has(row.deadline_block) ? qty(row.deadline_block) : null],
+      ["Receipt lag", has(row.receipt_lag_ms) ? lag(row.receipt_lag_ms) + ' <small>vs report</small>' : null],
+      ["Parse", row.parsed === true ? "Parsed" : row.parsed === false ? "Parse failed" : null],
+    ]);
+    if (row.event === "hint") return present([
+      ["Feed", has(row.feed) ? esc(row.feed) : null],
+      ["Pair", has(row.pair) ? esc(row.pair) : null],
+      ["State block", has(row.block) ? qty(row.block) : null],
+      ["Block target", has(row.target_block) ? qty(row.target_block) +
+        (has(row.max_target_block) && row.max_target_block !== row.target_block ? "–" + qty(row.max_target_block) : "") : null],
+      ["Decode", has(row.latency_ms) ? esc(row.latency_ms) + " ms" : null],
+      ["Receipt lag", has(row.receipt_lag_ms) ? lag(row.receipt_lag_ms) + ' <small>vs report</small>' : null],
+    ]);
+    const agreement = row.agreement === true ? count(row.providers) + " agreed" :
+      row.agreement === false ? "Disagreed" : has(row.providers) ? count(row.providers) : null;
+    return present([
+      [slot(row), has(row.block) ? qty(row.block) : null], ["Scanned", has(row.scanned) ? count(row.scanned) : null],
+      ["Unreadable", has(row.unreadable) ? count(row.unreadable) : null],
+      ["Liquidatable", has(row.liquidatable) ? count(row.liquidatable) : null], ["Providers", agreement],
+      ["Latency", has(row.latency_ms) ? esc(row.latency_ms) + " ms" : null],
+    ]);
+  }
+
+  function member(row) {
+    const parts = row.event === "auction" ? [location(row), has(row.source_id) && '<code>' + esc(row.source_id.slice(0, 8)) + '</code>',
+      has(row.deadline_block) && "deadline " + qty(row.deadline_block), has(row.receipt_lag_ms) && "lag " + lag(row.receipt_lag_ms)] :
+      row.event === "hint" ? [esc(row.pair || row.feed || ""), has(row.target_block) && "target " + qty(row.target_block),
+        has(row.latency_ms) && "decode " + esc(row.latency_ms) + " ms"] :
+      [location(row), has(row.block) && slot(row).toLowerCase() + " " + qty(row.block),
+        has(row.scanned) && count(row.scanned) + " scanned", has(row.liquidatable) && count(row.liquidatable) + " liquidatable",
+        (row.refusals || []).map((code) => '<code>' + esc(code) + '</code>').join(" ")];
+    return '<li><time>' + utc.format(row.at_ms) + '</time>' + parts.filter(Boolean).map((part) => '<span>' + part + '</span>').join("") + '</li>';
+  }
+
+  function entry(group) {
+    const row = group.rows[0] || {};
+    const refusals = (row.refusals || []).map((code) => '<code>' + esc(code) + '</code>').join("");
+    const facts_ = details(row);
+    const burst = group.count > 1;
+    const key = esc(group.key || "");
+    const where = (group.chains || []).map((chain) => esc(chains[chain] || chain)).join(" · ");
+    return '<li><div class="liq-row-head"><strong>' + bot(group) + '</strong><span>' + where + '</span><b>' +
+      (eventNames[group.event] || "Scan") + '</b>' + (burst ? '<em class="liq-count">×' + count(group.count) + '</em>' : "") +
+      '<time>' + utc.format(group.last_ms) + ' UTC</time></div>' +
+      (facts_.length ? facts(facts_) : "") + (refusals ? '<div class="liq-refusals">' + refusals + '</div>' : "") +
+      (burst ? '<details class="liq-burst" data-liq-key="' + key + '"' + (state.open.has(group.key) ? " open" : "") + '><summary>' +
+        count(group.count) + ' ' + (plural[group.event] || "events") + ' since ' + utc.format(group.first_ms) + ' UTC' +
+        (group.rows.length < group.count ? ' · newest ' + count(group.rows.length) + ' listed' : "") + '</summary><ol>' +
+        group.rows.map(member).join("") + '</ol></details>' : "") + '</li>';
+  }
+
+  function screening(groups) {
+    const bots = order.filter((name) => groups.some((group) => group.bot === name));
+    const filter = bots.includes(state.filter) ? state.filter : "all";
+    const chips = groups.length ? '<div class="liq-chips" role="group" aria-label="Filter the screening feed by bot">' +
+      ["all", ...bots].map((name) => '<button type="button" class="liq-chip" data-liq-filter="' + name + '" aria-pressed="' +
+        (name === filter) + '">' + (name === "all" ? "All bots" : esc(names[name])) + '</button>').join("") + '</div>' : "";
+    const shown_ = groups.filter((group) => filter === "all" || group.bot === filter).slice(0, DISPLAY);
+    if (!shown_.length) return empty("Waiting for a shadow capture",
       "Completed scans, auction hints and named refusals will stream here as the adapter imports them.");
-    return '<ol class="liq-feed" aria-label="Latest screening events">' + rows.map((row) => {
-      const event = { scan: "Scan", hint: "Oracle hint", auction: "Auction received", refusal: "Refused" }[row.event] || "Scan";
-      const refusals = (row.refusals || []).map((code) => '<code>' + esc(code) + '</code>').join("");
-      const agreement = row.agreement === true ? count(row.providers) + " agreed" :
-        row.agreement === false ? "Disagreed" : count(row.providers);
-      const checks = row.event === "auction" || row.event === "hint" ?
-        [[row.chain === "solana" ? "Slot" : "Block", block(row)], ["Latency", row.latency_ms == null ? "—" : shown(row.latency_ms) + " ms"]] :
-        [[row.chain === "solana" ? "Slot" : "Block", block(row)], ["Scanned", count(row.scanned)],
-         ["Unreadable", count(row.unreadable)], ["Liquidatable", count(row.liquidatable)], ["Providers", agreement],
-         ["Latency", row.latency_ms == null ? "—" : shown(row.latency_ms) + " ms"]];
-      return '<li><div class="liq-row-head"><strong>' + bot(row) + '</strong><span>' + location(row) +
-        '</span><b>' + event + '</b><time>' + utc.format(row.at_ms) + ' UTC</time></div>' +
-        facts(checks) + (refusals ? '<div class="liq-refusals">' + refusals + '</div>' : "") + '</li>';
-    }).join("") + '</ol>';
+    return chips + '<ol class="liq-feed" aria-label="Latest screening events">' + shown_.map(entry).join("") + '</ol>';
+  }
+
+  function counters(data) {
+    const totals = data?.screening_totals;
+    if (!totals) return "";
+    const span = totals.window_start_ms && totals.window_end_ms ? Math.max(1, Math.round((totals.window_end_ms - totals.window_start_ms) / 60000)) : null;
+    const tiles = [
+      ["Scans in window", count(totals.scans), span ? "last " + (span >= 120 ? Math.round(span / 60) + " h" : span + " min") + " retained" : null],
+      ["Borrowers checked", count(totals.scanned), totals.lender_chains ? "latest scan · " + count(totals.lender_chains) + " lender-chains" : null],
+      ["Liquidatable now", count(totals.liquidatable), "latest scan per lender-chain"],
+      ["Auctions seen", count(totals.auctions), "Atlas"], ["Hints seen", count(totals.hints), "SVR · MEV-Share"],
+      ["Would-take trades", count(totals.would_take), "simulated"],
+      ["Simulated net", has(data?.totals?.total) ? usd(data.totals.total) : "—", "USD · retained window"],
+    ];
+    return '<dl class="liq-counters" aria-label="Live ledger counters">' + tiles.map(([label, value, note]) => '<div><dt>' + label +
+      '</dt><dd>' + value + '</dd>' + (note ? '<small>' + note + '</small>' : "") + '</div>').join("") + '</dl>';
   }
 
   function trades(rows) {
@@ -152,6 +231,7 @@ window.ApexLiquidation = (() => {
   }
 
   function live(data, failed) {
+    state.last = [data, failed];
     const scans = data?.scans || [], opportunities = data?.opportunities || [];
     const last = scans[0]?.at_ms;
     const recent = last && Date.now() - last < 120000;
@@ -162,8 +242,8 @@ window.ApexLiquidation = (() => {
     return '<div class="liq-section-head"><p class="liq-kicker">LIVE MONITOR</p><h2>Screening and simulated trades</h2>' +
       '<p class="liq-status' + (recent && !failed ? ' liq-status-active' : '') + '" role="status">' + status +
       (last ? ' · latest ' + utcFull.format(last) + ' UTC' : '') + '</p>' + notice + '</div>' +
-      '<div class="liq-live-grid">' +
-      panel("Screening feed", screening(scans)) +
+      counters(data) + '<div class="liq-live-grid">' +
+      panel("Screening feed", screening(data?.screening_groups || [])) +
       panel("Shadow P&L", '<p class="liq-note">Cumulative simulated net · retained ledger window · USD</p>' +
         chart(data?.pnl || [], data?.totals || {}) + capture(data?.capture)) + '</div>' +
       panel("Would-take trades", trades(opportunities));
@@ -174,6 +254,34 @@ window.ApexLiquidation = (() => {
     '<p>Watch lending markets move from borrower screening to simulated liquidation, including Chainlink oracle auctions.</p>' +
     '<span class="liq-badge">SHADOW · NOT LIVE · NO FUNDS</span></div></header>' +
     '<div id="liq-live">' + live(null, false) + '</div>' + explainer() + '</div>';
+
+  // Filter chips and burst drawers keep their state across the five-second refresh.
+  function rerender() {
+    const panel_ = document.getElementById("liq-live");
+    if (!panel_ || !state.last) return;
+    const feed = panel_.querySelector(".liq-feed"), offset = feed?.scrollTop || 0;
+    const html = live(...state.last);
+    panel_.innerHTML = html;
+    panel_.liquidationHtml = html;
+    const next = panel_.querySelector(".liq-feed");
+    if (next && offset) next.scrollTop = offset;
+  }
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("click", (event) => {
+      const chip = event.target?.closest?.("[data-liq-filter]");
+      if (!chip) return;
+      state.filter = chip.getAttribute("data-liq-filter");
+      const feed = document.querySelector("#liq-live .liq-feed");
+      if (feed) feed.scrollTop = 0;
+      rerender();
+    });
+    document.addEventListener("toggle", (event) => {
+      const drawer = event.target;
+      const key = drawer?.matches?.("details[data-liq-key]") ? drawer.getAttribute("data-liq-key") : null;
+      if (!key) return;
+      if (drawer.open) state.open.add(key); else state.open.delete(key);
+    }, true);
+  }
 
   return { shell, renderFeed: live, path: "/api/live/liquidation_shadow" };
 })();

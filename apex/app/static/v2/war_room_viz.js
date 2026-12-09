@@ -2773,7 +2773,7 @@
     );
   }
 
-  /* ------------------------------------------------------------------ 7d. Wave 61 v26.10.0 Wave 60 Live Stack Status (read-only)
+  /* ------------------------------------------------------------------ 7d. Wave 61 v26.10.1 Wave 60 Live Stack Status (read-only)
      One card per Wave 60 live component, each read from its own read-only endpoint (GET /api/live/*, Wave 61 B8 #530/#531). Every
      answer carries status OK|UNKNOWN, a reason code and the source's age (age_s). A card reads, in order:
        1. its dedicated feed when it answers status OK (LIVE FEED, labelled with the endpoint and the source's age);

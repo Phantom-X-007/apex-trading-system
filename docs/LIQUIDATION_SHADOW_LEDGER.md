@@ -1,4 +1,4 @@
-# Liquidation shadow ledger v1
+# Liquidation shadow ledger (scans v2, opportunities and outcomes v1)
 
 The APEX v2 **Risk → Liquidation engine** tab polls the owner-only GET
 `/api/live/liquidation_shadow`. The tab and adapter ship in Lane A. The route
@@ -44,7 +44,7 @@ rejects unknown fields.
 
 | Field | Type and meaning |
 | --- | --- |
-| `v` | Integer `1` |
+| `v` | Integer schema version: `1` or `2` in `scans.jsonl`, `1` in the other files |
 | `id` | Stable ID unique within the file, 1–96 ASCII alphanumeric, hyphen or underscore characters |
 | `at_ms` | Integer Unix UTC milliseconds at observation, simulation, or outcome recording |
 | `bot` | `aave`, `morpho`, `compound`, `kamino`, `svr`, or `atlas` |
@@ -63,6 +63,28 @@ or auction may have only its event and identity.
 | `agreement` | Boolean, present when the source proves agreement or disagreement |
 | `latency_ms` | Nonnegative decimal string. Hint rows use observed decode latency. |
 | `refusals` | Up to 32 uppercase codes, each up to 64 characters |
+
+#### Scan schema v2: auction and hint detail
+
+A `v: 2` row with `event` `hint` or `auction` may add these optional fields.
+Every other row, and every `v: 1` row, is rejected if it carries one. The
+adapter writes `v: 2` only when the source supplies at least one of them and
+omits a field the source does not log. Hint and auction IDs are seeded from the
+source identity, so an upgraded import replaces its v1 row instead of
+duplicating it.
+
+| Field | Type and meaning |
+| --- | --- |
+| `feed`, `pair` | Source feed slug and pair, for example `link-usd-shared-svr` and `LINK/USD` (SVR hints) |
+| `aggregator` | EVM address of the Chainlink aggregator named in the hint or auction |
+| `dapp_control` | EVM address of the Atlas DAppControl contract (`control`) |
+| `source_id` | Atlas `auctionId` or SVR `hintHash` |
+| `deadline_block` | Unsigned integer string, the Atlas auction expiry block (`deadline`), never the observed block |
+| `target_block`, `max_target_block` | Unsigned integer strings from the SVR `blockTarget` |
+| `receipt_lag_ms` | Integer receipt time minus the report time (`reportTimestamp` or `observationsTimestamp`, Unix seconds) |
+| `parsed` | Boolean parse status. Atlas rows are imported only when the listener logged `ok: true`. |
+
+For a hint, `block` is the hint's `stateBlock` and `latency_ms` is the decode time.
 
 ### `opportunities.jsonl`
 
@@ -96,8 +118,17 @@ Write either a matched trade outcome or a completed coverage window.
 
 The reader projects up to 512 KiB and 1,500 valid distinct records per file.
 It skips incomplete final lines, counts invalid complete rows in the tail,
-and reports read errors without leaking paths. The two activity lists show
-up to 60 rows each. Cumulative P&L uses exact decimal USD arithmetic over the
+and reports read errors without leaking paths. The would-take list shows up
+to 60 rows. The screening feed (`screening_groups`) groups the retained scans
+newest-first before its 60-entry limit: consecutive auctions or hints from one
+bot collapse into one entry across chains, and consecutive scans or identical
+refusals collapse per bot and chain. Each entry carries its count, newest and
+oldest times and its 12 newest rows. Each bot also keeps its 24 newest entries,
+so a burst cannot hide the lender scans from the per-bot filter.
+`screening_totals` counts scans, auctions and hints in the retained window, the
+would-take records, and the latest measured `scanned` and `liquidatable` per
+lender (Aave, Morpho, Compound, Kamino) and chain. A count no row measured is
+`null`, never zero. Cumulative P&L uses exact decimal USD arithmetic over the
 retained opportunities. It describes modeled results, including trades with
 unresolved outcomes. The adapter atomically replaces its bounded files and
 deduplicates repeated inputs by ID. Source files remain read-only.

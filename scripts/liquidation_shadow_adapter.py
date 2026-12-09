@@ -56,11 +56,26 @@ def duration(*values):
     return None
 
 
+def quantity(value):
+    if type(value) is int or isinstance(value, str) and value.isascii() and value.isdecimal():
+        return str(value)
+    return None
+
+
+def receipt_lag(received_at, reported_at):
+    # Both listener formats store report times as Unix seconds and receipt times as milliseconds.
+    if ledger._stamp(received_at) and type(reported_at) is int and 0 < reported_at <= ledger._MAX_DATE // 1000:
+        return received_at - reported_at * 1000
+    return None
+
+
 def scan(bot, chain, at, *, event="scan", block=None, identity=None, **fields):
     body = {"v": 1, "at_ms": at, "bot": bot, "chain": str(chain), "event": event, "id": "pending"}
-    if type(block) is int or isinstance(block, str) and block.isascii() and block.isdecimal():
-        body["block"] = str(block)
+    if quantity(block) is not None:
+        body["block"] = quantity(block)
     body.update({key: value for key, value in fields.items() if value is not None})
+    if body.keys() & ledger.AUCTION_FIELDS.keys():
+        body["v"] = 2  # Scan schema v2: hint/auction detail fields. Identity-seeded IDs are unchanged.
     if not ledger.validate("scans", body):
         return None
     seed = [bot, str(chain), identity] if isinstance(identity, str) else body
@@ -169,18 +184,38 @@ def capture_scans(doc, source):
 
 def auction_scan(doc, source):
     if source == "triggers.jsonl" and doc.get("kind") == "svr_oracle_update":
+        received_at = timestamp(doc.get("receivedAtMs"))
+        target = obj(doc.get("blockTarget"))
+        hint_id = doc.get("hintHash")
         return scan(
-            "svr", doc.get("chainId"), timestamp(doc.get("receivedAtMs")), event="hint",
-            block=doc.get("stateBlock"), latency_ms=duration(doc.get("decodeMs")), identity=doc.get("hintHash"),
+            "svr", doc.get("chainId"), received_at, event="hint", block=doc.get("stateBlock"), identity=hint_id,
+            latency_ms=duration(doc.get("decodeMs")), **auction_fields(
+                feed=doc.get("feed"), pair=doc.get("pair"), aggregator=doc.get("aggregator"),
+                source_id=hint_id, parsed=True,
+                target_block=quantity(target.get("block")), max_target_block=quantity(target.get("maxBlock")),
+                receipt_lag_ms=receipt_lag(received_at, doc.get("observationsTimestamp")),
+            ),
         )
     if source == "atlas_svr_shadow.jsonl" and doc.get("ev") == "auction" and doc.get("ok") is True:
-        # Atlas deadline is an expiry, not the block at which the auction was observed.
-        return scan("atlas", doc.get("chainId"), timestamp(doc.get("recvMs")), event="auction",
-                    identity=doc.get("auctionId"))
+        received_at = timestamp(doc.get("recvMs"))
+        auction_id = doc.get("auctionId")
+        return scan(
+            "atlas", doc.get("chainId"), received_at, event="auction", identity=auction_id,
+            **auction_fields(
+                feed=doc.get("feed"), pair=doc.get("pair"), dapp_control=doc.get("control"),
+                aggregator=doc.get("aggregator"),
+                source_id=auction_id, deadline_block=quantity(doc.get("deadline")), parsed=doc["ok"],
+                receipt_lag_ms=receipt_lag(received_at, doc.get("reportTimestamp")),
+            ),
+        )
     if source == "atlas_svr_shadow.jsonl" and doc.get("ev") == "refusal":
         return scan("atlas", doc.get("chainId", "unknown"), timestamp(doc.get("t")), event="refusal",
                     refusals=named_codes(doc.get("code")))
     return None
+
+
+def auction_fields(**fields):
+    return {key: value for key, value in fields.items() if ledger.AUCTION_FIELDS[key](value)}
 
 
 def parse(raw):
