@@ -17,6 +17,7 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 
@@ -50,15 +51,21 @@ function recordingFetch({ answer = () => ({ jsonrpc: "2.0", id: 1, result: { bun
   return { calls, fetchImpl };
 }
 
-function setup({ env = ARMED, chainId = 1, fetch = recordingFetch(), dir = tempDir("apex-oev-p4-"), journal, haltFiles = [], authSigner = AUTH, maxTxCostWei = 5n * 10n ** 16n } = {}) {
+function setup({
+  env = ARMED, chainId = 1, fetch = recordingFetch(), dir = tempDir("apex-oev-p4-"), journal, haltFiles = [], authSigner = AUTH,
+  maxTxCostWei = 6n * 10n ** 16n, signerAddresses = [FUNDS.address],
+} = {}) {
   const j = journal ?? S.createPendingJournal(path.join(dir, "live_pending_tx_1.json"));
   const sub = S.createBackrunBundleSubmitter({
-    env, prefix: "KEEPER", armedKey: "KEEPER_LIVE_ARMED", chainId, authSigner, journal: j, maxTxCostWei, haltFiles, fetchImpl: fetch.fetchImpl, now: () => 1_700_000_000_000,
+    env, prefix: "KEEPER", armedKey: "KEEPER_LIVE_ARMED", chainId, authSigner, signerAddresses, journal: j, maxTxCostWei, haltFiles,
+    fetchImpl: fetch.fetchImpl, now: () => 1_700_000_000_000, claimDir: dir,
   });
   return { sub, fetch, dir, journal: j };
 }
 
-const args = (signed, over = {}) => ({ targetTxHash: TARGET, rawTx: signed.rawTx, block: 21_000_001n, maxBlock: 21_000_003n, headBlock: 21_000_000n, ...over });
+const args = (signed, over = {}) => ({
+  targetTxHash: TARGET, rawTx: signed.rawTx, block: 21_000_001n, maxBlock: 21_000_003n, headBlock: 21_000_000n, coinbaseBidWei: 0n, ...over,
+});
 const refusal = (code) => (err) => err instanceof S.LiveSignerError && err.code === code;
 const cleanup = (dir) => fs.rmSync(dir, { recursive: true, force: true });
 
@@ -99,14 +106,8 @@ test("X-Flashbots-Signature is computed with the reputation key only, over the e
   } finally {
     cleanup(dir);
   }
-  // the funds key as the reputation key is refused before any I/O
-  const bad = setup({ authSigner: FUNDS });
-  try {
-    await assert.rejects(bad.sub.submitBackrunBundle(args(ourTx())), refusal("RELAY_AUTH_IS_FUNDS_KEY"));
-    assert.equal(bad.fetch.calls.length, 0);
-  } finally {
-    cleanup(bad.dir);
-  }
+  // the funds key as the reputation key is refused at construction (round 2: against every configured funds key)
+  assert.throws(() => setup({ authSigner: FUNDS }), refusal("RELAY_AUTH_IS_FUNDS_KEY"));
   assert.throws(() => setup({ authSigner: null }), refusal("NO_RELAY_AUTH"));
 });
 
@@ -139,7 +140,7 @@ test("flags: anything but both flags exactly '1' never journals and never calls 
   }
 });
 
-test("caps: bundleOnlyMaxBidWei ships 0 (refuse), bid = gasLimit x priority + coinbase, base-fee exposure capped", async () => {
+test("caps: bundleOnlyMaxBidWei ships 0 (refuse), bid = gasLimit x priority + coinbase, worst-case fee capped", async () => {
   const run = async (env, tx, over = {}, setupOver = {}) => {
     const s = setup({ env, ...setupOver });
     try {
@@ -165,10 +166,12 @@ test("caps: bundleOnlyMaxBidWei ships 0 (refuse), bid = gasLimit x priority + co
   assert.equal(o.r.bidWei, bid);
   o = await run({ ...ARMED, KEEPER_BUNDLE_ONLY_MAX_BID_WEI_1: bid.toString() }, ourTx(), { coinbaseBidWei: 1n });
   assert.ok(refusal("BUNDLE_BID_ABOVE_CAP")(o.err), "a declared coinbase bid counts toward the cap");
-  // base-fee part 400k x 30 gwei = 0.012 ETH against a 0.011 ETH per-tx cost cap
-  o = await run(ARMED, ourTx(), {}, { maxTxCostWei: 11n * 10n ** 15n });
+  // worst-case fee 400k x 130 gwei = 0.052 ETH: one wei under it refuses, exactly at it passes
+  o = await run(ARMED, ourTx(), {}, { maxTxCostWei: 400_000n * 130n * GWEI - 1n });
   assert.ok(refusal("TX_COST_ABOVE_CAP")(o.err));
   assert.equal(o.calls, 0);
+  o = await run(ARMED, ourTx(), {}, { maxTxCostWei: 400_000n * 130n * GWEI });
+  assert.equal(o.r.ok, true);
   assert.throws(() => setup({ maxTxCostWei: 0n }), refusal("CONFIG_INVALID"));
 });
 
@@ -303,4 +306,201 @@ test("malformed target hash, bad tx, stale or wide windows, other chains and HAL
   } finally {
     cleanup(dir);
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 2 (Codex REQUEST_CHANGES at 564b32bc): one regression test per reproduced finding; each fails on 564b32bc
+// ---------------------------------------------------------------------------------------------------------------
+const FEE_RECIPIENT = `0x${"fe".repeat(20)}`;
+
+test("round 2 / finding 1: the per-tx cost cap bounds gasLimit x maxFeePerGas, not only the fee headroom over the tip", async () => {
+  // Codex numbers: 21k gas, maxFee 130 gwei, priority 100 gwei, cap 630,000 gwei. At a 100 gwei base fee the tx is
+  // still valid and pays 2.1e15 wei of base fee alone; the old check bounded only 21k x 30 gwei = 6.3e14.
+  const tx = ourTx({ gasLimit: 21_000n, to: FEE_RECIPIENT, data: "0x" });
+  const s = setup({ maxTxCostWei: 21_000n * 30n * GWEI });
+  try {
+    await assert.rejects(s.sub.submitBackrunBundle(args(tx)), refusal("TX_COST_ABOVE_CAP"));
+    assert.equal(s.fetch.calls.length, 0);
+    assert.equal(fs.existsSync(path.join(s.dir, "live_pending_tx_1.json")), false, "nothing journaled");
+  } finally {
+    cleanup(s.dir);
+  }
+  const ok = setup({ maxTxCostWei: 21_000n * 130n * GWEI });
+  try {
+    assert.equal((await ok.sub.submitBackrunBundle(args(tx))).ok, true, "a cap covering the worst case passes");
+  } finally {
+    cleanup(ok.dir);
+  }
+});
+
+test("round 2 / finding 2: a direct native payment must be declared as coinbaseBidWei and counts toward the bid cap", async () => {
+  // Codex fixture: 21k gas x 100 gwei tip = 2.1e15 wei bid exactly at the cap, plus 1 wei of value to the fee recipient
+  const tx = ourTx({ gasLimit: 21_000n, to: FEE_RECIPIENT, data: "0x", value: 1n });
+  const cap = 21_000n * 100n * GWEI;
+  const env = { ...ARMED, KEEPER_BUNDLE_ONLY_MAX_BID_WEI_1: cap.toString() };
+  const cases = [
+    [{ coinbaseBidWei: undefined }, "BACKRUN_COINBASE_UNDECLARED"], // omitted: undeclared, never assumed 0
+    [{ coinbaseBidWei: 0n }, "BACKRUN_COINBASE_UNBOUNDED"], // declared 0 but the tx moves 1 wei
+    [{ coinbaseBidWei: 1n }, "BUNDLE_BID_ABOVE_CAP"], // declared: 2.1e15 + 1 > cap
+  ];
+  for (const [over, code] of cases) {
+    const s = setup({ env });
+    try {
+      const a = args(tx, over);
+      if (over.coinbaseBidWei === undefined) delete a.coinbaseBidWei;
+      await assert.rejects(s.sub.submitBackrunBundle(a), refusal(code), code);
+      assert.equal(s.fetch.calls.length, 0);
+    } finally {
+      cleanup(s.dir);
+    }
+  }
+  const s = setup({ env: { ...env, KEEPER_BUNDLE_ONLY_MAX_BID_WEI_1: (cap + 1n).toString() } });
+  try {
+    const r = await s.sub.submitBackrunBundle(args(tx, { coinbaseBidWei: 1n }));
+    assert.deepEqual([r.ok, r.bidWei], [true, cap + 1n], "the declared payment is inside the accounted bid");
+  } finally {
+    cleanup(s.dir);
+  }
+});
+
+test("round 2 / finding 3: HALT or a disarm landing during the journal write stops the POST; the unsent record is settled", async () => {
+  for (const variant of ["halt", "disarm", "halt-no-settle"]) {
+    const dir = tempDir("apex-oev-p4-late-");
+    try {
+      const file = path.join(dir, "live_pending_tx_1.json");
+      const halt = path.join(dir, "HALT");
+      const env = { ...ARMED };
+      const real = S.createPendingJournal(file);
+      const journal = {
+        file, load: () => real.load(), record: () => real.record(), blockReason: () => real.blockReason(), update: (p) => real.update(p),
+        write(rec) {
+          const ok = real.write(rec); // the durable SENDING record exists...
+          if (variant === "disarm") env.KEEPER_BACKRUN_BUNDLE_ARMED = "0";
+          else fs.writeFileSync(halt, ""); // ...and the operator HALTs right after it
+          return ok;
+        },
+        ...(variant === "halt-no-settle" ? {} : { settle: (h) => real.settle(h) }),
+      };
+      const s = setup({ dir, env, journal, haltFiles: [halt] });
+      await assert.rejects(s.sub.submitBackrunBundle(args(ourTx())), refusal(variant === "disarm" ? "BACKRUN_BUNDLE_DISARMED" : "HALTED"), variant);
+      assert.equal(s.fetch.calls.length, 0, `${variant}: no POST`);
+      if (variant === "halt-no-settle") assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).status, "NOT_SENT");
+      else assert.equal(fs.existsSync(file), false, `${variant}: the provably unsent record is settled`);
+    } finally {
+      cleanup(dir);
+    }
+  }
+});
+
+test("round 2 / finding 4: two processes that both loaded an empty journal POST the same bundle id at most once", async () => {
+  const dir = tempDir("apex-oev-p4-race-");
+  try {
+    const file = path.join(dir, "live_pending_tx_1.json");
+    const signed = ourTx();
+    // process B loads BEFORE process A writes (the Codex barrier): its in-memory view stays "no record"
+    const realB = S.createPendingJournal(file);
+    realB.load();
+    const staleB = { file, load() {}, record: () => realB.record(), blockReason: () => realB.blockReason(), write: (r) => realB.write(r), update: (p) => realB.update(p) };
+    const a = setup({ dir });
+    const b = setup({ dir, journal: staleB });
+    const ra = await a.sub.submitBackrunBundle(args(signed));
+    assert.equal(ra.ok, true);
+    await assert.rejects(b.sub.submitBackrunBundle(args(signed)), refusal("BACKRUN_ALREADY_CLAIMED"));
+    assert.equal(a.fetch.calls.length + b.fetch.calls.length, 1, "exactly one POST of the bundle id");
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).status, "SENT", "B never overwrote A's record");
+    const claims = fs.readdirSync(dir).filter((n) => n.startsWith(".backrun_claim_1_"));
+    assert.deepEqual(claims, [`.backrun_claim_1_${ra.bundleId.slice(2)}.json`]);
+    // the claim outlives a settled journal: the same bundle id is never resent
+    const reconciler = S.createPendingJournal(file);
+    reconciler.load();
+    assert.equal(reconciler.settle(signed.txHash), true);
+    assert.equal(fs.existsSync(file), false);
+    const c = setup({ dir });
+    await assert.rejects(c.sub.submitBackrunBundle(args(signed)), refusal("BACKRUN_ALREADY_CLAIMED"));
+    assert.equal(c.fetch.calls.length, 0);
+  } finally {
+    cleanup(dir);
+  }
+  // a claim that cannot be created (not EEXIST) sends nothing and journals nothing
+  const failing = { ...fs, openSync: () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); } };
+  const dir2 = tempDir("apex-oev-p4-claimfail-");
+  try {
+    const sub = S.createBackrunBundleSubmitter({
+      env: ARMED, prefix: "KEEPER", armedKey: "KEEPER_LIVE_ARMED", chainId: 1, authSigner: AUTH, signerAddresses: [FUNDS.address],
+      journal: S.createPendingJournal(path.join(dir2, "live_pending_tx_1.json")), maxTxCostWei: 6n * 10n ** 16n, haltFiles: [],
+      fetchImpl: recordingFetch().fetchImpl, fsImpl: failing, claimDir: dir2,
+    });
+    await assert.rejects(sub.submitBackrunBundle(args(ourTx())), refusal("BACKRUN_CLAIM_FAILED"));
+    assert.equal(fs.existsSync(path.join(dir2, "live_pending_tx_1.json")), false);
+  } finally {
+    cleanup(dir2);
+  }
+});
+
+test("round 2 / finding 5: the reputation key may be NO configured funds key, and the tx must come from one", async () => {
+  const OTHER = S.createSigner(testKey("p4-other-funds"));
+  // Codex repro: funds wallet as authSigner, raw tx from a different wallet of the same bot
+  assert.throws(() => setup({ authSigner: FUNDS, signerAddresses: [FUNDS.address, OTHER.address] }), refusal("RELAY_AUTH_IS_FUNDS_KEY"));
+  assert.throws(() => setup({ authSigner: OTHER, signerAddresses: [FUNDS.address, OTHER.address.toUpperCase().replace("0X", "0x")] }), refusal("RELAY_AUTH_IS_FUNDS_KEY"));
+  for (const bad of [null, [], ["0x1234"], "0xabc"]) assert.throws(() => setup({ signerAddresses: bad }), refusal("CONFIG_INVALID"));
+  const s = setup({ signerAddresses: [FUNDS.address] });
+  try {
+    const foreign = OTHER.signEip1559({ chainId: 1n, nonce: 0n, maxPriorityFeePerGas: GWEI, maxFeePerGas: 2n * GWEI, gasLimit: 21_000n, to: EXECUTOR, value: 0n, data: "0x" });
+    await assert.rejects(s.sub.submitBackrunBundle(args(foreign)), refusal("BACKRUN_TX_SIGNER_UNKNOWN"));
+    assert.equal(s.fetch.calls.length, 0);
+  } finally {
+    cleanup(s.dir);
+  }
+});
+
+/** One loopback HTTP server; `handler(req, body)` -> { status, headers, body }. */
+async function loopback(handler) {
+  const hits = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      hits.push({ method: req.method, headers: req.headers, body });
+      const out = handler(req, body);
+      res.writeHead(out.status, { "content-type": "application/json", ...(out.headers ?? {}) });
+      res.end(out.body ?? "");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { hits, url: `http://127.0.0.1:${server.address().port}/`, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+test("round 2 / finding 6: a 307 from the pinned relay is a failed send; the signed body never reaches another origin", async () => {
+  const other = await loopback(() => ({ status: 200, body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { bundleHash: BUNDLE_HASH } }) }));
+  const relay = await loopback(() => ({ status: 307, headers: { location: other.url } }));
+  const dir = tempDir("apex-oev-p4-redirect-");
+  try {
+    // Node's native fetch, with only the first connection swapped from the pinned relay to the loopback double
+    const fetch = { calls: [], fetchImpl: async (url, init) => {
+      fetch.calls.push({ url, init });
+      assert.equal(url, S.MEVSHARE_RELAY_URL);
+      return globalThis.fetch(relay.url, init);
+    } };
+    const s = setup({ dir, fetch });
+    const r = await s.sub.submitBackrunBundle(args(ourTx()));
+    assert.deepEqual([r.ok, r.code], [false, "REDIRECT_REFUSED"]);
+    assert.equal(fetch.calls[0].init.redirect, "manual");
+    assert.equal(relay.hits.length, 1);
+    assert.equal(other.hits.length, 0, "neither the signed tx nor X-Flashbots-Signature was forwarded");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "live_pending_tx_1.json"), "utf8")).status, "SEND_FAILED", "journaled as spent");
+    await assert.rejects(s.sub.submitBackrunBundle(args(ourTx())), refusal("BACKRUN_ALREADY_SENT"), "never resent");
+    assert.equal(relay.hits.length, 1);
+  } finally {
+    cleanup(dir);
+    await relay.close();
+    await other.close();
+  }
+  // postJson: noRedirect turns any 3xx / opaque redirect into a classified transport error; the default is unchanged
+  for (const res of [{ status: 301 }, { status: 308 }, { status: 0, type: "opaqueredirect" }]) {
+    const err = await S.postJson("https://relay.flashbots.net", "{}", { noRedirect: true, fetchImpl: async () => ({ ...res, text: async () => "{}" }) }).catch((e) => e);
+    assert.equal(S.submitErrorCode(err), "REDIRECT_REFUSED", JSON.stringify(res));
+  }
+  let seen;
+  await S.postJson("https://x.invalid", "{}", { fetchImpl: async (_u, init) => { seen = init; return { status: 200, ok: true, text: async () => "{}" }; } });
+  assert.equal(Object.hasOwn(seen, "redirect"), false, "other callers keep their fetch defaults");
 });

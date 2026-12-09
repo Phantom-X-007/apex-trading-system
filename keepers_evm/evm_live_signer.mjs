@@ -1221,8 +1221,12 @@ export function revertDataOf(err) {
   return null;
 }
 
-/** POST one JSON body; returns the parsed JSON (throws a transport error on network / HTTP / parse failure). */
-export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, headers = {} } = {}) {
+/**
+ * POST one JSON body; returns the parsed JSON (throws a transport error on network / HTTP / parse failure).
+ * `noRedirect: true` (OEV P4 round 2, Codex finding 6) sends with redirect "manual" and treats ANY 3xx (or an opaque
+ * redirect) as a failed send, so a signed body and its auth header never follow a Location to another origin.
+ */
+export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeoutMs = 4_000, headers = {}, noRedirect = false } = {}) {
   if (typeof fetchImpl !== "function") throw transportError("no fetch implementation");
   const text = typeof body === "string" ? body : JSON.stringify(body);
   let res;
@@ -1232,9 +1236,13 @@ export async function postJson(url, body, { fetchImpl = globalThis.fetch, timeou
       headers: { "Content-Type": "application/json", ...headers },
       body: text,
       signal: AbortSignal.timeout(timeoutMs),
+      ...(noRedirect ? { redirect: "manual" } : {}),
     });
   } catch (err) {
     throw transportError(`request failed (${err?.name || "error"})`);
+  }
+  if (noRedirect && (res?.type === "opaqueredirect" || (res?.status >= 300 && res?.status < 400) || res?.redirected === true)) {
+    throw Object.assign(transportError(`HTTP ${res?.status ?? "?"} redirect refused`), { redirect: true });
   }
   let out;
   try {
@@ -1538,6 +1546,7 @@ export function submitErrorCode(err) {
   const msg = String(err?.message ?? "");
   if (err?.code === "HASH_MISMATCH") return "HASH_MISMATCH";
   if (err?.rateLimited) return "RATE_LIMITED";
+  if (err?.redirect) return "REDIRECT_REFUSED";
   if (err?.transport) return "TRANSPORT_ERROR";
   if (/nonce too low|old nonce/i.test(msg)) return "NONCE_TOO_LOW";
   if (/nonce too high|nonce gap/i.test(msg)) return "NONCE_TOO_HIGH";
@@ -1764,18 +1773,22 @@ export function bundleOnlyMaxBidWei(env, prefix, chainId) {
 }
 
 /**
- * submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock, headBlock, coinbaseBidWei = 0n }): every check runs
- * before any I/O and refuses by throwing LiveSignerError (nothing journaled, nothing sent): both arming flags read at
- * call time, HALT probe, chain 1 only, a 32-byte target hash, a strict type-2 rawTx on chain 1 that is not the target,
- * the reputation key never the tx sender, block > headBlock and a <= 4-block window, bid = gasLimit x maxPriorityFee +
- * coinbaseBidWei <= <PREFIX>_BUNDLE_ONLY_MAX_BID_WEI_<chainId> (> 0), and the base-fee part gasLimit x (maxFee -
- * priority) <= maxTxCostWei (the residual exposure if the tx ever landed alone). Then lookup first: the same bundle
- * id after a restart is BACKRUN_ALREADY_SENT, any other unresolved record blocks; the journal record is durable BEFORE
- * the one signed POST. A failed or unanswered send counts as spent: the record stays until reconciled, never resent.
+ * submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock, headBlock, coinbaseBidWei }): every check runs before
+ * any I/O and refuses by throwing LiveSignerError (nothing journaled, nothing sent): both arming flags read at call
+ * time, HALT probe, chain 1 only, a 32-byte target hash, a strict type-2 rawTx on chain 1 that is not the target and
+ * is signed by one of `signerAddresses` (every funds/signing address this bot configures; the reputation key may be
+ * none of them), block > headBlock and a <= 4-block window, an explicitly declared coinbaseBidWei (the plan's direct
+ * fee-recipient payment) that bounds the tx's native value, bid = gasLimit x maxPriorityFee + coinbaseBidWei <=
+ * <PREFIX>_BUNDLE_ONLY_MAX_BID_WEI_<chainId> (> 0), and the worst-case fee gasLimit x maxFeePerGas <= maxTxCostWei.
+ * Then lookup first: the same bundle id after a restart is BACKRUN_ALREADY_SENT, any other unresolved record blocks;
+ * an O_EXCL claim file per bundle id lets exactly one process past; the journal record is durable BEFORE the one
+ * signed POST; flags and HALT are re-read after the journal write, immediately before the POST (a late refusal settles
+ * the never-sent record). The POST never follows a redirect (a 3xx is a failed send). A failed or unanswered send
+ * counts as spent: the record and the claim stay until reconciled, never resent.
  */
 export function createBackrunBundleSubmitter({
-  env, prefix, armedKey, chainId, authSigner, journal, maxTxCostWei, haltFiles, fetchImpl = globalThis.fetch, timeoutMs = 2_500,
-  fsImpl = fs, now = () => Date.now(),
+  env, prefix, armedKey, chainId, authSigner, signerAddresses, journal, maxTxCostWei, haltFiles, fetchImpl = globalThis.fetch,
+  timeoutMs = 2_500, fsImpl = fs, now = () => Date.now(), claimDir = typeof journal?.file === "string" ? path.dirname(journal.file) : null,
 }) {
   if (!authSigner || typeof authSigner.signPersonalMessage !== "function" || !isValidAddress(authSigner.address)) {
     throw new LiveSignerError("NO_RELAY_AUTH", "mev_sendBundle needs the dedicated X-Flashbots-Signature reputation key");
@@ -1786,16 +1799,49 @@ export function createBackrunBundleSubmitter({
   if (!Array.isArray(haltFiles)) throw new LiveSignerError("CONFIG_INVALID", "haltFiles must be a list");
   if (typeof maxTxCostWei !== "bigint" || maxTxCostWei <= 0n) throw new LiveSignerError("CONFIG_INVALID", "maxTxCostWei must be a positive BigInt");
   if (!/^[A-Z][A-Z0-9_]{0,31}$/.test(String(prefix)) || typeof armedKey !== "string" || !armedKey) throw new LiveSignerError("CONFIG_INVALID", "prefix and armedKey");
+  // Round 2 (Codex finding 5): the reputation key is bound against EVERY configured funds/signing key, not only the tx's
+  if (!Array.isArray(signerAddresses) || signerAddresses.length === 0 || !signerAddresses.every((a) => isValidAddress(a))) {
+    throw new LiveSignerError("CONFIG_INVALID", "signerAddresses must list every funds/signing address of this bot");
+  }
+  const funds = new Set(signerAddresses.map(lc));
+  if (funds.has(lc(authSigner.address))) throw new LiveSignerError("RELAY_AUTH_IS_FUNDS_KEY", "the reputation key must never be a funds/signing key");
+  // Round 2 (Codex finding 4): one O_EXCL claim file per bundle id, next to the journal
+  if (typeof claimDir !== "string" || !claimDir) throw new LiveSignerError("CONFIG_INVALID", "claimDir (or a journal with a file path) is required");
   const P = prefix;
   const refuse = (code, msg) => { throw new LiveSignerError(code, msg); };
-  let id = 1;
-
-  async function submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock, headBlock, coinbaseBidWei = 0n } = {}) {
+  const gateProblem = () => {
     if (env?.[armedKey] !== "1" || env?.[`${P}_BACKRUN_BUNDLE_ARMED`] !== "1") {
-      refuse("BACKRUN_BUNDLE_DISARMED", `${armedKey} and ${P}_BACKRUN_BUNDLE_ARMED must both be 1`);
+      return ["BACKRUN_BUNDLE_DISARMED", `${armedKey} and ${P}_BACKRUN_BUNDLE_ARMED must both be 1`];
     }
     const halt = probeHalt(haltFiles, { fsImpl });
-    if (halt.halted) refuse("HALTED", halt.reason);
+    return halt.halted ? ["HALTED", halt.reason] : null;
+  };
+  /** Atomically create the claim of `bundleId` (O_CREAT|O_EXCL, fsync'd); a second claimant gets EEXIST. */
+  const claimBundle = (bundleId, rec) => {
+    const file = path.join(claimDir, `.backrun_claim_${chainId}_${bundleId.slice(2)}.json`);
+    let fd;
+    try {
+      fsImpl.mkdirSync(claimDir, { recursive: true });
+      fd = fsImpl.openSync(file, "wx", 0o600);
+    } catch (err) {
+      if (err?.code === "EEXIST") refuse("BACKRUN_ALREADY_CLAIMED", `${bundleId} is claimed by another submission`);
+      refuse("BACKRUN_CLAIM_FAILED", `claim not created (${err?.code || "error"}); nothing was sent`);
+    }
+    try {
+      fsImpl.writeSync(fd, `${JSON.stringify(rec)}\n`);
+      fsImpl.fsyncSync(fd);
+    } catch {
+      // the exclusive directory entry already exists: the claim holds even if its body is incomplete
+    } finally {
+      fsImpl.closeSync(fd);
+    }
+    return file;
+  };
+  let id = 1;
+
+  async function submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock, headBlock, coinbaseBidWei } = {}) {
+    const gate = gateProblem();
+    if (gate) refuse(...gate);
     if (chainId !== MEVSHARE_CHAIN_ID) refuse("MEVSHARE_CHAIN_UNSUPPORTED", `chain ${chainId}`);
     if (typeof targetTxHash !== "string" || !HASH_RE.test(targetTxHash) || /^0x0{64}$/.test(targetTxHash)) {
       refuse("BACKRUN_TARGET_HASH_INVALID", "the target must be a non-zero 32-byte transaction hash");
@@ -1812,31 +1858,47 @@ export function createBackrunBundleSubmitter({
     if (t.chainId !== BigInt(MEVSHARE_CHAIN_ID)) refuse("BACKRUN_TX_CHAIN_MISMATCH", `tx chain ${t.chainId}`);
     if (lc(parsed.hash) === target) refuse("BACKRUN_TARGET_IS_OURS", "the target must be another transaction");
     if (lc(parsed.from) === lc(authSigner.address)) refuse("RELAY_AUTH_IS_FUNDS_KEY", "the reputation key must never sign transactions");
+    if (!funds.has(lc(parsed.from))) refuse("BACKRUN_TX_SIGNER_UNKNOWN", "the tx must be signed by a configured funds key");
+    // Round 2 (Codex finding 2): the direct fee-recipient payment must be declared explicitly (no default) and bound
+    // every native wei the tx can move (its value), so an undeclared transfer can never ride outside the bid cap
+    if (coinbaseBidWei === undefined) refuse("BACKRUN_COINBASE_UNDECLARED", "coinbaseBidWei must be declared (0n when the plan pays none)");
     for (const [n, v] of [["block", block], ["maxBlock", maxBlock], ["headBlock", headBlock], ["coinbaseBidWei", coinbaseBidWei]]) {
       if (typeof v !== "bigint" || v < 0n) refuse("BACKRUN_INPUT_INVALID", `${n} must be a non-negative BigInt`);
     }
+    if (t.value > coinbaseBidWei) refuse("BACKRUN_COINBASE_UNBOUNDED", `tx value ${t.value} > declared coinbaseBidWei ${coinbaseBidWei}`);
     if (block <= headBlock) refuse("BACKRUN_TARGET_BLOCK_STALE", `block ${block} <= head ${headBlock}`);
     if (maxBlock < block || maxBlock - block >= MEVSHARE_MAX_BLOCK_SPAN) refuse("BACKRUN_BLOCK_WINDOW_INVALID", `${block}..${maxBlock}`);
     const cap = bundleOnlyMaxBidWei(env, P, chainId);
     const bidWei = t.gasLimit * t.maxPriorityFeePerGas + coinbaseBidWei;
     if (cap === 0n) refuse("BUNDLE_BID_CAP_ZERO", `${P}_BUNDLE_ONLY_MAX_BID_WEI_${chainId} is 0 (owner-set; ships 0)`);
     if (bidWei > cap) refuse("BUNDLE_BID_ABOVE_CAP", `bid ${bidWei} > cap ${cap}`);
-    if (t.gasLimit * (t.maxFeePerGas - t.maxPriorityFeePerGas) > maxTxCostWei) refuse("TX_COST_ABOVE_CAP", "base-fee exposure above maxTxCostWei");
+    // Round 2 (Codex finding 1): EIP-1559 charges up to gasLimit x maxFeePerGas whatever tip survives; bound the worst case
+    const worstFeeWei = t.gasLimit * t.maxFeePerGas;
+    if (worstFeeWei > maxTxCostWei) refuse("TX_COST_ABOVE_CAP", `worst-case fee ${worstFeeWei} > maxTxCostWei ${maxTxCostWei}`);
     const ourHash = lc(parsed.hash);
     const bundleId = backrunBundleId(target, ourHash, block);
     journal.load();
     if (journal.record()?.bundleId === bundleId) refuse("BACKRUN_ALREADY_SENT", bundleId);
     const blocked = journal.blockReason();
     if (blocked) refuse("BACKRUN_JOURNAL_BLOCKED", blocked);
+    claimBundle(bundleId, { pid: process.pid, bundleId, txHash: ourHash, chainId, claimedAtMs: now() });
     const ok = journal.write({
       hash: ourHash, nonce: Number(t.nonce), from: parsed.from, chainId, kind: BACKRUN_BUNDLE_KIND, bundleId, targetTxHash: target,
       block: block.toString(), maxBlock: maxBlock.toString(), bidWei: bidWei.toString(), journaledAtMs: now(), status: "SENDING",
     });
     if (!ok) refuse("JOURNAL_WRITE_FAILED", "nothing was sent");
     const body = JSON.stringify({ jsonrpc: "2.0", id: id++, method: "mev_sendBundle", params: [mevShareBackrunParams({ targetTxHash: target, rawTx, block, maxBlock })] });
+    const headers = { "X-Flashbots-Signature": flashbotsSignatureHeader(authSigner, body) };
+    // Round 2 (Codex finding 3): flags and HALT again AFTER the journal write, with no await before the transport call
+    const late = gateProblem();
+    if (late) {
+      const settled = typeof journal.settle === "function" && journal.settle(ourHash) === true;
+      if (!settled) journal.update({ status: "NOT_SENT", code: late[0] });
+      refuse(...late);
+    }
     let outcome;
     try {
-      const out = await postJson(MEVSHARE_RELAY_URL, body, { fetchImpl, timeoutMs, headers: { "X-Flashbots-Signature": flashbotsSignatureHeader(authSigner, body) } });
+      const out = await postJson(MEVSHARE_RELAY_URL, body, { fetchImpl, timeoutMs, headers, noRedirect: true });
       if (out?.error) throw new LiveSignerError("RELAY_ERROR", sanitizeText(out.error.message ?? "rpc error"));
       const bh = out?.result?.bundleHash;
       outcome = typeof bh === "string" && HASH_RE.test(bh) ? { ok: true, bundleHash: lc(bh) } : { ok: false, code: "BUNDLE_HASH_MISSING" };
