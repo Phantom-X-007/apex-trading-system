@@ -42,26 +42,73 @@ def _ms(now_ms: Optional[int]) -> int:
     return int(time.time() * 1000) if now_ms is None else int(now_ms)
 
 
+# Before every append the file's last byte was read back, to see whether a power cut had left its last line without an end. Opening a
+# file to read it just after it was written is the slow step on the owner's PC: 6 to 7 ms whatever the file's size, against 0.15 ms
+# for the append and nothing for a stat (measured 2026-12-09, tests/hl_order_path_bench.py). Every order paid it for its close record
+# and every pass for its journal line. _TAIL keeps how each file looked (its identity, size and modification time) once this process
+# had appended whole lines to it and closed it. A file that still looks exactly so ends in the newline this process wrote, so nothing
+# is read. Any other file is read as before: one this process has not written (so a file cut by a power cut always is, as that process
+# is gone), one that another writer appended to, cut, rewrote or replaced, and one whose own append here failed part way.
+_TAIL: Dict[str, tuple] = {}
+
+
+def path_key(path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def look(st: os.stat_result) -> tuple:
+    """A file's identity, size and modification time. A file whose look has not changed is taken as unchanged."""
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def torn_tail(path, pre: tuple) -> bool:
+    """Whether the non-empty file that looks pre (as opened for append) ends in a line with no end, left by a power cut mid-append:
+    the next line must not join it. Answered without a read when the file is exactly as this process's last whole append left it
+    (never on a file system that gives a file no identity: st_ino 0)."""
+    if pre[1] and _TAIL.get(path_key(path)) == pre:
+        return False
+    with open(path, "rb") as r:
+        r.seek(-1, os.SEEK_END)
+        return r.read(1) != b"\n"
+
+
+def whole_tail(path, pre: tuple, data: bytes) -> None:
+    """After data (whole lines) was appended to the file that looked pre when it was opened, and the file was closed: how it looks now
+    is kept for torn_tail. A file that is not that one at that size any more (another writer got in between, or the path was
+    replaced) is not vouched for. Never raises."""
+    key = path_key(path)
+    try:
+        now = look(os.stat(path))
+    except OSError:
+        now = None
+    if now is None or now[:3] != (pre[0], pre[1], pre[2] + len(data)):
+        _TAIL.pop(key, None)
+    else:
+        _TAIL[key] = now
+
+
 def append_lines(path: Path, recs: Sequence[Mapping], header: Optional[Mapping] = None, sync: bool = True) -> None:
     """Appends one JSON line per record. A file that is new or empty starts with header (mainnet's {"since": ms}). A last line left
-    without its end by a power cut mid-append gets one first, so the new line never joins it. With sync the bytes are on disk before
-    this returns. Raises OSError when they cannot be written: the caller decides whether the order may still go."""
+    without its end by a power cut mid-append gets one first, so the new line never joins it (torn_tail). With sync the bytes are on
+    disk before this returns. Raises OSError when they cannot be written: the caller decides whether the order may still go."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    new = not path.exists()
-    with open(path, "ab") as f:
-        if new or f.tell() == 0:
-            if header is not None:
-                f.write((json.dumps(dict(header)) + "\n").encode("utf-8"))
+    try:
+        f = open(path, "ab")
+    except FileNotFoundError:                        # its folder is not there yet
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(path, "ab")
+    with f:
+        pre = look(os.fstat(f.fileno()))             # the file before this append; its size is where the append starts
+        if pre[2] == 0:
+            data = (json.dumps(dict(header)) + "\n").encode("utf-8") if header is not None else b""
         else:
-            with open(path, "rb") as r:
-                r.seek(-1, os.SEEK_END)
-                if r.read(1) != b"\n":
-                    f.write(b"\n")
-        f.write("".join(json.dumps(dict(x), default=str) + "\n" for x in recs).encode("utf-8"))
+            data = b"\n" if torn_tail(path, pre) else b""
+        data += "".join(json.dumps(dict(x), default=str) + "\n" for x in recs).encode("utf-8")
+        f.write(data)
         f.flush()
         if sync:
             os.fsync(f.fileno())
+    whole_tail(path, pre, data)
 
 
 def open_line(cloid: str, coin: str, side: int, qty: float, pass_id=None, now_ms: Optional[int] = None) -> dict:
