@@ -81,6 +81,12 @@ const UNREAD_TEMPLATE_LINES = Object.freeze({
 // "documented" check (a test-only switch the PR adds). Drop an entry once its PR has merged.
 const PENDING = Object.freeze({
   SUI_MEV_TEST_STDIN_STOP: { pr: "#769", kind: "internal" },
+  KEEPER_AAVE_V3_DISCOVERY: { pr: "#830", kind: "template" },
+  KEEPER_AAVE_V3_CHAINS: { pr: "#830", kind: "template" },
+  KEEPER_AAVE_V3_MAX_HEAD_LAG_S: { pr: "#830", kind: "template" },
+  KEEPER_AAVE_V3_INDEX_EVERY_S: { pr: "#830", kind: "template" },
+  KEEPER_AAVE_V3_INDEX_CHUNKS_PER_RUN: { pr: "#830", kind: "template" },
+  KEEPER_AAVE_V3_MAX_BORROWERS: { pr: "#830", kind: "template" },
 });
 
 const READS = Object.fromEntries(Object.keys(BOTS).map((b) => [b, readsOf(b)]));
