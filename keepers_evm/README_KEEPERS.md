@@ -236,7 +236,14 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   account level (a lower bound per reserve pair).
 - **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement, an unattested batch
   or an unreadable index file give that chain a status code and no candidates. One chain's failure never touches
-  another's.
+  another's: a chain configured with fewer than 2 distinct providers is refused alone (`RPC_PROVIDERS_INSUFFICIENT`
+  every cycle, no I/O; review r2), never an exit of the keeper.
+- **Reorg below the cursor (r2):** an agreed pin below the durable index cursor (`INDEX_AHEAD_OF_HEAD`), or a cursor
+  block whose hash changed (`REORG_BELOW_CURSOR`), publishes no candidates and starts the index run at once; it rewinds
+  through the reorg lookback (a drop of at most the lookback; deeper stays refused) and re-reads before candidates
+  return.
+- **Memory (r2):** every RPC reply is stream-read under a 2 MiB cap (`AAVE_V3_MAX_RPC_RESPONSE_BYTES`); a larger reply
+  is `RPC_RESPONSE_TOO_LARGE`, and a Borrow-log range is halved down to the 500-block floor (`RANGE_LIMIT_AT_FLOOR`).
 - **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
   candidates, index status, timing). It is a disarmed target list: nothing is signed or sent from it.
 - **Sizing (W69 PR 2, `aave_v3_liquidation_inputs.mjs`, no new env var):** the top 16 candidates, through the SAME
