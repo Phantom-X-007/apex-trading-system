@@ -44,6 +44,7 @@ import {
 } from "./hidden_edges_live_plans.mjs";
 import { isWrappedNativeToken, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { checkMorphoTargetsFile, createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
+import { morphoBlueLiqEnabled, scanMorphoBlueLiq } from "./morpho_blue_liq_scanner.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
 } from "./euler_evc_scanner.mjs";
@@ -829,10 +830,13 @@ export async function runCycle(ctx) {
     const onPin = quorum && typeof live.proveEarly === "function" ? (b) => live.proveEarly({ chainId: scfg.chainId, ...b }) : null;
     return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState, quorum, onPin });
   };
-  const [firepit, morpho, euler] = await Promise.all([
+  // W69: Morpho Blue standard-liquidation discovery on Base / Ethereum (MORPHO_CHAIN_ID 8453 or 1 + the index path).
+  // Status output only: it never reaches alerts, live.execute or the gate telemetry below.
+  const [firepit, morpho, euler, blueLiq] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
     run("morpho", scanMorpho, cfg.morpho),
     run("euler", scanEuler, cfg.euler),
+    !sample && morphoBlueLiqEnabled(cfg.morpho) ? run("morpho_blue_liq", scanMorphoBlueLiq, cfg.morpho) : null,
   ]);
 
   // Armed: plans go to the signer the moment the scans return. Alert files, the dry-run gate telemetry and the status
@@ -864,6 +868,9 @@ export async function runCycle(ctx) {
   for (const scan of [firepit, morpho, euler]) {
     scanners[scan.scanner] = { status: scan.status, error: scan.error ?? null, evaluated: scan.results.length, plans: scan.plans.length, summary: scan.summary };
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
+  }
+  if (blueLiq) {
+    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, summary: blueLiq.summary };
   }
   const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };
   const nextgenRevmMultiBuilder = hiddenEdgesRevmGateTelemetry({
