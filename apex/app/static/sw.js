@@ -183,7 +183,7 @@ self.addEventListener("fetch", (e) => {
   if ((url.pathname.startsWith("/static/") || url.pathname.startsWith("/v2/")) && STATIC_ASSET_RX.test(url.pathname)) {
     const termReq = isTerminalRequest(req);
     if (termReq && INTERNAL_ART_RX.test(url.pathname)) return;     // Wave 57: TERMINAL never reads or caches internal PRIME/MM artworks
-    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|atelier_gallery|atelier_os|venue_hub|predictions_viz|frontier_viz|intel_workbench|alert_triage|edition_studio|frontier_os|desk_feeds_viz|liquidation)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
+    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|atelier_gallery|atelier_os|venue_hub|predictions_viz|frontier_viz|intel_workbench|alert_triage|edition_studio|frontier_os|liquidation|desk_feeds_viz)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
     const allowList = termReq ? V2_TERMINAL_PRECACHE : V2_PRECACHE;
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
