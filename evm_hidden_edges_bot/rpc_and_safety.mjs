@@ -646,6 +646,9 @@ function retryAfterMs(v, nowMs) {
  * Morpho Ethereum health rounds answered on a live free mevblocker under load (2026-12-10: 3 retries / 2 s still left
  * 7 of 8 rounds SCAN_QUORUM_UNMET). When Retry-After asks for longer than the cap, or the budget is spent, the read
  * fails with RPC_RATE_LIMITED: that endpoint gives no answer this round. Any other 429 is retried as before.
+ * Head-read backoff (#876 follow-up): call(method, params, { rateLimitBudget }) gives any read, pinned or not, the
+ * same backoff under a shared time budget `{ ms }` (each wait is taken off it; a wait, or a Retry-After, longer than
+ * what is left gives up at once with RPC_RATE_LIMITED). openScanQuorum uses it for the unpinned head read.
  * On any other 4xx, the JSON-RPC error body is read under a 64 KiB cap and kept as `rpcError`. That reply is final and
  * never re-sent. publicnode's 403 "Archive requests require a personal token" is tagged ARCHIVE_UNAVAILABLE: this URL
  * cannot serve that range, which is no answer, not an outage.
@@ -685,6 +688,7 @@ export function makeRpc(url, {
   async function post(body, backoff) {
     let last;
     let limited = 0;
+    const budget = backoff && typeof backoff === "object" ? backoff : null; // { ms }: shared, spent by each wait
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         const res = await fetchImpl(target, {
@@ -697,9 +701,10 @@ export function makeRpc(url, {
           res.body?.cancel?.()?.catch?.(() => {});
           const expo = rateLimitBaseMs * 2 ** limited;
           const wait = Math.max(retryAfterMs(res.headers?.get?.("retry-after"), now()) ?? 0, Math.min(rateLimitMaxDelayMs, expo / 2 + random() * (expo / 2)));
-          if (limited < rateLimitRetries && wait <= rateLimitMaxDelayMs) {
+          if (limited < rateLimitRetries && wait <= rateLimitMaxDelayMs && (budget === null || wait <= budget.ms)) {
             limited++;
             attempt--; // a rate limit spends the backoff budget, not the transport retries
+            if (budget !== null) budget.ms -= wait;
             await sleepImpl(wait);
             continue;
           }
@@ -768,11 +773,12 @@ export function makeRpc(url, {
     }
     return logs;
   }
-  async function call(method, params = []) {
+  async function call(method, params = [], { rateLimitBudget = null } = {}) {
     assertReadOnlyMethod(method); // BEFORE any network I/O: a send method can never reach the wire
+    if (rateLimitBudget !== null && !(rateLimitBudget && typeof rateLimitBudget === "object" && Number.isFinite(rateLimitBudget.ms))) throw new SafetyError("INVALID_INPUT", "rateLimitBudget must be { ms }");
     const f = method === "eth_getLogs" && Array.isArray(params) ? params[0] : null;
     if (f && typeof f === "object" && BLOCK_NUMBER_RE.test(f.fromBlock) && BLOCK_NUMBER_RE.test(f.toBlock) && BigInt(f.fromBlock) <= BigInt(f.toBlock)) return getLogsPaged(f, params);
-    return (await rpcCall(method, params, isPinnedRead(method, params))).result;
+    return (await rpcCall(method, params, rateLimitBudget ?? isPinnedRead(method, params))).result;
   }
   return { call, url: undefined, redacted };
 }
@@ -849,19 +855,20 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     return true;
   }
   /** One read over the endpoints `idxs` (in rotation order from `st.pos`); `notify`: report a switch (onSwitch). */
-  async function callOver(idxs, st, method, params, notify) {
+  async function callOver(idxs, st, method, params, notify, callOpts) {
     assertReadOnlyMethod(method);
     if (st.pos !== 0 && now() - st.at >= primaryRetryMs && !banned[idxs[0]]) st.pos = 0;
     let lastErr;
     const pinned = isPinnedRead(method, params);
     let providerAnswer = null; // a pinned read's first provider error in an HTTP 200 (rethrown as is if no endpoint answers)
+    let rateLimited = 0; // endpoints that gave RPC_RATE_LIMITED (429 past the backoff budget)
     for (let step = 0; step < idxs.length; step++) {
       const k = (st.pos + step) % idxs.length;
       const i = idxs[k];
       if (banned[i]) continue;
       try {
         await verifyChain(i);
-        const out = await clients[i].call(method, params);
+        const out = callOpts === undefined ? await clients[i].call(method, params) : await clients[i].call(method, params, callOpts);
         if (k !== st.pos) {
           if (notify) onSwitch(clients[idxs[st.pos]].redacted, clients[i].redacted);
           st.pos = k;
@@ -886,11 +893,14 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
         if (!(e && e.transport) && !(e instanceof SafetyError && e.code === "RPC_MALFORMED")) throw e;
         failures[i]++;
         lastErr = e;
+        if (e.code === "RPC_RATE_LIMITED") rateLimited++;
       }
     }
     // every endpoint failed: when one answered a pinned read with a provider error, the first such answer is thrown as is
     if (providerAnswer) throw providerAnswer;
-    throw new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${idxs.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
+    const all = new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${idxs.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
+    // (every endpoint asked was rate limited past its backoff: named, so a quorum reports it as no answer)
+    throw rateLimited > 0 && rateLimited === idxs.filter((i) => !banned[i]).length ? Object.assign(all, { rateLimited: true }) : all;
   }
   const main = { pos: 0, at: 0 };
   const all = list.map((_, i) => i);
@@ -901,17 +911,17 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
   });
   const providers = [...groups].map(([provider, idxs]) => {
     const st = { pos: 0, at: 0 };
-    return { provider, call: (method, params = []) => callOver(idxs, st, method, params, false) };
+    return { provider, call: (method, params = [], callOpts) => callOver(idxs, st, method, params, false, callOpts) };
   });
   return {
-    call: (method, params = []) => callOver(all, main, method, params, true),
+    call: (method, params = [], callOpts) => callOver(all, main, method, params, true, callOpts),
     providers, endpoints: clients.map((c) => c.redacted), get activeEndpoint() { return clients[main.pos].redacted; }, failures,
   };
 }
 
 const HEX_DATA_RE = /^0x([0-9a-fA-F]{2})*$/;
-export async function getHead(rpc) {
-  const b = await rpc.call("eth_getBlockByNumber", ["latest", false]);
+export async function getHead(rpc, callOpts) {
+  const b = await (callOpts === undefined ? rpc.call("eth_getBlockByNumber", ["latest", false]) : rpc.call("eth_getBlockByNumber", ["latest", false], callOpts));
   if (!b || typeof b !== "object") throw new SafetyError("RPC_MALFORMED", "latest block missing");
   const number = quantityToBig(b.number, "block.number");
   const timestampS = quantityToBig(b.timestamp, "block.timestamp");
@@ -948,7 +958,8 @@ function quorumAnswers(settled, what) {
   if (ok.length >= 2) return ok;
   const why = settled.find((r) => r.status === "rejected" && r.reason instanceof SafetyError)?.reason ?? settled.find((r) => r.status === "rejected")?.reason;
   if (why instanceof SafetyError && why.code !== "RPC_ALL_ENDPOINTS_FAILED") throw why;
-  throw new SafetyError("SCAN_QUORUM_UNMET", `${what}: ${ok.length} distinct provider(s) answered, 2 required${why ? ` (${errText(why, 100)})` : ""}`);
+  const limited = settled.filter((r) => r.status === "rejected" && r.reason?.rateLimited === true).length;
+  throw new SafetyError("SCAN_QUORUM_UNMET", `${what}: ${ok.length} distinct provider(s) answered, 2 required${limited ? `; ${limited} RPC_RATE_LIMITED (no answer)` : ""}${why ? ` (${errText(why, 100)})` : ""}`);
 }
 
 /**
@@ -976,15 +987,26 @@ function quorumAnswers(settled, what) {
 /** W69 hardening: pinned Multicall3 chunks in flight per provider in a health round (was 8, which drew HTTP 429 from
  * free endpoints on Morpho Ethereum rounds); a caller passes `concurrency` to change it. */
 export const SCAN_QUORUM_CONCURRENCY = 3;
-export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGasPrice = false, chunkSize = 150, concurrency = SCAN_QUORUM_CONCURRENCY }) {
+/**
+ * Head-read backoff (#876 follow-up, owner decision 2026-12-10): the unpinned head read that opens the quorum gets the
+ * HTTP 429 backoff too, under a time budget per provider of min(SCAN_HEAD_BACKOFF_MAX_MS, maxHeadLagS / 3), so 10 s at
+ * the default 30 s gate. Past it, that provider gives no answer this round (RPC_RATE_LIMITED, never a disagreement).
+ * The freshness gate is measured when each head ARRIVES (nowMs + time spent in this call), and the pin is checked
+ * again when the quorum opens: backoff can never hand the scan a pin older than maxHeadLagS (SCAN_PIN_STALE).
+ */
+export const SCAN_HEAD_BACKOFF_MAX_MS = 10_000;
+export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGasPrice = false, chunkSize = 150, concurrency = SCAN_QUORUM_CONCURRENCY, clock = Date.now }) {
   const providers = Array.isArray(rpc?.providers) ? rpc.providers : [];
   if (providers.length < 2) throw new SafetyError("SCAN_QUORUM_UNMET", `${providers.length} distinct scan provider(s); 2 required`);
-  const nowS = BigInt(Math.floor(nowMs / 1000));
+  reqInt("maxHeadLagS", maxHeadLagS, { min: 1 });
+  const t0 = clock();
+  const nowSAt = () => BigInt(Math.floor((nowMs + Math.max(0, clock() - t0)) / 1000)); // the PC clock, as nowMs
+  const headBudgetMs = Math.min(SCAN_HEAD_BACKOFF_MAX_MS, Math.floor((maxHeadLagS * 1000) / 3));
   const answered = quorumAnswers(await Promise.allSettled(providers.map(async (p) => {
-    const h = await getHead(p);
+    const h = await getHead(p, { rateLimitBudget: { ms: headBudgetMs } });
     if (h.hash === null) throw new SafetyError("RPC_MALFORMED", "latest block has no hash");
     if (h.baseFeePerGas === null) throw new SafetyError("BASE_FEE_UNATTESTED", `block ${h.number} has no base fee`);
-    const lag = nowS - h.timestampS;
+    const lag = nowSAt() - h.timestampS;
     if (lag > BigInt(maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
     if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
     return { p, h };
@@ -1003,6 +1025,8 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
   if (freshHead.timestampS - head.timestampS > BigInt(maxHeadLagS)) {
     throw new SafetyError("SCAN_PIN_STALE", `pinned block ${head.number} is ${freshHead.timestampS - head.timestampS}s older than the newest scan head ${freshHead.number}`);
   }
+  const pinAge = nowSAt() - head.timestampS; // (a head read that backed off: the other provider's head aged meanwhile)
+  if (pinAge > BigInt(maxHeadLagS)) throw new SafetyError("SCAN_PIN_STALE", `pinned block ${head.number} is ${pinAge}s behind the PC clock when the scan quorum opens (gate ${maxHeadLagS}s)`);
   const parentNumber = MULTICALL3_ATTESTATION_EXCEPTIONS.get(BigInt(chainId))?.blockNumber === "PARENT_CHAIN";
   const tag = { blockHash: head.hash, requireCanonical: true };
   const step = Math.max(1, chunkSize - MC3_HEADER.length);

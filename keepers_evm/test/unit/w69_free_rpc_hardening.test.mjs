@@ -48,7 +48,7 @@ const tmpDir = () => {
  * eth_getLogs with publicnode's HTTP 403 archive refusal. `on429(req, n)` returns null or { retryAfter }, giving a 429
  * on the n-th request of that method. `dropFrom` makes this provider omit the Borrow logs at or after that block.
  */
-function provider(name, { cap = null, capReply = "tenderly", archiveAll = false, on429 = null, dropFrom = null, chainId = CHAIN } = {}) {
+function provider(name, { cap = null, capReply = "tenderly", archiveAll = false, on429 = null, dropFrom = null, chainId = CHAIN, headAt = HEAD } = {}) {
   const p = { name, url: URL_OF[name], requests: [], logSpans: [], perMethod: {}, inFlight: 0, peakCalls: 0, sentUrls: [] };
   const hashAt = (b) => `0x${b.toString(16).padStart(64, "0")}`;
   const tsOf = (b) => NOW_S - (HEAD - b) * 2n;
@@ -62,7 +62,7 @@ function provider(name, { cap = null, capReply = "tenderly", archiveAll = false,
     const ok = (result) => ({ status: 200, body: { jsonrpc: "2.0", id, result } });
     if (method === "eth_chainId") return ok(toQuantity(BigInt(chainId)));
     if (method === "eth_getBlockByNumber") {
-      const b = params[0] === "latest" ? HEAD : BigInt(params[0]);
+      const b = params[0] === "latest" ? headAt : BigInt(params[0]);
       return ok(b > HEAD ? null : { number: toQuantity(b), hash: hashAt(b), timestamp: toQuantity(tsOf(b)), baseFeePerGas: "0x7" });
     }
     if (method === "eth_getLogs") {
@@ -316,5 +316,78 @@ describe("W69 free RPC: HTTP 429 backoff on pinned reads; health-round concurren
     assert.equal(e.code, "SCAN_QUORUM_UNMET");
     assert.match(e.message, /1 distinct provider\(s\) answered/);
     assert.match(e.message, /rpc\.alpha\.invalid/);
+  });
+});
+
+describe("W69 free RPC: HTTP 429 backoff on the unpinned scan head read, bounded by the head-lag gate", () => {
+  const headRead = (req) => req.method === "eth_getBlockByNumber" && req.params[0] === "latest";
+  /** Fixture providers on a virtual PC clock: each backoff wait advances it (after a real tick, so a provider that
+   * answered at once has been checked before the clock moves). */
+  function clocked(providers) {
+    let t = 0;
+    const waits = [];
+    const opts = { fetchImpl: fetchOver(providers), retries: 0, random: () => 0.5, sleepImpl: async (ms) => {
+      waits.push(ms);
+      await new Promise((r) => setTimeout(r, 20));
+      t += ms;
+    } };
+    return { waits, rpc: A.aaveV3Rpc(providers.map((p) => p.url), CHAIN, opts), clock: () => t };
+  }
+  const items = [{ target: D.pool, fn: A.GET_USER_ACCOUNT_DATA_FN, args: [addr(0x9001)] }];
+
+  it("a head read answered with 429 twice, then the head: the quorum opens (exponential waits), and pinned reads agree", async () => {
+    const alpha = provider("alpha", { on429: (req, n) => (headRead(req) && n <= 2 ? {} : null) });
+    const { rpc, waits, clock } = clocked([alpha, provider("beta")]);
+    const q = await openScanQuorum(rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS: 30, clock });
+    assert.equal(q.head.number, HEAD);
+    assert.equal(q.providers, 2, "both providers count");
+    assert.deepEqual(waits, [375, 750], "500 ms doubling, equal jitter at random() = 0.5");
+    const rows = await q.callMany(items);
+    assert.ok(rows.length === 1 && rows[0].ok);
+  });
+
+  it("a head read still 429 past its budget: RPC_RATE_LIMITED no-answer (SCAN_QUORUM_UNMET), never a disagreement; the budget is min(10 s, gate / 3)", async () => {
+    const forever = () => provider("alpha", { on429: (req) => (headRead(req) ? {} : null) });
+    const run = async (alpha, maxHeadLagS) => {
+      const h = clocked([alpha, provider("beta")]);
+      const e = await openScanQuorum(h.rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS, clock: h.clock }).then(() => null, (x) => x);
+      return { e, waits: h.waits };
+    };
+    const a = await run(forever(), 30);
+    assert.equal(a.e.code, "SCAN_QUORUM_UNMET");
+    assert.match(a.e.message, /scan head: 1 distinct provider\(s\) answered, 2 required; 1 RPC_RATE_LIMITED \(no answer\)/);
+    assert.match(a.e.message, /HTTP 429 from https:\/\/rpc\.alpha\.invalid/);
+    assert.doesNotMatch(a.e.message, /MISMATCH|NOT_CANONICAL|disagree/);
+    assert.deepEqual(a.waits, [375, 750, 1_500, 3_000], "the next wait (6 s) would pass the 10 s budget: given up");
+    assert.ok(a.waits.reduce((x, y) => x + y, 0) <= S.SCAN_HEAD_BACKOFF_MAX_MS);
+    const tight = await run(forever(), 9); // budget 3 s
+    assert.equal(tight.e.code, "SCAN_QUORUM_UNMET");
+    assert.deepEqual(tight.waits, [375, 750, 1_500]);
+    const late = await run(provider("alpha", { on429: (req) => (headRead(req) ? { retryAfter: 11 } : null) }), 30);
+    assert.equal(late.e.code, "SCAN_QUORUM_UNMET");
+    assert.match(late.e.message, /1 RPC_RATE_LIMITED \(no answer\)/);
+    assert.deepEqual(late.waits, [], "Retry-After 11 s is past the budget: no early retry, no wait");
+  });
+
+  it("backoff never hands the scan a head older than the gate: a delayed head is aged at arrival, and the pin again when the quorum opens", async () => {
+    // beta's head waits Retry-After 6 s; it is 26 s old when asked, 32 s when it arrives: STALE_HEAD (gate 30 s)
+    const slow = (retryAfter) => provider("beta", { on429: (req, n) => (headRead(req) && n === 1 ? { retryAfter } : null) });
+    const h1 = clocked([provider("alpha"), slow(6)]);
+    const e1 = await openScanQuorum(h1.rpc, { chainId: CHAIN, nowMs: NOW_MS + 26_000, maxHeadLagS: 30, clock: h1.clock }).then(() => null, (x) => x);
+    assert.equal(e1?.code, "STALE_HEAD");
+    assert.match(e1.message, /head is 32s behind the PC clock/);
+    assert.deepEqual(h1.waits, [6_000]);
+    // alpha's head (12 blocks back, 28 s old when asked) is the pin; beta's fresh head arrives 8 s later, so the pin is
+    // 36 s old when the quorum would open: refused
+    const lagging = () => provider("alpha", { headAt: HEAD - 12n });
+    const h2 = clocked([lagging(), slow(8)]);
+    const e2 = await openScanQuorum(h2.rpc, { chainId: CHAIN, nowMs: NOW_MS + 4_000, maxHeadLagS: 30, clock: h2.clock }).then(() => null, (x) => x);
+    assert.equal(e2?.code, "SCAN_PIN_STALE");
+    assert.match(e2.message, new RegExp(`pinned block ${HEAD - 12n} is 36s behind the PC clock when the scan quorum opens`));
+    // control: the same heads without the 429 open (the pin is 28 s old), so the refusal above is the backoff's age
+    const h3 = clocked([lagging(), provider("beta")]);
+    const q3 = await openScanQuorum(h3.rpc, { chainId: CHAIN, nowMs: NOW_MS + 4_000, maxHeadLagS: 30, clock: h3.clock });
+    assert.equal(q3.head.number, HEAD - 12n);
+    assert.equal(q3.freshHead.number, HEAD);
   });
 });
