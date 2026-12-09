@@ -45,6 +45,9 @@
  *   (`positionFn`, `positionArgs(marketId, borrower)`, `debtOf(row)` -> BigInt, 0n = no debt). The borrower is always
  *   topic2 (Morpho `onBehalf`, Aave v3 `onBehalfOf`), and `morpho` is the emitting contract (an Aave v3 Pool for
  *   keepers_evm/aave_v3_borrower_scan.mjs, whose stored "borrowShares" is the last pinned totalDebtBase).
+ *   Several events (`shapes`, byMarket false only; keepers_evm/compound_v3_borrower_scan.mjs): one eth_getLogs with a
+ *   topic0 OR-list, each log parsed by the shape its topic0 names ({ topic0, topicCount 2..4, borrowerTopic }), e.g. a
+ *   Comet Withdraw (3 topics, borrower = topic1 `src`); a topic0 outside the list or a wrong topic count is malformed.
  *
  * Invariants: only READ_ONLY_METHODS reach the RPC (assertReadOnlyMethod runs before every call, whatever client is
  * passed in); every log is checked (emitting contract, Borrow topic, market topic, clean onBehalf word, block inside the
@@ -77,8 +80,28 @@ function normalizeEvent(e) {
   const ok = e && typeof e === "object" && typeof e.byMarket === "boolean" && typeof e.positionFn?.data === "function"
     && typeof e.positionFn?.decode === "function" && typeof e.positionArgs === "function" && typeof e.debtOf === "function";
   if (!ok) throw new SafetyError("INVALID_INPUT", "event needs { topic0, byMarket, positionFn, positionArgs, debtOf }");
-  return { ...e, topic0: reqBytes32("event.topic0", e.topic0) };
+  if (e.shapes === undefined) return { ...e, topic0: reqBytes32("event.topic0", e.topic0) };
+  if (e.byMarket || !Array.isArray(e.shapes) || e.shapes.length < 1 || e.shapes.length > 8) {
+    throw new SafetyError("INVALID_INPUT", "event.shapes needs byMarket false and 1..8 { topic0, topicCount, borrowerTopic }");
+  }
+  const shapes = new Map();
+  e.shapes.forEach((s, i) => {
+    const t0 = reqBytes32(`event.shapes[${i}].topic0`, s?.topic0);
+    const topicCount = reqInt(`event.shapes[${i}].topicCount`, s?.topicCount, { min: 2, max: 4 });
+    const borrowerTopic = reqInt(`event.shapes[${i}].borrowerTopic`, s?.borrowerTopic, { min: 1, max: topicCount - 1 });
+    if (shapes.has(t0)) throw new SafetyError("INVALID_INPUT", "event.shapes lists a topic0 twice");
+    shapes.set(t0, Object.freeze({ topicCount, borrowerTopic }));
+  });
+  return { ...e, topic0: null, shapes };
 }
+const ONE_SHAPE = Object.freeze({ topicCount: 4, borrowerTopic: 2 }); // Morpho Borrow onBehalf, Aave v3 Borrow onBehalfOf
+/** The shape a log with this topic0 is read with, or null when the profile does not list it. */
+function shapeOf(event, topic0) {
+  if (event.shapes instanceof Map) return event.shapes.get(topic0) ?? null;
+  if (Array.isArray(event.shapes)) return normalizeEvent(event).shapes.get(topic0) ?? null;
+  return topic0 === event.topic0 ? ONE_SHAPE : null;
+}
+const logTopics = (event, marketId) => (event.byMarket ? [event.topic0, marketId] : event.shapes ? [[...event.shapes.keys()]] : [event.topic0]);
 
 export const MAX_CHUNK_BLOCKS = 10_000n;
 export const MIN_CHUNK_BLOCKS = 500n;
@@ -388,13 +411,16 @@ export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock, even
   if (log.removed === true) return null;
   if (typeof log.address !== "string" || log.address.toLowerCase() !== morpho) throw malformed("log was emitted by another contract");
   const t = log.topics;
-  if (!Array.isArray(t) || t.length !== 4) throw malformed("Borrow log needs 4 topics");
-  if (String(t[0]).toLowerCase() !== event.topic0) throw malformed("topic0 is not Borrow");
+  const shape = Array.isArray(t) ? shapeOf(event, String(t[0]).toLowerCase()) : null;
+  if (!Array.isArray(t)) throw malformed("Borrow log has no topics");
+  if (!shape) throw malformed("topic0 is not Borrow");
+  if (t.length !== shape.topicCount) throw malformed(`Borrow log needs ${shape.topicCount} topics`);
   if (event.byMarket && String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
-  if (typeof t[2] !== "string" || !ONBEHALF_WORD_RE.test(t[2])) throw malformed("onBehalf topic is not a clean address word");
+  const w = t[shape.borrowerTopic];
+  if (typeof w !== "string" || !ONBEHALF_WORD_RE.test(w)) throw malformed("onBehalf topic is not a clean address word");
   const blockNumber = quantityToBig(log.blockNumber, "log.blockNumber");
   if (blockNumber < fromBlock || blockNumber > toBlock) throw malformed("log block is outside the requested range");
-  return { borrower: `0x${t[2].slice(26)}`.toLowerCase(), blockNumber };
+  return { borrower: `0x${w.slice(26)}`.toLowerCase(), blockNumber };
 }
 
 /** Parsed Borrow logs -> canonical sightings (BigInt block -> Set(lower-case borrower)), the form quorumBorrowLogs compares. */
@@ -582,7 +608,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
 
   while (from <= head && res.chunks < cfg.maxChunksPerMarket) {
     const to = min(head, from + chunk - 1n);
-    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: cfg.event.byMarket ? [cfg.event.topic0, m.marketId] : [cfg.event.topic0] };
+    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: logTopics(cfg.event, m.marketId) };
     const parseAll = (logs, skipForeign) => {
       if (!Array.isArray(logs)) throw malformed("eth_getLogs did not return an array");
       // (quorum, #823: a log another contract emitted names no Morpho borrower on any provider; it is not a sighting)

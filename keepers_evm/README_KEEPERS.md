@@ -211,7 +211,7 @@ npm run watch:keepers
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
     accounts and sizes them (planner input + an oracle-marked plan, status only), but the per-asset swap pools and an
     Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
-    `compoundV3` has no discovery feed;
+    `compoundV3`: the discovery feed exists (W69 Compound v3 below, status only); no plan is built from it yet;
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
     capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
@@ -267,6 +267,36 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   recorded. `candidate.execution` is status only (no calldata). Only with `KEEPER_LIVE_ARMED=1` AND
   `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer, which re-simulates, caps, journals
   and submits it like every cascade plan (a chain not armed in the session is refused `CHAIN_NOT_ARMED`).
+
+## W69 Compound v3 (Comet) borrower discovery (Lane B, read-only)
+
+`compound_v3_borrower_scan.mjs`, behind `KEEPER_COMPOUND_V3_DISCOVERY=1` (default 0), for every Comet in Compound's
+`deployments/{mainnet,base,arbitrum}/*/roots.json` (comet @ f766f515): 6 on Ethereum, 5 on Base, 4 on Arbitrum. Each
+was checked on two public providers (same `baseToken()`, `numAssets()` and every `getAssetInfo(i)`), and its creation
+block by `eth_getCode` on two archive providers. The base token is re-checked every cycle (`COMET_WIRING_CHANGED`).
+
+- **Discovery:** the shared borrower index with a Comet event profile: `Withdraw` (borrower = `src`, topic1),
+  `Supply` (`dst`) and `AbsorbDebt` (`borrower`) in ONE `eth_getLogs` per range (topic0 OR-list, the indexer's new
+  `shapes` option), one index file per Comet (`compound_v3_borrowers_<chainId>_<comet>.json`), each range agreed by
+  >= 2 providers that confirm the pin, durable cursor, reorg re-read; zero-debt accounts are pruned by a pinned,
+  quorum-agreed `borrowBalanceOf`. Background only (at most one run per chain, one start a minute).
+  **Residual:** `transferBase` can open a borrow without any of these events (comet `CometWithExtendedAssetList.sol`
+  :866-901); such an account is found when it next withdraws, repays or is absorbed.
+- **Health scan, per cycle:** `openScanQuorum`, then ONE pinned multicall round per provider: per Comet
+  `baseToken()`, `baseTokenPriceFeed()`, `numAssets()`, `getAssetInfo(0..23)`; per indexed account `isLiquidatable` +
+  `borrowBalanceOf`. Only when some account is liquidatable, ONE more round reads `userCollateral(account, asset)` for
+  its Comet's assets.
+  Candidates: each Comet's largest debt first, round-robin over Comets (base units of two Comets are never compared),
+  at most 64 per chain.
+- **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement (`isLiquidatable`,
+  balances, collateral) or an unattested batch give that chain a code and no candidates. A reverted row is
+  `unreadable`; `isLiquidatable` true with zero debt is `inconsistent`; neither is ever a candidate.
+- **Settings:** `KEEPER_COMPOUND_V3_CHAINS` (default `1,8453,42161`), `KEEPER_COMPOUND_V3_RPC_URLS_<chainId>` (else the
+  Aave scan's `KEEPER_AAVE_V3_RPC_URLS_<chainId>`; >= 2 distinct providers or exit 2 before any I/O),
+  `KEEPER_COMPOUND_V3_START_BLOCK_<chainId>` (only later than each Comet's creation) and
+  `KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN` (default 32 ranges of 10,000 blocks per Comet per run; Arbitrum's backfill is
+  ~44k ranges for its oldest Comet, so raise it or set a later start block).
+- **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list; nothing is planned or signed.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 
