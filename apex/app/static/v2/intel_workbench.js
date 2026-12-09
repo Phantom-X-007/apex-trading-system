@@ -1,4 +1,4 @@
-/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v26.9.0).
+/* APEX Bloomberg Competitor Workstation — Institutional Multi-Vertical Intelligence Workbench (v26.10.0).
    Pure zero-dependency vanilla JS, 100% CSP 'self' compliant:
    - ZERO external URLs or network fetches
    - ZERO inline event handlers (delegated listeners wired in app.js / wire())
@@ -8,7 +8,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "26.9.0";
+  const VERSION = "26.10.0";
   const TOP_PROFIT_WAVE35C_WINNERS = Object.freeze([
     "SPOT_PERP_BASIS_CARRY_DN",
     "XYZ_WEEKEND_GAP_FADE_FILTERED",

@@ -56,6 +56,7 @@
 
 ## Open PRs & Owner Decisions (`2026-12-07`)
 
+- **Liquidation engine shadow tab:** Lane A carries the dashboard, ledger reader and adapter. Lane B carries the owner-only GET. The current GPT capture supplies screening and auction activity. Simulated P&L and matched coverage await producer evidence. See [the ledger contract](LIQUIDATION_SHADOW_LEDGER.md).
 - **Known owner-held PRs (verify live via `gh pr list` / PR tools):** `#720` (PR template), `#725` (local Fast Gate mirror), `#548` (W62 B14 disarmed provider wiring), `#551` (W62 B17 recorder schedule), `#684` / `#687` / `#698` / `#701` (v2.5 MEV keeper reseal candidates).
 - **Go-Live Blockers (Owner Action Required Before Arming):**
   1. **Sync main PC checkout & native wheel:** `git pull` root checkout before restarting any runner; run `python -m apex.rust_build` to refresh PyO3 wheel.

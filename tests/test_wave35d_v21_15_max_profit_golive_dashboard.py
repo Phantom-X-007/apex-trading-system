@@ -309,7 +309,7 @@ process.stdout.write(JSON.stringify(out));
         check=True,
     )
     out = json.loads(res.stdout)
-    assert out["version"] == "26.9.0"
+    assert out["version"] == "26.10.0"
     assert out["tabs"] == EXPECTED_LIVE_TRACK_TABS
 
     # 1. Zero-Collateral Rollout
@@ -627,11 +627,11 @@ def test_playwright_v21_15_desktop_mobile_svg_tabs_filters_and_viewer_isolation(
 
 # ------------------------------------------------------------------ 5. Version, SW Shell, Strict CSP 'self', JS Syntax & Security Audit
 def test_v21_15_version_sw_csp_js_syntax_and_security_audit():
-    assert V.VERSION == "26.9.0"
-    assert V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.0"
+    assert V.SHELL == "apex-shell-v26-10"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.9.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.10.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.10.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
         text = path.read_text(encoding="utf-8")

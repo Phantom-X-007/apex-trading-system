@@ -4,5 +4,5 @@ Kept separate from `apex/app/server.py` (Lane B auth/RBAC) so routine UI/PWA
 version bumps stay cleanly in Lane A without touching security-critical code.
 """
 
-VERSION = "26.9.0"
-SHELL = "apex-shell-v26-9"
+VERSION = "26.10.0"
+SHELL = "apex-shell-v26-10"

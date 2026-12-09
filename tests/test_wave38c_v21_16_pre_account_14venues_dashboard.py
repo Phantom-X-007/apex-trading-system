@@ -445,7 +445,7 @@ process.stdout.write(JSON.stringify(out));
         check=True,
     )
     out = json.loads(res.stdout)
-    assert out["version"] == "26.9.0"
+    assert out["version"] == "26.10.0"
     assert out["tabs"] == EXPECTED_14_LIVE_TRACK_TABS
 
     # 1. Dual-Meter Banner
@@ -756,11 +756,11 @@ def test_playwright_v21_16_desktop_mobile_dual_meter_14venues_and_viewer_isolati
 
 # ------------------------------------------------------------------ 5. Version, SW, Mnemonics, CSP 'self' & Security Audit
 def test_v21_16_version_sw_mnemonics_csp_and_security_audit():
-    assert V.VERSION == "26.9.0"
-    assert V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.0"
+    assert V.SHELL == "apex-shell-v26-10"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.9.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.10.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.10.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     app_js = (V2 / "app.js").read_text(encoding="utf-8")
     assert 'mnemonic: "VENUES14"' in app_js

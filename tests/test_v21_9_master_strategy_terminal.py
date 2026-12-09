@@ -423,11 +423,11 @@ def test_refresh_sample_cli_and_data_loader_roundtrip(tmp_path):
 
 # ------------------------------------------------------------------ 5. Version Sync, CSP 'self', JS Syntax
 def test_version_sync_csp_self_and_js_syntax():
-    assert V.VERSION == "26.9.0"
-    assert V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.0"
+    assert V.SHELL == "apex-shell-v26-10"
     assert f'const SHELL = "{V.SHELL}";' in SW_JS.read_text(encoding="utf-8")
-    assert 'const VERSION = "26.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.9.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.10.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.10.0"' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
 
     for path in (V2 / "intel_workbench.js", V2 / "app.css", V2 / "index.html", SW_JS):
         text = path.read_text(encoding="utf-8")
@@ -587,7 +587,7 @@ def test_master_desks_board_ui_render_fallback_cmdk_and_xss(tmp_path, full_sampl
         capture_output=True, text=True, encoding="utf-8", timeout=60, check=True,
     )
     out = json.loads(proc.stdout)
-    assert out["version"] == "26.9.0"
+    assert out["version"] == "26.10.0"
 
     # Live feed-backed render
     live_html = out["liveHtml"]
