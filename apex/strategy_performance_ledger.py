@@ -229,10 +229,6 @@ class LedgerError(ValueError):
 # ---------------------------------------------------------------------------
 
 
-def _is_num(value: Any) -> bool:
-    return isinstance(value, (Decimal, int)) and not isinstance(value, bool)
-
-
 def _dec(value: Any, *, lo: Optional[Decimal] = None, hi: Optional[Decimal] = None) -> Optional[Decimal]:
     """Parse a Decimal/int/str into a finite bounded Decimal, else None (never raises)."""
     if isinstance(value, bool) or value is None:
