@@ -1,0 +1,320 @@
+// W69 free-provider hardening (lane-b, stacked on #830). Offline only: every provider below is a fixture fetch that
+// replays the error shapes measured on 2026-12-09 against free public endpoints:
+// - Tenderly Base: HTTP 200 -32602 "invalid params" above 1,001 blocks;
+// - drpc: HTTP 400 code 35 "ranges over 100 blocks are not supported on free plan";
+// - publicnode: HTTP 403 -32602 "Archive requests require a personal token";
+// - mevblocker and Tenderly: HTTP 429, with and without Retry-After.
+// The real makeRpc / makeFailoverRpc transport sits on top. Each case must end with 2 providers agreeing over the whole
+// range, never with one provider's word.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+
+import * as A from "../../aave_v3_borrower_scan.mjs";
+import { borrowersForMarket, loadBorrowerIndex, isRangeLimitError } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
+import * as S from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
+
+const { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, makeRpc, openScanQuorum, toQuantity } = S;
+const WAD = 10n ** 18n;
+const addr = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
+const word = (a) => `0x${"0".repeat(24)}${a.slice(2)}`;
+const NOW_MS = 1_800_000_000_000;
+const NOW_S = BigInt(NOW_MS / 1000);
+const CHAIN = 8453;
+const D = A.AAVE_V3_DEPLOYMENTS[CHAIN];
+const START = D.startBlock + 1_000_000n;
+const HEAD = START + 9_999n; // exactly one 10,000-block index chunk
+const BORROWERS = Array.from({ length: 40 }, (_, i) => ({ who: addr(0x2000 + i), block: START + BigInt(i) * 250n + 7n }));
+const HEALTHY = [30_000n * 10n ** 8n, 10_000n * 10n ** 8n, 0n, 8_000n, 7_500n, 2n * WAD];
+const MC3_VIEWS = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [defineFn(sig, [], ["uint256"]).selector.toLowerCase(), sig]));
+const URL_OF = {
+  tenderly: "https://base.gateway.tenderly.co", publicnode: "https://base-rpc.publicnode.com", drpc: "https://base.drpc.org",
+  alpha: "https://rpc.alpha.invalid/k", beta: "https://rpc.beta.invalid/k",
+};
+
+const tmp = [];
+after(() => tmp.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
+const tmpDir = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "w69-free-rpc-"));
+  tmp.push(d);
+  return d;
+};
+
+/**
+ * One provider behind HTTP. `cap` is its widest eth_getLogs span. Above it, the measured `capReply` comes back:
+ * "tenderly" (HTTP 200 -32602), "drpc" (HTTP 400 code 35) or "blast" (HTTP 400 -32600). `archiveAll` answers every
+ * eth_getLogs with publicnode's HTTP 403 archive refusal. `on429(req, n)` returns null or { retryAfter }, giving a 429
+ * on the n-th request of that method. `dropFrom` makes this provider omit the Borrow logs at or after that block.
+ */
+function provider(name, { cap = null, capReply = "tenderly", archiveAll = false, on429 = null, dropFrom = null, chainId = CHAIN } = {}) {
+  const p = { name, url: URL_OF[name], requests: [], logSpans: [], perMethod: {}, inFlight: 0, peakCalls: 0, sentUrls: [] };
+  const hashAt = (b) => `0x${b.toString(16).padStart(64, "0")}`;
+  const tsOf = (b) => NOW_S - (HEAD - b) * 2n;
+  const err = (status, id, code, message) => ({ status, body: { jsonrpc: "2.0", id, error: { code, message } } });
+  p.handle = async (req) => {
+    const { id, method, params } = req;
+    p.requests.push(method);
+    const n = (p.perMethod[method] = (p.perMethod[method] ?? 0) + 1);
+    const limited = on429?.(req, n);
+    if (limited) return { status: 429, body: { jsonrpc: "2.0", id, error: { code: -32011, message: "request limit reached" } }, headers: limited.retryAfter === undefined ? {} : { "retry-after": String(limited.retryAfter) } };
+    const ok = (result) => ({ status: 200, body: { jsonrpc: "2.0", id, result } });
+    if (method === "eth_chainId") return ok(toQuantity(BigInt(chainId)));
+    if (method === "eth_getBlockByNumber") {
+      const b = params[0] === "latest" ? HEAD : BigInt(params[0]);
+      return ok(b > HEAD ? null : { number: toQuantity(b), hash: hashAt(b), timestamp: toQuantity(tsOf(b)), baseFeePerGas: "0x7" });
+    }
+    if (method === "eth_getLogs") {
+      const f = params[0];
+      const from = BigInt(f.fromBlock);
+      const to = BigInt(f.toBlock);
+      p.logSpans.push(Number(to - from + 1n));
+      if (archiveAll) return err(403, id, -32602, "Archive requests require a personal token");
+      if (cap !== null && to - from + 1n > BigInt(cap)) {
+        if (capReply === "tenderly") return err(200, id, -32602, "invalid params");
+        if (capReply === "drpc") return err(400, id, 35, `ranges over ${cap} blocks are not supported on free plan`);
+        return err(400, id, -32600, `eth_getLogs is limited to up to a ${cap} block range`);
+      }
+      const logs = BORROWERS.filter((e) => e.block >= from && e.block <= to && (dropFrom === null || e.block < dropFrom))
+        .map((e) => ({ address: D.pool, topics: [A.AAVE_V3_BORROW_TOPIC0, word(addr(0xaaa1)), word(e.who), word(addr(0))], blockNumber: toQuantity(e.block), data: "0x" }));
+      return ok(logs);
+    }
+    if (method === "eth_call") {
+      p.peakCalls = Math.max(p.peakCalls, ++p.inFlight);
+      await new Promise((r) => setTimeout(r, 3));
+      p.inFlight--;
+      const at = BigInt(params[1]?.blockHash ?? "0x0");
+      if (at < HEAD - 5n || at > HEAD) return err(200, id, -32000, "header not found");
+      const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
+      return ok(abiEncode(FN_AGGREGATE3.outTypes, [calls.map(([target, , cd]) => {
+        const view = String(target).toLowerCase() === MULTICALL3_ADDRESS ? MC3_VIEWS.get(cd.slice(0, 10).toLowerCase()) : null;
+        if (view) return [true, abiEncode(["uint256"], [view === "getChainId()" ? BigInt(chainId) : view === "getBlockNumber()" ? at : view === "getBasefee()" ? 7n : tsOf(at)])];
+        return [true, abiEncode(["uint256", "uint256", "uint256", "uint256", "uint256", "uint256"], HEALTHY)];
+      })]));
+    }
+    return err(200, id, -32601, `unexpected ${method}`);
+  };
+  return p;
+}
+/** fetch over the fixture providers, matched by host. Records the exact URL each request was sent to. */
+function fetchOver(providers) {
+  return async (url, init) => {
+    const p = providers.find((x) => new URL(x.url).host === new URL(url).host);
+    p.sentUrls.push(url);
+    const r = await p.handle(JSON.parse(init.body));
+    return new Response(JSON.stringify(r.body), { status: r.status, headers: { "content-type": "application/json", ...(r.headers ?? {}) } });
+  };
+}
+function harness(providers, { urls = providers.map((p) => p.url) } = {}) {
+  const waits = [];
+  const opts = { fetchImpl: fetchOver(providers), retries: 0, sleepImpl: async (ms) => void waits.push(ms), random: () => 0.5 };
+  return { waits, opts, rpc: A.aaveV3Rpc(urls, CHAIN, opts) };
+}
+/** The Aave discovery source over `providers`, from START; two cycles (index, then scan). */
+async function aaveTwoCycles(providers, { urls } = {}) {
+  const { waits, rpc } = harness(providers, { urls });
+  const dir = tmpDir();
+  const env = { KEEPER_AAVE_V3_DISCOVERY: "1", KEEPER_AAVE_V3_CHAINS: String(CHAIN), KEEPER_AAVE_V3_RPC_URLS_8453: "x", KEEPER_AAVE_V3_START_BLOCK_8453: String(START), KEEPER_AAVE_V3_INDEX_EVERY_S: "1" };
+  const src = A.createAaveV3DiscoverySource(A.aaveV3DiscoveryConfig(env, { stateDir: dir, rpcFactory: () => rpc }));
+  await src({ nowMs: NOW_MS });
+  await src.indexing();
+  const second = (await src({ nowMs: NOW_MS + 1_000 })).chains[0];
+  await src.indexing();
+  const file = path.join(dir, `aave_v3_borrowers_${CHAIN}.json`);
+  const stored = fs.existsSync(file) ? borrowersForMarket(loadBorrowerIndex(file, { chainId: CHAIN, morpho: D.pool }), A.ALL_RESERVES_MARKET) : [];
+  return { second, stored, waits };
+}
+const ALL = BORROWERS.map((b) => b.who).sort();
+
+describe("W69 free RPC: per-provider eth_getLogs paging inside the client", () => {
+  it("measured defaults by host; a #maxLogRange fragment overrides per URL and is never sent", async () => {
+    assert.equal(S.maxLogRangeFor("https://base.gateway.tenderly.co"), 1_000);
+    assert.equal(S.maxLogRangeFor("https://base.drpc.org"), 100);
+    assert.equal(S.maxLogRangeFor("https://arbitrum.drpc.org"), 100);
+    assert.equal(S.maxLogRangeFor("https://base-mainnet.public.blastapi.io"), 10);
+    assert.equal(S.maxLogRangeFor("https://ethereum-rpc.publicnode.com"), 3_000);
+    assert.equal(S.maxLogRangeFor("https://base-rpc.publicnode.com"), null, "measured >= 50,000: not paged");
+    assert.equal(S.maxLogRangeFor("https://arb1.arbitrum.io/rpc"), null);
+    assert.equal(S.maxLogRangeFor("https://rpc.alpha.invalid/k#maxLogRange=250"), 250);
+    assert.equal(S.maxLogRangeFor("https://base.gateway.tenderly.co#maxLogRange=500"), 500, "the fragment wins over the default");
+    for (const bad of ["#maxLogRange=9", "#maxLogRange=abc", "#maxLogRange="]) assert.throws(() => makeRpc(`https://rpc.alpha.invalid/k${bad}`), /RPC_URL_INVALID/);
+    const alpha = provider("alpha", { cap: 250, capReply: "drpc" });
+    const rpc = makeRpc(`${URL_OF.alpha}#maxLogRange=250`, { fetchImpl: fetchOver([alpha]), retries: 0 });
+    const logs = await rpc.call("eth_getLogs", [{ address: D.pool, topics: [A.AAVE_V3_BORROW_TOPIC0], fromBlock: toQuantity(START), toBlock: toQuantity(START + 999n) }]);
+    assert.equal(logs.length, 4);
+    assert.deepEqual(alpha.logSpans, [250, 250, 250, 250], "4 sequential pages, none above the cap");
+    assert.ok(alpha.sentUrls.every((u) => u === URL_OF.alpha), "the fragment is configuration, never on the wire");
+    assert.match(rpc.redacted, /^https:\/\/rpc\.alpha\.invalid\/\*\*\*$/);
+  });
+
+  it("Tenderly -32602 at 1,001 blocks (Base: Tenderly + publicnode): pages of 1,000, both agree, index complete, borrowers scanned", async () => {
+    const t = provider("tenderly", { cap: 1_001, capReply: "tenderly" });
+    const pn = provider("publicnode");
+    const { second, stored } = await aaveTwoCycles([t, pn]);
+    assert.equal(second.index.status, "OK", second.index.error);
+    assert.equal(second.index.complete, true);
+    assert.deepEqual(stored, ALL, "every Borrow log of the 10,000-block chunk, agreed by both providers");
+    assert.equal(second.status, "OK", second.error);
+    assert.equal(second.scanned, 40);
+    assert.ok(t.logSpans.every((s) => s <= 1_000), `Tenderly was asked ${t.logSpans}`);
+    assert.deepEqual(t.logSpans.slice(0, 10), new Array(10).fill(1_000), "10 pages, no refused request (then the reorg re-read)");
+    assert.equal(pn.logSpans[0], 10_000, "publicnode is not paged");
+  });
+
+  it("an unlisted provider that answers Tenderly's -32602 learns its page by halving (only for eth_getLogs), then keeps it", async () => {
+    const a = provider("alpha", { cap: 1_001, capReply: "tenderly" });
+    const rpc = makeRpc(URL_OF.alpha, { fetchImpl: fetchOver([a]), retries: 0 });
+    const filter = (from, to) => [{ address: D.pool, topics: [A.AAVE_V3_BORROW_TOPIC0], fromBlock: toQuantity(from), toBlock: toQuantity(to) }];
+    assert.equal((await rpc.call("eth_getLogs", filter(START, HEAD))).length, 40);
+    assert.deepEqual(a.logSpans.slice(0, 5), [10_000, 5_000, 2_500, 1_250, 625], "halved until answered");
+    a.logSpans = [];
+    assert.equal((await rpc.call("eth_getLogs", filter(START, START + 1_249n))).length, 5);
+    assert.deepEqual(a.logSpans, [625, 625], "the learned page is kept: no refused request");
+    // the same -32602 from eth_call is the call's own answer: thrown as is, never paged or retried
+    const b = provider("beta");
+    b.handle = async (req) => (b.requests.push(req.method), { status: 200, body: { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "invalid params" } } });
+    const one = makeRpc(URL_OF.beta, { fetchImpl: fetchOver([b]), retries: 0 });
+    await assert.rejects(one.call("eth_call", [{ to: D.pool, data: "0x" }, toQuantity(HEAD)]), (e) => e instanceof S.RpcAnswerError && e.code === -32602);
+    assert.equal(b.requests.length, 1);
+  });
+
+  it("drpc HTTP 400 above 100 blocks: the JSON body is read and classified; drpc is paged (100) and agrees with Tenderly (1,000)", async () => {
+    const t = provider("tenderly", { cap: 1_001 });
+    const dr = provider("drpc", { cap: 100, capReply: "drpc" });
+    const { second, stored } = await aaveTwoCycles([t, dr]);
+    assert.equal(second.index.status, "OK", second.index.error);
+    assert.deepEqual(stored, ALL);
+    assert.deepEqual(dr.logSpans.slice(0, 100), new Array(100).fill(100), "100 sequential pages of 100 blocks");
+    assert.ok(dr.logSpans.every((s) => s <= 100), "never asked above its cap (the reorg re-read included)");
+    // the classified reply itself (the shape an unpaged client meets)
+    const raw = makeRpc(URL_OF.alpha, { fetchImpl: fetchOver([provider("alpha", { cap: 100, capReply: "drpc" })]), retries: 0, maxLogRange: null });
+    const e = await raw.call("eth_getLogs", [{ fromBlock: "0x0", toBlock: "0x63" }]).then(() => null, (x) => x);
+    assert.equal(e, null, "100 blocks: answered");
+    const refused = await makeRpc(URL_OF.alpha, { fetchImpl: async (u, i) => new Response(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(i.body).id, error: { code: 35, message: "ranges over 100 blocks are not supported on free plan" } }), { status: 400 }), retries: 3 })
+      .call("eth_blockNumber", []).then(() => null, (x) => x);
+    assert.equal(refused.httpStatus, 400);
+    assert.deepEqual(refused.rpcError, { code: 35, message: "ranges over 100 blocks are not supported on free plan" });
+    assert.equal(isRangeLimitError(refused), true);
+    assert.equal(isRangeLimitError(new S.RpcTransportError("RPC HTTP 400 from https://rpc.example", { network: false })), false, "a bare 400 is still no answer");
+  });
+
+  it("publicnode HTTP 403 archive refusal: ARCHIVE_UNAVAILABLE, asked once, no answer (never a range limit); arb1 + Tenderly still agree", async () => {
+    const pn = provider("publicnode", { archiveAll: true });
+    const rpc = makeRpc(URL_OF.publicnode, { fetchImpl: fetchOver([pn]), retries: 2 });
+    const e = await rpc.call("eth_getLogs", [{ fromBlock: toQuantity(START), toBlock: toQuantity(START + 99n) }]).then(() => null, (x) => x);
+    assert.equal(e.code, "ARCHIVE_UNAVAILABLE");
+    assert.match(e.message, /HTTP 403 from https:\/\/base-rpc\.publicnode\.com \(ARCHIVE_UNAVAILABLE/);
+    assert.equal(isRangeLimitError(e), false);
+    assert.equal(pn.logSpans.length, 1, "a definite refusal is never re-sent");
+    // three providers, the third refuses every eth_getLogs: the other two agree and the index completes
+    const { second, stored } = await aaveTwoCycles([provider("alpha"), provider("beta"), provider("publicnode", { archiveAll: true })]);
+    assert.equal(second.index.status, "OK", second.index.error);
+    assert.deepEqual(stored, ALL);
+  });
+
+  it("agreement is still enforced across pages: one provider omits the logs of its last pages -> DISCOVERY_BEHIND, nothing indexed", async () => {
+    const t = provider("tenderly", { cap: 1_001, dropFrom: START + 8_000n });
+    const { second, stored } = await aaveTwoCycles([t, provider("publicnode")]);
+    assert.equal(second.index.status, "DISCOVERY_BEHIND");
+    assert.match(second.index.error, /disagree/);
+    assert.equal(second.index.lastIndexedBlock, null);
+    assert.deepEqual(stored, []);
+  });
+
+  it("floor + paging never stalls: a provider capped at 50 blocks (unlisted, below the 500-block floor) is paged; index OK", async () => {
+    const a = provider("alpha", { cap: 50, capReply: "drpc" });
+    const { second, stored } = await aaveTwoCycles([a, provider("beta")]);
+    assert.equal(second.index.status, "OK", second.index.error);
+    assert.notEqual(second.index.status, "RANGE_LIMIT_AT_FLOOR");
+    assert.deepEqual(stored, ALL);
+    assert.ok(Math.max(...a.logSpans.slice(-10)) <= 50);
+  });
+
+  it("memory is bounded: at most MAX_LOG_PAGES pages per call (else a range limit the indexer halves), and all pages within one reply cap", async () => {
+    assert.equal(S.MAX_LOG_PAGES, 128);
+    // blastapi's 10 blocks: 10,000 blocks would be 1,000 pages -> RPC_LOG_PAGES_EXCEEDED before any request; the index
+    // halves to 1,250 blocks (125 pages) and completes
+    const bl = provider("alpha", { cap: 10, capReply: "blast" });
+    const { second, stored } = await aaveTwoCycles([bl, provider("beta")], { urls: [`${URL_OF.alpha}#maxLogRange=10`, URL_OF.beta] });
+    assert.equal(second.index.status, "OK", second.index.error);
+    assert.deepEqual(stored.length, 40);
+    assert.ok(bl.logSpans.every((s) => s <= 10));
+    // the pages of one call together over the byte cap: RPC_RESPONSE_TOO_LARGE (a range limit), never an unbounded join
+    const rpc = makeRpc(`${URL_OF.alpha}#maxLogRange=250`, { fetchImpl: fetchOver([provider("alpha")]), retries: 0, maxResponseBytes: 1_500 });
+    const e = await rpc.call("eth_getLogs", [{ fromBlock: toQuantity(START), toBlock: toQuantity(HEAD) }]).then(() => null, (x) => x);
+    assert.equal(e.code, "RPC_RESPONSE_TOO_LARGE");
+    assert.equal(isRangeLimitError(e), true);
+    assert.equal(isRangeLimitError(new S.RpcAnswerError("block range extends beyond current head block", -32000)), false, "a lagging provider is no answer");
+  });
+});
+
+describe("W69 free RPC: HTTP 429 backoff on pinned reads; health-round concurrency", () => {
+  const pinnedCall = (rpc) => rpc.call("eth_call", [{ to: MULTICALL3_ADDRESS, data: "0x" }, { blockHash: `0x${HEAD.toString(16).padStart(64, "0")}`, requireCanonical: true }]);
+  const answering = () => async (url, init) => new Response(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: "0x" }), { status: 200 });
+  const limitedThen = (n, headers = {}) => {
+    let k = 0;
+    const ok = answering();
+    return async (u, init) => (++k <= n ? new Response("{}", { status: 429, headers }) : ok(u, init));
+  };
+  const client = (fetchImpl, waits, extra = {}) => makeRpc("https://rpc.mevblocker.io", { fetchImpl, retries: 1, sleepImpl: async (ms) => void waits.push(ms), random: () => 0.5, ...extra });
+
+  it("no Retry-After: exponential waits with jitter, then the answer", async () => {
+    const waits = [];
+    assert.equal(await pinnedCall(client(limitedThen(6), waits)), "0x");
+    assert.deepEqual(waits, [375, 750, 1_500, 3_000, 6_000, 8_000], "500 ms doubling, equal jitter at random() = 0.5, capped at 8 s");
+  });
+
+  it("Retry-After is respected (never sooner); one longer than the budget's wait cap gives up at once", async () => {
+    const waits = [];
+    assert.equal(await pinnedCall(client(limitedThen(1, { "retry-after": "1" }), waits)), "0x");
+    assert.deepEqual(waits, [1_000]);
+    const w2 = [];
+    const e = await pinnedCall(client(limitedThen(1, { "retry-after": "30" }), w2)).then(() => null, (x) => x);
+    assert.equal(e.code, "RPC_RATE_LIMITED");
+    assert.deepEqual(w2, [], "Retry-After 30 s: no early retry");
+  });
+
+  it("after the budget: RPC_RATE_LIMITED naming the provider; an unpinned read keeps the old single quick retry", async () => {
+    const waits = [];
+    const e = await pinnedCall(client(limitedThen(99), waits)).then(() => null, (x) => x);
+    assert.equal(e.code, "RPC_RATE_LIMITED");
+    assert.match(e.message, /HTTP 429 from https:\/\/rpc\.mevblocker\.io \(RPC_RATE_LIMITED after 6 backoff retries\)/);
+    assert.equal(waits.length, 6, "bounded: 6 waits, under 20 s in all");
+    assert.ok(waits.reduce((x, y) => x + y, 0) <= 20_000);
+    const w2 = [];
+    const latest = client(limitedThen(99), w2).call("eth_getBlockByNumber", ["latest", false]);
+    await assert.rejects(latest, /HTTP 429/);
+    assert.deepEqual(w2, [150], "unpinned: retries=1 after retryDelayMs, no backoff");
+  });
+
+  it("health round: a provider that 429s twice per batch still agrees; a persistent 429 is SCAN_QUORUM_UNMET (no answer), never a mismatch; <= 3 batches in flight", async () => {
+    const items = Array.from({ length: 146 * 8 }, (_, i) => ({ target: D.pool, fn: A.GET_USER_ACCOUNT_DATA_FN, args: [addr(0x9000 + i)] }));
+    const seen = new Map(); // each batch (its own calldata) is refused twice, whatever the interleaving
+    const twice = provider("alpha", {
+      on429: (req) => {
+        if (req.method !== "eth_call") return null;
+        const k = req.params[0].data;
+        seen.set(k, (seen.get(k) ?? 0) + 1);
+        return seen.get(k) <= 2 ? {} : null;
+      },
+    });
+    const beta = provider("beta");
+    const { rpc, waits } = harness([twice, beta]);
+    const q = await openScanQuorum(rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS: 30 });
+    const rows = await q.callMany(items);
+    assert.equal(rows.length, items.length);
+    assert.ok(rows.every((r) => r.ok));
+    assert.ok(waits.length >= 16, `backoff waits ${waits.length}`);
+    assert.ok(waits.every((w) => w <= 8_000));
+    assert.equal(S.SCAN_QUORUM_CONCURRENCY, 3);
+    assert.ok(beta.peakCalls <= 3 && beta.peakCalls >= 2, `peak in flight ${beta.peakCalls}`);
+    const always = provider("alpha", { on429: (req) => (req.method === "eth_call" ? {} : null) });
+    const h2 = harness([always, provider("beta")]);
+    const q2 = await openScanQuorum(h2.rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS: 30 });
+    const e = await q2.callMany(items).then(() => null, (x) => x);
+    assert.equal(e.code, "SCAN_QUORUM_UNMET");
+    assert.match(e.message, /1 distinct provider\(s\) answered/);
+    assert.match(e.message, /rpc\.alpha\.invalid/);
+  });
+});

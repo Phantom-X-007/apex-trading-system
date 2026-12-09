@@ -572,48 +572,207 @@ export async function readBodyCapped(res, cap) {
   return text + dec.decode();
 }
 
-export function makeRpc(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000, retries = 1, retryDelayMs = 150, maxResponseBytes = null } = {}) {
+// W69 free-provider hardening (stacked on #830). Measured 2026-12-09 with read-only probes of free endpoints: the widest
+// eth_getLogs span (inclusive blocks) each one serves. Wider ranges are refused: Tenderly Base with HTTP 200 -32602
+// "invalid params" above 1,001; drpc with HTTP 400 code 35 above 100; blastapi with HTTP 400 -32600 above 10;
+// publicnode Ethereum serves 3,000 near the head; flashbots serves 2,000. A ".host" key matches every subdomain. A
+// "#maxLogRange=N" URL fragment (N >= MIN_LOG_PAGE_BLOCKS) overrides the default for that one URL and is never sent.
+// An unlisted endpoint is not paged until it answers with a range limit; makeRpc then halves its own page.
+export const LOG_RANGE_DEFAULTS = Object.freeze([
+  ["base.gateway.tenderly.co", 1_000], ["ethereum-rpc.publicnode.com", 3_000], ["rpc.flashbots.net", 2_000], [".drpc.org", 100], [".public.blastapi.io", 10],
+]);
+export const MIN_LOG_PAGE_BLOCKS = 10;
+/** Pages one eth_getLogs may take on one endpoint. More is RPC_LOG_PAGES_EXCEEDED, a range limit: the caller halves. */
+export const MAX_LOG_PAGES = 128;
+export function maxLogRangeFor(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  const frag = /^#(?:.*&)?maxLogRange=([^&]*)/.exec(u.hash);
+  if (frag) {
+    if (!/^\d{1,9}$/.test(frag[1]) || Number(frag[1]) < MIN_LOG_PAGE_BLOCKS) throw new SafetyError("RPC_URL_INVALID", `#maxLogRange must be an integer >= ${MIN_LOG_PAGE_BLOCKS}`);
+    return Number(frag[1]);
+  }
+  const host = u.hostname.toLowerCase();
+  return LOG_RANGE_DEFAULTS.find(([k]) => (k.startsWith(".") ? host.endsWith(k) : host === k))?.[1] ?? null;
+}
+const LOG_RANGE_LIMIT_RE = new RegExp(
+  [
+    "block range", "range (?:is )?too (?:large|wide|big)", "too (?:large|wide) (?:a )?(?:block )?range",
+    "too many (?:blocks|results|logs)", "more than \\d[\\d,]* (?:results|logs|blocks)", "response size",
+    "(?:limit|limited) (?:to|exceeded)", "exceed(?:s|ed)? (?:the )?(?:max|maximum|limit)", "max(?:imum)? (?:block )?range",
+    "query timeout", "logs? limit", "ranges? over \\d[\\d,]* blocks",
+  ].join("|"),
+  "i",
+);
+const BEYOND_HEAD_RE = /beyond (?:the )?(?:current )?head/i;
+const ARCHIVE_RE = /archive requests? require|requires? a personal token/i;
+const ERROR_BODY_BYTES = 64 * 1024;
+/**
+ * True when an eth_getLogs failure says the range or its reply is too large. That covers:
+ * - RPC_RESPONSE_TOO_LARGE and RPC_LOG_PAGES_EXCEEDED;
+ * - a JSON-RPC error with code -32005 or a range-limit message, whether it came in an HTTP 200 or was read from a 4xx
+ *   body (drpc 400 "ranges over 100 blocks", blastapi 400 "up to a 10 block range");
+ * - Tenderly's bare -32602 "invalid params" (only checked for eth_getLogs, where it is the 1,001-block cap);
+ * - HTTP 413.
+ * "Block range extends beyond current head block" comes from a lagging provider and counts as no answer. Anything else
+ * is also no answer, never a range limit.
+ */
+export function isLogRangeLimitError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.code === "RPC_RESPONSE_TOO_LARGE" || err.code === "RPC_LOG_PAGES_EXCEEDED" || err.httpStatus === 413) return true;
+  const answer = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport) ? err : err.rpcError;
+  if (answer) {
+    const msg = String(answer.message ?? "");
+    if (BEYOND_HEAD_RE.test(msg)) return false;
+    return Number(answer.code) === -32005 || LOG_RANGE_LIMIT_RE.test(msg) || (Number(answer.code) === -32602 && /^invalid params\.?$/i.test(msg.trim()));
+  }
+  return Boolean(err.transport || err.code === "RPC_ALL_ENDPOINTS_FAILED") && /\bHTTP 413\b/.test(String(err.message ?? ""));
+}
+function retryAfterMs(v, nowMs) {
+  const s = String(v ?? "").trim();
+  if (/^\d{1,7}$/.test(s)) return Number(s) * 1000;
+  const t = s ? Date.parse(s) : NaN;
+  return Number.isFinite(t) ? Math.max(0, t - nowMs) : null;
+}
+
+/**
+ * W69 hardening. On HTTP 429, a read whose answer is fixed (isPinnedRead, or eth_getLogs over a hex range) is asked
+ * again up to rateLimitRetries times. Each wait is exponential with jitter, capped at rateLimitMaxDelayMs, and never
+ * shorter than Retry-After. The defaults (6 retries, 500 ms base, 8 s cap: under 20 s per read) are the budget that kept
+ * Morpho Ethereum health rounds answered on a live free mevblocker under load (2026-12-10: 3 retries / 2 s still left
+ * 7 of 8 rounds SCAN_QUORUM_UNMET). When Retry-After asks for longer than the cap, or the budget is spent, the read
+ * fails with RPC_RATE_LIMITED: that endpoint gives no answer this round. Any other 429 is retried as before.
+ * On any other 4xx, the JSON-RPC error body is read under a 64 KiB cap and kept as `rpcError`. That reply is final and
+ * never re-sent. publicnode's 403 "Archive requests require a personal token" is tagged ARCHIVE_UNAVAILABLE: this URL
+ * cannot serve that range, which is no answer, not an outage.
+ */
+export function makeRpc(url, {
+  fetchImpl = globalThis.fetch, timeoutMs = 8000, retries = 1, retryDelayMs = 150, maxResponseBytes = null, maxLogRange,
+  rateLimitRetries = 6, rateLimitBaseMs = 500, rateLimitMaxDelayMs = 8_000, sleepImpl = sleep, random = Math.random, now = Date.now,
+} = {}) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new SafetyError("RPC_URL_INVALID", "RPC URL must be http(s)");
   if (typeof fetchImpl !== "function") throw new SafetyError("RPC_NO_FETCH", "no fetch implementation");
   if (maxResponseBytes !== null && !(Number.isSafeInteger(maxResponseBytes) && maxResponseBytes > 0)) {
     throw new SafetyError("INVALID_INPUT", "maxResponseBytes must be null or a positive safe integer");
   }
+  const logRange = maxLogRange === undefined ? maxLogRangeFor(url) : maxLogRange;
+  if (logRange !== null && !(Number.isSafeInteger(logRange) && logRange >= MIN_LOG_PAGE_BLOCKS)) throw new SafetyError("INVALID_INPUT", `maxLogRange must be null or an integer >= ${MIN_LOG_PAGE_BLOCKS}`);
+  reqInt("rateLimitRetries", rateLimitRetries, { min: 0, max: 10 });
+  const target = url.split("#")[0]; // the "#maxLogRange" fragment is configuration, never sent
   const redacted = redactUrl(url);
   let nextId = 1;
-  async function post(body) {
+  let learned = null; // a smaller log page this endpoint proved it needs (kept only after such a page was answered)
+  async function httpError(res) {
+    const status = res?.status ?? "?";
+    let rpcError = null;
+    if (res && status >= 400 && status < 500 && status !== 429) {
+      try {
+        const er = JSON.parse(await readBodyCapped(res, ERROR_BODY_BYTES))?.error;
+        if (er && typeof er === "object") rpcError = { code: er.code, message: String(er.message ?? "").slice(0, 200) };
+      } catch {
+        /* no JSON-RPC error body: a bare HTTP failure, as before */
+      }
+    }
+    const archive = rpcError !== null && ARCHIVE_RE.test(rpcError.message);
+    const why = rpcError ? ` (${archive ? "ARCHIVE_UNAVAILABLE " : ""}${rpcError.code} ${rpcError.message})` : "";
+    const e = Object.assign(new RpcTransportError(`RPC HTTP ${status} from ${redacted}${why}`, { network: !res || status >= 500 || status === 429 }), { httpStatus: status });
+    return rpcError ? Object.assign(e, { rpcError, final: true }, archive ? { code: "ARCHIVE_UNAVAILABLE" } : {}) : e;
+  }
+  async function post(body, backoff) {
     let last;
+    let limited = 0;
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
-        const res = await fetchImpl(url, {
+        const res = await fetchImpl(target, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(timeoutMs),
         });
-        if (!res || !res.ok) throw new RpcTransportError(`RPC HTTP ${res?.status ?? "?"} from ${redacted}`, { network: !res || res.status >= 500 || res.status === 429 });
+        if (res?.status === 429 && backoff) {
+          res.body?.cancel?.()?.catch?.(() => {});
+          const expo = rateLimitBaseMs * 2 ** limited;
+          const wait = Math.max(retryAfterMs(res.headers?.get?.("retry-after"), now()) ?? 0, Math.min(rateLimitMaxDelayMs, expo / 2 + random() * (expo / 2)));
+          if (limited < rateLimitRetries && wait <= rateLimitMaxDelayMs) {
+            limited++;
+            attempt--; // a rate limit spends the backoff budget, not the transport retries
+            await sleepImpl(wait);
+            continue;
+          }
+          throw Object.assign(new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED after ${limited} backoff retries)`, { network: true }), { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true });
+        }
+        if (!res || !res.ok) throw await httpError(res);
         const text = maxResponseBytes === null ? await res.text() : await readBodyCapped(res, maxResponseBytes);
         try {
-          return JSON.parse(text);
+          return { out: JSON.parse(text), bytes: text.length };
         } catch {
           throw new RpcTransportError(`RPC non-JSON response from ${redacted}`, { network: true });
         }
       } catch (e) {
-        if (e instanceof SafetyError && e.code === "RPC_RESPONSE_TOO_LARGE") throw e; // an answer: never re-read
+        if ((e instanceof SafetyError && e.code === "RPC_RESPONSE_TOO_LARGE") || e?.final) throw e; // an answer: never re-read
         last = e instanceof RpcTransportError ? e : new RpcTransportError(`RPC request to ${redacted} failed: ${errText(e, 120)}`, { network: true });
-        if (attempt < retries) await sleep(retryDelayMs);
+        if (attempt < retries) await sleepImpl(retryDelayMs);
       }
     }
     throw last;
   }
-  async function call(method, params = []) {
-    assertReadOnlyMethod(method); // BEFORE any network I/O: a send method can never reach the wire
+  async function rpcCall(method, params, backoff) {
     const id = nextId++;
-    const out = await post({ jsonrpc: "2.0", id, method, params });
+    const { out, bytes } = await post({ jsonrpc: "2.0", id, method, params }, backoff);
     if (!out || typeof out !== "object" || Array.isArray(out)) throw new RpcTransportError(`RPC malformed response from ${redacted}`);
     if (out.id !== id) throw new RpcTransportError(`RPC response id mismatch from ${redacted}`);
     if (out.error) throw new RpcAnswerError(out.error.message || "rpc error", out.error.code, out.error.data);
     if (!("result" in out) || out.result === undefined) throw new RpcTransportError(`RPC missing result from ${redacted}`);
-    return out.result;
+    return { result: out.result, bytes };
+  }
+  // eth_getLogs over a fixed range is split into pages no wider than this endpoint's range (the measured default, the
+  // URL fragment, or what it has learned). Pages go out one after another and are joined in order, so the caller gets
+  // the whole range and the quorum still compares the whole range. A range-limit answer halves this endpoint's page,
+  // down to MIN_LOG_PAGE_BLOCKS; a refusal at that size is LOG_RANGE_REFUSED (no answer). Bounds: at most MAX_LOG_PAGES
+  // pages (more is RPC_LOG_PAGES_EXCEEDED, a range limit, so the caller halves its span); with maxResponseBytes, all
+  // pages together must fit that one-reply cap (RPC_RESPONSE_TOO_LARGE).
+  async function getLogsPaged(f, params) {
+    const from = BigInt(f.fromBlock);
+    const to = BigInt(f.toBlock);
+    const size = learned ?? logRange;
+    let page = size === null ? to - from + 1n : BigInt(size);
+    let shrunk = false;
+    let pages = 0;
+    let bytes = 0;
+    const logs = [];
+    for (let a = from; a <= to;) {
+      if (pages + Number((to - a) / page) + 1 > MAX_LOG_PAGES) throw new SafetyError("RPC_LOG_PAGES_EXCEEDED", `${redacted}: [${from}, ${to}] needs more than ${MAX_LOG_PAGES} pages of ${page} blocks`);
+      const b = to - a + 1n > page ? a + page - 1n : to;
+      let r;
+      try {
+        r = await rpcCall("eth_getLogs", [{ ...f, fromBlock: toQuantity(a), toBlock: toQuantity(b) }, ...params.slice(1)], true);
+      } catch (e) {
+        if (!isLogRangeLimitError(e) || e.code === "RPC_RESPONSE_TOO_LARGE") throw e;
+        if (b - a + 1n <= BigInt(MIN_LOG_PAGE_BLOCKS)) throw new SafetyError("LOG_RANGE_REFUSED", `${redacted} refuses eth_getLogs over ${b - a + 1n} blocks (${errText(e, 80)})`);
+        page = (b - a + 1n) / 2n > BigInt(MIN_LOG_PAGE_BLOCKS) ? (b - a + 1n) / 2n : BigInt(MIN_LOG_PAGE_BLOCKS);
+        shrunk = true;
+        continue;
+      }
+      if (shrunk && (learned === null || Number(page) < learned)) learned = Number(page);
+      if (a === from && b === to) return r.result; // one page: the reply as is
+      if (!Array.isArray(r.result)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs page is not an array");
+      bytes += r.bytes;
+      if (maxResponseBytes !== null && bytes > maxResponseBytes) throw new SafetyError("RPC_RESPONSE_TOO_LARGE", `eth_getLogs pages over [${from}, ${to}] exceed the ${maxResponseBytes}-byte cap`);
+      for (const l of r.result) logs.push(l);
+      pages++;
+      a = b + 1n;
+    }
+    return logs;
+  }
+  async function call(method, params = []) {
+    assertReadOnlyMethod(method); // BEFORE any network I/O: a send method can never reach the wire
+    const f = method === "eth_getLogs" && Array.isArray(params) ? params[0] : null;
+    if (f && typeof f === "object" && BLOCK_NUMBER_RE.test(f.fromBlock) && BLOCK_NUMBER_RE.test(f.toBlock) && BigInt(f.fromBlock) <= BigInt(f.toBlock)) return getLogsPaged(f, params);
+    return (await rpcCall(method, params, isPinnedRead(method, params))).result;
   }
   return { call, url: undefined, redacted };
 }
@@ -814,7 +973,10 @@ function quorumAnswers(settled, what) {
  * every provider that answers must state that same BASEFEE, so any row priced with it rests on >= 2 agreeing providers;
  * the priority on top is the scanner's configured bid (profit share, capped), sized separately.
  */
-export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGasPrice = false, chunkSize = 150, concurrency = 8 }) {
+/** W69 hardening: pinned Multicall3 chunks in flight per provider in a health round (was 8, which drew HTTP 429 from
+ * free endpoints on Morpho Ethereum rounds); a caller passes `concurrency` to change it. */
+export const SCAN_QUORUM_CONCURRENCY = 3;
+export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGasPrice = false, chunkSize = 150, concurrency = SCAN_QUORUM_CONCURRENCY }) {
   const providers = Array.isArray(rpc?.providers) ? rpc.providers : [];
   if (providers.length < 2) throw new SafetyError("SCAN_QUORUM_UNMET", `${providers.length} distinct scan provider(s); 2 required`);
   const nowS = BigInt(Math.floor(nowMs / 1000));
