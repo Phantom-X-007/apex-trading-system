@@ -165,7 +165,8 @@ describe("W69 Morpho Blue exec in the runner: flags at 0 => no sends; armed forw
     assert.equal(cfg.morpho.blueLiqExec.executor, EXEC);
     const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
     const rpc = rpcOver([node(), node(), node()]);
-    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: () => rpc, lastAlerts: new Map(), say: () => {}, morphoState: {} };
+    // r3: the continuous loop never waits for the Blue-liq scan; a one-shot run (--once) waits, bounded: that path here
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: () => rpc, lastAlerts: new Map(), say: () => {}, morphoState: {}, blueLiqWaitMs: 5000 };
     await R.runCycle({ ...ctx, cycle: 1 });
     const doc = await R.runCycle({ ...ctx, cycle: 2 });
     assert.equal(doc.armed, false);
@@ -186,7 +187,7 @@ describe("W69 Morpho Blue exec in the runner: flags at 0 => no sends; armed forw
     const rpc = rpcOver([node(), node()]);
     const seen = [];
     const live = { chains: [], execute: async (x) => (seen.push(x), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
-    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: () => rpc, lastAlerts: new Map(), say: () => {}, morphoState: {}, live };
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: () => rpc, lastAlerts: new Map(), say: () => {}, morphoState: {}, live, blueLiqWaitMs: 5000 };
     await R.runCycle({ ...ctx, cycle: 1 });
     await R.runCycle({ ...ctx, cycle: 2 });
     // r2: the main call never carries (or waits for) the Blue-liq scan; its plans follow in a Blue-liq-only call
@@ -201,38 +202,43 @@ describe("W69 Morpho Blue exec in the runner: flags at 0 => no sends; armed forw
     assert.match(X.morphoBlueLiqLivePlans(scan, new Map([[CID, A(0xbad)]])).skipped[0].reason, /^EXECUTOR_MISMATCH/);
     assert.match(X.morphoBlueLiqLivePlans(scan, new Map()).skipped[0].reason, /^EXECUTOR_NOT_ARMED/);
   });
-  // r2 P1 (Codex at c107c764): a hung Blue-liq scan never delays the main live.execute
-  it("armed stub: the main call runs while the Blue-liq scan's eth_getBlockByNumber is held; its plans follow after release", async () => {
+  // r2 P1 (Codex at c107c764): a hung Blue-liq scan never delays the main live.execute; r3 P1 (Codex at 58b46eea): nor
+  // the cycle itself (main's scheduler awaits runCycle). Its plans go to the signer from the first cycle that sees the
+  // result settled (here the next one, as a late result), never by waiting.
+  it("armed stub: cycle 2 returns while its Blue-liq read is held (main call made, no Blue call); cycle 3 forwards the settled result", async () => {
     const stateDir = tmpDir();
     const cfg = R.buildConfig(envFor(stateDir), { stateDir });
     const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
     const rpc = rpcOver([node(), node()]);
     let release;
-    let started;
     let hold = false;
     const held = new Promise((r) => { release = r; });
-    const headStarted = new Promise((r) => { started = r; });
     const blue = { ...rpc, providers: rpc.providers.map((p) => ({ ...p, async call(method, params) {
-      if (hold && method === "eth_getBlockByNumber") { started(); await held; }
+      if (hold && method === "eth_getBlockByNumber") await held;
       return p.call(method, params);
     } })) };
     const seen = [];
     const live = { chains: [], execute: async (x) => (seen.push(x), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
     const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: (name) => (name === "morpho_blue_liq" ? blue : rpc), lastAlerts: new Map(), say: () => {}, morphoState: {}, live };
-    await R.runCycle({ ...ctx, cycle: 1 });
+    await R.runCycle({ ...ctx, cycle: 1, blueLiqWaitMs: 5000 }); // market found; its borrowers are indexed next cycle
     hold = true;
     const safety = setTimeout(() => release(), 3000);
-    const second = R.runCycle({ ...ctx, cycle: 2 });
-    await headStarted;
-    await new Promise((r) => setTimeout(r, 100));
+    const t = performance.now();
+    const second = await R.runCycle({ ...ctx, cycle: 2 });
+    const tookMs = performance.now() - t;
     const mainCallsWhileHeld = seen.filter((x) => !x.blueLiqOnly).length;
     const blueCallsWhileHeld = seen.filter((x) => x.blueLiqOnly).length;
     release();
     clearTimeout(safety);
-    const doc = await second;
+    assert.ok(tookMs < 1000, `cycle 2 waited ${Math.round(tookMs)} ms on the held Blue-liq scan`);
     assert.equal(mainCallsWhileHeld, 2, "cycle 2's main live.execute must not wait for the held Blue-liq scan");
     assert.equal(blueCallsWhileHeld, 0);
-    assert.equal(seen.filter((x) => x.blueLiqOnly).length, 1);
-    assert.ok(doc.scanners.morpho_blue_liq.candidates.length > 0);
+    assert.equal(second.scanners.morpho_blue_liq.status, "PENDING");
+    await new Promise((r) => setTimeout(r, 100)); // cycle 2's scan settles after its document was written
+    const third = await R.runCycle({ ...ctx, cycle: 3 });
+    const blueCalls = seen.filter((x) => x.blueLiqOnly);
+    assert.equal(blueCalls.length, 1);
+    assert.ok(blueCalls[0].blueLiq.candidates.length > 0);
+    assert.ok(third.scanners.morpho_blue_liq.candidates.length > 0);
   });
 });
