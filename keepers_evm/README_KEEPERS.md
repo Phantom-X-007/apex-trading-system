@@ -251,7 +251,22 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   `AAVE_V3_8` ruleset, the Pool's own flash loan (capacity = virtual balance, fee = `FLASHLOAN_PREMIUM_TOTAL`) and an
   ORACLE_MARK valuation: `candidate.sizing.plan.swapLeg.breakevenOut` is what a real swap must return. A shared-read
   failure or disagreement refuses every candidate of that chain with its code; a candidate's own refuses only it.
-  Next PR: swap pools and an Aave liquidation livePlan.
+- **Execution plan (W69 PR 3, `aave_v3_liquidation_exec.mjs`, no new env var):** each SIZED candidate becomes one
+  sealed `ApexAtomicFlashExecutorV3.executeFlashSteps` call with `FLASH_AAVE`: the Pool's `flashLoanSimple` of the
+  debt asset, step 0 `Pool.liquidationCall` (fixed debtToCover, seized collateral measured), step 1 SwapRouter02
+  `exactInputSingle` back to the debt asset at the live amount; profit token = the debt asset. Aave v3.8 allows the
+  nesting (`flashLoanSimple` is `onlyNotReentrant`, `liquidationCall` `nonReentrant`). On the same quorum and pin:
+  ONE round quotes the seized collateral on Uniswap V3 QuoterV2 (fee tiers 100 / 500 / 3000 / 10000; the router and
+  quoter `factory()` are re-checked) and refuses `QUOTE_SHORTFALL` below repayment + premium + 1 atom; ONE round runs
+  `eth_call` (minProfit = MAX -> `InsufficientProfit(actual)`, from the executor's `operator()`, at the pin's hash) and
+  `eth_estimateGas` at the pin on every provider: >= 2 must agree byte for byte (`SIM_PROVIDER_DISAGREEMENT`,
+  `SIM_QUORUM_UNMET`, `SIM_REVERTED`, `GAS_ESTIMATE_UNAVAILABLE`). Net = profit (wei at the pinned oracle) - gas x 1.2
+  x pinned base fee (`GAS_EXCEEDS_PROFIT`), then the cascade bid rule (`computeKeeperPriorityBid`, the
+  `KEEPER_CASCADE_*` settings). The executor is `KEEPER_EXECUTOR_V3_ADDRESS_<chainId>` (else
+  `APEX_EXECUTOR_V3_ADDRESS_<chainId>`, as the signer reads it); unset -> `EXECUTOR_NOT_CONFIGURED` with the quote
+  recorded. `candidate.execution` is status only (no calldata). Only with `KEEPER_LIVE_ARMED=1` AND
+  `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer, which re-simulates, caps, journals
+  and submits it like every cascade plan (a chain not armed in the session is refused `CHAIN_NOT_ARMED`).
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 

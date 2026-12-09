@@ -218,7 +218,7 @@ export function planAaveV3Candidate({ market, pair, account, gasPriceWei, eMode 
   return {
     status: "SIZED", profitableAtOracleMark: res.profitable, reason: res.reason, debtAsset: d.r.asset, collateralAsset: c.r.asset, eModeCategory: eMode,
     liquidationBonusBps: c.bonus, liquidationProtocolFeeBps: c.r.cfg.liquidationProtocolFee, closeFactorBps: res.closeFactorBps,
-    maxLiquidatableDebt: res.maxLiquidatableDebt, userDebt: d.amount, userCollateral: c.amount, pairBonusBase: pair.bonusBase,
+    maxLiquidatableDebt: res.maxLiquidatableDebt, userDebt: d.amount, userCollateral: c.amount, pairBonusBase: pair.bonusBase, debtUnitsPerEth,
     plan: w && {
       lender: w.lender, flashFeeBps: w.feeBps, debtToCover: w.debtToCover, borrowAmount: w.borrowAmount, collateralSeized: w.collateralSeized,
       protocolFee: w.protocolFee, flashFee: w.flashFee, gasCostDebt: w.gasCostDebt, netProfitDebt: w.netProfitDebt,

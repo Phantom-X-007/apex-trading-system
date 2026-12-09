@@ -138,6 +138,7 @@ import {
 } from "./backrun_multihop_auction_engine.mjs";
 import { keeperLiveOverdriveSources } from "./multihop_live_source.mjs";
 import { AAVE_V3_SCAN_SCHEMA, aaveV3DiscoveryConfig, createAaveV3DiscoverySource } from "./aave_v3_borrower_scan.mjs";
+import { aaveV3ExecutorsFromEnv, aaveV3LivePlans, createAaveV3ExecPlanner } from "./aave_v3_liquidation_exec.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
 import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
@@ -1498,6 +1499,9 @@ export async function runKeeperCycle({
           });
           cascadePlans = overdriveRanking.plans;
         }
+        // W69 PR 3: Aave v3 liquidations already simulated on >= 2 providers and bid by the cascade rule (status only
+        // unless KEEPER_CASCADE_LIVE_PLANS=1); the session re-simulates and journals them like every cascade plan
+        if (config.cascade?.liveForwarding === true && aaveV3P) cascadePlans = [...cascadePlans, ...aaveV3LivePlans(await aaveV3P.catch(() => null))];
         // W68 scan price trust: the hash of every scan block, and the block the ETH/USD price was read at (the armed
         // boundary proves it canonical before the price prices a plan or the breaker); STATIC: an operator override
         const scanBlocks = new Map();
@@ -4405,7 +4409,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     liveSources = keeperLiveOverdriveSources(env, config);
     // W69: null unless KEEPER_AAVE_V3_DISCOVERY=1 (then >= 2 distinct providers per chain, else exit 2 before any I/O)
     const aaveCfg = aaveV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.aaveV3RpcFactory ? { rpcFactory: deps.aaveV3RpcFactory } : {}) });
-    liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg) : null;
+    // W69 PR 3: each sized candidate is quoted and simulated on the executor; a plan reaches the signer only when armed
+    // AND KEEPER_CASCADE_LIVE_PLANS=1 (runKeeperCycle), else it is recorded in keeper_status.json only
+    const exec = aaveCfg ? createAaveV3ExecPlanner({ executors: aaveV3ExecutorsFromEnv(env, aaveCfg.chains.map((c) => c.chainId)), settings: config.cascade }) : null;
+    liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg, { exec }) : null;
   } catch (err) {
     stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
     return 2;
