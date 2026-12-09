@@ -98,6 +98,20 @@ def shard(tests: list[str], index: int, count: int, weights: dict[str, float] | 
     return sorted(bins[index - 1])
 
 
+def junit_file_seconds(junit_xml: Path) -> dict[str, float]:
+    """Seconds per test FILE from a pytest --junitxml report (summed over its tests). CI prints this per shard so the weights in
+    tests/fast_gate_weights.json can be refreshed from real runner timings (`--junit-summary FILE`)."""
+    import xml.etree.ElementTree as ET
+
+    out: dict[str, float] = {}
+    for tc in ET.parse(junit_xml).getroot().iter("testcase"):
+        parts = (tc.get("classname") or "").split(".")
+        if len(parts) >= 2 and parts[0] == "tests":
+            key = f"tests/{parts[1]}.py"
+            out[key] = out.get(key, 0.0) + float(tc.get("time") or 0.0)
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def _lane_guard():
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
@@ -186,6 +200,9 @@ def lane_b_targets(test: str, root: Path | None = None, _seen: set[str] | None =
 def main(argv: list[str] | None = None) -> int:
     args = list(argv or [])
     which = None
+    if len(args) == 2 and args[0] == "--junit-summary":
+        print(json.dumps({k: round(v, 1) for k, v in junit_file_seconds(Path(args[1])).items()}))
+        return 0
     if args:
         m = args[0] == "--shard" and len(args) == 2 and re.fullmatch(r"(\d+)/(\d+)", args[1])
         if not m:
