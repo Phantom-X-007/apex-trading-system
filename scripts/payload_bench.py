@@ -350,8 +350,8 @@ def classify(ctype: str, path: str) -> str:
 
 
 def origin_of(row: dict) -> str:
-    """page: the document and what it asked for; sw-script: /sw.js itself; sw-fetch: a static file the service worker fetched on
-    its own (no request destination), which is how its install-time precache reaches the server."""
+    """page: the document and what it asked for; sw-script: /sw.js itself; sw-fetch: a static file the service worker fetched (no
+    request destination): its install-time precache, or a page request it passed on once it controlled the page."""
     path = str(row.get("path", ""))
     if row.get("sw") == "script":
         return "sw-script"
