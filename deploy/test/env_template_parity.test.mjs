@@ -89,6 +89,8 @@ const PENDING = Object.freeze({
   KEEPER_AAVE_V3_MAX_BORROWERS: { pr: "#830", kind: "template" },
   KEEPER_SVR_SHADOW: { pr: "#835", kind: "template" },
   KEEPER_ATLAS_SHADOW: { pr: "#838", kind: "template" },
+  KEEPER_ATLAS_SIGN_ARMED: { pr: "#852", kind: "template" },
+  KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: { pr: "#852", kind: "template" },
 });
 
 const READS = Object.fromEntries(Object.keys(BOTS).map((b) => [b, readsOf(b)]));
