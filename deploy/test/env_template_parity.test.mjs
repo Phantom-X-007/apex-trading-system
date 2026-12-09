@@ -87,6 +87,7 @@ const PENDING = Object.freeze({
   KEEPER_AAVE_V3_INDEX_EVERY_S: { pr: "#830", kind: "template" },
   KEEPER_AAVE_V3_INDEX_CHUNKS_PER_RUN: { pr: "#830", kind: "template" },
   KEEPER_AAVE_V3_MAX_BORROWERS: { pr: "#830", kind: "template" },
+  KEEPER_SVR_SHADOW: { pr: "#835", kind: "template" },
   KEEPER_ATLAS_SHADOW: { pr: "#838", kind: "template" },
 });
 
