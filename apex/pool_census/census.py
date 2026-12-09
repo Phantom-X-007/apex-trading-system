@@ -42,7 +42,7 @@ def rows(m: Dict[str, object]) -> List[Row]:
             "every depositor pro rata; no race; 0 % leader commission", hlp["usd_day_per_100k_12m"] * 10,
             f"$1M deposited ({1e6 / hlp['tvl_usd']:.1%} of TVL) at the trailing-12-month rate",
             "none needed; the 4-day lockup and crash drawdowns are the cost",
-            "this PR: apex/pool_census/hlp.py (replay + plan); Lane B disarmed deposit path in its own PR",
+            "this PR: apex/pool_census/hlp.py (replay + plan); Lane B disarmed deposit path, PR #856",
             "verified", "vaultDetails HLP parent; 100 largest depositors cross-checked"),
         Row("HyperCore Liquidator vaults (inside HLP)",
             f"${liq['net_usd_30d']:,.0f} in the 30 days to 2026-12-09 (crash month); ${liq['all_time_usd']/1e6:,.1f}M all-time",

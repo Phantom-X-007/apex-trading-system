@@ -26,7 +26,7 @@ Rows marked "cited" or "could not check" were not measured today. Their APEX fig
 | # | Pool | Whole pool | Who takes it (competition) | APEX $/day | At | Our edge | Built in APEX | Claim |
 |---|---|---|---|---|---|---|---|---|
 | 1 | HL main-dex funding stream to hedged shorts | $905,728 net / $1,496,315 gross a day (longs to shorts) | Every short. 54 % of coin-hours sit at the floor, so hedged-short capital (basis funds, HLP) earns ≈ 11 %/yr. | 300 | $1M at ~$30/day per $100k (cited carry yield) | None needed: pro rata. The hedge leg (HL spot HYPE/UBTC, Binance spot) is the constraint. | Carry book CC_HL/CC_BX on paper (PR #142); testnet pair executor `apex/carry_exec` (Lane B); $0 live | verified (pool); not verified (yield, cited) |
-| 2 | HLP: HyperCore backstop liquidations + MM | $63,385/day trailing 12 m ($24,204 last 6 m) on $141M TVL | Every depositor, pro rata. No race; 0 % leader commission. | 263 | $1M deposited (0.7 % of TVL) at the 12-month rate | None needed. The 4-day lockup and crash drawdowns are the cost. | **Built in this work:** `apex/pool_census/hlp.py` (replay + plan) and the Lane B disarmed deposit path | verified |
+| 2 | HLP: HyperCore backstop liquidations + MM | $63,385/day trailing 12 m ($24,204 last 6 m) on $141M TVL | Every depositor, pro rata. No race; 0 % leader commission. | 263 | $1M deposited (0.7 % of TVL) at the 12-month rate | None needed. The 4-day lockup and crash drawdowns are the cost. | **Built in this work:** `apex/pool_census/hlp.py` (replay + plan) and the Lane B disarmed deposit path (PR #856) | verified |
 | 3 | Sui DEX arb | $18k/day (Oct 2024, second-hand) | 8–15 searchers (vendor claim) | 100 | Full node near validators | Fewer competitors, if true | `sui_mev_bot` wired W68-T2 (disarmed) | could not check |
 | 4 | Solana atomic / long-tail arb | Inferred $55–75k/day net (from Jito tips) | Top address ~12 % (2025); stake and shreds win | 75 | With $2–6k/month infra | None today | `sol_jito_bot` (disarmed) | could not check |
 | 5 | HyperEVM atomic DEX-DEX arb | $1.28k gross / $0.82k net a day, ~70 bots | Top 3 take 79 % | 25 | Kit v2.1, measured reachable $15–34 | Priority-fee bid policy only | Sealed MEV kit v2.1 (disarmed) | not verified (cited 2026-11-26) |
@@ -87,7 +87,7 @@ Proof for every row: `python -m apex.pool_census run > census.json`. It reads `d
   - Every 30-day hold started daily over the last 12 months (335 starts): median +0.11 %, worst −0.49 %, and 21 % of holds negative. HLP pays mostly in crash windows. The 2026-01-21..02-04 window alone was +7.0 %.
   - The correlation of 2-week HLP returns with HL short-carry funding was +0.55 (n = 18), so HLP is **not** a crash hedge for the carry book in this sample.
   - Cross-check against depositors: the 100 largest listed depositors earned a median 7.3 %/yr (equity-weighted 9.0 %) on cost basis.
-- **Execution (Lane B, its own PR).**
+- **Execution (Lane B, PR #856).**
   - `apex/live/hlp_vault_transfer.py` builds the exact `vaultTransfer` action for the HLP parent address only. It sends only when the owner arms it.
   - It journals before sending, looks up first (re-reads vault equity) before any resend, and never blocks a withdrawal on a cap.
   - Signing is injected: a `HyperliquidL1Signer`-compatible `sign_action`. No key is read or held.
