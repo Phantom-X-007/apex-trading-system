@@ -33,6 +33,11 @@
  *   LIF = min(1.15e18, wDivDown(WAD, WAD - wMulDown(0.3e18, WAD - lltv)))  (flashloan_optimal_sizer, same rounding)
  *   repay all shares: seized = mulDivDown(wMulDown(toAssetsDown(borrowShares), LIF), 1e36, price), if <= collateral
  *   else seize all collateral: repaidShares = toSharesUp(wDivUp(mulDivUp(collateral, price, 1e36), LIF))
+ * Status (r2): OK = discovery and every selected market's index complete through the pin; BACKFILL_IN_PROGRESS = a chunk
+ *   budget (discovery or index) ran out or a newly borrowing market waits for its first index run (summary.coverage
+ *   has the blocks left; candidates found are real, the list is not exhaustive); DEGRADED = any failure, and a selected
+ *   market whose index run is not OK this cycle (e.g. providers disagree on a Borrow-log window) is INDEX_INCOMPLETE
+ *   with no candidate; ERROR = the chain failed closed. The index file keeps <= 256 markets (boundStoredMarkets).
  * State is read UNACCRUED at the pin. liquidate() accrues first, which only raises debt, so an unhealthy row stays
  * unhealthy (no false positive); a row that only accrual tips over is missed until the next cycle's read.
  */
@@ -280,7 +285,21 @@ async function discoverMarkets(st, ro, q, { morpho, deployBlock, lookback, maxCh
     rep.chunks++;
     from = to + 1n;
   }
-  return { ...rep, cursor: st.cursor, behindBlocks: st.cursor === null ? head - deployBlock + 1n : head - st.cursor, markets: st.markets.size };
+  const behindBlocks = st.cursor === null ? head - deployBlock + 1n : head - st.cursor;
+  // r2: the chunk budget ran out before the pin: an in-progress backfill, never "OK" (complete through the pin)
+  if (rep.status === "OK" && behindBlocks > 0n) rep.status = "BACKFILL_IN_PROGRESS";
+  return { ...rep, cursor: st.cursor, behindBlocks, complete: rep.status === "OK", markets: st.markets.size };
+}
+
+/**
+ * r2: one indexer market result -> its summary row. complete only when the market's own run is OK and its index reaches
+ * the pin; OK-but-short (the chunk budget ran out) is BACKFILL_IN_PROGRESS with the blocks still to read.
+ */
+function indexRow(r, head) {
+  const complete = r.status === "OK" && r.complete === true;
+  const last = r.lastIndexedBlock ?? (typeof r.fromBlock === "bigint" ? r.fromBlock - 1n : null);
+  const remainingBlocks = last === null ? null : head > last ? head - last : 0n;
+  return { status: r.status === "OK" && !complete ? "BACKFILL_IN_PROGRESS" : r.status, complete, borrowers: r.borrowers, lastIndexedBlock: r.lastIndexedBlock, remainingBlocks };
 }
 
 /**
@@ -315,6 +334,9 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
       markets: selected.map((id) => ({ marketId: id, startBlock: st.markets.get(id).createdBlock })), headBlock: q.head.number,
       reorgLookbackBlocks: lookback, maxChunksPerMarket: cfg.index.maxChunksPerMarket, maxBorrowersPerMarket: cfg.index.maxBorrowersPerMarket,
       pruneZeroBorrowShares: cycle % 64 === 0, quorum: { providers: q.scanProviders, callMany: q.callMany, confirmPin: q.confirmPin, head: q.head.number },
+      // r2: the stored file stays within the indexer's own 256-market load limit as the selection rotates; the
+      // un-selected markets still borrowing most keep their progress, the rest are dropped (rebuilt if they return)
+      retainMarkets: selectMarkets(st, Infinity),
     }).catch((e) => ({ error: `${e?.code ?? "INDEX_FAILED"}: ${errText(e, 120)}` }));
     const [discovery, idx] = await Promise.all([discoverMarkets(st, ro, q, { morpho, deployBlock: chainCfg.deployBlock, lookback, maxChunks: maxDiscoveryChunks }), indexRun]);
     lap("discoverAndIndex", t1);
@@ -326,7 +348,11 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
       }
     }
     s.discovery = discovery;
-    s.index = idx?.error ? { status: "ERROR", error: idx.error } : idx ? Object.fromEntries(Object.entries(idx.markets).map(([id, r]) => [id, { status: r.status, complete: r.complete, borrowers: r.borrowers, lastIndexedBlock: r.lastIndexedBlock }])) : null;
+    s.index = idx?.error ? { status: "ERROR", error: idx.error } : idx ? Object.fromEntries(Object.entries(idx.markets).map(([id, r]) => [id, indexRow(r, q.head.number)])) : null;
+    if (idx && !idx.error) s.indexEvictedMarkets = idx.evictedMarkets ?? 0;
+    // r2: a selected market whose index run is not OK this cycle (providers disagreed on a Borrow-log window, RPC error,
+    // malformed log, range floor, head behind the index) yields no candidate: its borrower set is not proven at the pin
+    const indexStatusOf = (id) => (idx?.error ? "ERROR" : idx?.markets?.[id]?.status ?? "MISSING");
 
     // the health round: one pinned quorum batch
     const items = [];
@@ -342,12 +368,13 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     let budget = maxPositions;
     let capped = 0;
     const sel = selected.map((id) => {
-      const all = idx?.index ? borrowersForMarket(idx.index, id) : [];
+      const indexStatus = indexStatusOf(id);
+      const all = idx?.index && indexStatus === "OK" ? borrowersForMarket(idx.index, id) : [];
       const borrowers = all.slice(0, budget);
       budget -= borrowers.length;
       capped += all.length - borrowers.length;
       const p = st.markets.get(id).params;
-      return { id, p, pIdx: at({ target: morpho, fn: ABI.idToMarketParams, args: [id] }), oIdx: at({ target: p.oracle, fn: ABI.oraclePrice, args: [] }),
+      return { id, p, indexStatus, pIdx: at({ target: morpho, fn: ABI.idToMarketParams, args: [id] }), oIdx: at({ target: p.oracle, fn: ABI.oraclePrice, args: [] }),
         rows: borrowers.map((b) => [b, at({ target: morpho, fn: ABI.position, args: [id, b] })]) };
     });
     const t2 = performance.now();
@@ -365,11 +392,12 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
 
     const markets = {};
     const cands = [];
-    for (const { id, p, pIdx, oIdx, rows } of sel) {
+    for (const { id, p, indexStatus, pIdx, oIdx, rows } of sel) {
       const m = r[mIdx.get(id)];
       const pr = r[pIdx];
       const px = r[oIdx];
       const fail = (status) => (markets[id] = { status, borrowers: rows.length });
+      if (indexStatus !== "OK") { markets[id] = { status: "INDEX_INCOMPLETE", index: indexStatus, borrowers: 0 }; continue; }
       if (!m.ok || m.value[4] === 0n) { fail("NOT_CREATED"); continue; }
       if (!pr.ok || pr.value.map((v) => (typeof v === "string" ? lc(v) : v)).join() !== [p.loanToken, p.collateralToken, p.oracle, p.irm, p.lltv].join()) { fail("PARAMS_MISMATCH"); continue; }
       if (!px.ok) { fail("ORACLE_REVERTED"); continue; }
@@ -410,8 +438,20 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
       });
     }
     Object.assign(s, { selectedMarkets: selected.length, markets, candidates: cands.length, positionsSkippedByCap: capped });
-    const indexBad = s.index?.status === "ERROR" || Object.values(s.index ?? {}).some((x) => x?.status && x.status !== "OK");
-    if (discovery.status !== "OK" || indexBad || Object.values(markets).some((x) => x.status !== "OK")) out.status = "DEGRADED";
+    // r2 coverage: OK only when discovery and every selected market's index are complete through the pin and no market
+    // this read found borrowing is still waiting for its first index run; a budget-limited backfill is
+    // BACKFILL_IN_PROGRESS (candidates found so far are real, the list is not exhaustive); any failure is DEGRADED.
+    const indexRows = s.index?.status === "ERROR" ? [] : Object.values(s.index ?? {});
+    const pendingMarkets = selectMarkets(st, maxMarkets).filter((id) => !selected.includes(id)).length;
+    s.coverage = {
+      completeThroughPin: discovery.complete && indexRows.every((x) => x.complete) && pendingMarkets === 0,
+      discoveryRemainingBlocks: discovery.behindBlocks, pendingMarkets,
+      indexRemainingBlocks: indexRows.reduce((a, x) => a + (x.complete ? 0n : x.remainingBlocks ?? 0n), 0n),
+    };
+    const inProgress = (x) => x === "OK" || x === "BACKFILL_IN_PROGRESS";
+    const indexBad = s.index?.status === "ERROR" || indexRows.some((x) => !inProgress(x.status));
+    if (!inProgress(discovery.status) || indexBad || Object.values(markets).some((x) => x.status !== "OK")) out.status = "DEGRADED";
+    else if (!s.coverage.completeThroughPin) out.status = "BACKFILL_IN_PROGRESS";
   } catch (e) {
     Object.assign(out, { status: "ERROR", error: e?.code ?? "SCAN_FAILED" });
     s.detail = errText(e, 200);

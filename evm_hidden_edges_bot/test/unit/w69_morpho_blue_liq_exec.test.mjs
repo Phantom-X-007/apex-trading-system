@@ -189,10 +189,50 @@ describe("W69 Morpho Blue exec in the runner: flags at 0 => no sends; armed forw
     const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: () => rpc, lastAlerts: new Map(), say: () => {}, morphoState: {}, live };
     await R.runCycle({ ...ctx, cycle: 1 });
     await R.runCycle({ ...ctx, cycle: 2 });
-    const scan = seen[1].blueLiq;
+    // r2: the main call never carries (or waits for) the Blue-liq scan; its plans follow in a Blue-liq-only call
+    assert.ok(seen.filter((x) => !x.blueLiqOnly).every((x) => x.blueLiq === null));
+    assert.equal(seen.filter((x) => !x.blueLiqOnly).length, 2);
+    const blueCalls = seen.filter((x) => x.blueLiqOnly);
+    assert.equal(blueCalls.length, 1);
+    assert.equal(seen.indexOf(blueCalls[0]), 2); // cycle 2: main call first, then the Blue-liq call
+    const scan = blueCalls[0].blueLiq;
     assert.equal(scan.scanner, "morpho_blue_liq");
     assert.deepEqual(X.morphoBlueLiqLivePlans(scan, new Map([[CID, EXEC]])).plans.map((p) => p.source), ["morpho_blue_liq", "morpho_blue_liq"]);
     assert.match(X.morphoBlueLiqLivePlans(scan, new Map([[CID, A(0xbad)]])).skipped[0].reason, /^EXECUTOR_MISMATCH/);
     assert.match(X.morphoBlueLiqLivePlans(scan, new Map()).skipped[0].reason, /^EXECUTOR_NOT_ARMED/);
+  });
+  // r2 P1 (Codex at c107c764): a hung Blue-liq scan never delays the main live.execute
+  it("armed stub: the main call runs while the Blue-liq scan's eth_getBlockByNumber is held; its plans follow after release", async () => {
+    const stateDir = tmpDir();
+    const cfg = R.buildConfig(envFor(stateDir), { stateDir });
+    const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
+    const rpc = rpcOver([node(), node()]);
+    let release;
+    let started;
+    let hold = false;
+    const held = new Promise((r) => { release = r; });
+    const headStarted = new Promise((r) => { started = r; });
+    const blue = { ...rpc, providers: rpc.providers.map((p) => ({ ...p, async call(method, params) {
+      if (hold && method === "eth_getBlockByNumber") { started(); await held; }
+      return p.call(method, params);
+    } })) };
+    const seen = [];
+    const live = { chains: [], execute: async (x) => (seen.push(x), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: (name) => (name === "morpho_blue_liq" ? blue : rpc), lastAlerts: new Map(), say: () => {}, morphoState: {}, live };
+    await R.runCycle({ ...ctx, cycle: 1 });
+    hold = true;
+    const safety = setTimeout(() => release(), 3000);
+    const second = R.runCycle({ ...ctx, cycle: 2 });
+    await headStarted;
+    await new Promise((r) => setTimeout(r, 100));
+    const mainCallsWhileHeld = seen.filter((x) => !x.blueLiqOnly).length;
+    const blueCallsWhileHeld = seen.filter((x) => x.blueLiqOnly).length;
+    release();
+    clearTimeout(safety);
+    const doc = await second;
+    assert.equal(mainCallsWhileHeld, 2, "cycle 2's main live.execute must not wait for the held Blue-liq scan");
+    assert.equal(blueCallsWhileHeld, 0);
+    assert.equal(seen.filter((x) => x.blueLiqOnly).length, 1);
+    assert.ok(doc.scanners.morpho_blue_liq.candidates.length > 0);
   });
 });
