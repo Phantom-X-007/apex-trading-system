@@ -25,16 +25,29 @@ const MAX_CALLDATA_BYTES = 32_768;
 const MAX_OBSERVATIONS = 256;
 const DEFAULT_STATE_DIR = path.join(HERE, "..", "state", "paper", "keepers_evm");
 const BLOCK_HEX = /^0x[0-9a-fA-F]{1,12}$/;
+const HASH_HEX = /^0x[0-9a-fA-F]{64}$/;
+const ADDR_HEX = /^0x[0-9a-fA-F]{40}$/;
+const ANY = /^/;
 
 export const SVR_REFUSALS = Object.freeze(Object.fromEntries([
   "HINT_NOT_OBJECT", "HINT_HASH_INVALID", "HINT_NO_TXS", "HINT_CHAIN_MISMATCH", "HINT_SELECTOR_MISMATCH",
   "HINT_CALLDATA_MISSING", "NOT_SVR_FORWARD", "FORWARD_ABI_INVALID", "AGGREGATOR_NOT_PINNED", "NOT_TRANSMIT_SECONDARY",
   "TRANSMIT_ABI_INVALID", "REPORT_ABI_INVALID", "REPORT_OBSERVATIONS_UNSORTED", "HINT_MULTIPLE_SVR_UPDATES",
   "HINT_STATE_BLOCK_MISSING", "STALE_TARGET_BLOCK_PASSED", "HINT_JSON_INVALID", "HINT_OVERSIZE", "STREAM_STALE",
+  "HINT_FIELD_INVALID", "HINT_DECODE_ERROR",
 ].map((k) => [k, k])));
 const R = SVR_REFUSALS;
 const refuse = (refusal, detail = null) => ({ ok: false, refusal, detail });
 class AbiError extends Error {}
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+// an optional hint field is absent (undefined/null) or a string matching `re`; any other JSON type is malformed. Never coerces.
+const fieldOk = (v, re) => v === undefined || v === null || (typeof v === "string" && re.test(v));
+const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
+const int192 = (b, o, what) => { // a two's-complement int192 word must be the sign extension of its low 192 bits
+  const v = BigInt.asIntN(256, u256(b, o));
+  if (BigInt.asIntN(192, v) !== v) throw new AbiError(`${what} outside int192`);
+  return v;
+};
 
 /** Load + validate the pinned table (throws FEED_TABLE_INVALID). Map: lowercase aggregator -> frozen row. */
 export function loadSvrFeedTable(file = SVR_FEED_TABLE_FILE) {
@@ -90,13 +103,12 @@ function decodeTx(tx, table) {
     stage = R.REPORT_ABI_INVALID; // (uint32 observationsTimestamp, bytes32 observers, int192[] observations, int192 juels)
     const ts = u256(rep, 0);
     if (ts >> 32n) throw new AbiError("observationsTimestamp > uint32");
-    u256(rep, 96);
+    int192(rep, 96, "juelsPerFeeCoin");
     const { at, len } = dyn(rep, 0, 64, 32, MAX_OBSERVATIONS);
     if (!len) throw new AbiError("no observations");
     const obs = [];
     for (let i = 0; i < len; i++) {
-      const v = BigInt.asIntN(256, u256(rep, at + 32 * i));
-      if (BigInt.asIntN(192, v) !== v) throw new AbiError("observation outside int192");
+      const v = int192(rep, at + 32 * i, "observation");
       if (i && obs[i - 1] > v) return refuse(R.REPORT_OBSERVATIONS_UNSORTED); // the aggregator reverts on unsorted input
       obs.push(v);
     }
@@ -111,26 +123,47 @@ function decodeTx(tx, table) {
  * Pure. `event`: one parsed MEV-Share hint; `table`: loadSvrFeedTable(). opts.headBlock (highest stateBlock seen) refuses
  * a hint whose bundle window has passed. Returns {ok:true, trigger} or {ok:false, refusal, detail}.
  */
-export function decodeSvrHint(event, table, { headBlock = null, blockSpan = DEFAULT_BLOCK_SPAN } = {}) {
-  if (!event || typeof event !== "object" || Array.isArray(event)) return refuse(R.HINT_NOT_OBJECT);
-  if (typeof event.hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(event.hash)) return refuse(R.HINT_HASH_INVALID);
+export function decodeSvrHint(event, table, opts = {}) {
+  try {
+    return decodeHint(event, table, opts);
+  } catch (e) { // unreachable by construction (every field is type-checked); a frame can never throw out of the decoder
+    return refuse(R.HINT_DECODE_ERROR, e instanceof Error ? e.name : kind(e));
+  }
+}
+
+/** True when the envelope (hash + stateBlock) is well-formed, so its block may advance the stale cutoff. */
+export const hintEnvelopeValid = (event) => isObj(event) && typeof event.hash === "string" && HASH_HEX.test(event.hash)
+  && typeof event.stateBlock === "string" && BLOCK_HEX.test(event.stateBlock);
+
+function decodeHint(event, table, { headBlock = null, blockSpan = DEFAULT_BLOCK_SPAN } = {}) {
+  if (!isObj(event)) return refuse(R.HINT_NOT_OBJECT);
+  if (typeof event.hash !== "string" || !HASH_HEX.test(event.hash)) return refuse(R.HINT_HASH_INVALID);
+  if (!fieldOk(event.stateBlock, ANY)) return refuse(R.HINT_FIELD_INVALID, `stateBlock:${kind(event.stateBlock)}`);
   const txs = event.txs;
   if (!Array.isArray(txs) || !txs.length) return refuse(R.HINT_NO_TXS);
+  for (const [i, tx] of txs.entries()) { // every field read below is a string (or absent) before anything inspects it
+    if (!isObj(tx)) continue;
+    for (const k of ["functionSelector", "callData", "chainId"]) {
+      if (!fieldOk(tx[k], ANY)) return refuse(R.HINT_FIELD_INVALID, `txs[${i}].${k}:${kind(tx[k])}`);
+    }
+  }
   const hits = [];
   let first = null;
   txs.forEach((tx, i) => {
-    if (!tx || typeof tx !== "object") return;
+    if (!isObj(tx)) return;
     const sel = typeof tx.functionSelector === "string" ? tx.functionSelector.toLowerCase() : null;
     const cdSel = typeof tx.callData === "string" && tx.callData.length >= 10 ? tx.callData.slice(0, 10).toLowerCase() : null;
     if (sel !== SVR_FORWARD_SELECTOR && !(sel === null && cdSel === SVR_FORWARD_SELECTOR)) return;
-    const r = tx.chainId !== undefined && !/^0x0*1$/.test(String(tx.chainId)) ? refuse(R.HINT_CHAIN_MISMATCH, String(tx.chainId))
-      : cdSel !== null && cdSel !== SVR_FORWARD_SELECTOR ? refuse(R.HINT_SELECTOR_MISMATCH, cdSel) : decodeTx(tx, table);
+    const r = typeof tx.chainId === "string" && !/^0x0*1$/.test(tx.chainId) ? refuse(R.HINT_CHAIN_MISMATCH, tx.chainId.slice(0, 20))
+      : !fieldOk(tx.to, ADDR_HEX) || !fieldOk(tx.hash, HASH_HEX)
+        ? refuse(R.HINT_FIELD_INVALID, `txs[${i}].${fieldOk(tx.to, ADDR_HEX) ? "hash" : "to"}`)
+        : cdSel !== null && cdSel !== SVR_FORWARD_SELECTOR ? refuse(R.HINT_SELECTOR_MISMATCH, cdSel) : decodeTx(tx, table);
     if (r.ok) hits.push({ i, tx, ...r });
     else first ??= r;
   });
   if (hits.length > 1) return refuse(R.HINT_MULTIPLE_SVR_UPDATES, String(hits.length));
   if (!hits.length) return first ?? refuse(R.NOT_SVR_FORWARD);
-  if (!BLOCK_HEX.test(event.stateBlock ?? "")) return refuse(R.HINT_STATE_BLOCK_MISSING);
+  if (typeof event.stateBlock !== "string" || !BLOCK_HEX.test(event.stateBlock)) return refuse(R.HINT_STATE_BLOCK_MISSING);
   const stateBlock = Number.parseInt(event.stateBlock, 16);
   const blockTarget = { block: stateBlock + 1, maxBlock: stateBlock + 1 + blockSpan };
   if (Number.isSafeInteger(headBlock) && headBlock >= blockTarget.maxBlock) return refuse(R.STALE_TARGET_BLOCK_PASSED, `head ${headBlock}`);
@@ -145,38 +178,60 @@ export function decodeSvrHint(event, table, { headBlock = null, blockSpan = DEFA
   } };
 }
 
-/** Incremental SSE parser (`data:` lines, `:` comments). An event over maxEventBytes is dropped whole, never buffered. */
+/**
+ * Incremental SSE parser (`data:` lines, `:` comments) over raw bytes: the caps count UTF-8 bytes, not UTF-16 units. CR/LF
+ * bytes never occur inside a UTF-8 multi-byte sequence, so lines split on bytes and only complete lines are decoded. An
+ * event over maxEventBytes is dropped whole, never buffered. Chunks are Uint8Array (as fetch delivers) or strings.
+ */
 export function createSseParser({ onData, maxEventBytes = 1_048_576 }) {
-  let buf = "", data = [], size = 0, oversize = false;
+  const EMPTY = Buffer.alloc(0), CR = 0x0d, LF = 0x0a;
+  const dec = new TextDecoder();
+  let buf = EMPTY, data = [], size = 0, oversize = false;
   const stats = { events: 0, comments: 0, oversize: 0 };
   const line = (l) => {
-    if (l === "") {
+    if (!l.length) {
       if (oversize) stats.oversize++;
       else if (data.length) { stats.events++; onData(data.join("\n")); }
       data = []; size = 0; oversize = false;
-    } else if (l[0] === ":") stats.comments++;
-    else if (!oversize && (l === "data" || l.startsWith("data:"))) {
-      const v = l.slice(l[5] === " " ? 6 : 5);
+    } else if (l[0] === 0x3a) stats.comments++;
+    else if (!oversize && l.toString("latin1", 0, 4) === "data" && (l.length === 4 || l[4] === 0x3a)) {
+      const v = l.subarray(l[5] === 0x20 ? 6 : 5);
       size += v.length + 1;
-      if (size > maxEventBytes) { oversize = true; data = []; } else data.push(v);
+      if (size > maxEventBytes) { oversize = true; data = []; } else data.push(dec.decode(v));
     }
   };
   return {
     stats,
-    reset() { buf = ""; data = []; size = 0; oversize = false; },
+    reset() { buf = EMPTY; data = []; size = 0; oversize = false; },
     push(chunk) {
-      buf += chunk;
-      for (;;) {
-        const n = buf.indexOf("\n"), r = buf.indexOf("\r");
-        const at = n < 0 ? r : r < 0 ? n : Math.min(n, r);
-        if (at < 0 || (buf[at] === "\r" && at === buf.length - 1)) break; // a trailing \r may be half of \r\n
-        line(buf.slice(0, at));
-        buf = buf.slice(at + (buf[at] === "\r" && buf[at + 1] === "\n" ? 2 : 1));
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      // the pending tail holds no CR/LF except possibly a final CR, so scanning resumes at that CR (or the new bytes)
+      let i = buf.length && buf[buf.length - 1] === CR ? buf.length - 1 : buf.length;
+      buf = buf.length ? Buffer.concat([buf, bytes]) : bytes;
+      let start = 0;
+      for (; i < buf.length; i++) {
+        const b = buf[i];
+        if (b !== LF && b !== CR) continue;
+        if (b === CR && i === buf.length - 1) break; // a trailing CR may be half of CRLF
+        line(buf.subarray(start, i));
+        if (b === CR && buf[i + 1] === LF) i++;
+        start = i + 1;
       }
-      if (buf.length > maxEventBytes) { buf = ""; data = []; oversize = true; }
+      buf = start ? Buffer.from(buf.subarray(start)) : buf; // copy, so a consumed chunk is not retained
+      // a pending line may hold the 6-byte "data: " prefix and half a CRLF beyond its payload; any more is over the cap
+      // however the bytes were chunked, so it is dropped now rather than buffered
+      if (buf.length > maxEventBytes + 7) { buf = EMPTY; data = []; oversize = true; }
     },
   };
 }
+
+/** Run a cleanup step; a throw/rejection (already closed or errored) is ignored and a hung one is abandoned after 1 s. */
+const settle = async (fn) => {
+  let t = null;
+  try {
+    await Promise.race([Promise.resolve().then(fn), new Promise((r) => { t = setTimeout(r, 1000); t.unref?.(); })]);
+  } catch { /* the request is already aborted; nothing else to release */ } finally { clearTimeout(t); }
+};
 
 const pct = (arr, p) => {
   const s = [...arr].sort((a, b) => a - b);
@@ -191,30 +246,35 @@ export function createSvrListener({
 }) {
   const seen = new Set();
   const lat = { all: [], svr: [] };
-  const c = { hints: 0, svrCandidates: 0, triggers: 0, duplicates: 0, reconnects: 0, staleAborts: 0, refusals: {} };
+  const c = { hints: 0, svrCandidates: 0, triggers: 0, duplicates: 0, reconnects: 0, staleAborts: 0, sinkErrors: 0, refusals: {} };
   // since = last byte received, or the start of the current connect attempt (so a hung connect is aborted too)
   let headBlock = null, since = 0, inFlight = false, connected = false, stopped = false, ctrl = null, timer = null, lastError = null;
   const keep = (a, v) => { a.push(v); if (a.length > latencyWindow) a.shift(); };
-  const reject = (r) => { c.refusals[r.refusal] = (c.refusals[r.refusal] ?? 0) + 1; onRefusal(r); };
+  const sink = (fn, v) => { // a failing trigger/refusal sink is counted; it never tears down the stream
+    try { return fn(v); } catch { c.sinkErrors++; return undefined; }
+  };
+  const reject = (r) => { c.refusals[r.refusal] = (c.refusals[r.refusal] ?? 0) + 1; return sink(onRefusal, r); };
 
+  /** Never throws. Only an accepted frame (a trigger, or a well-formed non-SVR hint) advances the stale-block cutoff. */
   function handleData(text, arrivalMs = nowMs()) {
     const t0 = performance.now();
     c.hints++;
     let ev;
     try { ev = JSON.parse(text); } catch { return reject(refuse(R.HINT_JSON_INVALID)); }
-    if (BLOCK_HEX.test(ev?.stateBlock ?? "")) headBlock = Math.max(headBlock ?? 0, Number.parseInt(ev.stateBlock, 16));
     const res = decodeSvrHint(ev, feedTable, { headBlock });
     const ms = performance.now() - t0;
     keep(lat.all, ms);
-    if (!res.ok && (res.refusal === R.NOT_SVR_FORWARD || res.refusal === R.HINT_NO_TXS)) return undefined;
+    const nonSvr = !res.ok && (res.refusal === R.NOT_SVR_FORWARD || res.refusal === R.HINT_NO_TXS);
+    if ((res.ok || nonSvr) && hintEnvelopeValid(ev)) headBlock = Math.max(headBlock ?? 0, Number.parseInt(ev.stateBlock, 16));
+    if (nonSvr) return undefined;
     c.svrCandidates++;
     keep(lat.svr, ms);
-    if (!res.ok) return reject({ ...res, hintHash: ev?.hash ?? null });
+    if (!res.ok) return reject({ ...res, hintHash: isObj(ev) && typeof ev.hash === "string" && HASH_HEX.test(ev.hash) ? ev.hash : null });
     if (seen.has(res.trigger.hintHash)) { c.duplicates++; return undefined; }
     seen.add(res.trigger.hintHash);
     if (seen.size > dedupMax) seen.delete(seen.values().next().value);
     c.triggers++;
-    return onTrigger({ ...res.trigger, receivedAtMs: arrivalMs, decodeMs: +ms.toFixed(3) });
+    return sink(onTrigger, { ...res.trigger, receivedAtMs: arrivalMs, decodeMs: +ms.toFixed(3) });
   }
 
   const parser = createSseParser({ onData: (d) => handleData(d), maxEventBytes });
@@ -225,19 +285,27 @@ export function createSvrListener({
       ctrl = new AbortController();
       parser.reset();
       inFlight = true; since = nowMs();
+      let res = null, reader = null;
       try {
-        const res = await fetchImpl(MEVSHARE_STREAM_URL, { method: "GET", headers: { accept: "text/event-stream" }, signal: ctrl.signal });
+        // redirect "error": the GET never leaves the pinned origin (a 3xx is a failed attempt, never followed)
+        res = await fetchImpl(MEVSHARE_STREAM_URL, {
+          method: "GET", headers: { accept: "text/event-stream" }, redirect: "error", signal: ctrl.signal,
+        });
+        if (res.redirected || res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) throw new Error("REDIRECT_REFUSED");
         if (!res.ok || !res.body) throw new Error(`HTTP_${res.status}`);
         connected = true; since = nowMs();
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
+        reader = res.body.getReader();
         for (let r = await reader.read(); !r.done; r = await reader.read()) {
           since = nowMs(); attempt = 0;
-          parser.push(dec.decode(r.value, { stream: true }));
+          parser.push(r.value);
         }
         lastError = "STREAM_ENDED";
       } catch (e) {
         lastError = stopped ? "STOPPED" : ctrl.signal.aborted ? R.STREAM_STALE : String(e?.message ?? e).slice(0, 120);
+      } finally { // every exit (end, error, stale, stop) aborts the request and releases the body before any reconnect
+        ctrl.abort();
+        await settle(() => (reader ? reader.cancel() : res?.body?.cancel?.()));
+        await settle(() => reader?.releaseLock?.());
       }
       connected = false; inFlight = false;
       if (stopped) break;
@@ -269,9 +337,14 @@ export function createBoundedJsonl(file, { maxBytes = 4 * 1024 * 1024 } = {}) {
   return (row) => {
     const line = `${JSON.stringify(row)}\n`;
     const n = Buffer.byteLength(line);
-    if (size + n > maxBytes) { fs.renameSync(file, `${file}.1`); size = 0; }
+    if (n > maxBytes) return false; // a row larger than the cap is never written
+    if (size && size + n > maxBytes) {
+      try { fs.renameSync(file, `${file}.1`); } catch (e) { if (e?.code !== "ENOENT") throw e; }
+      size = 0;
+    }
     fs.appendFileSync(file, line, { mode: 0o600 });
     size += n;
+    return true;
   };
 }
 

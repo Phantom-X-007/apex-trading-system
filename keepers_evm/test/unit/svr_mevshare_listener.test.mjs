@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -376,4 +377,255 @@ test("no sign/send surface: read-only module with no keys, signer imports, bundl
   }
   const envReads = [...MODULE_SRC.matchAll(/env\.([A-Z][A-Z0-9_]+)/g)].map((m) => m[1]);
   assert.deepEqual([...new Set(envReads)].sort(), ["KEEPER_STATE_DIR", "KEEPER_SVR_SHADOW"]);
+});
+
+// ---- Round 2 (Codex REQUEST_CHANGES at 57a60c59): each test below fails on 57a60c59 and passes after the fix ----
+
+/** Loopback HTTP server; tracks responses still open from the server's side. */
+async function loopServer(handler) {
+  const st = { served: 0, open: 0 };
+  const srv = http.createServer((req, res) => {
+    st.served++; st.open++;
+    res.on("close", () => { st.open--; });
+    handler(req, res);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  st.url = `http://127.0.0.1:${srv.address().port}/`;
+  st.close = () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); });
+  return st;
+}
+const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+const hexBlock = (n) => `0x${n.toString(16)}`;
+const G0_BLOCK = Number.parseInt(G0.stateBlock, 16);
+
+test("R2 #1: the SSE GET refuses redirects (native fetch, loopback): the second origin is never contacted", async () => {
+  const other = await loopServer((req, res) => { res.writeHead(200, { "content-type": "text/event-stream" }); res.end(sse(G0)); });
+  const pinned = await loopServer((req, res) => { res.writeHead(302, { location: other.url }); res.end(); });
+  const inits = [];
+  const trig = [];
+  const L = createSvrListener({
+    feedTable: TABLE, onTrigger: (t) => trig.push(t), sleep: () => tick(5),
+    fetchImpl: (url, init) => { assert.equal(url, MEVSHARE_STREAM_URL); inits.push(init); return fetch(pinned.url, init); },
+  });
+  const done = L.start();
+  try {
+    await waitFor(() => L.stats().reconnects >= 2);
+  } finally {
+    L.stop();
+    await done;
+    await pinned.close();
+    await other.close();
+  }
+  assert.equal(other.served, 0, "redirect target contacted");
+  assert.equal(trig.length, 0);
+  assert.ok(pinned.served >= 2);
+  for (const init of inits) assert.equal(init.redirect, "error");
+  // an injected fetch that reports a followed redirect (or hands back a 3xx) is refused before the body is read
+  for (const resp of [{ ok: true, status: 200, redirected: true }, { ok: false, status: 302 }, { ok: false, status: 0, type: "opaqueredirect" }]) {
+    let reads = 0;
+    const f = async () => ({ ...resp, body: { getReader: () => ({ read: () => { reads++; return Promise.resolve({ value: new TextEncoder().encode(sse(G0)), done: false }); } }) } });
+    const t2 = [];
+    const L2 = createSvrListener({ feedTable: TABLE, onTrigger: (t) => t2.push(t), fetchImpl: f, sleep: () => tick(5) });
+    const d2 = L2.start();
+    await waitFor(() => L2.stats().reconnects >= 1);
+    const lastError = L2.stats().lastError;
+    L2.stop();
+    await d2;
+    assert.equal(reads, 0, JSON.stringify(resp));
+    assert.equal(t2.length, 0);
+    assert.equal(lastError, "REDIRECT_REFUSED");
+  }
+});
+
+test("R2 #2a: malformed field types are named refusals (never a trigger, never a throw)", () => {
+  const evil = () => ({ toString: 1 }); // a JSON object whose own toString is not callable: String(x) throws
+  const cases = [
+    ["stateBlock", [G0.stateBlock]], ["stateBlock", evil()], ["stateBlock", 26589420], ["stateBlock", true],
+    ["tx.chainId", ["0x1"]], ["tx.chainId", evil()], ["tx.chainId", 1],
+    ["tx.functionSelector", 0x6fadcf72], ["tx.functionSelector", [SVR_FORWARD_SELECTOR]], ["tx.functionSelector", evil()],
+    ["tx.callData", [G0.txs[0].callData]], ["tx.callData", evil()],
+    ["tx.to", ["0x2dbbd12bf0f6a23cf4455cc6be874b7a246288ce"]], ["tx.to", evil()], ["tx.hash", 5], ["tx.hash", evil()],
+    ["hash", [G0.hash]], ["hash", evil()], ["txs", evil()],
+  ];
+  for (const [field, v] of cases) {
+    const h = clone(G0);
+    if (field.startsWith("tx.")) h.txs[0][field.slice(3)] = v; else h[field] = v;
+    let r;
+    assert.doesNotThrow(() => { r = decodeSvrHint(h, TABLE); }, `${field}=${JSON.stringify(v)}`);
+    assert.equal(r.ok, false, `${field}=${JSON.stringify(v)} produced a trigger`);
+    assert.ok(REFUSAL_NAMES.has(r.refusal), `${field}: ${r.refusal}`);
+  }
+  const arr = clone(G0);
+  arr.stateBlock = [G0.stateBlock];
+  assert.deepEqual(decodeSvrHint(arr, TABLE), { ok: false, refusal: R.HINT_FIELD_INVALID, detail: "stateBlock:array" });
+  const num = clone(G0);
+  num.txs[0].functionSelector = 0x6fadcf72;
+  assert.deepEqual(decodeSvrHint(num, TABLE), { ok: false, refusal: R.HINT_FIELD_INVALID, detail: "txs[0].functionSelector:number" });
+  // the listener path (JSON text) never throws either, and keeps the malformed hash out of the refusal record
+  const refs = [];
+  const L = createSvrListener({ feedTable: TABLE, onTrigger: () => {}, onRefusal: (x) => refs.push(x) });
+  const bad = clone(G0);
+  bad.stateBlock = evil();
+  assert.doesNotThrow(() => L.handleData(JSON.stringify(bad)));
+  assert.equal(refs[0].refusal, R.HINT_FIELD_INVALID);
+  const badHash = clone(G0);
+  badHash.hash = evil();
+  assert.doesNotThrow(() => L.handleData(JSON.stringify(badHash)));
+  assert.equal(refs[1].hintHash, null);
+});
+
+test("R2 #2b: a malformed frame on a live loopback stream neither reconnects nor leaks; stop() closes every response", async () => {
+  const bad = clone(G0);
+  bad.stateBlock = { toString: 1 };
+  const srv = await loopServer((req, res) => { res.writeHead(200, { "content-type": "text/event-stream" }); res.write(sse(bad)); });
+  const L = createSvrListener({ feedTable: TABLE, onTrigger: () => {}, sleep: () => tick(5), fetchImpl: (u, init) => fetch(srv.url, init) });
+  const done = L.start();
+  try {
+    await waitFor(() => L.stats().hints >= 1);
+    await tick(100);
+    assert.equal(L.stats().reconnects, 0, "a malformed frame tore down the connection");
+    assert.equal(L.stats().refusals[R.HINT_FIELD_INVALID], 1);
+    assert.equal(srv.open, 1);
+  } finally {
+    L.stop();
+    await done;
+  }
+  await waitFor(() => srv.open === 0);
+  assert.equal(srv.served, 1);
+  await srv.close();
+});
+
+test("R2 #2c: every exit path (read error, HTTP error, stream end, stop) aborts the request and releases the body", async () => {
+  const calls = [];
+  const plans = ["boom", "http503", "end", "stall"];
+  const f = async (url, init) => {
+    const rec = { plan: plans[calls.length], init, cancelled: 0, released: 0, bodyCancelled: 0 };
+    calls.push(rec);
+    if (rec.plan === "http503") return { ok: false, status: 503, body: { cancel: async () => { rec.bodyCancelled++; } } };
+    let sent = false;
+    const reader = {
+      read: () => {
+        if (!sent) { sent = true; return Promise.resolve({ value: new TextEncoder().encode(":ping\n\n"), done: false }); }
+        if (rec.plan === "boom") return Promise.reject(new Error("ECONNRESET"));
+        if (rec.plan === "end") return Promise.resolve({ done: true });
+        return new Promise((_, rej) => init.signal.addEventListener("abort", () => rej(new Error("aborted")), { once: true }));
+      },
+      cancel: async () => { rec.cancelled++; },
+      releaseLock: () => { rec.released++; },
+    };
+    return { ok: true, status: 200, body: { getReader: () => reader } };
+  };
+  const L = createSvrListener({ feedTable: TABLE, onTrigger: () => {}, fetchImpl: f, sleep: async () => {} });
+  const done = L.start();
+  await waitFor(() => calls.length === 4 && L.stats().connected);
+  L.stop();
+  await done;
+  for (const rec of calls) {
+    assert.equal(rec.init.signal.aborted, true, `${rec.plan}: request not aborted`);
+    if (rec.plan === "http503") assert.equal(rec.bodyCancelled, 1, "unread error body not cancelled");
+    else assert.deepEqual([rec.cancelled, rec.released], [1, 1], `${rec.plan}: reader not cancelled/released`);
+  }
+  // a throwing trigger sink is counted and never tears down the stream
+  const f2 = fakeFetch([{ chunks: [sse(G0)], stall: true }]);
+  const L2 = createSvrListener({ feedTable: TABLE, onTrigger: () => { throw new Error("ENOSPC"); }, fetchImpl: f2, sleep: async () => {} });
+  const d2 = L2.start();
+  await waitFor(() => L2.stats().sinkErrors === 1);
+  assert.equal(L2.stats().reconnects, 0);
+  L2.stop();
+  await d2;
+});
+
+test("R2 #3: only accepted frames move the stale-block cutoff; a rejected frame cannot suppress a valid hint", () => {
+  const trig = [];
+  const L = createSvrListener({ feedTable: TABLE, onTrigger: (t) => trig.push(t) });
+  L.handleData(JSON.stringify({ stateBlock: hexBlock(G0_BLOCK + 4) })); // HINT_HASH_INVALID
+  const refusedFar = clone(G0); // well-hashed, but its SVR decode is refused
+  refusedFar.hash = `0x${"cd".repeat(32)}`;
+  refusedFar.stateBlock = hexBlock(G0_BLOCK + 100);
+  refusedFar.txs[0].chainId = "0x2105";
+  L.handleData(JSON.stringify(refusedFar));
+  const arrBlock = { ...clone(FX.docExamples.flashbotsCurl), stateBlock: [hexBlock(G0_BLOCK + 50)] };
+  L.handleData(JSON.stringify(arrBlock));
+  assert.equal(L.stats().headBlock, null);
+  L.handleData(JSON.stringify(G0));
+  assert.equal(trig.length, 1, JSON.stringify(L.stats().refusals));
+  assert.equal(L.stats().headBlock, G0_BLOCK);
+  assert.deepEqual(L.stats().refusals, { [R.HINT_HASH_INVALID]: 1, [R.HINT_CHAIN_MISMATCH]: 1, [R.HINT_FIELD_INVALID]: 1 });
+  // a well-formed non-SVR hint still supplies head information, so a hint whose window passed is still STALE
+  L.handleData(JSON.stringify({ ...clone(FX.docExamples.flashbotsCurl), stateBlock: hexBlock(G0_BLOCK + 10) }));
+  assert.equal(L.stats().headBlock, G0_BLOCK + 10);
+  const late = clone(G0);
+  late.hash = `0x${"ef".repeat(32)}`;
+  L.handleData(JSON.stringify(late));
+  assert.equal(L.stats().refusals[R.STALE_TARGET_BLOCK_PASSED], 1);
+});
+
+/** Hex-string index of the report's juelsPerFeeCoin word inside forward(to, transmitSecondary(...)) callData. */
+function juelsHexIndex(cdHex) {
+  const b = Buffer.from(cdHex.slice(2), "hex");
+  const w = (o) => Number(BigInt(`0x${b.toString("hex", o, o + 32)}`));
+  const innerAt = 4 + w(4 + 32) + 32; // forward(address,bytes): start of the bytes payload
+  const repAt = innerAt + 4 + w(innerAt + 4 + 96) + 32; // transmitSecondary: start of the report payload
+  return 2 + 2 * (repAt + 96); // (uint32 ts, bytes32 observers, int192[] obs, int192 juelsPerFeeCoin)
+}
+
+test("R2 #4: juelsPerFeeCoin outside int192 is REPORT_ABI_INVALID; in-range values (incl. negative) still decode", () => {
+  for (const g of FX.svr) {
+    const cd = g.hint.txs[0].callData;
+    const at = juelsHexIndex(cd);
+    const withJuels = (word) => {
+      const h = clone(g.hint);
+      h.txs[0].callData = cd.slice(0, at) + word + cd.slice(at + 64);
+      return decodeSvrHint(h, TABLE);
+    };
+    const orig = BigInt.asIntN(256, BigInt(`0x${cd.slice(at, at + 64)}`));
+    assert.equal(BigInt.asIntN(192, orig), orig, "recorded juels is a valid int192");
+    for (const bad of [(1n << 191n), (1n << 192n) - 1n, (1n << 255n), (1n << 256n) - (1n << 191n) - 1n]) {
+      const r = withJuels(bad.toString(16).padStart(64, "0"));
+      assert.equal(r.refusal, R.REPORT_ABI_INVALID, `${g.expected.feed} juels 0x${bad.toString(16)}`);
+      assert.match(r.detail, /juelsPerFeeCoin outside int192/);
+    }
+    for (const ok of [(1n << 191n) - 1n, (1n << 256n) - (1n << 191n), (1n << 256n) - 1n, 0n]) { // max, min, -1, 0
+      const r = withJuels(ok.toString(16).padStart(64, "0"));
+      assert.equal(r.ok, true, `${g.expected.feed} juels 0x${ok.toString(16)}`);
+      assert.equal(r.trigger.answer, g.onChain.answer);
+    }
+  }
+});
+
+test("R2 #5: the SSE cap counts UTF-8 bytes (string or Uint8Array chunks); multi-byte characters split across chunks", () => {
+  const frame = `data: ${"é".repeat(530_000)}\n\n`; // 530,000 chars, 1,060,000 payload bytes > 1 MiB
+  for (const asBytes of [false, true]) {
+    const got = [];
+    const p = createSseParser({ onData: (d) => got.push(d) });
+    const src = asBytes ? new TextEncoder().encode(frame) : frame;
+    for (let i = 0; i < src.length; i += 16_000) p.push(src.slice(i, i + 16_000));
+    p.push(asBytes ? new TextEncoder().encode("data: ok\n\n") : "data: ok\n\n");
+    assert.deepEqual(got, ["ok"], `asBytes=${asBytes}`);
+    assert.equal(p.stats.oversize, 1);
+  }
+  // exactly at the cap passes, one byte over drops; byte-at-a-time delivery splits every 2-byte character
+  for (const [text, want] of [["éééé", ["éééé"]], ["ééééx", []]]) {
+    const got = [];
+    const p = createSseParser({ onData: (d) => got.push(d), maxEventBytes: 9 }); // 8 payload bytes + 1
+    for (const byte of new TextEncoder().encode(`data: ${text}\r\n\r\n`)) p.push(Uint8Array.of(byte));
+    assert.deepEqual(got, want, text);
+  }
+  // a pending partial line is capped in bytes too
+  const p = createSseParser({ onData: () => {}, maxEventBytes: 64 });
+  p.push("é".repeat(40)); // 40 chars, 80 bytes, no newline
+  p.push("\n\n");
+  assert.equal(p.stats.oversize, 1);
+});
+
+test("R2 follow-up: bounded JSONL never writes a row over the cap and never throws ENOENT on the first row", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "svr-jsonl-r2-"));
+  const f = path.join(dir, "t.jsonl");
+  const append = createBoundedJsonl(f, { maxBytes: 64 });
+  const big = { pad: "x".repeat(80) }; // 92 bytes as a line
+  assert.equal(append(big), false);
+  assert.equal(append({ i: 1 }), true);
+  assert.equal(append(big), false);
+  for (let i = 0; i < 20; i++) append({ i, pad: "y".repeat(10) });
+  assert.ok(fs.statSync(f).size <= 64 && fs.statSync(`${f}.1`).size <= 64);
 });
