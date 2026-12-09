@@ -239,7 +239,10 @@ describe("W69 Morpho Blue scan: discovery, index, one health round, fail closed"
     SENDS.length = 0;
     const nodes = [node(), node(), node()];
     const { first, second, st } = await twoCycles(nodes);
-    assert.equal(first.status, "OK");
+    // r2: the market this read found borrowing is indexed next cycle, so cycle 1 is not complete through the pin
+    assert.equal(first.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(first.summary.coverage.pendingMarkets, 1);
+    assert.equal(first.summary.discovery.status, "OK");
     assert.equal(first.summary.discovery.newMarkets, 1);
     assert.equal(st.markets.get(MKT).createdBlock, CREATED);
     assert.equal(st.totals.get(MKT), MARKET[2]);
@@ -360,5 +363,183 @@ describe("W69 Morpho Blue in the runner: status only, flags at 0 => no sends", (
     const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
     const doc = await R.runCycle({ cfg, now: () => NOW_MS, cycle: 1, sample: false, breaker, rpcFor: () => rpcOver([node(), node()]), lastAlerts: new Map(), say: () => {}, morphoState: {} });
     assert.equal(doc.scanners.morpho_blue_liq, undefined);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 2 (Codex REQUEST_CHANGES at c107c764): each test below fails on c107c764 and passes after the fix.
+// ---------------------------------------------------------------------------------------------------------------
+const runnerCfg = (stateDir) => R.buildConfig({
+  HIDDEN_EDGES_STATE_DIR: stateDir, HIDDEN_EDGES_LIVE_ARMED: "0", FIREPIT_ENABLED: "0", EULER_ENABLED: "0", MORPHO_CHAIN_ID: "8453", MORPHO_BLOCK_TIME_MS: "2000",
+  MORPHO_RPC_URLS: HOSTS.join(","), HIDDEN_EDGES_MORPHO_INDEX_PATH: path.join(stateDir, "morpho_index.json"),
+}, { stateDir });
+/** The Blue-liq scan's RPC with eth_getBlockByNumber held until release(); every other scanner reads `mock`. */
+function heldBlueRpc() {
+  let release;
+  let started;
+  const held = new Promise((r) => { release = r; });
+  const headStarted = new Promise((r) => { started = r; });
+  const mock = rpcOver([node(), node()]);
+  const blue = { ...mock, providers: mock.providers.map((p) => ({ ...p, async call(method, params) {
+    if (method === "eth_getBlockByNumber") { started(); await held; }
+    return p.call(method, params);
+  } })) };
+  return { mock, blue, release: () => release(), headStarted };
+}
+const stubLive = (counter) => ({ chains: [], statusFields() { return {}; }, async execute() { counter.n++; return { planned: 0, broadcast: 0, results: [] }; } });
+
+describe("W69 Morpho Blue r2 P1: the status-only scan is never in the live.execute dependency chain", () => {
+  it("live.execute runs (count 1) while the Blue-liq scan's eth_getBlockByNumber is still pending; the status lands after release", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r2-held-"));
+    tmpDirs.push(stateDir);
+    const cfg = runnerCfg(stateDir);
+    const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
+    const h = heldBlueRpc();
+    const calls = { n: 0 };
+    const safety = setTimeout(h.release, 3000); // on c107c764 the cycle would wait here; release so the assertion reports
+    const cycle = R.runCycle({ cfg, now: () => NOW_MS, sample: false, breaker, cycle: 1, lastAlerts: new Map(), say: () => {}, morphoState: {},
+      rpcFor: (name) => (name === "morpho_blue_liq" ? h.blue : h.mock), live: stubLive(calls) });
+    await h.headStarted;
+    await new Promise((r) => setTimeout(r, 100));
+    const beforeRelease = calls.n;
+    h.release();
+    clearTimeout(safety);
+    const doc = await cycle;
+    assert.equal(beforeRelease, 1, "live.execute must not wait for the held status-only scan");
+    assert.equal(calls.n, 1);
+    assert.equal(doc.scanners.morpho_blue_liq.status, "BACKFILL_IN_PROGRESS"); // first cycle: market found, index next cycle
+  });
+  it("a scan that never answers is TIMEOUT after its own budget; the next cycle is BUSY (no second scan on the same state)", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r2-timeout-"));
+    tmpDirs.push(stateDir);
+    const cfg = runnerCfg(stateDir);
+    const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
+    const h = heldBlueRpc();
+    const calls = { n: 0 };
+    const morphoState = {};
+    const safety = setTimeout(h.release, 3000);
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, lastAlerts: new Map(), say: () => {}, morphoState, blueLiqTimeoutMs: 50,
+      rpcFor: (name) => (name === "morpho_blue_liq" ? h.blue : h.mock), live: stubLive(calls) };
+    const first = await R.runCycle({ ...ctx, cycle: 1 });
+    const second = await R.runCycle({ ...ctx, cycle: 2 });
+    h.release();
+    clearTimeout(safety);
+    assert.equal(first.scanners.morpho_blue_liq.status, "TIMEOUT");
+    assert.deepEqual(first.scanners.morpho_blue_liq.candidates, []);
+    assert.equal(second.scanners.morpho_blue_liq.status, "BUSY");
+    assert.equal(calls.n, 2);
+    await new Promise((r) => setTimeout(r, 50)); // the background scan settles and frees the slot
+    const third = await R.runCycle({ ...ctx, cycle: 3, blueLiqTimeoutMs: 5000 });
+    assert.notEqual(third.scanners.morpho_blue_liq.status, "BUSY");
+  });
+});
+
+describe("W69 Morpho Blue r2 P1: market rotation keeps the persisted index loadable (<= 256 markets)", () => {
+  it("a valid 256-market index + one newly selected market: the file stays at 256 and the next scan loads it and finds the candidate", async () => {
+    const cfg = cfgFor();
+    const file = path.join(path.dirname(cfg.index.path), "morpho_blue_liq_index_8453.json");
+    const historical = I.emptyIndex({ chainId: cfg.chainId, morpho: MORPHO });
+    for (let k = 0; k < I.MAX_MARKETS; k++) historical.markets.set(`0x${k.toString(16).padStart(64, "0")}`, { startBlock: CREATED, lastIndexedBlock: HEAD, borrowers: new Map() });
+    I.saveBorrowerIndex(file, historical);
+    const rpc = rpcOver([node(), node()]);
+    const morphoState = {};
+    const results = [];
+    for (const cycle of [1, 2, 3]) {
+      results.push(await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle, morphoState }));
+      const persisted = JSON.parse(fs.readFileSync(file, "utf8"));
+      assert.ok(Object.keys(persisted.markets).length <= I.MAX_MARKETS, `cycle ${cycle}: ${Object.keys(persisted.markets).length} markets on disk`);
+    }
+    assert.equal(results[1].summary.indexEvictedMarkets, 1);
+    const third = results[2];
+    assert.equal(third.summary.index[MKT].status, "OK");
+    assert.equal(third.status, "OK");
+    assert.equal(third.candidates.length, 1);
+    assert.equal(third.candidates[0].borrower, LIQ);
+    assert.ok(I.loadBorrowerIndex(file, { chainId: 8453, morpho: MORPHO }).markets.has(MKT));
+  });
+  it("boundStoredMarkets keeps every configured market, then retainMarkets order, then id order, up to 256", () => {
+    const id = (k) => `0x${k.toString(16).padStart(64, "0")}`;
+    const idx = I.emptyIndex({ chainId: 8453, morpho: MORPHO });
+    for (let k = 1; k <= I.MAX_MARKETS; k++) idx.markets.set(id(k), { startBlock: 1n, lastIndexedBlock: 1n, borrowers: new Map() });
+    const dropped = I.boundStoredMarkets(idx, [id(9000), id(9001)], [id(256), id(255)]);
+    assert.equal(idx.markets.size + 2, I.MAX_MARKETS);
+    assert.ok(idx.markets.has(id(256)) && idx.markets.has(id(255)) && idx.markets.has(id(1)));
+    assert.deepEqual(dropped, [id(253), id(254)]);
+    assert.deepEqual(I.boundStoredMarkets(idx, [id(1)], []), []); // already within the limit: nothing dropped
+  });
+});
+
+describe("W69 Morpho Blue r2 P2: a warm index whose current Borrow-log window is disputed yields no candidate", () => {
+  it("two agreeing cycles, then one provider drops an in-window Borrow log: market INDEX_INCOMPLETE, index incomplete, 0 candidates", async () => {
+    const cfg = cfgFor();
+    let lie = false;
+    const addTip = (logs, f) => (f.topics[0] === I.BORROW_TOPIC0 && BigInt(f.fromBlock) <= HEAD - 1n && BigInt(f.toBlock) >= HEAD - 1n ? [...logs, borrowLog(LIQ, HEAD - 1n)] : logs);
+    const rpc = rpcOver([node({ lie: addTip }), node({ lie: (logs, f) => (lie ? logs : addTip(logs, f)) })]);
+    const morphoState = {};
+    await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 1, morphoState });
+    const agreed = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 2, morphoState });
+    assert.equal(agreed.status, "OK");
+    assert.equal(agreed.candidates.length, 1);
+    lie = true;
+    const third = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 3, morphoState });
+    assert.equal(third.status, "DEGRADED");
+    assert.equal(third.summary.index[MKT].status, "DISCOVERY_BEHIND");
+    assert.equal(third.summary.index[MKT].complete, false);
+    assert.equal(third.summary.markets[MKT].status, "INDEX_INCOMPLETE");
+    assert.equal(third.summary.markets[MKT].index, "DISCOVERY_BEHIND");
+    assert.equal(third.summary.coverage.completeThroughPin, false);
+    assert.equal(third.candidates.length, 0);
+    lie = false; // providers agree again: the window is re-read and the candidate returns
+    const fourth = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 4, morphoState });
+    assert.equal(fourth.status, "OK");
+    assert.equal(fourth.candidates.length, 1);
+  });
+});
+
+describe("W69 Morpho Blue r2 P2: a budget-limited backfill is BACKFILL_IN_PROGRESS, never OK", () => {
+  it("market discovery: one 500-block chunk at startup leaves blocks unscanned -> BACKFILL_IN_PROGRESS with the blocks left", async () => {
+    const cfg = cfgFor();
+    const morphoState = { blueLiq: new Map([[8453, S.createMorphoBlueLiqState()]]) };
+    morphoState.blueLiq.get(8453).chunkBlocks = 500n;
+    const rpc = rpcOver([node(), node()]);
+    const r = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 1, morphoState, maxDiscoveryChunks: 1 });
+    assert.equal(r.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(r.summary.discovery.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(r.summary.discovery.complete, false);
+    assert.equal(r.summary.discovery.behindBlocks, 600n);
+    assert.equal(r.summary.coverage.discoveryRemainingBlocks, 600n);
+    assert.equal(r.summary.coverage.completeThroughPin, false);
+    // the backfill finishes over the next cycles, then the market is indexed: only then OK
+    let last;
+    for (let cycle = 2; cycle <= 4; cycle++) last = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle, morphoState, maxDiscoveryChunks: 1 });
+    assert.equal(last.status, "OK");
+    assert.equal(last.summary.coverage.completeThroughPin, true);
+    assert.equal(last.candidates.length, 1);
+  });
+  it("borrower index: one chunk with > 10,000 blocks left -> index BACKFILL_IN_PROGRESS (complete false, blocks left), top level not OK", async () => {
+    const cfg = cfgFor();
+    cfg.index.maxChunksPerMarket = 1;
+    const liveHead = HEAD + 12_000n;
+    const high = () => {
+      const n = node();
+      return { async call(method, params) {
+        if (method === "eth_getBlockByNumber") return { number: toQuantity(liveHead), hash: `0x${"01".repeat(32)}`, timestamp: toQuantity(tsOf(HEAD)), baseFeePerGas: "0x1" };
+        if (method !== "eth_call") return n.call(method, params);
+        const [rows] = abiDecode(FN_AGGREGATE3.outTypes, await n.call(method, params));
+        rows[1] = [true, abiEncode(["uint256"], [liveHead])];
+        return abiEncode(FN_AGGREGATE3.outTypes, [rows]);
+      } };
+    };
+    const rpc = rpcOver([high(), high()]);
+    const morphoState = {};
+    await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 1, morphoState });
+    const second = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: NOW_MS, cycle: 2, morphoState });
+    const row = second.summary.index[MKT];
+    assert.equal(row.complete, false);
+    assert.equal(row.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(row.remainingBlocks, liveHead - (CREATED + 10_000n - 1n));
+    assert.equal(second.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(second.summary.coverage.indexRemainingBlocks, row.remainingBlocks);
+    assert.equal(second.candidates.length, 1); // what the partial index found is real (quorum-read at the pin)
   });
 });
