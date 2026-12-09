@@ -176,6 +176,14 @@ def test_classification_and_summary_arithmetic():
     assert [f["path"] for f in s["failed"]] == ["/static/bg/x.jpg"]
 
 
+def test_compare_masks_only_the_app_version_label():
+    sig = {"app_version": "26.9.1", "text": "APEX Terminal · v26.9.1 · fonts v5.3.0", "controls": [["a", "#/x", "", "", "V26.9.1 notes", 0, 1]]}
+    out = PB._versionless(sig)
+    assert out["text"] == "APEX Terminal · v<VERSION> · fonts v5.3.0" and out["controls"][0][4] == "V<VERSION> notes"
+    old = PB._versionless({"text": "APEX Terminal · v26.9.0 ok 1.5 x2.3.4", "controls": []})   # a capture from before app_version
+    assert old["text"] == "APEX Terminal · <VERSION> ok 1.5 x2.3.4"
+
+
 def test_fixtures_are_deterministic_json_and_the_bench_is_lane_a():
     a, b = PB.fixture_answers("1.2.3"), PB.fixture_answers("1.2.3")
     assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True) and json.dumps(PB.fixture_tick("1.2.3"))

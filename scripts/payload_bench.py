@@ -580,7 +580,7 @@ def _shot(h: Harness, device_name: str, device: dict, edition: str, hash_: str, 
         page.wait_for_timeout(800)
         sig = page.evaluate(SIGNATURE_JS)
         rows = h.desk.log.since(mark)
-        sig.update(errors=errors, failed=[f"{r.get('path')} {r.get('status')}" for r in rows if (r.get("status") or 0) >= 400],
+        sig.update(app_version=h.version, errors=errors, failed=[f"{r.get('path')} {r.get('status')}" for r in rows if (r.get("status") or 0) >= 400],
                    sse=[r.get("status") for r in rows if str(r.get("path", "")).startswith("/api/stream") and "once" not in str(r.get("path"))],
                    rail=page.evaluate(RAIL_JS), hash=hash_, url_after=page.url.split("/v2/", 1)[-1])
         folder = out / device_name / edition
@@ -628,9 +628,22 @@ def _ssim_luma(a, b) -> float:
     return float((((2 * mx * my + c1) * (2 * sxy + c2)) / ((mx * mx + my * my + c1) * (sxx + syy + c2))).mean())
 
 
+def _versionless(sig: dict) -> dict:
+    """The app's own version label (v26.9.0 in the rail footer, and so on) is masked: a payload PR bumps it by rule (AGENTS.md)."""
+    import re
+
+    ver = sig.get("app_version")
+    rx = re.compile(re.escape(ver), re.I) if ver else re.compile(r"(?<![\w.])[vV]?\d+\.\d+\.\d+(?![\w.])")   # older captures: any vX.Y.Z
+    out = dict(sig)
+    out["text"] = rx.sub("<VERSION>", str(sig.get("text", "")))
+    out["controls"] = [[rx.sub("<VERSION>", c) if isinstance(c, str) else c for c in row] for row in sig.get("controls") or []]
+    return out
+
+
 def compare(before: Path, after: Path) -> dict:
-    """Pairs every <device>/<edition>/<page>.json of two shots runs: text, controls and image stems must be identical, overflow 0,
-    no console error, failed request or CSP violation, the live stream answered 200; screenshots are scored by SSIM (luma)."""
+    """Pairs every <device>/<edition>/<page>.json of two shots runs: text, controls and image stems must be identical (the app's
+    version label masked), overflow 0, no console error, failed request or CSP violation, the live stream answered 200;
+    screenshots are scored by SSIM (luma)."""
     from PIL import Image
 
     rows, ok = [], True
@@ -643,7 +656,7 @@ def compare(before: Path, after: Path) -> dict:
             ok = False
             rows.append(row)
             continue
-        sa, sb = json.loads(a.read_text(encoding="utf-8")), json.loads(b.read_text(encoding="utf-8"))
+        sa, sb = _versionless(json.loads(a.read_text(encoding="utf-8"))), _versionless(json.loads(b.read_text(encoding="utf-8")))
         for k in ("title", "text", "controls", "images", "canvases", "edition", "env", "rail"):
             row[f"same_{k}"] = sa.get(k) == sb.get(k)
         row["overflow_after"] = sb.get("overflow")
