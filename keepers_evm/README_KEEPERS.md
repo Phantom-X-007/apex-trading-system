@@ -259,7 +259,10 @@ no solver-operation builder and no submit call (a test scans the source for them
   (cross-links, EIP-712 domain `AtlasVerification` / `1.6.4`, `getSolverGasLimit()` 6,000,000, escrow 64 / 128 blocks).
 - **Parser:** pure, named refusals (`REFUSAL`). Required userOp fields are the SDK's `UserOperationPartialRaw`; `hints`
   (an open map) must carry `aggregator` + `medianPrice`. Other chains on the shared stream refuse `CHAIN_NOT_PINNED`.
-- **Client:** capped exponential reconnect, `STREAM_STALE` after 120 s without a live-subscription frame (socket dropped
-  and replaced), bounded dedup by `auction_id` that survives reconnects, frames from a replaced socket or an old
-  subscription id refused.
+- **Client:** capped exponential reconnect, `STREAM_STALE` after 120 s without a live-subscription frame (socket retired
+  and replaced at once, without waiting for a close event a half-open peer may never send), dedup by `auction_id`
+  that survives reconnects (at most once per client, one per shadow process; `seenCap` ids per chain, the lowest deadline evicted and kept as
+  a per-chain floor, so a replay at or below it is refused `BELOW_DEDUP_FLOOR`), frames, opens and closes from a
+  retired socket or an old subscription id never deliver or reconnect. Non-positive / non-finite timing and cap options
+  (including `maxJsonlBytes`, `statusEveryMs`) throw `RangeError` before any socket opens.
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
