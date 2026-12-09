@@ -961,7 +961,8 @@ export async function runCycle(ctx) {
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
   }
   if (blueLiq) {
-    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, summary: blueLiq.summary,
+    // candidates = liquidatable now; unliquidatable = unhealthy but dead (oracle reverts, bad debt, dust below gas), never planned
+    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, unliquidatable: blueLiq.unliquidatable ?? [], summary: blueLiq.summary,
       ...(blueLiq.late ? { late: true, scanCycle: blueLiq.scanCycle } : {}) };
   }
   const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };

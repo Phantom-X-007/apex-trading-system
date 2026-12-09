@@ -1,6 +1,7 @@
 // W69 (lane-b) test fixture: three Morpho Blue markets on Base behind >= 2 mock providers (offline). Every market id is
-// hashed from its params. REF (USDC loan / WETH collateral, $5M borrow) prices WETH at 3,000 USDC; MW lends WETH and MU
-// lends USDC, each with one liquidatable borrower. Hooks let a test add answers (venues, an executor) per provider.
+// hashed from its params. REF (USDC loan / WETH collateral, $5M borrow) prices WETH at 3,000 USDC, inside the bound of
+// the pinned Chainlink ETH/USD feed (FEED_ANSWER, $3,000, 60 s old; untrusted-price fix); MW lends WETH and MU lends
+// USDC, each with one liquidatable borrower. Hooks let a test add answers (venues, an executor) per provider.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -45,6 +46,9 @@ const borrowLog = (m, who, block) => ({ address: MORPHO, topics: [I.BORROW_TOPIC
 const BORROWS = [[MKTS[1], BW, S0 + 50n], [MKTS[2], BU, S0 + 60n]];
 export const SEL = (fn) => fn.selector.toLowerCase();
 const MC3 = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [defineFn(sig, [], ["uint256"]).selector.toLowerCase(), sig]));
+export const FEED = S.USD_FEEDS[CID][WETH].feed;
+export const FEED_ANSWER = { value: 3_000n * 10n ** 8n }; // a test may move it (restore it after)
+const FN_LRD = defineFn("latestRoundData()", [], ["uint80", "int256", "uint256", "uint256", "uint80"]);
 export const SENDS = [];
 export const LOGS_FROM = [];
 
@@ -90,6 +94,8 @@ export function node({ row = null, raw = null, baseFee = 1n } = {}) {
             const [id, who] = abiDecode(["bytes32", "address"], args);
             return [true, abiEncode(ABI.position.outTypes, byId.get(String(id).toLowerCase()).pos.get(String(who).toLowerCase()) ?? [0n, 0n, 0n])];
           }
+          if (t === FEED && sel === SEL(FN_LRD)) return [true, abiEncode(FN_LRD.outTypes, [7n, FEED_ANSWER.value, tsOf(HEAD) - 60n, tsOf(HEAD) - 60n, 7n])];
+          if (t === FEED && sel === SEL(ABI.decimals)) return [true, abiEncode(["uint8"], [8n])];
           const orc = MKTS.find((m) => m.params[2] === t);
           if (orc && sel === SEL(ABI.oraclePrice)) return [true, abiEncode(["uint256"], [orc.price])];
           if (DEC.has(t) && sel === SEL(ABI.decimals)) return [true, abiEncode(["uint8"], [DEC.get(t)])];

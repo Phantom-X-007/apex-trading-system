@@ -263,7 +263,9 @@ describe("W69 Morpho Blue scan: discovery, index, one health round, fail closed"
     assert.equal(c.plan.repaidShares, ref.repaidFor(100_000n, { totalBorrowAssets: MARKET[2], totalBorrowShares: MARKET[3], price: PRICE, lltv: PARAMS[4] }));
     assert.ok(c.plan.incentiveLoanAssets > 0n);
     assert.equal(second.summary.liveBroadcastCapable, false);
-    assert.equal(second.summary.healthRound.calls, 5); // market + params + oracle + 2 positions (decimals cached)
+    // market + params + oracle + 2 positions (loan decimals cached) + the pinned ETH/USD feed's latestRoundData and
+    // decimals + WETH decimals (not a loan token here, so never cached) + the loan token's totalSupply
+    assert.equal(second.summary.healthRound.calls, 9);
     assert.deepEqual(SENDS, []);
   });
 
