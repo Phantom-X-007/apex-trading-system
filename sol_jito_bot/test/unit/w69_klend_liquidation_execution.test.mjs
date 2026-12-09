@@ -23,6 +23,12 @@ import { FAKE_JUPITER_BASE, createFakeSolanaNetwork, pubkeyFor } from "../helper
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_mainnet_obligation_snapshot.json"), "utf8"));
 const SIM_FLASH = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_liquidation_mainnet_sim_flash.v1.json"), "utf8"));
+// W69 lookup tables: Kamino's published Main Market table (real mainnet bytes), served by the fake quorum reader.
+const LUT = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/kamino_main_market_lut.v1.json"), "utf8"));
+const SIM_V0 = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_liquidation_mainnet_sim_full_v0.v1.json"), "utf8"));
+// v0 compile golden of the fixture plan (Kamino table + one fake Jupiter route table); any change to composition or compilation moves it.
+const GOLDEN_V0 = { bytes: 989, sha256: "24273f2c87e385090a88ccd2f846559154088679c3ca941b0ff5747d559eaa2c", static: 16, lookups: [[7, 6], [1, 1]] };
+const lutReader = async (keys) => ({ accounts: keys.map((k) => (k === LUT.address ? { owner: LUT.owner, data: Buffer.from(LUT.data, "base64") } : null)) });
 const MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
 const COLL = "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E";
@@ -66,7 +72,7 @@ const candidate = (r = row(), extra = {}) => ({
 });
 
 /** Fake Jupiter collateral -> WSOL paying `outOf(amountIn)` lamports; `route` entrypoint paying the payer's WSOL ATA. */
-function fakeJupiter(outOf) {
+function fakeJupiter(outOf, alts = []) {
   const ro = (pubkey) => ({ pubkey, isSigner: false, isWritable: false });
   return {
     quote(q) {
@@ -85,18 +91,18 @@ function fakeJupiter(outOf) {
         { pubkey: ata(q.outputMint), isSigner: false, isWritable: true }, ro(S.JUPITER_V6_PROGRAM_ID), ro(q.outputMint), ro(S.JUPITER_V6_PROGRAM_ID),
         ro(pubkeyFor("w69-jup-event-authority")), ro(S.JUPITER_V6_PROGRAM_ID), { pubkey: pubkeyFor("w69-pool"), isSigner: false, isWritable: true }];
       const data = Buffer.concat([S.anchorDiscriminator("route"), Buffer.from([1, 0, 0, 0, 17, 1, 100, 0, 1]), tail]).toString("base64");
-      return { swapInstruction: { programId: S.JUPITER_V6_PROGRAM_ID, accounts, data }, setupInstructions: [], addressLookupTableAddresses: [] };
+      return { swapInstruction: { programId: S.JUPITER_V6_PROGRAM_ID, accounts, data }, setupInstructions: [], addressLookupTableAddresses: alts };
     },
   };
 }
 const generous = (r) => () => r.kaminoLiquidation.liquidityAmount * 2n + 10_000_000n;
 
-function resolve({ cand = candidate(), reader = async () => state(), outOf = generous(row()), cfg = {}, withJupiter = true } = {}) {
-  const net = createFakeSolanaNetwork({ jupiter: fakeJupiter(outOf) });
+function resolve({ cand = candidate(), reader = async () => state(), outOf = generous(row()), cfg = {}, withJupiter = true, alts = [] } = {}) {
+  const net = createFakeSolanaNetwork({ jupiter: fakeJupiter(outOf, alts) });
   const jupiter = withJupiter ? X.createJupiterSwapClient({ baseUrl: FAKE_JUPITER_BASE, fetchImpl: net.fetch }) : null;
   return X.resolveSolExecution(cand, {
     rpc: null, jupiter, klendWsol: X.readKlendWsolReserveConfig(ENV),
-    cfg: { minProfitLamports: 50_000n, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, klendFlashFeeReader: async () => ({ flashLoanFeeSf: 0n }), klendLiquidationReader: reader, ...cfg },
+    cfg: { minProfitLamports: 50_000n, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, klendFlashFeeReader: async () => ({ flashLoanFeeSf: 0n }), klendLiquidationReader: reader, klendLookupTableReader: lutReader, ...cfg },
   });
 }
 const build = (plan) => plan.build({ payer: PAYER, tipAccount: S.JITO_TIP_ACCOUNTS[0] });
@@ -133,13 +139,12 @@ test("build: [CU, CU price, ATAs, flash borrow, refresh x2, refresh_obligation, 
   const fee = X.BASE_SIGNATURE_FEE_LAMPORTS;
   assert.equal(built.liquidation.requiredOutLamports, L.liquidityAmount + TIP + fee + 50_000n + 3n * X.TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS);
   assert.equal(built.minContextSlot, SLOT);
-  // Packed size with no KLend lookup table (reported; the signer refuses > 1,232 bytes as TX_TOO_LARGE before sending).
+  // Packed size: over 1,232 bytes with no table; fits with Kamino's published Main Market table (resolved by the build).
   const size = (tables) => S.serializeV0Message(S.compileV0Message({ payer: PAYER, instructions: ixs, recentBlockhash: "11111111111111111111111111111111", addressLookupTables: tables })).length + 65;
-  assert.ok(size([]) > S.SOLANA_MAX_TX_BYTES, `without a KLend lookup table the plan is ${size([])} bytes: refused TX_TOO_LARGE at signing`);
-  // With the KLend-side static accounts in one injected table (cfg.klendLiquidationLookupTables) it fits.
-  const klendKeys = [...new Set(ixs.filter((ix) => ix.programId === S.KLEND_PROGRAM_ID).flatMap((ix) => ix.keys).filter((k) => !k.isSigner && k.pubkey !== S.KLEND_PROGRAM_ID).map((k) => k.pubkey))];
-  const fitted = size([{ key: pubkeyFor("w69-klend-alt"), addresses: klendKeys }]);
-  assert.ok(fitted <= S.SOLANA_MAX_TX_BYTES, `${fitted} bytes with a KLend table`);
+  assert.ok(size([]) > S.SOLANA_MAX_TX_BYTES, `without a lookup table the plan is ${size([])} bytes`);
+  assert.deepEqual(built.addressLookupTables.map((t) => t.key), [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE]);
+  assert.equal(built.liquidation.txBytes, size(built.addressLookupTables));
+  assert.ok(built.liquidation.txBytes <= S.SOLANA_MAX_TX_BYTES, `${built.liquidation.txBytes} bytes with Kamino's table`);
 });
 
 // ------------------------------------------------------------------------------------------ fail closed
@@ -294,4 +299,107 @@ test("mainnet: flash borrow from the SOL reserve -> refresh -> liquidate passes 
   }
   assert.equal(SIM_FLASH.read.repayReserve, "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q");
   assert.equal(base58Encode(S.decodePubkey(SIM_FLASH.read.repayReserve)), SIM_FLASH.read.repayReserve);
+});
+
+// ------------------------------------------------------------------------------------------ W69 lookup tables (v0 fit)
+
+const JUP_ALT = pubkeyFor("w69-jupiter-route-alt");
+/** ALT account bytes: the real Kamino table, or one built from `addresses`; `deactivate` sets a deactivation slot. */
+function altBytes({ addresses = null, deactivate = null } = {}) {
+  const real = Buffer.from(LUT.data, "base64");
+  const b = addresses ? Buffer.concat([real.subarray(0, 56), ...addresses.map((a) => S.decodePubkey(a))]) : Buffer.from(real);
+  if (deactivate !== null) b.writeBigUInt64LE(deactivate, 4);
+  return b;
+}
+/** The Kamino feed's quorum reader over fake providers (`tables`: key -> { owner, data } per provider index). */
+function quorumFeed(tables, nProviders = 2) {
+  const provider = (i) => ({
+    provider: `p${i}`,
+    async call(method, params) {
+      assert.equal(method, "getMultipleAccounts");
+      return { context: { slot: Number(SLOT) }, value: params[0].map((k) => {
+        const t = tables.get(k);
+        const a = typeof t === "function" ? t(i) : t;
+        return a ? { owner: a.owner, data: [a.data.toString("base64"), "base64"] } : null;
+      }) };
+    },
+  });
+  return K.createKlendLiquidationFeed({ rpc: { call: async () => null, providers: Array.from({ length: nProviders }, (_, i) => provider(i)) } });
+}
+const kaminoAlt = (over = {}) => ({ owner: LUT.owner, data: altBytes(over) });
+const jupAlt = { owner: LUT.owner, data: altBytes({ addresses: [pubkeyFor("w69-pool"), pubkeyFor("w69-jup-event-authority")] }) };
+
+test("lookup tables: Kamino's pinned Main Market table is the real published one (owner, active, 254 entries, provenance)", () => {
+  assert.equal(X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, "FGMSBiyVE8TvZcdQnZETAAKw28tkQJ2ccZy6pyp95URb");
+  assert.equal(LUT.address, X.KAMINO_MAIN_MARKET_LOOKUP_TABLE);
+  assert.equal(LUT.owner, "AddressLookupTab1e1111111111111111111111111");
+  assert.equal(crypto.createHash("sha256").update(Buffer.from(LUT.data, "base64")).digest("hex"), LUT.dataSha256);
+  assert.ok(LUT.providers.length >= 2);
+  const real = Buffer.from(LUT.data, "base64");
+  assert.equal(real.readBigUInt64LE(4), (1n << 64n) - 1n, "active (deactivation slot u64::MAX)");
+  assert.equal((real.length - 56) / 32, 254);
+  // it holds the accounts this plan needs: the market, its authority's reserves (SOL + the fixture's collateral) and their vaults
+  const entries = new Set(Array.from({ length: 254 }, (_, i) => base58Encode(real.subarray(56 + 32 * i, 88 + 32 * i))));
+  const st = state();
+  for (const k of [MARKET, "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q", COLL, st.reserves.get(COLL).supplyVault, st.reserves.get(COLL).collateralMint]) assert.ok(entries.has(k), k);
+});
+
+test("lookup tables: quorum validation refuses wrong owner, deactivated, missing, provider disagreement and a lone provider", async () => {
+  const read = (tables, n) => X.fetchLookupTables(null, [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE], { quorumRead: quorumFeed(tables, n).readAccounts });
+  const ok = await read(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()]]));
+  assert.equal(ok[0].addresses.length, 254);
+  const code = (tables, n) => read(tables, n).then(() => "OK", (e) => e.code);
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, { ...kaminoAlt(), owner: S.SYSTEM_PROGRAM_ID }]])), "ALT_OWNER_MISMATCH");
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt({ deactivate: SLOT })]])), "ALT_DEACTIVATED");
+  assert.equal(await code(new Map()), "ALT_MISSING");
+  const torn = (i) => (i === 0 ? kaminoAlt() : kaminoAlt({ addresses: [pubkeyFor("other")] }));
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, torn]])), "PROVIDER_DISAGREEMENT");
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()]]), 1), "RPC_QUORUM_UNMET");
+});
+
+test("build: Kamino + Jupiter tables through the quorum reader; v0 compile golden resolves back to every account", async () => {
+  const feed = quorumFeed(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()], [JUP_ALT, jupAlt]]));
+  const built = await build(resolve({ alts: [JUP_ALT], cfg: { klendLookupTableReader: feed.readAccounts } }));
+  assert.deepEqual(built.addressLookupTables.map((t) => t.key), [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, JUP_ALT]);
+  const msg = S.compileV0Message({ payer: PAYER, instructions: built.instructions, recentBlockhash: "11111111111111111111111111111111", addressLookupTables: built.addressLookupTables });
+  const bytes = S.serializeV0Message(msg);
+  assert.equal(built.liquidation.txBytes, bytes.length + 65);
+  assert.ok(built.liquidation.txBytes <= S.SOLANA_MAX_TX_BYTES);
+  // golden: exact wire bytes for the fixture plan (mainnet obligation + Kamino's real table + fake Jupiter route)
+  assert.deepEqual({ bytes: built.liquidation.txBytes, sha256: crypto.createHash("sha256").update(bytes).digest("hex"), static: msg.staticAccountKeys.length,
+    lookups: msg.addressTableLookups.map((l) => [l.writableIndexes.length, l.readonlyIndexes.length]) }, GOLDEN_V0);
+  // resolution: decode, expand each table lookup like the runtime does, and recover every instruction's exact accounts
+  const d = S.decodeV0Message(bytes);
+  const tables = new Map(built.addressLookupTables.map((t) => [t.key, t.addresses]));
+  const keys = [...d.staticAccountKeys, ...d.addressTableLookups.flatMap((l) => l.writableIndexes.map((i) => tables.get(l.accountKey)[i])),
+    ...d.addressTableLookups.flatMap((l) => l.readonlyIndexes.map((i) => tables.get(l.accountKey)[i]))];
+  d.compiledInstructions.forEach((c, i) => {
+    assert.equal(keys[c.programIdIndex], built.instructions[i].programId);
+    assert.deepEqual(c.accountKeyIndexes.map((j) => keys[j]), built.instructions[i].keys.map((k) => k.pubkey), `instruction #${i}`);
+  });
+  assert.ok(msg.staticAccountKeys.includes(S.JITO_TIP_ACCOUNTS[0]), "the Jito tip account stays static");
+});
+
+test("build refuses: no table reader (plan time), deactivated / disagreeing table, and a plan that still exceeds 1,232 bytes", async () => {
+  assert.equal(resolve({ cfg: { klendLookupTableReader: null } }).reason, "EXECUTION_UNRESOLVED: KLEND_LUT_READER_NOT_CONFIGURED");
+  const code = (tables, alts = []) => build(resolve({ alts, cfg: { klendLookupTableReader: quorumFeed(tables).readAccounts } })).then(() => "BUILT", (e) => e.code);
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt({ deactivate: SLOT })]])), "ALT_DEACTIVATED");
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()], [JUP_ALT, (i) => (i ? jupAlt : kaminoAlt())]]), [JUP_ALT]), "PROVIDER_DISAGREEMENT");
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()]]), [JUP_ALT]), "ALT_MISSING");
+  // a published table lacking this obligation's reserve accounts: still over the packet limit, refused before signing
+  assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt({ addresses: [MARKET] })]])), "KLEND_LIQ_TX_TOO_LARGE");
+  const ixs = (await build(resolve())).instructions;
+  assert.throws(() => X.assertKlendLiquidationTxFits({ payer: PAYER, instructions: ixs, addressLookupTables: [] }), (e) => e.code === "KLEND_LIQ_TX_TOO_LARGE" && /bytes \(> 1232, \d+ over\)/.test(e.message));
+});
+
+test("mainnet: the FULL v0 transaction (Kamino + Jupiter tables, real route) fits and fails only at the health check on 2 providers", () => {
+  assert.equal(SIM_V0.pass, true);
+  assert.equal(SIM_V0.tx.fullV0, true);
+  assert.ok(SIM_V0.providers.length >= 2);
+  assert.ok(SIM_V0.tx.bytes <= S.SOLANA_MAX_TX_BYTES && SIM_V0.tx.v0.withoutTablesBytes > S.SOLANA_MAX_TX_BYTES);
+  assert.equal(SIM_V0.tx.lookupTables[0].key, X.KAMINO_MAIN_MARKET_LOOKUP_TABLE);
+  for (const r of SIM_V0.results) {
+    assert.deepEqual(r.err, { InstructionError: [SIM_V0.tx.liquidateIndex, { Custom: 6016 }] }, r.provider);
+    assert.match(r.healthLog, /Obligation is healthy/);
+  }
 });

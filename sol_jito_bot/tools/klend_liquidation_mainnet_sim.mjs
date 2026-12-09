@@ -17,17 +17,21 @@
  * 4. `--with-flash` (execution slice): the same leg inside a KLend WSOL flash loan from the SOL reserve being repaid,
  *    `[ATAs, flash_borrow, ...encoder, flash_repay]` (the executor's order): Custom(6016) at the liquidate ix proves the flash
  *    borrow (which marks the reserve stale) followed by refresh_reserve passes klend's staleness checks.
+ * 5. `--full-v0` (W69 lookup tables): the WHOLE executor transaction (`composeKlendLiquidationInstructions`: CU, ATAs, flash
+ *    borrow, encoder, a real Jupiter route collateral -> WSOL for the simulated payer [`--jupiter URL`], flash repay, Jito tip),
+ *    compiled v0 with Kamino's published Main Market table + the route's Jupiter tables, all read byte-equal on both providers
+ *    (the feed quorum), size-checked by `assertKlendLiquidationTxFits`. Pass = fits 1,232 bytes and still 6016 at liquidate.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 
-import { decodeKlendLendingMarket, decodeKlendObligation, decodeKlendReserve, evaluateKlendObligation } from "../kamino_liquidation_feed.mjs";
+import { createKlendFeedRpcClient, createKlendLiquidationFeed, decodeKlendLendingMarket, decodeKlendObligation, decodeKlendReserve, evaluateKlendObligation } from "../kamino_liquidation_feed.mjs";
 import { KLEND_LIQUIDATION_ENCODER_PROVENANCE, encodeVerifiedKlendLiquidation, klendSimulationVerdict, verifyKlendProgramAccount } from "../klend_liquidation_encoder.mjs";
 import { KAMINO_MAIN_MARKET } from "../lending_liq_scanner.mjs";
 import { SYSVAR_CLOCK_ADDRESS, decodeClock } from "../live_pool_snapshot_writer.mjs";
 import { READ_ONLY_SOL_RPC_METHODS } from "../sol_rpc_safety.mjs";
-import { createAtaIdempotentIx } from "../sol_live_executor.mjs";
-import { KLEND_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, WSOL_MINT, decodePubkey, findProgramAddress, getAssociatedTokenAddress, kaminoFlashBorrowIx, kaminoFlashRepayIx, compileV0Message, encodeShortVec, serializeV0Message } from "../sol_live_tx_signer.mjs";
+import { DEFAULT_LIQUIDATION_COMPUTE_UNIT_LIMIT, KAMINO_MAIN_MARKET_LOOKUP_TABLE, assertKlendLiquidationTxFits, composeKlendLiquidationInstructions, createAtaIdempotentIx, createJupiterSwapClient, fetchLookupTables } from "../sol_live_executor.mjs";
+import { ANCHOR_DISCRIMINATORS, JITO_TIP_ACCOUNTS, KLEND_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, WSOL_MINT, decodePubkey, findProgramAddress, getAssociatedTokenAddress, kaminoFlashBorrowIx, kaminoFlashRepayIx, compileV0Message, encodeShortVec, serializeV0Message } from "../sol_live_tx_signer.mjs";
 
 const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const SOL_RESERVE = "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q";
@@ -105,20 +109,36 @@ const liquidator = obligation.owner;
 const [debt, coll] = [reserves.get(SOL_RESERVE), reserves.get(ob0.deposits[0].reserve)];
 const enc = encodeVerifiedKlendLiquidation({ market, liquidator, obligationAddress: chosen, obligation, reserves, repayReserve: SOL_RESERVE, withdrawReserve: ob0.deposits[0].reserve, liquidityAmount: 1_000n, minReceivedLiquidityAmount: 0n });
 const setup = [createAtaIdempotentIx({ payer: liquidator, mint: debt.mint, tokenProgram: debt.tokenProgram }), createAtaIdempotentIx({ payer: liquidator, mint: coll.collateralMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }), createAtaIdempotentIx({ payer: liquidator, mint: coll.mint, tokenProgram: coll.tokenProgram })];
-const withFlash = process.argv.includes("--with-flash");
+const fullV0 = process.argv.includes("--full-v0");
+const withFlash = fullV0 || process.argv.includes("--with-flash");
 const flash = { lendingMarketAuthority: findProgramAddress(["lma", decodePubkey(KAMINO_MAIN_MARKET)], KLEND_PROGRAM_ID).address, lendingMarket: KAMINO_MAIN_MARKET, reserve: SOL_RESERVE,
   reserveLiquidityMint: WSOL_MINT, reserveLiquiditySupply: debt.supplyVault, reserveLiquidityFeeReceiver: debt.feeVault, userLiquidity: getAssociatedTokenAddress({ owner: liquidator, mint: WSOL_MINT }),
   userTransferAuthority: liquidator, liquidityAmount: 1_000n };
-const instructions = withFlash
+let instructions = withFlash
   ? [...setup, kaminoFlashBorrowIx(flash), ...enc.instructions, kaminoFlashRepayIx({ ...flash, borrowInstructionIndex: setup.length })]
   : [...setup, ...enc.instructions];
-const liquidateIndex = setup.length + (withFlash ? 1 : 0) + enc.liquidateIndex;
-const message = serializeV0Message(compileV0Message({ payer: liquidator, instructions, recentBlockhash: ZERO_PK }));
+let liquidateIndex = setup.length + (withFlash ? 1 : 0) + enc.liquidateIndex;
+let tables = [];
+let v0 = null;
+if (fullV0) {
+  const jup = createJupiterSwapClient({ baseUrl: arg("--jupiter", "https://lite-api.jup.ag/swap/v1"), timeoutMs: 20_000 });
+  const quote = await jup.quote({ inputMint: coll.mint, outputMint: WSOL_MINT, amount: 10n ** coll.mintDecimals, slippageBps: 30n, maxAccounts: 20 });
+  const swap = await jup.swapInstructions({ quote, userPublicKey: liquidator, wrapAndUnwrapSol: false, useSharedAccounts: false });
+  instructions = composeKlendLiquidationInstructions({ payer: liquidator, computeUnitLimit: DEFAULT_LIQUIDATION_COMPUTE_UNIT_LIMIT, computeUnitPriceMicroLamports: 0n, klend: flash,
+    borrowLamports: 1_000n, collateral: coll, liquidationInstructions: enc.instructions, swap, tip: { account: JITO_TIP_ACCOUNTS[0], lamports: 1_000n } });
+  liquidateIndex = instructions.findIndex((ix) => ix.programId === KLEND_PROGRAM_ID && Buffer.from(ix.data).subarray(0, 8).equals(ANCHOR_DISCRIMINATORS.klendLiquidateV2));
+  const feed = createKlendLiquidationFeed({ rpc: createKlendFeedRpcClient({ rpcUrls: urls, timeoutMs: 30_000 }) });
+  tables = await fetchLookupTables(null, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorumRead: feed.readAccounts });
+  v0 = { route: quote.quoteResponse.routePlan.map((l) => l.swapInfo.label), withoutTablesBytes: 65 + serializeV0Message(compileV0Message({ payer: liquidator, instructions, recentBlockhash: ZERO_PK })).length,
+    ...assertKlendLiquidationTxFits({ payer: liquidator, instructions, addressLookupTables: tables }), maxTxBytes: 1232 };
+}
+const compiled = compileV0Message({ payer: liquidator, instructions, recentBlockhash: ZERO_PK, addressLookupTables: tables });
+const message = serializeV0Message(compiled);
 const tx = Buffer.concat([encodeShortVec(1), Buffer.alloc(64), message]);
 const sims = await all("simulateTransaction", [tx.toString("base64"), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }]);
 const results = sims.map((s, i) => ({ provider: host(urls[i]), contextSlot: s.context.slot, err: s.value.err, unitsConsumed: s.value.unitsConsumed ?? null,
   verdict: klendSimulationVerdict(s.value, liquidateIndex), healthLog: (s.value.logs ?? []).find((l) => l.includes("Obligation is healthy")) ?? null }));
-const pass = results.every((r) => r.verdict.atLiquidate === true && r.verdict.code === 6016 && r.healthLog);
+const pass = results.every((r) => r.verdict.atLiquidate === true && r.verdict.code === 6016 && r.healthLog) && (!v0 || tx.length <= 1232);
 
 const evidence = {
   schema: "apex.sol_jito.klend_liquidation_mainnet_sim.v1",
@@ -131,7 +151,7 @@ const evidence = {
     repayReserve: SOL_RESERVE, withdrawReserve: ob0.deposits[0].reserve, collateralFarm: coll.farmCollateral !== ZERO_PK, debtFarm: debt.farmDebt !== ZERO_PK,
     oracles: Object.fromEntries([...reserves].map(([k, r]) => [k, Object.entries(r.oracles).filter(([, v]) => v !== ZERO_PK).map(([n]) => n)])), liquidatable: health.liquidatable, reason: health.reason ?? null,
     bfDebtToUnhealthyBp: health.unhealthy > 0n ? ((health.bfDebt * 10_000n) / health.unhealthy).toString() : null },
-  tx: { withFlash, instructions: instructions.length, liquidateIndex, bytes: tx.length, messageSha256: crypto.createHash("sha256").update(message).digest("hex"), liquidator: "obligation owner (sigVerify false, address not recorded)" },
+  tx: { withFlash, fullV0, ...(v0 ? { v0, lookupTables: compiled.addressTableLookups.map((l) => ({ key: l.accountKey, writable: l.writableIndexes.length, readonly: l.readonlyIndexes.length })) } : {}), instructions: instructions.length, liquidateIndex, bytes: tx.length, messageSha256: crypto.createHash("sha256").update(message).digest("hex"), liquidator: "obligation owner (sigVerify false, address not recorded)" },
   results,
 };
 const out = arg("--out", null);

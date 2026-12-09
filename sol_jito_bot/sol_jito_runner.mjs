@@ -2304,6 +2304,8 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       klendFlashFeeReader,
       // W69: the verified Kamino liquidation slice re-reads its obligation on every provider at build time.
       klendLiquidationReader: liquidationFeed ? (address) => liquidationFeed.readObligation(address) : null,
+      // W69: Kamino's + Jupiter's lookup tables are read through the same quorum (byte-equal on every provider).
+      klendLookupTableReader: liquidationFeed ? (keys) => liquidationFeed.readAccounts(keys) : null,
       triangularLegBuilders: deps.triangularLegBuilders ?? null,
       onEvent: (type, payload) => {
         try {

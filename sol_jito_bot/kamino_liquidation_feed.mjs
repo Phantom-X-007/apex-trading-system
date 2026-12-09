@@ -508,5 +508,6 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
     const reserves = new Map(keys.map((k, i) => [k, decodeKlendReserve(got.accounts[i + 2] ?? {})]));
     return { slot: got.slot, obligationSlot: ob.slot, obligation, market, clock, reserves };
   }
-  return Object.freeze({ scan, readObligation });
+  // W69: any accounts (the liquidation's lookup tables) read on >= 2 providers, byte-equal, as `{ slot, accounts }`.
+  return Object.freeze({ scan, readObligation, readAccounts: (keys) => multiple(keys) });
 }
