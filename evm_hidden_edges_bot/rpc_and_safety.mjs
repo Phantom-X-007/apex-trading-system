@@ -491,6 +491,7 @@ export const FN_AGGREGATE3 = defineFn(
 export const READ_ONLY_METHODS = Object.freeze(new Set([
   "eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_gasPrice", "eth_getCode",
   "eth_getLogs", "eth_getBalance", "eth_feeHistory", "eth_estimateGas", "eth_maxPriorityFeePerGas", "net_version",
+  "eth_getStorageAt", // W69 OEV P2: one pinned storage word (read-only)
 ]));
 export function assertReadOnlyMethod(method) {
   if (typeof method !== "string" || !READ_ONLY_METHODS.has(method)) {
@@ -794,7 +795,7 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
   const parentNumber = MULTICALL3_ATTESTATION_EXCEPTIONS.get(BigInt(chainId))?.blockNumber === "PARENT_CHAIN";
   const tag = { blockHash: head.hash, requireCanonical: true };
   const step = Math.max(1, chunkSize - MC3_HEADER.length);
-  const batchOn = async (p, items) => {
+  const batchOn = async (p, items, stateOverride = null) => {
     const chunks = [];
     for (let i = 0; i < items.length; i += step) chunks.push(items.slice(i, i + step));
     if (!chunks.length) chunks.push([]); // (confirmPin: the pinned header views alone)
@@ -803,7 +804,7 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
       const tx = { to: MULTICALL3_ADDRESS, data, gas: "0x1c9c380", gasPrice: toQuantity(head.baseFeePerGas) };
       let raw;
       try {
-        raw = await p.call("eth_call", [tx, tag]);
+        raw = await p.call("eth_call", stateOverride ? [tx, tag, stateOverride] : [tx, tag]);
       } catch (e) {
         if (NOT_CANONICAL_RE.test(String(e?.message ?? ""))) throw new SafetyError("SCAN_BLOCK_NOT_CANONICAL", `a scan provider does not have block ${head.number} ${head.hash.slice(0, 18)}`);
         throw e;
@@ -821,9 +822,10 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
     });
     return parts.flat();
   };
-  const callMany = async (items, { mismatchCode = "SCAN_STATE_MISMATCH" } = {}) => {
+  // stateOverride (W69 OEV P2): the eth_call state-override set (geth 3rd param) applied to every provider's batch
+  const callMany = async (items, { mismatchCode = "SCAN_STATE_MISMATCH", stateOverride = null } = {}) => {
     if (!items.length) return [];
-    const answers = quorumAnswers(await Promise.allSettled(heads.map(({ p }) => batchOn(p, items))), "pinned scan read");
+    const answers = quorumAnswers(await Promise.allSettled(heads.map(({ p }) => batchOn(p, items, stateOverride))), "pinned scan read");
     const [first, ...rest] = answers;
     for (const other of rest) {
       const i = first.findIndex((r, k) => r.ok !== other[k].ok || r.returnData !== other[k].returnData);

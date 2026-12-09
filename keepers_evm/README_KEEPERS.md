@@ -268,6 +268,14 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer, which re-simulates, caps, journals
   and submits it like every cascade plan (a chain not armed in the session is refused `CHAIN_NOT_ARMED`).
 
+## OEV P2: SVR oracle-update opportunity evaluator (Lane B, read-only, library only)
+
+`oev_opportunity_eval.mjs` prices a Chainlink SVR update (a `decodeSvrHint` trigger) against the Aave v3 Ethereum
+borrowers: already-on-chain refusal on both aggregator views, exact v3.8 HF before / after under an `eth_call` state
+override of the DualAggregator (checked against `getUserAccountData` on >= 2 providers), #832 sizing, #833 quote +
+simulation, one multi-borrower batch per debt asset. It returns ranked options (net before bid, gas, calldata hash) for
+the bid optimizer (P3); no runner wiring, no env var, nothing signed or sent. Latency: `test/bench/oev_eval_latency_bench.mjs`.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
