@@ -14,14 +14,17 @@
  *   2. find   CreateMarket logs [cursor + 1 - reorg lookback, pin], <= maxDiscoveryChunks chunks, each through
  *             quorumBorrowLogs (>= 2 providers, each re-confirming the pin after its logs). A log's id must equal
  *             keccak256(abi.encode(marketParams)) or it is RPC_MALFORMED. Disagreement: cursor stays, range re-read.
+ *             The cursor and market list are durable (morpho_blue_markets_<chainId>.json; corrupt: MARKETS_CORRUPT).
  *   3. index  runBorrowerIndexer (durable 2-provider Borrow-log index, one file per chain) over the selected markets:
- *             those whose previous pinned read showed totalBorrowAssets > 0, ranked by borrow in 18-decimal units,
- *             at most maxMarkets. Each market's startBlock is its CreateMarket block.
+ *             those whose previous pinned read showed totalBorrowAssets > 0, ranked by USD borrow (pinned oracle
+ *             usdPx, see USD_STABLES), at most maxMarkets. Each market's startBlock is its CreateMarket block.
  *   4. health ONE pinned q.callMany (one parallel Multicall3 round per provider): market() of every known market,
- *             idToMarketParams + oracle price() of selected markets, decimals() of uncached loan tokens, position()
- *             of every indexed borrower. Any row two providers answer differently: SCAN_STATE_MISMATCH, chain ERROR.
+ *             idToMarketParams + oracle price() of selected markets, decimals() of uncached loan tokens, the USD
+ *             reference oracles, position() of every indexed borrower. Any row two providers answer differently:
+ *             SCAN_STATE_MISMATCH, chain ERROR.
  *   5. plan   per selected market fail closed on NOT_CREATED, PARAMS_MISMATCH (pinned params != the log's), ORACLE_REVERTED,
- *             ORACLE_ZERO; per borrower exact Morpho math below; liquidatable rows are sized as liquidate() would.
+ *             ORACLE_ZERO; per borrower exact Morpho math below; liquidatable rows are sized as liquidate() would and
+ *             ranked by USD incentive (pinned oracle usdPx; unpriced rows last).
  *
  * Math (morpho-blue src/Morpho.sol, SharesMathLib VIRTUAL_SHARES 1e6 / VIRTUAL_ASSETS 1, ConstantsLib):
  *   borrowed  = toAssetsUp(borrowShares);   maxBorrow = wMulDown(mulDivDown(collateral, price, 1e36), lltv)
@@ -32,6 +35,7 @@
  * State is read UNACCRUED at the pin. liquidate() accrues first, which only raises debt, so an unhealthy row stays
  * unhealthy (no false positive); a row that only accrual tips over is missed until the next cycle's read.
  */
+import fs from "node:fs";
 import path from "node:path";
 import { Buffer } from "node:buffer";
 
@@ -39,9 +43,10 @@ import {
   BROADCAST_CAPABLE, SafetyError, WAD, abiDecode, abiEncode, errText, eventTopic, keccak256, mulDivCeil, openScanQuorum,
   quantityToBig, toQuantity,
 } from "./rpc_and_safety.mjs";
-import { borrowersForMarket, isRangeLimitError, quorumBorrowLogs, readOnlyRpc, reorgLookbackBlocksFor, runBorrowerIndexer } from "./morpho_borrower_indexer.mjs";
+import { borrowersForMarket, isRangeLimitError, quorumBorrowLogs, readOnlyRpc, reorgLookbackBlocksFor, runBorrowerIndexer, writeFileAtomic0600 } from "./morpho_borrower_indexer.mjs";
 import { morphoBlueLiquidationIncentiveFactorWad } from "./flashloan_optimal_sizer.mjs";
 import { ABI, ORACLE_PRICE_SCALE, toAssetsDown, toAssetsUp, toSharesUp } from "./morpho_preliq_watcher.mjs";
+import { WRAPPED_NATIVE_BY_CHAIN } from "../keepers_evm/executor_v3_encoder.mjs";
 
 export const SCANNER = "morpho_blue_liq";
 export const MORPHO_BLUE_SINGLETON = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
@@ -53,6 +58,7 @@ export const CREATE_MARKET_TOPIC0 = eventTopic("CreateMarket(bytes32,(address,ad
 const PARAM_TYPES = ["address", "address", "address", "address", "uint256"];
 const DATA_RE = /^0x[0-9a-fA-F]{320}$/;
 const ID_RE = /^0x[0-9a-f]{64}$/;
+const ADDR_RE = /^0x[0-9a-f]{40}$/;
 const malformed = (m) => new SafetyError("RPC_MALFORMED", m);
 const lc = (a) => String(a).toLowerCase();
 
@@ -65,7 +71,95 @@ export function morphoBlueLiqEnabled(cfg) {
 }
 
 export function createMorphoBlueLiqState() {
-  return { cursor: null, chunkBlocks: 10_000n, markets: new Map(), totals: new Map(), decimals: new Map() };
+  return { cursor: null, chunkBlocks: 10_000n, markets: new Map(), totals: new Map(), decimals: new Map(), usdPx: new Map(), loaded: false };
+}
+
+/**
+ * USD numeraire (W69 exec PR): 6-decimal USD stablecoins count 1 raw unit = 1 micro-USD (a peg ASSUMPTION, used for
+ * ranking and the profit -> wei conversion only; the executor's minProfit and the quote bind the money). Any other
+ * token T is priced by the pinned oracle of its reference market: the stable-loan market with collateral T and the
+ * largest totalBorrowAssets (>= $1M, so a fresh market with a hostile oracle cannot set it). usdPx is micro-USD per raw
+ * unit x 1e36 (a Morpho oracle price with a 6-decimal loan token is exactly that).
+ */
+export const USD_STABLES = Object.freeze({
+  1: Object.freeze(["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "0xdac17f958d2ee523a2206206994597c13d831ec7"]), // USDC, USDT
+  8453: Object.freeze(["0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"]), // USDC
+});
+export const REF_MIN_BORROW_USD_MICRO = 10n ** 12n;
+const isStable = (cid, tok) => (USD_STABLES[cid] ?? []).includes(tok);
+/** token -> its reference market id, for every borrowed loan token and the wrapped native token (stables excluded). */
+export function usdReferences(st, chainId) {
+  const want = new Set([...st.totals].filter(([id, t]) => t > 0n && st.markets.has(id)).map(([id]) => st.markets.get(id).params.loanToken));
+  if (WRAPPED_NATIVE_BY_CHAIN[chainId]) want.add(WRAPPED_NATIVE_BY_CHAIN[chainId]);
+  const refs = new Map();
+  for (const [id, tba] of [...st.totals].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const p = st.markets.get(id)?.params;
+    if (!p || !want.has(p.collateralToken) || isStable(chainId, p.collateralToken) || !isStable(chainId, p.loanToken) || st.decimals.get(p.loanToken) !== 6 || tba < REF_MIN_BORROW_USD_MICRO) continue;
+    const cur = refs.get(p.collateralToken);
+    if (!cur || tba > st.totals.get(cur)) refs.set(p.collateralToken, id);
+  }
+  return refs;
+}
+const usdOf = (st, tok, amount) => (st.usdPx?.has(tok) ? (amount * st.usdPx.get(tok)) / ORACLE_PRICE_SCALE : null);
+/**
+ * Durable discovery (W69 exec PR): the CreateMarket cursor and market list, one file per chain next to the index
+ * (morpho_blue_markets_<chainId>.json), written atomically (0600 temp, fsync, rename) after each discovery advance. On
+ * load every field is validated and every id must hash its own params; anything else is MARKETS_CORRUPT: the chain
+ * fails closed (ERROR) and the file is never overwritten, so a restart never rescans from the deploy block silently.
+ */
+export const MARKETS_SCHEMA = "apex.morpho_blue_markets.v1";
+export const MARKETS_FILE_MAX_BYTES = 16 * 1024 * 1024;
+export const marketsFileFor = (cfg) => path.join(path.dirname(cfg.index.path), `morpho_blue_markets_${cfg.chainId}.json`);
+export function serializeMarketList(st, { chainId, morpho }) {
+  const markets = {};
+  for (const id of [...st.markets.keys()].sort()) {
+    const { createdBlock, params: p } = st.markets.get(id);
+    markets[id] = { createdBlock: String(createdBlock), loanToken: p.loanToken, collateralToken: p.collateralToken, oracle: p.oracle, irm: p.irm, lltv: String(p.lltv) };
+  }
+  return `${JSON.stringify({ schema: MARKETS_SCHEMA, chainId, morpho, cursor: st.cursor === null ? null : String(st.cursor), markets })}\n`;
+}
+export function parseMarketList(text, { chainId, morpho, deployBlock }) {
+  const bad = (m) => new SafetyError("MARKETS_CORRUPT", m);
+  const dec = (v, w) => {
+    if (typeof v !== "string" || !/^(0|[1-9]\d{0,30})$/.test(v)) throw bad(`${w} must be a decimal string`);
+    return BigInt(v);
+  };
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    throw bad("not JSON");
+  }
+  if (!j || typeof j !== "object" || Array.isArray(j) || j.schema !== MARKETS_SCHEMA) throw bad("schema mismatch");
+  if (j.chainId !== chainId || j.morpho !== morpho) throw bad("file is for another chain or Morpho address");
+  const cursor = j.cursor === null ? null : dec(j.cursor, "cursor");
+  if (cursor !== null && cursor < deployBlock) throw bad("cursor is before the deploy block");
+  if (!j.markets || typeof j.markets !== "object" || Array.isArray(j.markets)) throw bad("markets must be an object");
+  const markets = new Map();
+  for (const [id, m] of Object.entries(j.markets)) {
+    if (!ID_RE.test(id) || !m || typeof m !== "object" || cursor === null) throw bad("bad market entry");
+    const p = { loanToken: m.loanToken, collateralToken: m.collateralToken, oracle: m.oracle, irm: m.irm, lltv: dec(m.lltv, "lltv") };
+    if (![p.loanToken, p.collateralToken, p.oracle, p.irm].every((a) => typeof a === "string" && ADDR_RE.test(a)) || p.lltv >= WAD) throw bad("bad market params");
+    const createdBlock = dec(m.createdBlock, "createdBlock");
+    if (createdBlock < deployBlock || createdBlock > cursor) throw bad("createdBlock is outside [deployBlock, cursor]");
+    if (marketIdOf([p.loanToken, p.collateralToken, p.oracle, p.irm, p.lltv]) !== id) throw bad("market id does not hash its params");
+    markets.set(id, { createdBlock, params: p });
+  }
+  return { cursor, markets };
+}
+/** Missing file: null (first run). Symlink, non-file, oversize, unreadable or invalid: SafetyError (file untouched). */
+export function loadMarketList(file, opts) {
+  let text;
+  try {
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MARKETS_FILE_MAX_BYTES) throw new SafetyError("MARKETS_CORRUPT", "not a regular file under the size cap");
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if (e?.code === "ENOENT") return null;
+    if (e instanceof SafetyError) throw e;
+    throw new SafetyError("MARKETS_UNREADABLE", e?.code || "read failed");
+  }
+  return parseMarketList(text, opts);
 }
 
 /** One CreateMarket log -> { marketId, blockNumber, params } (null if removed). Its id must hash its own params. */
@@ -112,11 +206,18 @@ export function sizeMorphoBlueLiquidation({ collateral, borrowShares: bs, totalB
 }
 
 const scale18 = (amount, dec) => (dec <= 18 ? amount * 10n ** BigInt(18 - dec) : amount / 10n ** BigInt(dec - 18));
-/** Markets the previous pinned read showed borrowing, largest 18-decimal borrow first, id ascending on ties. */
+const cmpDesc = (x, y) => (x === y ? 0 : x === null ? 1 : y === null ? -1 : x > y ? -1 : 1);
+/**
+ * Markets the previous pinned read showed borrowing: largest USD borrow first (pinned-oracle usdPx); markets whose loan
+ * token has no USD price after them, by 18-decimal borrow; id ascending on ties.
+ */
 export function selectMarkets(st, maxMarkets) {
   return [...st.totals].filter(([id, tba]) => tba > 0n && st.markets.has(id) && st.decimals.has(st.markets.get(id).params.loanToken))
-    .map(([id, tba]) => [id, scale18(tba, st.decimals.get(st.markets.get(id).params.loanToken))])
-    .sort(([a, x], [b, y]) => (x !== y ? (x > y ? -1 : 1) : a < b ? -1 : 1)).slice(0, maxMarkets).map(([id]) => id);
+    .map(([id, tba]) => {
+      const tok = st.markets.get(id).params.loanToken;
+      return [id, usdOf(st, tok, tba), scale18(tba, st.decimals.get(tok))];
+    })
+    .sort(([a, u, x], [b, v, y]) => cmpDesc(u, v) || cmpDesc(x, y) || (a < b ? -1 : 1)).slice(0, maxMarkets).map(([id]) => id);
 }
 
 /** Advance the CreateMarket cursor through the pinned quorum. Returns this cycle's discovery report. */
@@ -185,6 +286,10 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
   const lap = (k, t) => (ms[k] = Math.round(performance.now() - t));
   const s = { chainId: cfg.chainId, chain: chainCfg.chain, morpho, liveBroadcastCapable: BROADCAST_CAPABLE, latencyMs: ms };
   try {
+    const mfile = marketsFileFor(cfg);
+    if (!st.loaded) {
+      Object.assign(st, loadMarketList(mfile, { chainId: cfg.chainId, morpho, deployBlock: chainCfg.deployBlock }) ?? {}, { loaded: true });
+    }
     const ro = readOnlyRpc(rpc);
     const q = await openScanQuorum(rpc, { chainId: cfg.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS });
     lap("pin", t0);
@@ -200,6 +305,13 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     }).catch((e) => ({ error: `${e?.code ?? "INDEX_FAILED"}: ${errText(e, 120)}` }));
     const [discovery, idx] = await Promise.all([discoverMarkets(st, ro, q, { morpho, deployBlock: chainCfg.deployBlock, lookback, maxChunks: maxDiscoveryChunks }), indexRun]);
     lap("discoverAndIndex", t1);
+    if (discovery.chunks > 0) {
+      try {
+        writeFileAtomic0600(mfile, serializeMarketList(st, { chainId: cfg.chainId, morpho }));
+      } catch (e) {
+        Object.assign(discovery, { status: "PERSIST_FAILED", error: errText(e, 120) });
+      }
+    }
     s.discovery = discovery;
     s.index = idx?.error ? { status: "ERROR", error: idx.error } : idx ? Object.fromEntries(Object.entries(idx.markets).map(([id, r]) => [id, { status: r.status, complete: r.complete, borrowers: r.borrowers, lastIndexedBlock: r.lastIndexedBlock }])) : null;
 
@@ -213,6 +325,7 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
       const tok = st.markets.get(id).params.loanToken;
       if (!st.decimals.has(tok) && !decIdx.has(tok)) decIdx.set(tok, at({ target: tok, fn: ABI.decimals, args: [] }));
     }
+    const refIdx = [...usdReferences(st, cfg.chainId)].map(([tok, id]) => [tok, id, at({ target: st.markets.get(id).params.oracle, fn: ABI.oraclePrice, args: [] })]);
     let budget = maxPositions;
     let capped = 0;
     const sel = selected.map((id) => {
@@ -233,6 +346,9 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
       if (r[i].ok && r[i].value[4] > 0n) st.totals.set(id, r[i].value[2]); // market(): [tsa, tss, tba, tbs, lastUpdate, fee]
       else st.totals.delete(id); // never created at this pin (an orphaned CreateMarket) or unreadable: not selected
     }
+    st.usdPx = new Map((USD_STABLES[cfg.chainId] ?? []).filter((t) => st.decimals.get(t) === 6).map((t) => [t, ORACLE_PRICE_SCALE]));
+    for (const [tok, , i] of refIdx) if (r[i].ok && r[i].value[0] > 0n) st.usdPx.set(tok, r[i].value[0]);
+    s.usdReferences = Object.fromEntries(refIdx.filter(([tok]) => st.usdPx.has(tok)).map(([tok, id]) => [tok, id]));
 
     const markets = {};
     const cands = [];
@@ -265,8 +381,13 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
       out.evaluated += open;
       markets[id] = { status: "OK", borrowers: rows.length, open, liquidatable, oraclePrice: price };
     }
+    // USD ranking (pinned oracle prices, exact integers): incentive, then seized value; unpriced rows last, by 18-dec repay
+    for (const c of cands) {
+      const sized = c.plan.status === "SIZED";
+      Object.assign(c, { incentiveUsdMicro: sized ? usdOf(st, c.loanToken, c.plan.incentiveLoanAssets) : null, valueUsdMicro: usdOf(st, c.loanToken, sized ? c.plan.seizedValueLoanAssets : c.borrowedAssets) });
+    }
     const norm = (c) => scale18(c.plan.repaidAssets ?? 0n, c.loanDecimals ?? 18);
-    cands.sort((a, b) => (norm(a) !== norm(b) ? (norm(a) > norm(b) ? -1 : 1) : `${a.marketId}${a.borrower}` < `${b.marketId}${b.borrower}` ? -1 : 1));
+    cands.sort((a, b) => cmpDesc(a.incentiveUsdMicro, b.incentiveUsdMicro) || cmpDesc(a.valueUsdMicro, b.valueUsdMicro) || cmpDesc(norm(a), norm(b)) || (`${a.marketId}${a.borrower}` < `${b.marketId}${b.borrower}` ? -1 : 1));
     out.candidates = cands.slice(0, maxCandidates);
     Object.assign(s, { selectedMarkets: selected.length, markets, candidates: cands.length, positionsSkippedByCap: capped });
     const indexBad = s.index?.status === "ERROR" || Object.values(s.index ?? {}).some((x) => x?.status && x.status !== "OK");
