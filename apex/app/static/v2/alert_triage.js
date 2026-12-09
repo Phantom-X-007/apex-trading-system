@@ -1,4 +1,4 @@
-/* APEX Frontier Command OS: Kinetic Command HUD + Alert Triage (window.ApexAlertTriage), Wave 39-B, v26.10.1.
+/* APEX Frontier Command OS: Kinetic Command HUD + Alert Triage (window.ApexAlertTriage), Wave 39-B, v26.10.2.
 
    Splits every alert into three buckets so stale feeds and stress fixtures stop looking like outages:
      actionable_live     real, fresh alerts (counted by relevance to the money view being watched)
@@ -23,7 +23,7 @@
 (function (root) {
   "use strict";
 
-  const VERSION = "26.10.1";
+  const VERSION = "26.10.2";
   const SAFE_HASH_ROUTE_RE = /^#\/[a-z0-9/_-]*$/i;
   const SAFE_ID_RE = /^[A-Za-z0-9:_.-]{1,96}$/;
   const SEEN_KEY = "apex.fos.seenAlerts.v1";

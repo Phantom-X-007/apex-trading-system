@@ -12,12 +12,12 @@ window.ApexLiquidation = (() => {
   const utcFull = new Intl.DateTimeFormat("en-GB", {
     timeZone: "UTC", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
   });
-  const shown = (value) => value == null ? "—" : esc(value);
-  const count = (value) => value == null ? "—" : esc(integer.format(value));
-  const usd = (value) => value == null ? "—" : "$" + esc(value);
+  // Absent values say so in words; the tab never shows a bare dash.
+  const count = (value) => value == null ? "not reported" : esc(integer.format(value));
+  const usd = (value) => value == null ? "not reported" : "$" + esc(value);
   const location = (row) => esc(chains[row.chain] || row.chain);
   const bot = (row) => esc(names[row.bot] || row.bot);
-  const block = (row) => row.block == null ? "—" : esc(integer.format(BigInt(row.block)));
+  const block = (row) => row.block == null ? "not reported" : esc(integer.format(BigInt(row.block)));
   const empty = (title, text) => '<div class="liq-empty"><i aria-hidden="true"></i><strong>' +
     title + '</strong><p>' + text + '</p></div>';
   const facts = (pairs) => '<dl class="liq-facts">' + pairs.map(([key, value]) =>
@@ -27,7 +27,18 @@ window.ApexLiquidation = (() => {
   const order = ["aave", "morpho", "compound", "kamino", "svr", "atlas"];
   const eventNames = { scan: "Scan", hint: "Oracle hint", auction: "Auction received", refusal: "Refused" };
   const plural = { scan: "scans", hint: "oracle hints", auction: "auctions", refusal: "refusals" };
-  const state = { filter: "all", open: new Set(), last: null };
+  const state = { filter: "all", open: new Set(), last: null, book: {} };
+  // Every status code is shown as its plain sentence from the server's dictionary, code in small mono after it.
+  const describe = (code) => state.book[code] ||
+    { sentence: "Unrecognised status " + code, severity: "warn", known: false };
+  const severity = (entry) => ["info", "warn", "error"].includes(entry.severity) ? entry.severity : "warn";
+  const reasons = (codes) => codes?.length ? '<ul class="liq-reasons">' + codes.map((code) => {
+    const entry = describe(code);
+    return '<li class="liq-sev-' + severity(entry) + '">' + esc(entry.sentence) + ' <code>' + esc(code) + '</code></li>';
+  }).join("") + '</ul>' : "";
+  const ago = (ms) => ms < 0 ? "just now" : ms < 60000 ? Math.round(ms / 1000) + " s ago" :
+    ms < 7200000 ? Math.round(ms / 60000) + " min ago" : Math.round(ms / 3600000) + " h ago";
+  const every = (ms) => ms < 60000 ? Math.round(ms / 1000) + " s" : Math.round(ms / 60000) + " min";
   const slot = (row) => row.chain === "solana" ? "Slot" : "Block";
   const qty = (value) => esc(integer.format(BigInt(value)));
   const short = (value) => esc(value.length > 14 ? value.slice(0, 6) + "…" + value.slice(-4) : value);
@@ -72,13 +83,13 @@ window.ApexLiquidation = (() => {
         has(row.latency_ms) && "decode " + esc(row.latency_ms) + " ms"] :
       [location(row), has(row.block) && slot(row).toLowerCase() + " " + qty(row.block),
         has(row.scanned) && count(row.scanned) + " scanned", has(row.liquidatable) && count(row.liquidatable) + " liquidatable",
-        (row.refusals || []).map((code) => '<code>' + esc(code) + '</code>').join(" ")];
+        (row.refusals || []).map((code) => esc(describe(code).sentence) + ' <code>' + esc(code) + '</code>').join(" · ")];
     return '<li><time>' + utc.format(row.at_ms) + '</time>' + parts.filter(Boolean).map((part) => '<span>' + part + '</span>').join("") + '</li>';
   }
 
   function entry(group) {
     const row = group.rows[0] || {};
-    const refusals = (row.refusals || []).map((code) => '<code>' + esc(code) + '</code>').join("");
+    const refusals = reasons(row.refusals);
     const facts_ = details(row);
     const burst = group.count > 1;
     const key = esc(group.key || "");
@@ -86,7 +97,7 @@ window.ApexLiquidation = (() => {
     return '<li><div class="liq-row-head"><strong>' + bot(group) + '</strong><span>' + where + '</span><b>' +
       (eventNames[group.event] || "Scan") + '</b>' + (burst ? '<em class="liq-count">×' + count(group.count) + '</em>' : "") +
       '<time>' + utc.format(group.last_ms) + ' UTC</time></div>' +
-      (facts_.length ? facts(facts_) : "") + (refusals ? '<div class="liq-refusals">' + refusals + '</div>' : "") +
+      (facts_.length ? facts(facts_) : "") + refusals +
       (burst ? '<details class="liq-burst" data-liq-key="' + key + '"' + (state.open.has(group.key) ? " open" : "") + '><summary>' +
         count(group.count) + ' ' + (plural[group.event] || "events") + ' since ' + utc.format(group.first_ms) + ' UTC' +
         (group.rows.length < group.count ? ' · newest ' + count(group.rows.length) + ' listed' : "") + '</summary><ol>' +
@@ -105,25 +116,85 @@ window.ApexLiquidation = (() => {
     return chips + '<ol class="liq-feed" aria-label="Latest screening events">' + shown_.map(entry).join("") + '</ol>';
   }
 
+  // Why there is no trade, from ledger counts only.
+  function noTrade(totals) {
+    const found = (totals?.liquidatable_by || []).reduce((sum, item) => sum + item.count, 0);
+    return found ? count(found) + " liquidatable borrower" + (found === 1 ? "" : "s") + " found · no simulation recorded" :
+      "no borrower crossed the liquidation line in this window";
+  }
+
+  function noPnl(totals) {
+    const where = (totals?.liquidatable_by || []).map((item) => bot(item) + " · " + location(item) + " " + count(item.count));
+    const found = (totals?.liquidatable_by || []).reduce((sum, item) => sum + item.count, 0);
+    const scans = totals?.liquidatable_scans || 0;
+    if (found || scans) return empty("No simulated trades yet",
+      "Scanners flagged " + count(found) + " liquidatable borrower" + (found === 1 ? "" : "s") + " in the latest scans" +
+      (where.length ? " (" + where.join(", ") + ")" : "") + ", and " + count(scans) + " scan" + (scans === 1 ? "" : "s") +
+      " in this window found at least one. " + count(totals?.would_take || 0) +
+      " simulations were recorded, so there is no P&amp;L to chart yet.");
+    if (totals?.scanned != null) return empty("No simulated trades yet",
+      "No borrower crossed the liquidation line in this window (" + count(totals.scanned) + " borrowers checked across " +
+      count(totals.lender_chains) + " lender-chains), so nothing was simulated.");
+    return empty("No simulated trades yet",
+      "No lender scan has reported a borrower count in this window, so nothing could be simulated. See Fleet health above.");
+  }
+
+  function health(data) {
+    const fleet = data?.fleet;
+    if (!fleet?.rows) return "";
+    const rank = { red: 0, amber: 1, green: 2 };
+    const label = { red: "Not working", amber: "Partial", green: "Working" };
+    const rows = [...fleet.rows].sort((a, b) => (rank[a.state] ?? 1) - (rank[b.state] ?? 1) ||
+      order.indexOf(a.bot) - order.indexOf(b.bot));
+    const tally = ["green", "amber", "red"].filter((name) => fleet.states?.[name])
+      .map((name) => count(fleet.states[name]) + " " + label[name].toLowerCase()).join(" · ");
+    const source = fleet.dominant_red_cause === "provider" ? '<p class="liq-source-note">Using free public data providers — ' +
+      'several chains are refused by them; paid providers fix this.</p>' : "";
+    const unknown = Object.entries(fleet.unknown_codes || {});
+    const diagnostics = '<p class="liq-diagnostics">Status codes in window: ' + count(fleet.codes_seen || 0) + ' · ' +
+      (unknown.length ? count(unknown.length) + ' unrecognised: ' + unknown.map(([code, n]) => '<code>' + esc(code) +
+        '</code> ×' + count(n)).join(", ") : "all recognised") + '</p>';
+    return '<section class="liq-card liq-health" aria-labelledby="liq-health-title"><div class="liq-health-head">' +
+      '<h2 id="liq-health-title">Fleet health</h2>' + (tally ? '<p>' + tally + '</p>' : "") + '</div>' + source +
+      '<ol class="liq-health-list">' + rows.map((row) => {
+        const state = rank[row.state] == null ? "amber" : row.state;
+        const seen = row.last_ms ? "seen " + ago(data.as_of_ms - row.last_ms) : "not seen in window";
+        return '<li class="liq-h liq-h-' + state + '"><div class="liq-row-head"><strong>' + bot(row) + '</strong><span>' +
+          location(row) + '</span><b class="liq-h-state">' + label[state] + '</b><time>' + esc(seen) +
+          (row.interval_ms ? ' · usually every ' + esc(every(row.interval_ms)) : "") + '</time></div>' +
+          '<p class="liq-h-reason">' + esc(row.reason) + (row.code ? ' <code>' + esc(row.code) + '</code>' : "") + '</p>' +
+          (state === "green" ? "" : '<p class="liq-h-fix"><span>Fix</span>' + esc(row.fix) + '</p>') +
+          (row.codes?.length ? '<div class="liq-h-also"><span>Also seen</span>' + reasons(row.codes) + '</div>' : "") +
+          '</li>';
+      }).join("") + '</ol>' + diagnostics + '</section>';
+  }
+
   function counters(data) {
     const totals = data?.screening_totals;
     if (!totals) return "";
     const span = totals.window_start_ms && totals.window_end_ms ? Math.max(1, Math.round((totals.window_end_ms - totals.window_start_ms) / 60000)) : null;
+    const none = "None yet";
+    const net = has(data?.totals?.total);
     const tiles = [
-      ["Scans in window", count(totals.scans), span ? "last " + (span >= 120 ? Math.round(span / 60) + " h" : span + " min") + " retained" : null],
-      ["Borrowers checked", count(totals.scanned), totals.lender_chains ? "latest scan · " + count(totals.lender_chains) + " lender-chains" : null],
-      ["Liquidatable now", count(totals.liquidatable), "latest scan per lender-chain"],
+      ["Scans in window", count(totals.scans), span ? "last " + (span >= 120 ? Math.round(span / 60) + " h" : span + " min") + " retained" : "no scan retained yet"],
+      ["Borrowers checked", totals.scanned == null ? none : count(totals.scanned), totals.lender_chains ?
+        "latest scan · " + count(totals.lender_chains) + " lender-chains" : "no lender scan has reported a count"],
+      ["Liquidatable now", totals.liquidatable == null ? none : count(totals.liquidatable), totals.liquidatable == null ?
+        "no lender scan has reported a count" : "latest scan per lender-chain"],
       ["Auctions seen", count(totals.auctions), "Atlas"], ["Hints seen", count(totals.hints), "SVR · MEV-Share"],
-      ["Would-take trades", count(totals.would_take), "simulated"],
-      ["Simulated net", has(data?.totals?.total) ? usd(data.totals.total) : "—", "USD · retained window"],
+      ["Would-take trades", count(totals.would_take), totals.would_take ? "simulated" : "no simulation recorded in window"],
+      ["Simulated net", net ? usd(data.totals.total) : "No trade yet", net ? "USD · retained window" : noTrade(totals)],
     ];
     return '<dl class="liq-counters" aria-label="Live ledger counters">' + tiles.map(([label, value, note]) => '<div><dt>' + label +
       '</dt><dd>' + value + '</dd>' + (note ? '<small>' + note + '</small>' : "") + '</div>').join("") + '</dl>';
   }
 
-  function trades(rows) {
-    if (!rows.length) return empty("No would-take trades recorded",
-      "When a shadow simulation records a would-take trade, its repay amount, costs, bid and simulated net will appear here.");
+  function trades(rows, totals) {
+    const found = (totals?.liquidatable_by || []).reduce((sum, item) => sum + item.count, 0);
+    if (!rows.length) return empty("No would-take trades recorded", (found ? "The latest scans found " + count(found) +
+      " liquidatable borrower" + (found === 1 ? "" : "s") + ", but no shadow simulation was recorded for them in this window. " :
+      "No borrower crossed the liquidation line in this window. ") +
+      "When a simulation records a would-take trade, its repay amount, costs, bid and simulated net will appear here.");
     return '<ol class="liq-trades">' + rows.map((row) => {
       const outcome = row.outcome;
       const verdict = !outcome ? "Awaiting outcome" : {
@@ -131,19 +202,21 @@ window.ApexLiquidation = (() => {
       }[outcome.verdict];
       return '<li><div class="liq-row-head"><strong>' + bot(row) + '</strong><span>' + location(row) +
         '</span><time>' + utc.format(row.at_ms) + ' UTC</time></div><div class="liq-trade-pair"><b>' +
-        shown(row.debt) + ' → ' + shown(row.collateral) + '</b><strong>' + usd(row.net_usd) + '</strong></div>' +
-        facts([["Borrower", shown(row.borrower)], [row.chain === "solana" ? "Slot" : "Block", block(row)],
-          ["Repay", shown(row.repay) + (row.repay_unit === "raw" ? " raw units" : "")],
-          ["Gross", usd(row.gross_usd)], ["Gas", row.gas_usd == null && row.gas_units != null ?
-            count(BigInt(row.gas_units)) + " gas units" : usd(row.gas_usd)],
-          ["Bid assumption", usd(row.bid_usd)], ["Simulation agreement", row.simulation_agreement === true ? "Agreed" : "—"],
-          ["Outcome", verdict], ["Liquidator", shown(outcome?.liquidator)], ["Outcome block / slot", outcome ? block(outcome) : "—"]]) + '</li>';
+        (has(row.debt) ? esc(row.debt) : "Debt asset not reported") + ' → ' + (has(row.collateral) ? esc(row.collateral) : "collateral not reported") + '</b><strong>' + usd(row.net_usd) + '</strong></div>' +
+        facts(present([["Borrower", has(row.borrower) ? esc(row.borrower) : null],
+          [row.chain === "solana" ? "Slot" : "Block", has(row.block) ? block(row) : null],
+          ["Repay", has(row.repay) ? esc(row.repay) + (row.repay_unit === "raw" ? " raw units" : "") : null],
+          ["Gross", has(row.gross_usd) ? usd(row.gross_usd) : null], ["Gas", has(row.gas_usd) ? usd(row.gas_usd) :
+            has(row.gas_units) ? count(BigInt(row.gas_units)) + " gas units" : null],
+          ["Bid assumption", has(row.bid_usd) ? usd(row.bid_usd) : null],
+          ["Simulation agreement", row.simulation_agreement === true ? "Two providers agreed" : null],
+          ["Outcome", verdict], ["Liquidator", has(outcome?.liquidator) ? esc(outcome.liquidator) : null],
+          ["Outcome block / slot", has(outcome?.block) ? block(outcome) : null]])) + '</li>';
     }).join("") + '</ol>';
   }
 
-  function chart(points, totals) {
-    if (!points.length) return empty("Awaiting simulated P&L",
-      "The chart and per-bot totals will populate when the ledger records its first simulated net result.");
+  function chart(points, totals, screening) {
+    if (!points.length) return noPnl(screening);
     const first = points[0].at_ms, last = points.at(-1).at_ms;
     let lo = 0, hi = 0;
     for (const point of points) {
@@ -232,6 +305,7 @@ window.ApexLiquidation = (() => {
 
   function live(data, failed) {
     state.last = [data, failed];
+    state.book = data?.code_book || {};
     const scans = data?.scans || [], opportunities = data?.opportunities || [];
     const last = scans[0]?.at_ms;
     const recent = last && Date.now() - last < 120000;
@@ -242,11 +316,11 @@ window.ApexLiquidation = (() => {
     return '<div class="liq-section-head"><p class="liq-kicker">LIVE MONITOR</p><h2>Screening and simulated trades</h2>' +
       '<p class="liq-status' + (recent && !failed ? ' liq-status-active' : '') + '" role="status">' + status +
       (last ? ' · latest ' + utcFull.format(last) + ' UTC' : '') + '</p>' + notice + '</div>' +
-      counters(data) + '<div class="liq-live-grid">' +
+      health(data) + counters(data) + '<div class="liq-live-grid">' +
       panel("Screening feed", screening(data?.screening_groups || [])) +
       panel("Shadow P&L", '<p class="liq-note">Cumulative simulated net · retained ledger window · USD</p>' +
-        chart(data?.pnl || [], data?.totals || {}) + capture(data?.capture)) + '</div>' +
-      panel("Would-take trades", trades(opportunities));
+        chart(data?.pnl || [], data?.totals || {}, data?.screening_totals) + capture(data?.capture)) + '</div>' +
+      panel("Would-take trades", trades(opportunities, data?.screening_totals));
   }
 
   const shell = () => '<div class="liq-desk"><header class="liq-hero"><div class="liq-hero-content">' +

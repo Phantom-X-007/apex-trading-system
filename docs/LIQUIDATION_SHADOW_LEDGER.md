@@ -136,3 +136,28 @@ deduplicates repeated inputs by ID. Source files remain read-only.
 The explainer's 9 December fleet snapshot, route simulation figures and
 10 September–8 December market census come from the supplied liquidation
 engine presentation. These dated measurements never enter the live ledger.
+
+## Fleet health and status codes
+
+The live section opens with a fleet health board: one row per bot and chain,
+derived only from retained `scans.jsonl` rows (`fleet_health` in
+`apex/app/liquidation_shadow_data.py`).
+
+- **Red:** no heartbeat in the window, the newest heartbeat older than 5× the
+  bot-chain's median interval (floor 3 min for scanners, 30 min for the hint and
+  auction feeds), the newest scan carries an `error` code (for example a quorum
+  refusal), or the recent scans checked 0 borrowers.
+- **Amber:** borrowers were checked but a `warn` code shows coverage is
+  incomplete (for example `DISCOVERY_BEHIND`), an earlier scan in the recent
+  window was refused, or only one provider answered.
+- **Green:** borrowers checked, providers agreed, only `info` codes.
+
+Coverage and codes are read across the last 3 intervals (at least 2 min), so two
+scanners writing one bot-chain cannot flip the state on every refresh. The
+provider note shows only when provider refusals are the most common red cause.
+
+Every code maps to a plain sentence, severity, category, likely cause and fix in
+`apex/app/liquidation_status_codes.py`. A code not in that table renders as
+"Unrecognised status CODE" and is counted in the board's diagnostics line.
+`tests/test_liquidation_fleet_health.py` greps the bot sources and fails on any
+emitted code missing from the table.

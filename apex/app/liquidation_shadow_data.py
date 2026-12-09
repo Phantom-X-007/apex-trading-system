@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from decimal import Decimal, localcontext
 import json
 from pathlib import Path
 import re
 import stat
 import time
+
+from apex.app import liquidation_status_codes as status_codes
 
 LEDGER = Path("state/paper/liq_shadow")
 TAIL_BYTES = 512 * 1024
@@ -241,6 +244,7 @@ def _screening_groups(scans, *, viewer):
 def _screening_totals(scans, opportunities):
     latest = {}
     counts = {"scans": 0, "auctions": 0, "hints": 0, "would_take": len(opportunities),
+              "liquidatable_scans": 0,
               "window_start_ms": scans[0]["at_ms"] if scans else None,
               "window_end_ms": scans[-1]["at_ms"] if scans else None}
     for row in scans:
@@ -248,6 +252,7 @@ def _screening_totals(scans, opportunities):
         if event == "scan":
             counts["scans"] += 1
             if row["bot"] in LENDERS:
+                counts["liquidatable_scans"] += row.get("liquidatable", 0) > 0
                 for metric in ("scanned", "liquidatable"):
                     if metric in row:
                         latest[row["bot"], row["chain"], metric] = row[metric]
@@ -258,7 +263,139 @@ def _screening_totals(scans, opportunities):
         values = [value for (_, _, name), value in latest.items() if name == metric]
         counts[metric] = sum(values) if values else None
     counts["lender_chains"] = len({(bot, chain) for bot, chain, _ in latest})
+    # Where the latest scan found liquidatable borrowers, so an empty P&L can say why.
+    counts["liquidatable_by"] = [{"bot": bot, "chain": chain, "count": value}
+                                 for (bot, chain, name), value in sorted(latest.items())
+                                 if name == "liquidatable" and value > 0]
     return counts
+
+
+# Fleet health. One row per bot and chain, derived only from retained ledger rows.
+STALE_MULTIPLE = 5            # Red when the newest heartbeat is this many normal intervals old ...
+STALE_FLOOR_MS = {"scan": 180_000, "event": 1_800_000}  # ... and older than this floor (hint feeds are bursty).
+RECENT_MULTIPLE = 3           # Codes and coverage are read across this many intervals back from the newest row,
+RECENT_FLOOR_MS = 120_000     # so two scanners writing one bot-chain cannot flip the state on every refresh.
+DEFAULT_INTERVAL_MS = 60_000  # Used until a bot-chain has two heartbeats in the window.
+EVENT_FEEDS = {"svr": "hint", "atlas": "auction"}
+_RANK = {"error": 0, "warn": 1, "info": 2}
+
+
+def _lower(sentence):
+    return sentence[0].lower() + sentence[1:] if sentence[1:2].islower() else sentence
+
+
+def _interval(stamps):
+    gaps = sorted(b - a for a, b in zip(stamps, stamps[1:]) if b > a)
+    return gaps[len(gaps) // 2] if gaps else None
+
+
+def _entries(rows):
+    """Dictionary entries for the codes on these rows, most severe first, first appearance kept."""
+    seen = {}
+    for row in reversed(rows):
+        for code in row.get("refusals", ()):
+            seen.setdefault(code, status_codes.describe(code))
+    return sorted(seen.values(), key=lambda entry: _RANK[entry["severity"]])
+
+
+def _verdict(base, state, entry, reason):
+    """A state explained by one dictionary entry: its code follows the reason, other codes are listed apart."""
+    return {**base, "state": state, "cause": entry["category"], "reason": reason, "fix": entry["fix"],
+            "code": entry["code"], "codes": [code for code in base["codes"] if code != entry["code"]]}
+
+
+def _health_row(bot, chain, rows, now_ms):
+    event_feed = bot in EVENT_FEEDS
+    beat = EVENT_FEEDS.get(bot, "scan")
+    beats = [row for row in rows if row.get("event", "scan") == beat]
+    base = {"bot": bot, "chain": chain, "code": None, "codes": [], "last_ms": None, "interval_ms": None, "events": len(beats),
+            "scanned": None, "liquidatable": None, "providers": None}
+    noun = {"hint": "oracle hints", "auction": "auctions", "scan": "scans"}[beat]
+    if not beats:
+        return {**base, "state": "red", "cause": "stale",
+                "reason": f"No {noun} in the retained ledger window",
+                "fix": "Check that this shadow bot and the ledger adapter are running"}
+    stamps = sorted({row["at_ms"] for row in beats})
+    measured = _interval(stamps)
+    interval = measured or DEFAULT_INTERVAL_MS
+    latest = beats[-1]
+    base.update(last_ms=latest["at_ms"], interval_ms=measured)
+    stale_after = max(STALE_MULTIPLE * interval, STALE_FLOOR_MS["event" if event_feed else "scan"])
+    if now_ms - latest["at_ms"] > stale_after:
+        return {**base, "state": "red", "cause": "stale",
+                "reason": f"No new {noun} — the last one is more than {STALE_MULTIPLE}× its normal interval old",
+                "fix": "Check that this shadow bot and the ledger adapter are still running"}
+    since = latest["at_ms"] - max(RECENT_MULTIPLE * interval, RECENT_FLOOR_MS)
+    if event_feed:
+        # Evaluations and refusals ride beside the feed; the feed itself is the heartbeat.
+        checks = [row for row in rows if row.get("event") in ("scan", "refusal")]
+        if checks:
+            span = max(RECENT_MULTIPLE * (_interval(sorted({row["at_ms"] for row in checks})) or interval), RECENT_FLOOR_MS)
+            checks = [row for row in checks if row["at_ms"] >= max(checks[-1]["at_ms"] - span, now_ms - stale_after)]
+        entries = _entries(checks)
+        base["codes"] = [entry["code"] for entry in entries]
+        trouble = [entry for entry in entries if entry["severity"] != "info" or not entry["known"]]
+        if trouble:
+            return _verdict(base, "amber", trouble[0], f"Receiving {noun}, but " + _lower(trouble[0]["sentence"]))
+        window = sum(row["at_ms"] >= since for row in beats)
+        return {**base, "state": "green", "cause": None,
+                "reason": f"Receiving {noun} · {window} in the last {round((latest['at_ms'] - since) / 60000) or 1} min",
+                "fix": "Nothing to fix"}
+    recent = [row for row in beats if row["at_ms"] >= since]
+    entries = _entries(recent)
+    base["codes"] = [entry["code"] for entry in entries]
+    counted = [row for row in recent if "scanned" in row]
+    best = max(counted, key=lambda row: (row["scanned"], row["at_ms"])) if counted else latest
+    scanned = best.get("scanned")
+    base.update(scanned=scanned, liquidatable=best.get("liquidatable"), providers=best.get("providers"))
+    # Quorum and provider errors are read from the newest scan only: a recovered scan is not held red.
+    errors = [entry for entry in _entries([latest]) if entry["severity"] == "error"]
+    warns = [entry for entry in entries if entry["severity"] != "info"]
+    if errors:
+        return _verdict(base, "red", errors[0], errors[0]["sentence"])
+    if scanned and warns and warns[0]["severity"] == "error":
+        # The newest scan recovered, but an earlier one in the recent window was skipped.
+        skipped = sum(any(status_codes.describe(code)["severity"] == "error" for code in row.get("refusals", ()))
+                      for row in recent)
+        return _verdict(base, "amber", warns[0], f"{scanned:,} borrowers checked · {skipped} of the last {len(recent)} "
+                        "scans skipped because " + _lower(warns[0]["sentence"].split(" — ")[0]))
+    if scanned == 0:
+        if warns:
+            return _verdict(base, "red", warns[0], "No borrowers checked — " + _lower(warns[0]["sentence"]))
+        return {**base, "state": "red", "cause": "scanner", "reason": "No borrowers checked",
+                "fix": "Check the bot's borrower discovery settings"}
+    if warns:
+        return _verdict(base, "amber", warns[0], f"{scanned:,} borrowers checked, coverage incomplete — "
+                        + _lower(warns[0]["sentence"]) if scanned else warns[0]["sentence"])
+    if scanned is None:
+        return {**base, "state": "amber", "cause": "scanner",
+                "reason": "Scan ran but did not report how many borrowers it checked",
+                "fix": "Check the bot's status output includes its borrower count"}
+    if best.get("agreement") is False or type(best.get("providers")) is int and best["providers"] < 2:
+        return {**base, "state": "amber", "cause": "provider",
+                "reason": f"{scanned:,} borrowers checked, but only one data provider answered",
+                "fix": status_codes.CODES["RPC_PROVIDERS_INSUFFICIENT"]["fix"]}
+    agreed = f" · {best['providers']} providers agreed" if best.get("agreement") is True else ""
+    return {**base, "state": "green", "cause": None,
+            "reason": f"{scanned:,} borrowers checked" + agreed, "fix": "Nothing to fix"}
+
+
+def fleet_health(scans, now_ms):
+    """Green, amber or red per bot and chain, with the reason, the fix and a provider-refusal summary."""
+    by_pair = {}
+    for row in scans:
+        by_pair.setdefault((row["bot"], row["chain"]), []).append(row)
+    rows = [_health_row(bot, chain, by_pair.get((bot, chain), []), now_ms)
+            for bot in BOT_CHAINS for chain in sorted(BOT_CHAINS[bot], key=lambda c: (c != "1", c))
+            if chain != "unknown"]
+    states = Counter(row["state"] for row in rows)
+    causes = Counter(row["cause"] for row in rows if row["state"] == "red")
+    dominant = max(causes.items(), key=lambda item: (item[1], item[0] == "provider"))[0] if causes else None
+    seen = Counter(code for row in scans for code in row.get("refusals", ()))
+    unknown = {code: count for code, count in seen.items() if code not in status_codes.CODES}
+    return {"rows": rows, "states": {state: states.get(state, 0) for state in ("green", "amber", "red")},
+            "red_causes": dict(causes), "dominant_red_cause": dominant,
+            "codes_seen": len(seen), "unknown_codes": dict(sorted(unknown.items()))}
 
 
 def snapshot(root: Path, *, viewer: bool = False) -> dict:
@@ -299,6 +436,9 @@ def snapshot(root: Path, *, viewer: bool = False) -> dict:
         "scans": [_mask_row(row) if viewer else row for row in reversed(scans[-DISPLAY_ROWS:])],
         "screening_groups": _screening_groups(scans, viewer=viewer),
         "screening_totals": _screening_totals(scans, opportunities),
+        "fleet": fleet_health(scans, now_ms),
+        # Plain-English entries for every code in the retained window; the feed never shows a bare code.
+        "code_book": status_codes.book(code for row in scans for code in row.get("refusals", ())),
         "opportunities": items, "pnl": pnl,
         "totals": {bot: format(value, "f") for bot, value in totals.items()},
         "capture": _mask_row(coverage) if coverage else None,

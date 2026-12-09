@@ -1,4 +1,4 @@
-"""W63 E2 / E8 / E4 follow-up (client part, Pure Lane A, v26.10.1 / apex-shell-v26-10-1).
+"""W63 E2 / E8 / E4 follow-up (client part, Pure Lane A, v26.10.2 / apex-shell-v26-10-2).
 
 - E2: the owner's investor preview is read from the server's <meta name="apex-preview" content="investor"> (owner pages only), so the
   page's reads carry X-APEX-View-As (the viewer projection), a banner says so with Exit, Exit leaves ?preview, and HALT / FLATTEN (and
@@ -189,7 +189,7 @@ def test_exit_navigates_without_the_preview_query():
 
 
 def test_version_and_shell_bumped_in_lockstep():
-    assert V.VERSION == "26.10.1" and V.SHELL == "apex-shell-v26-10-1"
+    assert V.VERSION == "26.10.2" and V.SHELL == "apex-shell-v26-10-2"
     assert f'const SHELL = "{V.SHELL}";' in (STATIC / "sw.js").read_text(encoding="utf-8")
 
 
