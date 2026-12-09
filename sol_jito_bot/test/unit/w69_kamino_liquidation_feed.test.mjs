@@ -158,7 +158,8 @@ test("an unhealthy obligation becomes a scanner row that lending_liq_scanner acc
   assert.equal(row.liqBonusBp, 945n);
   assert.equal(row.protocolLiqFeeBp, 5_000n);
   assert.equal(row.dataSlot, SLOT);
-  assert.deepEqual(row.kaminoLiquidation, { obligation: OBL, repayReserve: DEBT, withdrawReserve: COLL });
+  const { liquidityAmount: _a, expectedWithdrawLiquidity: _w, debtMintDecimals: _dd, collateralMintDecimals: _cd, ...ids } = row.kaminoLiquidation;
+  assert.deepEqual(ids, { obligation: OBL, repayReserve: DEBT, withdrawReserve: COLL });
   assert.ok(row.debtValueUsdMicros * 10_000n >= row.collateralValueUsdMicros * row.liqThresholdBp);
   // close factor 10% of the debt market value caps the repay
   assert.ok(row.maxRepayUsdMicros <= (row.debtValueUsdMicros * 10n) / 100n + 1n);

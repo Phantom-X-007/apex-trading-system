@@ -1,0 +1,93 @@
+{
+ "schema": "apex.sol_jito.klend_liquidation_mainnet_sim.v1",
+ "capturedAt": "2026-12-09T03:53:52.397Z",
+ "pass": true,
+ "encoder": {
+  "klendCommit": "c3258aaab68c1820fb0e34cab33d0d5e09ebf118",
+  "idlSha256": "8227dbd383940cb42f93cee9623f2127192b988f75aa5cb8dbc477b938930c62"
+ },
+ "providers": [
+  "api.mainnet-beta.solana.com",
+  "solana-rpc.publicnode.com"
+ ],
+ "program": {
+  "programId": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
+  "executable": true,
+  "programDataAddress": "9uSbGW1y9H5Av6H5TKxQ1wnFApSq2t3oEpfF2YfjDQGA",
+  "programDataLastDeploySlot": "478596751"
+ },
+ "read": {
+  "slots": [
+   479251792,
+   479251793
+  ],
+  "clockUnixTs": "1796788431",
+  "obligationAddressSha256": "8eda172ac4ca34061a91254cde735dd8b9e88d10bf227d19f539fa4ed7beac46",
+  "repayReserve": "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q",
+  "withdrawReserve": "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59",
+  "collateralFarm": true,
+  "debtFarm": false,
+  "oracles": {
+   "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59": [
+    "scope"
+   ],
+   "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q": [
+    "scope"
+   ]
+  },
+  "liquidatable": null,
+  "reason": "OFFCHAIN_REFUSED:ORACLE_PRICE_INVALID",
+  "bfDebtToUnhealthyBp": null
+ },
+ "tx": {
+  "instructions": 7,
+  "liquidateIndex": 6,
+  "bytes": 1045,
+  "messageSha256": "27ac7d29015beae61c8292f6efe6d286545cc6dcdf56888a0a30a0a2aef29b61",
+  "liquidator": "obligation owner (sigVerify false, address not recorded)"
+ },
+ "results": [
+  {
+   "provider": "api.mainnet-beta.solana.com",
+   "contextSlot": 479251793,
+   "err": {
+    "InstructionError": [
+     6,
+     {
+      "Custom": 6016
+     }
+    ]
+   },
+   "unitsConsumed": 145871,
+   "verdict": {
+    "ok": false,
+    "index": 6,
+    "atLiquidate": true,
+    "code": 6016,
+    "name": "ObligationHealthy"
+   },
+   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.190840723065570361"
+  },
+  {
+   "provider": "solana-rpc.publicnode.com",
+   "contextSlot": 479251793,
+   "err": {
+    "InstructionError": [
+     6,
+     {
+      "Custom": 6016
+     }
+    ]
+   },
+   "unitsConsumed": 145871,
+   "verdict": {
+    "ok": false,
+    "index": 6,
+    "atLiquidate": true,
+    "code": 6016,
+    "name": "ObligationHealthy"
+   },
+   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.190840723065570361"
+  }
+ ]
+}

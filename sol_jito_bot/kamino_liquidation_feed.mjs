@@ -107,6 +107,9 @@ export function decodeKlendLendingMarket(acc) {
     emergencyMode: r.u8(122), closeFactorPct: r.u8(126), insolvencyLtvPct: r.u8(127),
     // min_full_liquidation_value_threshold (whole USD): a borrow worth less must be repaid in FULL (liquidation_operations.rs).
     minFullLiquidationUsd: r.u64(128), maxLiquidatableUsdAtOnce: r.u64(136), groups, priceTriggeredLiquidationDisabled: r.u8(3307),
+    // W69 verified encoder (offsets from klend-interface offset_of!, golden fixture): liquidation priority skip thresholds
+    // (whole USD; u64::MAX on Main Market = rule off) and the permissioning authority (non-default = permissioned market).
+    minValueSkipLtvChecksUsd: r.u64(3240), minValueSkipBfChecksUsd: r.u64(3280), permissioningAuthority: r.pk(3400),
   };
 }
 
@@ -150,16 +153,27 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
     const res = get(x.reserve);
     checkReservePrice(res, clockUnixTs);
     if (x.cumulativeBorrowRateBsf === 0n || res.cumulativeBorrowRateBsf < x.cumulativeBorrowRateBsf) refuse("NEGATIVE_INTEREST", x.reserve);
-    const v = mvSf((x.borrowedAmountSf * res.cumulativeBorrowRateBsf) / x.cumulativeBorrowRateBsf, res);
+    const borrowedSf = (x.borrowedAmountSf * res.cumulativeBorrowRateBsf) / x.cumulativeBorrowRateBsf;
+    const v = mvSf(borrowedSf, res);
     debt += v;
     bfDebt += group ? v : (v * (res.borrowFactorPct > 100n ? res.borrowFactorPct : 100n)) / 100n;
-    return { ...x, res, value: v };
+    return { ...x, res, value: v, borrowedSf };
   });
   const base = { deposited, unhealthy, debt, bfDebt };
   if (deposited === 0n || bfDebt < unhealthy || market.priceTriggeredLiquidationDisabled) return { liquidatable: false, reason: "OBLIGATION_HEALTHY", ...base };
   if (debt * 100n >= deposited * 99n) refuse("BAD_DEBT_UNSUPPORTED");
-  const repay = bors.reduce((a, b) => (b.value > a.value ? b : a));
-  const withdraw = deps.filter((d) => d.thr > 0n).reduce((a, b) => (a === null || b.value > a.value ? b : a), null) ?? refuse("NO_LIQUIDATABLE_COLLATERAL");
+  // check_permissions_and_strip (utils/permissioning.rs:100): a permissioned market needs its authority's signature.
+  if (market.permissioningAuthority !== ZERO_PK) refuse("PERMISSIONED_MARKET", String(market.permissioningAuthority));
+  // get_liquidation_params (liquidation_operations.rs:205-220) on LtvExceeded: the repay reserve's raw borrow_factor_pct >=
+  // the obligation's highest borrow factor (over borrows worth > min_value_skip_liquidation_bf_checks, 1.0 in a group;
+  // lending_operations.rs:1745/1846), and the withdraw reserve's threshold <= the lowest deposit threshold (over deposits
+  // worth > min_value_skip_liquidation_ltv_checks with a threshold > 0; lending_operations.rs:1689). u64::MAX = rule off.
+  for (const k of ["minValueSkipLtvChecksUsd", "minValueSkipBfChecksUsd"]) if (typeof market[k] !== "bigint") refuse("MARKET_FIELD_MISSING", k);
+  const bfPct = (res) => (group ? 100n : res.borrowFactorPct > 100n ? res.borrowFactorPct : 100n);
+  const highestBf = bors.filter((b) => b.value > market.minValueSkipBfChecksUsd << 60n).reduce((m, b) => (bfPct(b.res) > m ? bfPct(b.res) : m), 100n);
+  const lowestThr = deps.filter((d) => d.thr > 0n && d.value > market.minValueSkipLtvChecksUsd << 60n).reduce((m, d) => (d.thr < m ? d.thr : m), 255n);
+  const repay = bors.filter((b) => b.res.borrowFactorPct >= highestBf).reduce((a, b) => (a === null || b.value > a.value ? b : a), null) ?? refuse("NO_PRIORITY_DEBT_RESERVE");
+  const withdraw = deps.filter((d) => d.thr > 0n && d.thr <= lowestThr).reduce((a, b) => (a === null || b.value > a.value ? b : a), null) ?? refuse("NO_LIQUIDATABLE_COLLATERAL");
   // calculate_liquidation_bonus (lower bound: every division floors).
   const [cr, dr] = [withdraw.res, repay.res];
   let maxB = BigInt(Math.max(cr.maxLiquidationBonusBps, dr.maxLiquidationBonusBps));
@@ -188,6 +202,20 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
     maxRepay = (debt * cf) / 100n;
     for (const cap of [repay.value, market.maxLiquidatableUsdAtOnce << 60n, (withdraw.value * 10_000n) / (10_000n + bonus)]) if (cap < maxRepay) maxRepay = cap;
   }
+  // Raw debt units (liquidation_operations.rs:22-72, 81-140): klend repays min(liquidity_amount, max liquidatable) of the
+  // borrow, so the floored proportional amount never over-asks; a FULL liquidation must cover the whole (still accruing)
+  // borrow, so it is ceiled plus 1 bp + 1 unit (klend clamps an over-ask to the borrowed amount, never takes more).
+  const full = (repay.borrowedSf + ONE - 1n) >> 60n;
+  const liquidityAmount = fullLiquidation ? full + full / 10_000n + 1n : (repay.borrowedSf * maxRepay) / (repay.value * ONE);
+  if (liquidityAmount < 1n || liquidityAmount > U64_MAX) refuse("LIQUIDATION_TOO_SMALL", String(liquidityAmount));
+  // Liquidator's redeemed collateral estimate in raw withdraw-liquidity units: value x (1 + bonus), capped at the deposit, minus
+  // klend's protocol fee on the bonus share (calculate_protocol_liquidation_fee, liquidation_operations.rs:821, ceiled).
+  // Off-chain only: the executor sets min_received below it and klend enforces it on chain (LiquidationRewardTooSmall).
+  let seizedValue = (maxRepay * (10_000n + bonus)) / 10_000n;
+  if (seizedValue > withdraw.value) seizedValue = withdraw.value;
+  const seized = (seizedValue * 10n ** cr.mintDecimals) / cr.marketPriceSf;
+  const fee = ((seized - (seized * 10_000n) / (10_000n + bonus)) * BigInt(cr.protocolLiquidationFeePct) + 99n) / 100n;
+  const expectedWithdrawLiquidity = seized > fee ? seized - fee : 0n;
   let thrBp = (unhealthy * 10_000n + deposited - 1n) / deposited;
   if (thrBp < 1n) thrBp = 1n;
   return {
@@ -201,7 +229,7 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
     kaminoReserve: { lendingMarket: KAMINO_MAIN_MARKET, flashLoanFeeSf: dr.flashLoanFeeSf, referralFeeBps: 0n },
     dataSlot: obligationSlot < reserveSlot ? obligationSlot : reserveSlot,
     source: { kind: "klend_live_rpc", obligationSlot, reserveSlot, clockUnixTs: BigInt(clockUnixTs) },
-    kaminoLiquidation: { obligation: address, repayReserve: repay.reserve, withdrawReserve: withdraw.reserve },
+    kaminoLiquidation: { obligation: address, repayReserve: repay.reserve, withdrawReserve: withdraw.reserve, liquidityAmount, expectedWithdrawLiquidity, debtMintDecimals: dr.mintDecimals, collateralMintDecimals: cr.mintDecimals },
   };
 }
 
