@@ -1,7 +1,7 @@
-"""Wave 53 W53-3 (Pure Lane A, v26.10.1 / apex-shell-v26-10-1) — Strictly PAPER ($0) + LIVE MAINNET ONLY Verification.
+"""Wave 53 W53-3 (Pure Lane A, v26.10.2 / apex-shell-v26-10-2) — Strictly PAPER ($0) + LIVE MAINNET ONLY Verification.
 
 Verifies offline (zero network, zero live orders, zero Lane B files):
-  1. Lockstep v26.10.1 / apex-shell-v26-10-1 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py
+  1. Lockstep v26.10.2 / apex-shell-v26-10-2 across version.py, sw.js, V2 assets, data.py, EVGA, and refresh_live_master_app.py
      plus `node --check` on sw.js and every V2 script.
   2. Strict 2-Mode Owner Directive (2026-12-02): PAPER ($0) + LIVE MAINNET ($15-$50/order micro-canary -> full),
      zero testnet detours, IC Markets MT5 live real-money authorized (disarmed by default):
@@ -73,23 +73,23 @@ def _real_failures(errors: Any) -> list[str]:
     return [f for f in errors.failed_requests if not ("/api/stream" in f and "ERR_ABORTED" in f)]
 
 
-# ------------------------------------------------------------------------------------------ 1. Lockstep v26.10.1 & SHELL
+# ------------------------------------------------------------------------------------------ 1. Lockstep v26.10.2 & SHELL
 def test_lockstep_v23_2_0_and_canonical_shell_apex_shell_v23_2():
-    assert V.VERSION == "26.10.1"
-    assert V.SHELL == "apex-shell-v26-10-1"
+    assert V.VERSION == "26.10.2"
+    assert V.SHELL == "apex-shell-v26-10-2"
     assert V.SHELL != "apex-shell-v26-1-0"
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-10-1";' in sw
+    assert 'const SHELL = "apex-shell-v26-10-2";' in sw
     assert "apex-shell-v23-1" not in sw
-    assert 'const VERSION = "26.10.1";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.10.2";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
     for name in ("edition_studio.js", "alert_triage.js"):
         txt = (V2 / name).read_text(encoding="utf-8")
-        assert 'const VERSION = "26.10.1";' in txt, name
-    assert 'version: "26.10.1",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.10.1" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
-    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.10.1"
-    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.10.1"
-    assert RLM.CONTROL_CENTER_VERSION == "26.10.1"
+        assert 'const VERSION = "26.10.2";' in txt, name
+    assert 'version: "26.10.2",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.10.2" in (V2 / "frontier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert D.FRONTIER_ENGINES_V22_1_VERSION == "26.10.2"
+    assert EVGA.TARGET_CONTROL_CENTER_VERSION == "26.10.2"
+    assert RLM.CONTROL_CENTER_VERSION == "26.10.2"
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed")
@@ -499,7 +499,7 @@ def test_playwright_wave53_desktop_and_mobile_paper_and_mainnet_only_csp_clean(t
                     ctx, page, errors = _ctx(browser, vp, "localStorage.setItem('apex2.edition', JSON.stringify('prime'));")
                     _go(page, stub.url, "#/home")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
-                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.10.1')", timeout=15000)
+                    page.wait_for_function("() => document.querySelector('#brand-edition')?.textContent?.includes('v26.10.2')", timeout=15000)
 
                     # Top money switch shows ONLY Live Mainnet + Paper ($0) — zero testnet switch
                     money_txt = page.locator("#money").inner_text()
@@ -552,7 +552,7 @@ def test_playwright_wave53_desktop_and_mobile_paper_and_mainnet_only_csp_clean(t
                     _go(page, stub.url, "#/licensed")
                     page.wait_for_selector("#view", state="attached", timeout=20000)
                     page.wait_for_timeout(250)
-                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.10.1")
+                    assert page.locator("#brand-edition").text_content().startswith("APEX TERMINAL · v26.10.2")
                     assert page.locator('[data-w53-policy-strip="1"]').count() == 0
                     assert page.locator('[data-live-launch-hub="1"]').count() == 0
                     _no_overflow(page, f"{vp_name} terminal #/licensed")

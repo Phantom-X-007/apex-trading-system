@@ -5,6 +5,9 @@
   --liq-muted: #a0ada2;
   --liq-signal: #d6fb3e;
   --liq-cyan: #88d8d7;
+  --liq-green: #52e1a2;
+  --liq-amber: #f5c766;
+  --liq-red: #ff7a6b;
   /* One inset for card content and the section headings above the cards. */
   --liq-gutter: clamp(13px, 2.4vw, 24px);
   display: grid;
@@ -31,7 +34,7 @@
 .liq-hero-content { display: grid; justify-items: start; gap: 12px; }
 .liq-hero h1 { font-size: clamp(33px, 5vw, 66px); line-height: 1; letter-spacing: -.062em; color: var(--liq-ink); }
 .liq-hero p:not(.liq-kicker) { max-width: 44ch; color: #c7d6ca; font-size: clamp(13px, 2vw, 16px); }
-.liq-kicker, .liq-badge, .liq-status, .liq-chart-axis, .liq-refusals, .liq-row-head time,
+.liq-kicker, .liq-badge, .liq-status, .liq-chart-axis, .liq-reasons code, .liq-row-head time, .liq-h-reason code, .liq-diagnostics,
 .liq-census b, .liq-fleet small {
   font-family: var(--mono, "JetBrains Mono", Consolas, monospace);
 }
@@ -125,8 +128,41 @@
   border-radius: 4px; background: #1a231c; color: #c7d3c8; font-variant-numeric: tabular-nums;
 }
 .liq-burst time { color: var(--liq-muted); font-family: var(--mono, "JetBrains Mono", Consolas, monospace); font-size: 10px; }
-.liq-refusals { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
-.liq-refusals code { color: #f5c766; font-size: 10px; overflow-wrap: anywhere; }
+/* A status code is always its plain sentence first, the code in small mono after it. */
+.liq-reasons { display: grid; gap: 3px; margin: 7px 0 0; padding: 0; list-style: none; font-size: 12px; }
+.liq-reasons li { min-width: 0; padding-left: 13px; position: relative; overflow-wrap: anywhere; }
+.liq-reasons li::before { content: ""; position: absolute; left: 1px; top: .5em; width: 6px; height: 6px; border-radius: 50%; background: var(--liq-muted); }
+.liq-reasons .liq-sev-warn::before { background: var(--liq-amber); }
+.liq-reasons .liq-sev-error::before { background: var(--liq-red); }
+.liq-reasons code, .liq-burst li code { color: var(--liq-muted); font-size: 10px; overflow-wrap: anywhere; }
+.liq-health { display: grid; gap: 10px; }
+.liq-health-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+.liq-health-head p { color: var(--liq-muted); font-size: 12px; }
+.liq-source-note {
+  padding: 8px 10px; border: 1px solid #5d4c25; border-radius: 7px; background: #241e12; color: #f1d898; font-size: 12px;
+}
+.liq-health-list {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 6px;
+  margin: 0; padding: 0; list-style: none;
+}
+.liq-h {
+  display: grid; align-content: start; gap: 4px; min-width: 0; padding: 9px 9px 9px 12px; border: 1px solid var(--liq-line);
+  border-left: 4px solid var(--liq-state); border-radius: 7px; background: #151d17;
+}
+.liq-h-green { --liq-state: var(--liq-green); }
+.liq-h-amber { --liq-state: var(--liq-amber); }
+.liq-h-red { --liq-state: var(--liq-red); }
+.liq-row-head .liq-h-state { color: var(--liq-state); }
+.liq-h-reason { font-size: 12px; overflow-wrap: anywhere; }
+.liq-h-fix { color: var(--liq-muted); font-size: 11.5px; overflow-wrap: anywhere; }
+.liq-h-fix span { color: var(--liq-cyan); font-weight: 650; margin-right: 6px; }
+.liq-h .liq-row-head time { flex-basis: 100%; margin-left: 0; }
+.liq-h-reason code { color: var(--liq-muted); font-size: 10px; overflow-wrap: anywhere; }
+.liq-h-also { color: var(--liq-muted); font-size: 11px; }
+.liq-h-also > span { font-size: 10px; }
+.liq-h-also .liq-reasons { margin-top: 2px; font-size: 11px; }
+.liq-diagnostics { color: #7e8c80; font-size: 10px; overflow-wrap: anywhere; }
+.liq-diagnostics code { color: #f5c766; }
 .liq-trade-pair { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px; margin-top: 8px; overflow-wrap: anywhere; }
 .liq-trade-pair strong, .liq-chart-value { color: var(--liq-signal); }
 .liq-chart-value { margin-top: 10px; font-size: clamp(19px, 3vw, 32px); letter-spacing: -.04em; overflow-wrap: anywhere; }
