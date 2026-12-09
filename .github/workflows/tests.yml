@@ -244,119 +244,119 @@ jobs:
           - name: core-1
             files: |
               tests/test_alpha_combiner_engine.py
-              tests/test_carry_exec_engine.py
+              tests/test_avalanche_xlayer_scanner.py
+              tests/test_capital_scaling_engine.py
+              tests/test_carry_exec_binance.py
+              tests/test_carry_exec_sim.py
+              tests/test_compliance_surveillance.py
+              tests/test_exch_stops.py
+              tests/test_execution_alpha_optimizer.py
+              tests/test_factor_hedge_engine.py
+              tests/test_felix_cdp_liquidation_watcher.py
+              tests/test_live_edge_validator.py
+              tests/test_margin_tier_engine.py
+              tests/test_mev_gas_and_pga_game_theory.py
+              tests/test_mev_liquidation_queue.py
+              tests/test_mev_profit_optimizer.py
+              tests/test_mm_quoting_engine.py
+              tests/test_multi_exec_orchestrator.py
+              tests/test_oev_oracle_engine.py
+              tests/test_oms_core_failclosed.py
+              tests/test_onchain_flow_engine.py
+              tests/test_order_recovery_controls.py
+              tests/test_prediction_arb_engine.py
+              tests/test_quiet_alert.py
+              tests/test_regime_detector_engine.py
+              tests/test_replay_harness.py
+              tests/test_risk_guardrails.py
+              tests/test_server_viewer_hardening.py
+              tests/test_sor_planner.py
+              tests/test_sql_workbench.py
+              tests/test_tuesday_golive_preflight.py
+              tests/test_wave20_uncapped_and_v18_ui.py
+              tests/test_wow_ui_polish.py
+              tests/test_zero_cap_meta_orchestrator.py
+          - name: core-2
+            files: |
+              tests/test_app_v2.py
+              tests/test_arb_router.py
               tests/test_carry_exec_hl.py
               tests/test_carry_exec_margin_defense.py
               tests/test_counterparty_credit_engine.py
-              tests/test_e08_ratelimit_metering.py
-              tests/test_execution_alpha_optimizer.py
-              tests/test_fast_watch.py
-              tests/test_felix_cdp_liquidation_watcher.py
-              tests/test_fsutil.py
-              tests/test_funding_basis_engine.py
-              tests/test_hyperevm_arb_telemetry.py
-              tests/test_infra_resilience_monitor.py
-              tests/test_ledger.py
-              tests/test_mev_ops_telemetry.py
-              tests/test_mm_quoting_engine.py
-              tests/test_oev_oracle_engine.py
-              tests/test_oracle_lag_and_rebase_arb_engine.py
-              tests/test_order_gate.py
-              tests/test_order_recovery_controls.py
-              tests/test_portfolio_router.py
-              tests/test_prediction_arb_engine.py
-              tests/test_regime_detector_engine.py
-              tests/test_restart_on_boot.py
-              tests/test_risk_guardrails.py
-              tests/test_shared_root_loops.py
-              tests/test_singleton.py
-              tests/test_sor_planner.py
-              tests/test_stack_exec.py
-              tests/test_testnet_exch_stops.py
-              tests/test_treasury_yield_engine.py
-              tests/test_tuesday_golive_preflight.py
-              tests/test_univ4_and_fluid_flash_engine.py
-              tests/test_venue_sla_engine.py
-              tests/test_vol_surface_engine.py
-              tests/test_wave20_uncapped_and_v18_ui.py
-          - name: core-2
-            files: |
-              tests/test_admin_control_plane.py
-              tests/test_app_sentinel_hud.py
-              tests/test_app_v2.py
-              tests/test_avalanche_xlayer_scanner.py
-              tests/test_capital_scaling_engine.py
-              tests/test_carry_exec_sim.py
-              tests/test_ccxt_broker_modify_sl.py
-              tests/test_dynamic.py
-              tests/test_exch_stops.py
-              tests/test_factor_hedge_engine.py
-              tests/test_fast_gate_coverage.py
-              tests/test_hl_core_exec.py
-              tests/test_inflight.py
-              tests/test_installers.py
-              tests/test_lane_guard.py
-              tests/test_live_edge_validator.py
-              tests/test_live_reachability.py
-              tests/test_mainnet.py
-              tests/test_mainnet_e2e.py
-              tests/test_mainnet_warmup_and_testnet_gate.py
-              tests/test_mev_gas_and_pga_game_theory.py
-              tests/test_mev_liquidation_queue.py
-              tests/test_multichain_dropin_pack.py
-              tests/test_multichain_mev_venue_scorer.py
-              tests/test_oms_core_failclosed.py
-              tests/test_onchain_flow_engine.py
-              tests/test_ops_sentinel.py
-              tests/test_options_hedger_engine.py
-              tests/test_phone_app.py
-              tests/test_portfolio_risk_engine.py
-              tests/test_prime_admin_suite.py
-              tests/test_quiet_alert.py
-              tests/test_redstone_atom_oev_sim.py
-              tests/test_twin_exec.py
-              tests/test_unified_nav.py
-              tests/test_wow_ui_polish.py
-              tests/test_zero_cap_meta_orchestrator.py
-          - name: core-3
-            files: |
-              tests/test_app_cache_roles.py
-              tests/test_arb_router.py
-              tests/test_carry_exec_binance.py
-              tests/test_compliance_surveillance.py
-              tests/test_controls_hardening.py
-              tests/test_core_bridge.py
-              tests/test_data_catalog.py
               tests/test_dr_drill_verifier.py
+              tests/test_fast_gate_coverage.py
+              tests/test_fast_watch.py
               tests/test_firepit_preliq_evc_engine.py
-              tests/test_frontier_v20_unified_launch.py
-              tests/test_intel_aggregator.py
+              tests/test_hl_core_exec.py
+              tests/test_hyperevm_arb_telemetry.py
+              tests/test_inflight.py
               tests/test_ledger_fills.py
               tests/test_liq_squeeze_radar.py
-              tests/test_live_public_feeds.py
+              tests/test_mainnet.py
               tests/test_mainnet_decimal_and_transfers.py
-              tests/test_mainnet_finite_reads.py
-              tests/test_margin_tier_engine.py
-              tests/test_mev_profit_optimizer.py
-              tests/test_multi_exec_orchestrator.py
+              tests/test_mainnet_e2e.py
+              tests/test_mainnet_warmup_and_testnet_gate.py
+              tests/test_oracle_lag_and_rebase_arb_engine.py
+              tests/test_portfolio_router.py
+              tests/test_prime_admin_suite.py
               tests/test_quiet_day_yield_extractors.py
-              tests/test_reconcile.py
-              tests/test_redstone_atom_bid_optimizer.py
-              tests/test_replay_harness.py
+              tests/test_redstone_atom_oev_sim.py
+              tests/test_restart_on_boot.py
               tests/test_runtime_controls.py
               tests/test_script_singleton_locks.py
-              tests/test_security_audit_hardening.py
-              tests/test_server_viewer_hardening.py
-              tests/test_sprint5_audits.py
-              tests/test_sql_workbench.py
-              tests/test_stress_committee.py
+              tests/test_shared_root_loops.py
+              tests/test_stack_exec.py
               tests/test_sui_ptb_zero_contract_engine.py
-              tests/test_tca_microstructure.py
-              tests/test_telemetry_spine.py
               tests/test_tenant_entitlements.py
               tests/test_testnet_check.py
               tests/test_tuesday_strategy_certifier.py
+              tests/test_twin_exec.py
+              tests/test_venue_sla_engine.py
+              tests/test_vol_surface_engine.py
               tests/test_war_room_viz.py
+          - name: core-3
+            files: |
+              tests/test_admin_control_plane.py
+              tests/test_app_cache_roles.py
+              tests/test_app_sentinel_hud.py
+              tests/test_carry_exec_engine.py
+              tests/test_ccxt_broker_modify_sl.py
+              tests/test_controls_hardening.py
+              tests/test_core_bridge.py
+              tests/test_data_catalog.py
+              tests/test_dynamic.py
+              tests/test_e08_ratelimit_metering.py
+              tests/test_frontier_v20_unified_launch.py
+              tests/test_fsutil.py
+              tests/test_funding_basis_engine.py
+              tests/test_infra_resilience_monitor.py
+              tests/test_installers.py
+              tests/test_intel_aggregator.py
+              tests/test_lane_guard.py
+              tests/test_ledger.py
+              tests/test_live_public_feeds.py
+              tests/test_live_reachability.py
+              tests/test_mainnet_finite_reads.py
+              tests/test_mev_ops_telemetry.py
+              tests/test_multichain_dropin_pack.py
+              tests/test_multichain_mev_venue_scorer.py
+              tests/test_ops_sentinel.py
+              tests/test_options_hedger_engine.py
+              tests/test_order_gate.py
+              tests/test_phone_app.py
+              tests/test_portfolio_risk_engine.py
+              tests/test_reconcile.py
+              tests/test_redstone_atom_bid_optimizer.py
+              tests/test_security_audit_hardening.py
+              tests/test_singleton.py
+              tests/test_sprint5_audits.py
+              tests/test_stress_committee.py
+              tests/test_tca_microstructure.py
+              tests/test_telemetry_spine.py
+              tests/test_testnet_exch_stops.py
+              tests/test_treasury_yield_engine.py
+              tests/test_unified_nav.py
+              tests/test_univ4_and_fluid_flash_engine.py
               tests/test_zero_capital_orchestrator.py
           # wave58-1..3: the Wave 58+ live money-path suites (signers, kill switch, doctor, transports, relays, carry, fleet, status
           # feeds). W62 J-1 + W65 (audit R-006/R-029): tests/fast_gate_suites.py DISCOVERS the list at run time: every
