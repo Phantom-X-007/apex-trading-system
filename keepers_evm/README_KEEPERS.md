@@ -276,6 +276,13 @@ override of the DualAggregator (checked against `getUserAccountData` on >= 2 pro
 simulation, one multi-borrower batch per debt asset. It returns ranked options (net before bid, gas, calldata hash) for
 the bid optimizer (P3); no runner wiring, no env var, nothing signed or sent. Latency: `test/bench/oev_eval_latency_bench.mjs`.
 
+## OEV P3: bid optimizer, result reconciler, shade proposal (Lane B, library only)
+
+`oev_bid_optimizer.mjs` (pure): bid = min(monotone bucket shade of net, per-tx cap, daily cap left, net - minNet); caps are
+owner-set and default 0 (`BID_CAP_ZERO`); an uncertain net never bids. `oev_result_reconciler.mjs` (read-only, >= 2
+providers): WON / LOST (winner, priority fee + coinbase transfer) / NOT_LANDED / UNKNOWN, and a bounded rolling table of
+winning-bid shares. `oev_shade_calibration.mjs --eth-usd <price>` prints a shade-table proposal for the owner; nothing applies it.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
