@@ -4403,7 +4403,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     config.backrunMultihop = keeperBackrunMultihopSettings(env);
     // W69: real planner inputs (null unless KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS=1 and its pool registry file is set)
     liveSources = keeperLiveOverdriveSources(env, config);
-    // W69: null unless KEEPER_AAVE_V3_DISCOVERY=1 (then >= 2 distinct providers per chain, else exit 2 before any I/O)
+    // W69: null unless KEEPER_AAVE_V3_DISCOVERY=1 (a chain without >= 2 distinct providers is refused alone, r2)
     const aaveCfg = aaveV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.aaveV3RpcFactory ? { rpcFactory: deps.aaveV3RpcFactory } : {}) });
     liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg) : null;
   } catch (err) {
