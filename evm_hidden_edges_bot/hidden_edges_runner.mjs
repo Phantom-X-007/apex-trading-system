@@ -745,6 +745,30 @@ export {
   verifyRevmSimulationGate,
 };
 
+/**
+ * W69 r2: the Morpho Blue liquidation scan's own budget. It runs detached from the execution path; on timeout the cycle
+ * reports TIMEOUT and the scan keeps running in the background, and until it settles later cycles report BUSY instead of
+ * starting a second scan over the same caller-owned state and index file (one scan in flight per morphoState).
+ */
+export const BLUE_LIQ_SCAN_TIMEOUT_MS = 30_000;
+const blueLiqInflight = new WeakMap();
+export function detachedBlueLiqScan(start, { holder = null, timeoutMs = BLUE_LIQ_SCAN_TIMEOUT_MS } = {}) {
+  const stub = (status, error, detail = null) => ({ scanner: "morpho_blue_liq", status, error, evaluated: 0, candidates: [], summary: detail ? { detail } : {} });
+  const key = holder && typeof holder === "object" ? holder : null;
+  if (key && blueLiqInflight.has(key)) return Promise.resolve(stub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT"));
+  const scan = Promise.resolve().then(start).catch((e) => stub("ERROR", e?.code ?? "SCAN_FAILED", errText(e, 200)));
+  if (key) {
+    blueLiqInflight.set(key, scan);
+    scan.then(() => blueLiqInflight.get(key) === scan && blueLiqInflight.delete(key));
+  }
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(stub("TIMEOUT", "SCAN_TIMEOUT", `no result within ${timeoutMs} ms; still running`)), timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([scan, timeout]).finally(() => clearTimeout(timer));
+}
+
 /** One cycle. Returns the status document that was (atomically) written. */
 export async function runCycle(ctx) {
   const {
@@ -764,6 +788,7 @@ export async function runCycle(ctx) {
     live = null,
     soakMetrics = HIDDEN_EDGES_SOAK_METRICS,
     morphoState = null,
+    blueLiqTimeoutMs = BLUE_LIQ_SCAN_TIMEOUT_MS,
   } = ctx;
   const nowMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -832,11 +857,15 @@ export async function runCycle(ctx) {
   };
   // W69: Morpho Blue standard-liquidation discovery on Base / Ethereum (MORPHO_CHAIN_ID 8453 or 1 + the index path).
   // Status output only: it never reaches alerts, live.execute or the gate telemetry below.
-  const [firepit, morpho, euler, blueLiq] = await Promise.all([
+  // r2: started now, in parallel, but detached: nothing between the scans and live.execute waits on it (a hung RPC in
+  // this status-only scan never delays an execution); it is awaited with its own timeout only for the status document.
+  const blueLiqRun = !sample && morphoBlueLiqEnabled(cfg.morpho)
+    ? detachedBlueLiqScan(() => run("morpho_blue_liq", scanMorphoBlueLiq, cfg.morpho), { holder: morphoState, timeoutMs: blueLiqTimeoutMs })
+    : null;
+  const [firepit, morpho, euler] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
     run("morpho", scanMorpho, cfg.morpho),
     run("euler", scanEuler, cfg.euler),
-    !sample && morphoBlueLiqEnabled(cfg.morpho) ? run("morpho_blue_liq", scanMorphoBlueLiq, cfg.morpho) : null,
   ]);
 
   // Armed: plans go to the signer the moment the scans return. Alert files, the dry-run gate telemetry and the status
@@ -869,6 +898,7 @@ export async function runCycle(ctx) {
     scanners[scan.scanner] = { status: scan.status, error: scan.error ?? null, evaluated: scan.results.length, plans: scan.plans.length, summary: scan.summary };
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
   }
+  const blueLiq = blueLiqRun ? await blueLiqRun : null; // after live.execute: bookkeeping only
   if (blueLiq) {
     scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, summary: blueLiq.summary };
   }
