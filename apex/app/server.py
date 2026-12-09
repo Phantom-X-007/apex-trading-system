@@ -29,6 +29,7 @@ import urllib.request
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 from pathlib import Path
 
 from . import controls as C
@@ -68,6 +69,7 @@ OWNER_ONLY = (
     "/api/doc",
     "/api/services",
     "/api/admin/control-plane",
+    "/api/live/liquidation_shadow",
 )   # raw logs, log/doc listings, host service diagnostics, the control audit trail, the exchange's raw answer,
     # owner-only super-admin multi-tenant control plane and exchange probes: never for view-only/licensee links
 TELEGRAM_HALT_PATH = "/api/controls/telegram-halt"     # POST only, so owner only by _post's guard (controls.telegram_halt); no GET route
@@ -721,6 +723,17 @@ class _SSEClient:
         self._h.end_headers()
 
 
+def _liquidation_shadow():
+    # Lane A ships independently. The route becomes available when its provider lands.
+    try:
+        provider = import_module(".liquidation_shadow_data", __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name != f"{__package__}.liquidation_shadow_data":
+            raise
+        raise KeyError("liquidation shadow provider unavailable") from None
+    return provider.snapshot(D.ROOT)
+
+
 def routes():
     q1 = lambda q, k, d="": (q.get(k) or [d])[0]
     return {
@@ -774,6 +787,7 @@ def routes():
         "/api/venues/connectivity": lambda q: A2.venue_connectivity(D.ROOT),  # Sprint 16: 4-Layer Multi-Venue Connectivity & Adapter Verification Hub
         "/api/predictions": lambda q: A2.predictions(D.ROOT),  # Sprint 16: Live Predictions, On-Disk Forward Desk & Multi-Stack Equity/Correlation Telemetry
         # Wave 61 B8: the Live stack panel's read-only status feeds; fail closed to UNKNOWN; owner_detail dropped for viewers (for_viewer)
+        "/api/live/liquidation_shadow": lambda q: _liquidation_shadow(),
         "/api/live/mt5_bridge": lambda q: LSF.mt5_bridge(D.ROOT),
         "/api/live/fleet_reconcile": lambda q: LSF.fleet_reconcile(D.ROOT),
         "/api/live/carry_runner": lambda q: LSF.carry_runner(D.ROOT),
