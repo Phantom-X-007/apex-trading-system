@@ -209,8 +209,8 @@ npm run watch:keepers
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the signer would
     still refuse them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`);
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
-    accounts, but the per-reserve planner input (reserve balances, decimals, liquidation bonus, oracle prices), the
-    per-asset swap pools and an Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
+    accounts and sizes them (planner input + an oracle-marked plan, status only), but the per-asset swap pools and an
+    Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
     `compoundV3` has no discovery feed;
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
@@ -238,8 +238,20 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   or an unreadable index file give that chain a status code and no candidates. One chain's failure never touches
   another's.
 - **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
-  candidates, index status, timing). It is a disarmed target list: nothing is sized, planned or signed from it.
-  Next PRs: reserve / price reads into `sizeEvmFlashloanLiquidation` input, then an Aave liquidation livePlan.
+  candidates, index status, timing). It is a disarmed target list: nothing is signed or sent from it.
+- **Sizing (W69 PR 2, `aave_v3_liquidation_inputs.mjs`, no new env var):** the top 16 candidates, through the SAME
+  quorum and pinned block, in ONE more parallel Multicall3 round per provider (a shared batch plus one batch per
+  candidate, all in flight together; the first cycle also reads a reserve / eMode catalog in 2 rounds). It reads the
+  wiring (`POOL_REVISION() == 12` = aave-v3-origin v3.8, PoolAddressesProvider `getPool` / `getPriceOracle` /
+  `getPoolDataProvider` == the address-book values), every reserve's configuration bitmap (decoded exactly), grace
+  period and virtual balance, AaveOracle `BASE_CURRENCY_UNIT` (1e8) and `getAssetsPrices`, eMode bonus + collateral
+  bitmap, and each user's configuration bitmap, eMode and aToken / variable-debt balances. It picks the (debt,
+  collateral) pair with the largest oracle-valued bonus under the v3.8 close factor (50 % of the ACCOUNT's total debt
+  when HF > 0.95e18 and both reserve positions are >= $2,000) and runs `sizeEvmFlashloanLiquidation` with the exact
+  `AAVE_V3_8` ruleset, the Pool's own flash loan (capacity = virtual balance, fee = `FLASHLOAN_PREMIUM_TOTAL`) and an
+  ORACLE_MARK valuation: `candidate.sizing.plan.swapLeg.breakevenOut` is what a real swap must return. A shared-read
+  failure or disagreement refuses every candidate of that chain with its code; a candidate's own refuses only it.
+  Next PR: swap pools and an Aave liquidation livePlan.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 

@@ -24,6 +24,8 @@
  * Latency: the scan adds exactly 2 parallel rounds per provider (head, then one multicall round) for up to 9,344
  * borrowers (ceil(n / 9,344) multicall rounds beyond); the log index never sits on the cycle's path. `timing` reports
  * headMs / healthMs / healthRounds per chain.
+ * SIZE    (W69 PR 2, aave_v3_liquidation_inputs.mjs) the top MAX_SIZED_CANDIDATES candidates, through this same
+ *         quorum and pin, in ONE more parallel round per provider: `candidate.sizing` (planner input + plan, status only)
  * Output: candidates (a disarmed target list: no livePlan, so nothing reaches the signer; the keeper runner records
  * them in keeper_status.json only). Close factor: `closeFactorBpsMin` is the Aave v3.3 rule at ACCOUNT level (100 %
  * when HF <= 0.95e18 or the account's whole debt or collateral is under $2,000, so every reserve's is); a reserve pair
@@ -37,6 +39,7 @@ import {
   borrowersForMarket, loadBorrowerIndex, reorgLookbackBlocksFor, runBorrowerIndexer,
 } from "../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
 import { SafetyError, defineFn, errText, eventTopic, makeFailoverRpc, openScanQuorum } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { createAaveV3Sizer } from "./aave_v3_liquidation_inputs.mjs";
 import { HEALTH_FACTOR_LIQUIDATION_THRESHOLD, aaveCloseFactor } from "./flashloan_cascade_planner.mjs";
 
 export const AAVE_V3_SCAN_SCHEMA = "apex.keepers_evm.aave_v3_borrower_scan.v1";
@@ -165,7 +168,7 @@ export function aaveV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = (urls, 
  * The runner's per-cycle source: ({ nowMs }) -> { schema, liveBroadcastCapable: false, chains: [...] }. Never throws
  * for one chain's trouble (that chain reports its code and no candidates); chains run in parallel.
  */
-export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now() } = {}) {
+export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now(), sizer = createAaveV3Sizer({ clock }) } = {}) {
   const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null }]));
   const kickIndex = (c, q, nowMs) => {
     const s = st.get(c.chainId);
@@ -197,11 +200,15 @@ export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now
     }
     try {
       const t0 = clock();
-      const q = await openScanQuorum(c.rpc, { chainId: c.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS, concurrency: scanConcurrencyFor(borrowers.length) });
+      // concurrency MAX: every chunk of the health round and of the sizing round is in flight at once (one round each)
+      const q = await openScanQuorum(c.rpc, { chainId: c.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS, concurrency: MAX_SCAN_CONCURRENCY });
       const t1 = clock();
       kickIndex(c, q, nowMs);
       const h = await scanAaveV3Health({ quorum: q, chainId: c.chainId, borrowers });
-      return { ...out, ...h, providers: q.providers, timing: { headMs: t1 - t0, healthMs: clock() - t1, healthRounds: Math.ceil(Math.ceil(borrowers.length / MC3_ROWS_PER_CALL) / scanConcurrencyFor(borrowers.length)) } };
+      const t2 = clock();
+      const s = h.candidates.length ? await sizer({ quorum: q, chainId: c.chainId, deployment: c, candidates: h.candidates }) : null;
+      const candidates = s ? h.candidates.map((x, i) => ({ ...x, sizing: s.results[i] })) : h.candidates;
+      return { ...out, ...h, candidates, providers: q.providers, timing: { headMs: t1 - t0, healthMs: t2 - t1, healthRounds: Math.ceil(Math.ceil(borrowers.length / MC3_ROWS_PER_CALL) / scanConcurrencyFor(borrowers.length)), ...(s?.timing ?? {}) } };
     } catch (e) {
       return { ...out, status: e?.code ?? "SCAN_ERROR", error: errText(e, 160) };
     }

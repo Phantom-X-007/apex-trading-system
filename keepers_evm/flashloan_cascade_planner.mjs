@@ -44,6 +44,9 @@ export const AAVE_MAX_LIQUIDATION_CLOSE_FACTOR_BPS = 10_000n;
 export const AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD = 2_000n * 10n ** 8n; // $2,000
 export const AAVE_MIN_LEFTOVER_BASE = 1_000n * 10n ** 8n; // $1,000
 export const HEALTH_FACTOR_LIQUIDATION_THRESHOLD = WAD;
+/** `sizeEvmFlashloanLiquidation({ ruleset })`: AAVE_V3_3 (default, unchanged) or AAVE_V3_8 (exact; needs totalDebtBase). */
+export const AAVE_RULESET_V3_3 = "AAVE_V3_3";
+export const AAVE_RULESET_V3_8 = "AAVE_V3_8";
 
 /** Comet factor scale. */
 export const COMET_FACTOR_SCALE = WAD;
@@ -357,21 +360,34 @@ function parseAaveInput(input) {
   };
   const hf = big(i.healthFactorE18, "healthFactorE18");
   if (hf >= HEALTH_FACTOR_LIQUIDATION_THRESHOLD) fail("NOT_LIQUIDATABLE", "health factor is at or above 1.0");
-  return { debt, collateral, hf };
+  const ruleset = i.ruleset ?? AAVE_RULESET_V3_3;
+  if (ruleset !== AAVE_RULESET_V3_3 && ruleset !== AAVE_RULESET_V3_8) fail("UNKNOWN_RULESET", "ruleset must be AAVE_V3_3 or AAVE_V3_8");
+  const totalDebtBase = ruleset === AAVE_RULESET_V3_8 ? big(i.totalDebtBase, "totalDebtBase", { min: 1n }) : null;
+  return { debt, collateral, hf, ruleset, totalDebtBase };
 }
 
-/** Aave V3.3 max liquidatable debt for this reserve pair (close factor 50% or 100%). */
+/**
+ * Aave max liquidatable debt for this reserve pair (close factor 50% or 100%). AAVE_V3_3 (default): 50% of this
+ * reserve's debt. AAVE_V3_8 (exact, POOL_REVISION 12 = aave-dao/aave-v3-origin feat/V3.8 @ aedc9dd4,
+ * src/contracts/protocol/libraries/logic/LiquidationLogic.sol:247-279): reserve debt in base rounds UP (mulDivCeil);
+ * 50% applies only when reserve collateral >= $2,000 AND reserve debt >= $2,000 AND HF > 0.95e18 (strict: HF ==
+ * 0.95e18 is 100%), and then caps at 50% of the ACCOUNT's total debt (percentMul half-up), not of this reserve's.
+ */
 export function aaveCloseFactor(p) {
-  const debtBase = (p.debt.userDebt * p.debt.price) / p.debt.unit;
+  const v38 = p.ruleset === AAVE_RULESET_V3_8;
+  const debtBase = v38 ? ceilDiv(p.debt.userDebt * p.debt.price, p.debt.unit) : (p.debt.userDebt * p.debt.price) / p.debt.unit;
   const collBase = (p.collateral.userBalance * p.collateral.price) / p.collateral.unit;
   const half =
     debtBase >= AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD &&
     collBase >= AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD &&
     p.hf > AAVE_CLOSE_FACTOR_HF_THRESHOLD;
   const closeFactorBps = half ? AAVE_DEFAULT_LIQUIDATION_CLOSE_FACTOR_BPS : AAVE_MAX_LIQUIDATION_CLOSE_FACTOR_BPS;
+  const halfTotal = v38 && half ? percentMul(p.totalDebtBase, closeFactorBps) : null;
   return {
     closeFactorBps,
-    maxLiquidatableDebt: half ? percentMul(p.debt.userDebt, closeFactorBps) : p.debt.userDebt,
+    maxLiquidatableDebt: !half ? p.debt.userDebt
+      : !v38 ? percentMul(p.debt.userDebt, closeFactorBps)
+      : debtBase > halfTotal ? (halfTotal * p.debt.unit) / p.debt.price : p.debt.userDebt,
     debtBase,
     collateralBase: collBase,
   };
@@ -380,27 +396,34 @@ export function aaveCloseFactor(p) {
 /** Exact Aave V3.3 outcome of `liquidationCall(debtToCover)`, including the MUST_NOT_LEAVE_DUST check. */
 export function aaveLiquidationOutcome(p, maxLiquidatableDebt, debtToCover) {
   const { debt, collateral } = p;
+  // AAVE_V3_8 rounding (LiquidationLogic.sol:603-620 _calculateAvailableCollateralToLiquidate, :308 leftover debt):
+  // bonus percentMulFloor, debt needed percentDivCeil, fee percentDivFloor / percentMulCeil, leftover debt mulDivCeil.
+  const v38 = p.ruleset === AAVE_RULESET_V3_8;
+  const pMul = v38 ? (v, q) => (v * q) / BPS : percentMul;
+  const pDivUp = v38 ? (v, q) => ceilDiv(v * BPS, q) : percentDiv;
+  const pDivDown = v38 ? (v, q) => (v * BPS) / q : percentDiv;
+  const feeMul = v38 ? (v, q) => ceilDiv(v * q, BPS) : percentMul;
   const requested = minBig(debtToCover, maxLiquidatableDebt);
   const baseCollateral = (debt.price * requested * collateral.unit) / (collateral.price * debt.unit);
-  const maxCollateral = percentMul(baseCollateral, collateral.bonus);
+  const maxCollateral = pMul(baseCollateral, collateral.bonus);
   let collateralAmount;
   let debtAmount;
   if (maxCollateral > collateral.userBalance) {
     collateralAmount = collateral.userBalance;
-    debtAmount = percentDiv((collateral.price * collateralAmount * debt.unit) / (debt.price * collateral.unit), collateral.bonus);
+    debtAmount = pDivUp((collateral.price * collateralAmount * debt.unit) / (debt.price * collateral.unit), collateral.bonus);
   } else {
     collateralAmount = maxCollateral;
     debtAmount = requested;
   }
   let protocolFee = 0n;
   if (collateral.protocolFeeBps !== 0n) {
-    const bonusCollateral = collateralAmount - percentDiv(collateralAmount, collateral.bonus);
-    protocolFee = percentMul(bonusCollateral, collateral.protocolFeeBps);
+    const bonusCollateral = collateralAmount - pDivDown(collateralAmount, collateral.bonus);
+    protocolFee = feeMul(bonusCollateral, collateral.protocolFeeBps);
     collateralAmount -= protocolFee;
   }
   let dustRevert = false;
   if (debtAmount < debt.userDebt && collateralAmount + protocolFee < collateral.userBalance) {
-    const leftDebtBase = ((debt.userDebt - debtAmount) * debt.price) / debt.unit;
+    const leftDebtBase = v38 ? ceilDiv((debt.userDebt - debtAmount) * debt.price, debt.unit) : ((debt.userDebt - debtAmount) * debt.price) / debt.unit;
     const leftCollBase = ((collateral.userBalance - collateralAmount - protocolFee) * collateral.price) / collateral.unit;
     dustRevert = leftDebtBase < AAVE_MIN_LEFTOVER_BASE || leftCollBase < AAVE_MIN_LEFTOVER_BASE;
   }
