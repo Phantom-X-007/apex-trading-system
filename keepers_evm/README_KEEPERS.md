@@ -206,12 +206,12 @@ npm run watch:keepers
   never starve another chain's live plan. The registry holds only its listed keys (plain objects), unique lender names,
   the canonical WETH anchor (never `NATIVE`), and an optional pool `routerVersion` (`"01"` SwapRouter, `"02"` default).
 - **Not wired (owner asks, no feed exists):**
-  - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the signer would
-    still refuse them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`);
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
     accounts and sizes them (planner input + an oracle-marked plan, status only), but the per-asset swap pools and an
     Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
     `compoundV3`: the discovery feed exists (W69 Compound v3 below, status only); no plan is built from it yet;
+  - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the runner
+    still refuses them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`); the signer's MEV-Share path below is not routed yet (P5);
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
     capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
@@ -284,6 +284,31 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   recorded. `candidate.execution` is status only (no calldata). Only with `KEEPER_LIVE_ARMED=1` AND
   `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer, which re-simulates, caps, journals
   and submits it like every cascade plan (a chain not armed in the session is refused `CHAIN_NOT_ARMED`).
+## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
+
+`createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,
+headBlock, coinbaseBidWei })` sends one
+`mev_sendBundle` v0.1 to the pinned `https://relay.flashbots.net`: `inclusion: { block, maxBlock }` (hex, at most 4
+blocks) and `body: [{ hash: target }, { tx: ours, canRevert: false }]`, our one tx strictly after the target, with no
+`privacy` field (Flashbots forbids it with `{hash}` bodies). `X-Flashbots-Signature` uses `<PREFIX>_RELAY_AUTH_KEY_FILE`;
+`signerAddresses` lists every funds/signing address of the bot, the reputation key may be none of them
+(`RELAY_AUTH_IS_FUNDS_KEY`) and the tx must be signed by one of them (`BACKRUN_TX_SIGNER_UNKNOWN`). Chain 1 only.
+- **Arming:** `<armedKey>=1` AND `<PREFIX>_BACKRUN_BUNDLE_ARMED=1` (ships 0), read at every call. Otherwise
+  `BACKRUN_BUNDLE_DISARMED` before anything is journaled or sent. HALT files refuse too. Flags and HALT are read again
+  after the journal write, immediately before the POST; a late refusal settles the never-sent record.
+- **Caps:** `<PREFIX>_BUNDLE_ONLY_MAX_BID_WEI_<chainId>` (ships 0, and 0 refuses) bounds `gasLimit x maxPriorityFee +
+  coinbaseBidWei`. `coinbaseBidWei` (the plan's direct fee-recipient payment) must be declared, `0n` when none
+  (`BACKRUN_COINBASE_UNDECLARED`), and must cover the tx's native value (`BACKRUN_COINBASE_UNBOUNDED`). The worst-case
+  fee `gasLimit x maxFeePerGas` must fit the chain's per-transaction cost cap.
+- **Idempotency:** bundle id = `keccak256(target || ourTxHash || uint256(block))`. Lookup first: the pending journal
+  record is written before the POST. After a restart the same bundle is `BACKRUN_ALREADY_SENT`, and any other
+  unresolved record blocks. An O_EXCL claim file `.backrun_claim_<chain>_<bundleId>.json` next to the journal lets
+  one process past (`BACKRUN_ALREADY_CLAIMED`) and outlives the record. The POST never follows a redirect: a 3xx is
+  `REDIRECT_REFUSED`. A failed send counts as spent and is never resent.
+- **`eth_sendBundle` never carries `{hash}`** (`BUNDLE_HASH_NEEDS_MEVSHARE`). This holds in the signer and in
+  `buildMultiBuilderFanoutPlan`, where only the `mev-share` builder gets a payload and the others are `REFUSED`.
+- **Not yet:** no runner source calls this path. `keeper_runner.mjs` still refuses 2-tx bundles until P5 routes
+  `svr_oracle_backrun`.
 
 ## W69 Compound v3 (Comet) borrower discovery (Lane B, read-only)
 

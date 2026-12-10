@@ -554,13 +554,22 @@ test("multi-builder fan-out: 5 private builders, pinned hosts, I11 re-checked, i
   assert.equal(plan.liveBroadcastCapable, false);
   assert.deepEqual(plan.builders.map((b) => b.builder), ["beaverbuild", "titan", "flashbots", "rsync", "mev-share"]);
   for (const b of plan.builders) {
-    assert.equal(b.dispatch, "DISARMED");
     assert.ok(b.url.startsWith("https://"));
-    const txs = b.payload.method === "mev_sendBundle" ? b.payload.params[0].body : b.payload.params[0].txs;
+    if (b.builder !== "mev-share") {
+      // OEV P4: a {hash} reference never rides in eth_sendBundle; only MEV-Share mev_sendBundle may carry it
+      assert.equal(b.dispatch, "REFUSED");
+      assert.equal(b.refusal, "BUNDLE_HASH_NEEDS_MEVSHARE");
+      assert.equal(b.payload, null);
+      continue;
+    }
+    assert.equal(b.dispatch, "DISARMED");
+    assert.equal(b.payload.method, "mev_sendBundle");
+    const txs = b.payload.params[0].body;
     assert.equal(txs.length, 2);
     assert.equal(txs[0].hash, WHALE_TX, "target leads");
     assert.ok(txs[1].unsignedPlanRef, "ours second, unsigned");
   }
+  assert.ok(!JSON.stringify(plan.builders).includes("eth_sendBundle"), "no eth_sendBundle plan for a {hash} bundle");
   assert.equal(E.buildMultiBuilderFanoutPlan({ bundle: r.bundle, builders: BUILDERS, targetBlock: 21_000_001n }).clientId, plan.clientId);
   assert.notEqual(E.buildMultiBuilderFanoutPlan({ bundle: r.bundle, builders: BUILDERS, targetBlock: 21_000_002n }).clientId, plan.clientId);
   const one = (b) => E.buildMultiBuilderFanoutPlan({ bundle: r.bundle, builders: [b], targetBlock: 1n });
@@ -639,7 +648,7 @@ test("P1-9 / P2-5: client id is case-insensitive in the target hash and independ
   const u = E.buildMultiBuilderFanoutPlan({ bundle: upper, builders: BUILDERS, targetBlock: 7n });
   assert.equal(u.clientId, base.clientId);
   assert.equal(u.targetTxHash, WHALE_TX);
-  assert.equal(u.builders[0].payload.params[0].txs[0].hash, WHALE_TX);
+  assert.equal(u.builders.find((b) => b.builder === "mev-share").payload.params[0].body[0].hash, WHALE_TX);
   const plan = bundle.txs[1].plan;
   const reordered = Object.fromEntries(Object.entries(plan).reverse());
   const r = E.buildMultiBuilderFanoutPlan({ bundle: { ...bundle, txs: [bundle.txs[0], { ...bundle.txs[1], plan: reordered }] }, builders: BUILDERS, targetBlock: 7n });
