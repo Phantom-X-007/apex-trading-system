@@ -9,7 +9,7 @@ import { after, describe, it } from "node:test";
 
 import * as I from "../../aave_v3_liquidation_inputs.mjs";
 import * as S from "../../aave_v3_borrower_scan.mjs";
-import { AAVE_RULESET_V3_8, aaveCloseFactor, aaveLiquidationOutcome } from "../../flashloan_cascade_planner.mjs";
+import { AAVE_RULESET_V3_8, aaveCloseFactor, aaveLiquidationOutcome, aaveV38Executed, aaveV38StructuralRequests, sizeEvmFlashloanLiquidation } from "../../flashloan_cascade_planner.mjs";
 import { main } from "../../keeper_runner.mjs";
 import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, openScanQuorum, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 
@@ -348,8 +348,10 @@ describe("W69 Aave v3 sizing round 2 (Codex REQUEST_CHANGES at bcf1568a): execut
     const r = by[DUST];
     assert.equal(r.status, "SIZED", r.error);
     assert.deepEqual([r.debtAsset, r.collateralAsset, r.liquidationBonusBps], [USDC, WBTC, 10_800n]);
-    assert.equal(r.pairBonusBase, grossAt(pWbtc, cap, 60_000n * E8, 10n ** 8n));
-    assert.equal(r.pairBonusBase, 19_999_940_000n); // $199.9994
+    // round 3: the exact search keeps the cap's proceeds level at a smaller request ($199.9998 > $199.9994 at the cap)
+    assert.ok(r.pairBonusBase >= grossAt(pWbtc, cap, 60_000n * E8, 10n ** 8n));
+    assert.equal(r.pairBonusBase, 19_999_980_000n);
+    assert.equal(r.pairNetBase, referenceNet(pWbtc, aaveV38Executed(pWbtc, r.pairDebtToCover), 5n), "the recorded request replays to the recorded net");
     assert.ok(r.plan.grossBonusBase > 18_181_818_109n, "the WBTC plan beats WETH's best dust-safe plan ($181.81818109)");
   });
 
@@ -417,6 +419,279 @@ describe("W69 Aave v3 sizing round 2 (Codex REQUEST_CHANGES at bcf1568a): execut
     const { by } = await size(st, [node(st), node(st)]);
     for (const w of [LIQ, EM, EM_OFF]) assert.equal(by[w].status, "WETH_PRICE_ZERO", w);
     assert.throws(() => I.aaveV3GasCostDebt({ wethPrice: 0n, debtPrice: E8, debtUnit: 10n ** 6n, gasUnits: 1n, gasPriceWei: 1n }), /WETH_PRICE_ZERO/);
+  });
+});
+
+// =====================================================================================================================
+// Round 3 (Codex REQUEST_CHANGES at 5c436263): limits apply to aaveV38Executed's OUTPUTS, never to the request.
+// A brute-force REFERENCE that shares nothing with the chooser but aaveV38Executed (step 1): it enumerates every pair
+// and requested amounts (every integer when the cap is small, else a dense grid plus every step-1 regime boundary
+// found by bisection with a +-W neighbourhood), values each executed call itself, and keeps the best by the same
+// documented rule: net desc, then actual repayment asc, then debt asset, then collateral asset in reserve order.
+const BPS = 10_000n;
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+/** Uniform BigInt in [lo, hi] from a float PRNG (53-bit chunks). */
+const randBig = (rnd, lo, hi) => {
+  const span = hi - lo + 1n;
+  let x = 0n;
+  for (let i = 0; i < 4; i++) x = (x << 53n) | BigInt(Math.floor(rnd() * 2 ** 53));
+  return lo + (x % span);
+};
+const pick = (rnd, xs) => xs[Math.floor(rnd() * xs.length)];
+/** The pairs the reference may use: open reserves, the user's borrow / collateral bits, bonus > 100 %, Pool flash source on. */
+function referencePairs(market, user) {
+  const em = user.eMode === 0n ? null : market.eModes.get(Number(user.eMode));
+  const debts = [];
+  const colls = [];
+  market.reserves.forEach((r, i) => {
+    if (!r.open) return;
+    const { coll, debt } = user.balances[i];
+    if (((user.config >> (2n * r.id)) & 1n) === 1n && debt > 0n) debts.push({ r, amount: debt });
+    if (((user.config >> (2n * r.id + 1n)) & 1n) === 1n && coll > 0n) colls.push({ r, amount: coll, bonus: em && ((em.bitmap >> r.id) & 1n) === 1n ? em.bonus : r.cfg.liquidationBonus });
+  });
+  return debts.flatMap((d) => colls.map((c) => ({ d, c }))).filter(({ d, c }) => c.bonus > BPS && d.r.flash.enabled && d.r.flash.capacity > 0n);
+}
+const pairState = (d, c, account) => ({
+  ruleset: AAVE_RULESET_V3_8, totalDebtBase: account.totalDebtBase, hf: account.healthFactor,
+  debt: { unit: d.r.unit, price: d.r.price, userDebt: d.amount },
+  collateral: { unit: c.r.unit, price: c.r.price, userBalance: c.amount, bonus: c.bonus, protocolFeeBps: c.r.cfg.liquidationProtocolFee },
+});
+/** The objective, computed here from the executed call: proceeds floor, actual repayment and flash fee ceil. */
+function referenceNet(p, e, premium) {
+  const proceeds = floorDiv(e.collateralReceived * p.collateral.price, p.collateral.unit);
+  const repay = ceilDiv(e.actualDebtRepaid * p.debt.price, p.debt.unit);
+  const feeDebt = ceilDiv(e.actualDebtRepaid * premium, BPS);
+  return proceeds - repay - ceilDiv(feeDebt * p.debt.price, p.debt.unit);
+}
+function referenceRequests(p, capacity, { exhaustiveUpTo = 4_000n, W = 3_000n, gridN = 1_024n } = {}) {
+  const cap = aaveV38Executed(p, 0n).maxLiquidatableDebt;
+  if (cap === 0n) return [];
+  if (cap <= exhaustiveUpTo) return Array.from({ length: Number(cap) }, (_, i) => BigInt(i + 1));
+  const out = new Set();
+  const add = (r) => { if (r >= 1n && r <= cap) out.add(r); };
+  const around = (r) => { for (let k = -W; k <= W; k++) add(r + k); };
+  for (const r of [1n, cap, capacity, p.debt.userDebt]) around(r);
+  for (let k = 0n; k <= gridN; k++) add(1n + ((cap - 1n) * k) / gridN);
+  const bal = p.collateral.userBalance;
+  const sig = (r) => {
+    const e = aaveV38Executed(p, r);
+    return `${e.reverts}|${e.collateralReceived + e.protocolFee === bal}|${e.collateralLimited}|${e.actualDebtRepaid <= capacity}`;
+  };
+  const flips = (a, b, sa, sb) => {
+    if (sa === sb || b - a <= 1n) { if (sa !== sb) around(b); return; }
+    const m = (a + b) / 2n;
+    const sm = sig(m);
+    flips(a, m, sa, sm);
+    flips(m, b, sm, sb);
+  };
+  const pts = [...out].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+  for (let i = 1; i < pts.length; i++) flips(pts[i - 1], pts[i], sig(pts[i - 1]), sig(pts[i]));
+  return [...out];
+}
+function referenceBest(market, user, account, opts, extra = null) {
+  let best = null;
+  for (const { d, c } of referencePairs(market, user)) {
+    const p = pairState(d, c, account);
+    const rs = referenceRequests(p, d.r.flash.capacity, opts);
+    if (extra && extra.debt === d.r.asset && extra.collateral === c.r.asset) rs.push(extra.request);
+    for (const r of rs) {
+      const e = aaveV38Executed(p, r);
+      if (e.reverts !== null || e.actualDebtRepaid < 1n || e.actualDebtRepaid > d.r.flash.capacity) continue;
+      const net = referenceNet(p, e, market.premium);
+      if (net < 1n) continue;
+      if (!best || net > best.net || (net === best.net && e.actualDebtRepaid < best.actual)) best = { debt: d.r.asset, collateral: c.r.asset, net, actual: e.actualDebtRepaid, request: r };
+    }
+  }
+  return best;
+}
+const reserveOf = ({ asset, id, decimals, price, bonus, lpf = 0n, capacity = 10n ** 30n, flash = true, open = true }) => ({
+  asset, id, cfg: I.decodeReserveConfiguration(cfgWord({ bonus, decimals, lpf, flash })), price, unit: 10n ** decimals, open, problem: null,
+  flash: { enabled: flash, capacity },
+});
+/** A seeded random account: 3 reserves (decimals 6/8/18), 1-2 debts, 1-3 collaterals, eMode on/off, every limit regime. */
+function randomState(rnd, { realistic }) {
+  const dec = () => pick(rnd, [6n, 8n, 18n]);
+  // unit value in base units (1e8 = $1): exhaustive states keep a debt unit at $0.5..$20 so the cap is <= ~12,000 units
+  const priceFor = (d, role) => {
+    if (realistic) return pick(rnd, [E8, 3_000n * E8, 60_000n * E8, 25n * E8 / 10n]) * randBig(rnd, 9_000n, 11_000n) / 10_000n;
+    const unitBase = role === "debt" ? randBig(rnd, 5n * 10n ** 7n, 2n * E8 * 10n) : randBig(rnd, 1n, 5n * E8 * 10n);
+    return unitBase * 10n ** d;
+  };
+  const decs = [dec(), dec(), dec()];
+  const prices = [priceFor(decs[0], "debt"), priceFor(decs[1], "debt"), priceFor(decs[2], "coll")];
+  const reserves = [0, 1, 2].map((i) => reserveOf({
+    asset: addr(0xe000 + i), id: BigInt(i), decimals: decs[i], price: prices[i], bonus: randBig(rnd, 10_020n, 11_500n),
+    lpf: rnd() < 0.35 ? 0n : randBig(rnd, 1n, 3_000n),
+  }));
+  const units = (usd, i) => (BigInt(Math.round(usd * 1e6)) * E8 * reserves[i].unit) / (reserves[i].price * 10n ** 6n);
+  const span = realistic ? [500, 40_000] : [300, 6_000];
+  const usd = () => span[0] + rnd() * (span[1] - span[0]);
+  const debtIdx = rnd() < 0.5 ? [0] : [0, 1];
+  const collIdx = [1, 2].filter(() => rnd() < 0.8);
+  if (collIdx.length === 0) collIdx.push(2);
+  if (rnd() < 0.2) collIdx.push(0); // the debt asset is also collateral
+  const balances = reserves.map(() => ({ coll: 0n, debt: 0n }));
+  let config = 0n;
+  let totalDebtBase = 0n;
+  for (const i of debtIdx) {
+    balances[i].debt = units(usd(), i) + 1n;
+    config |= 1n << (2n * BigInt(i));
+    totalDebtBase += ceilDiv(balances[i].debt * reserves[i].price, reserves[i].unit);
+  }
+  for (const i of collIdx) {
+    balances[i].coll = units(usd() * (0.05 + rnd() * 1.5), i) + 1n;
+    config |= 1n << (2n * BigInt(i) + 1n);
+  }
+  totalDebtBase += rnd() < 0.3 ? randBig(rnd, 0n, 20_000n * E8) : 0n; // other debt elsewhere
+  const eModeOn = rnd() < 0.4;
+  const eModes = new Map([[1, { bonus: randBig(rnd, 10_010n, 10_600n), bitmap: randBig(rnd, 0n, 7n) }]]);
+  // flash capacity: unlimited, a random share of the debt, or exactly at / next to an executed full-seizure repayment
+  for (const i of debtIdx) {
+    const mode = rnd();
+    const d = balances[i].debt;
+    if (mode < 0.3) continue;
+    if (mode < 0.65) { reserves[i].flash.capacity = randBig(rnd, 1n, d + d / 5n); continue; }
+    const c = pick(rnd, collIdx);
+    const bonus = eModeOn && ((eModes.get(1).bitmap >> BigInt(c)) & 1n) === 1n ? eModes.get(1).bonus : reserves[c].cfg.liquidationBonus;
+    const full = ceilDiv(floorDiv(reserves[c].price * balances[c].coll * reserves[i].unit, reserves[i].price * reserves[c].unit) * BPS, bonus);
+    reserves[i].flash.capacity = full + randBig(rnd, -2n, 2n) > 0n ? full + randBig(rnd, -2n, 2n) : 1n;
+  }
+  const market = { premium: pick(rnd, [0n, 5n, 5n, 9n, 30n]), wethPrice: 3_000n * E8, eModes, reserves };
+  const user = { config, eMode: eModeOn ? 1n : 0n, balances };
+  const account = { totalDebtBase, healthFactor: randBig(rnd, 850_000_000_000_000_000n, 999_999_999_999_999_999n) };
+  return { market, user, account };
+}
+const gridMisses = { n: 0 };
+/** Chooser vs reference on one state: same pair, same net, same actual repayment; the request replays exactly. */
+function checkAgainstReference(state, tag, opts) {
+  const ref = referenceBest(state.market, state.user, state.account, opts);
+  let got;
+  try {
+    got = I.selectAaveV3Pair(state);
+  } catch (e) {
+    assert.equal(ref, null, `${tag}: chooser refused (${e.code}) but the reference found ${ref?.net}`);
+    return "refused";
+  }
+  assert.ok(ref, `${tag}: chooser found net ${got.netBase} but the reference found nothing`);
+  if (!opts?.exhaustiveUpTo && got.netBase > ref.net) {
+    // a grid can miss the best request of a wide window (18-decimal debt): the chooser must then be the reference's
+    // best once its one (pair, request) is added to the grid — no grid point of any pair beats or ties it
+    const withIt = referenceBest(state.market, state.user, state.account, opts, { debt: got.debt.r.asset, collateral: got.collateral.r.asset, request: got.debtToCover });
+    assert.deepEqual([withIt.debt, withIt.collateral, withIt.net, withIt.request], [got.debt.r.asset, got.collateral.r.asset, got.netBase, got.debtToCover], tag);
+    gridMisses.n += 1;
+  } else {
+    assert.deepEqual([got.debt.r.asset, got.collateral.r.asset, got.netBase], [ref.debt, ref.collateral, ref.net], tag);
+  }
+  // exhaustive reference: the same actual repayment; grid reference: the chooser's is never larger (the tie rule
+  // wants the smallest, and a grid may not hold a level's first request)
+  if (opts?.exhaustiveUpTo) assert.equal(got.actualDebtRepaid, ref.actual, tag);
+  else assert.ok(got.actualDebtRepaid <= ref.actual, `${tag}: actual ${got.actualDebtRepaid} > reference ${ref.actual}`);
+  const p = pairState(got.debt, got.collateral, state.account);
+  const e = aaveV38Executed(p, got.debtToCover);
+  assert.equal(e.reverts, null, tag);
+  assert.equal(e.actualDebtRepaid, got.actualDebtRepaid, tag);
+  assert.ok(e.actualDebtRepaid <= got.debt.r.flash.capacity, tag);
+  assert.equal(referenceNet(p, e, state.market.premium), got.netBase, tag);
+  return e.collateralLimited ? "collateral-limited" : got.debtToCover === e.maxLiquidatableDebt ? "at-cap" : "prefix";
+}
+
+describe("W69 Aave v3 sizing round 3 (Codex REQUEST_CHANGES at 5c436263): flash capacity bounds the ACTUAL repayment, exact pair ranking", () => {
+  // Codex's case: $5,000 USDC debt; 1.55 WETH ($3,000, 5 % bonus) and 0.02 WBTC ($60,000, 10 % bonus); fees 0; premium 5
+  const CODEX = addr(0x1006);
+  const codexChain = (capacity) => {
+    const st = chain();
+    st.reserves[0].cfg = { bonus: 10_500n, decimals: 18n, lpf: 0n };
+    st.reserves[2].cfg = { bonus: 11_000n, decimals: 8n, lpf: 0n };
+    st.reserves[1].virtual = capacity;
+    st.users.set(CODEX, user(ucfg({ coll: [0n, 2n], debt: [1n] }), 0n, { [WETH]: 155n * 10n ** 16n, [WBTC]: 2_000_000n }, { [USDC]: 5_000n * 10n ** 6n }, 5_000n * E8));
+    return st;
+  };
+  const wbtcP = { ruleset: AAVE_RULESET_V3_8, totalDebtBase: 5_000n * E8, hf: HF, debt: { unit: 10n ** 6n, price: E8, userDebt: 5_000n * 10n ** 6n }, collateral: { unit: 10n ** 8n, price: 60_000n * E8, userBalance: 2_000_000n, bonus: 11_000n, protocolFeeBps: 0n } };
+  const planInput = (capacity) => ({
+    ruleset: AAVE_RULESET_V3_8, totalDebtBase: 5_000n * E8, healthFactorE18: HF,
+    debt: { decimals: 6n, priceBase: E8, userDebt: 5_000n * 10n ** 6n },
+    collateral: { decimals: 8n, priceBase: 60_000n * E8, userBalance: 2_000_000n, liquidationBonusBps: 11_000n, protocolFeeBps: 0n },
+    lenders: [{ id: "AAVE_V3", capacity }],
+    pools: [{ kind: "V2", id: "MARK", reserveIn: 10n ** 8n * E8 * 10n ** 30n, reserveOut: 10n ** 6n * 60_000n * E8 * 10n ** 30n, feeBps: 0n }],
+    debtUnitsPerEth: 3_000n * 10n ** 6n, gasUnits: 1n, gasPriceWei: 0n, gasCostDebt: 0n,
+  });
+
+  it("aaveV38Executed: a request above the capacity seizes the whole WBTC balance and Aave pulls exactly 1,090,909,091 (LiquidationLogic.sol:605-608); at 1,090,909,091 it leaves 1 sat and reverts", () => {
+    const above = aaveV38Executed(wbtcP, 1_090_909_800n);
+    assert.deepEqual([above.reverts, above.collateralLimited, above.collateralReceived, above.actualDebtRepaid, above.maxLiquidatableDebt], [null, true, 2_000_000n, 1_090_909_091n, 5_000n * 10n ** 6n]);
+    const at = aaveV38Executed(wbtcP, 1_090_909_091n);
+    assert.deepEqual([at.reverts, at.collateralReceived, at.actualDebtRepaid], ["MUST_NOT_LEAVE_DUST", 1_999_999n, 1_090_909_091n]);
+    assert.deepEqual(aaveV38Executed(wbtcP, 10n ** 30n), above, "requests above the cap are clamped to it (LiquidationLogic.sol:280-282)");
+    assert.equal(aaveV38Executed({ ...wbtcP, hf: 10n ** 18n }, 1n).reverts, "HEALTH_FACTOR_NOT_BELOW_THRESHOLD");
+  });
+
+  it("Codex's case: at capacity 1,090,909,091 the chooser records WBTC (net 108,545,452 USDC units at the oracle mark), the flash loan is the ACTUAL repayment, the call amount is kept apart; one unit less records WETH", async () => {
+    let st = codexChain(1_090_909_091n);
+    let { by } = await size(st, [node(st), node(st)], [CODEX]);
+    let r = by[CODEX];
+    assert.equal(r.status, "SIZED", r.error);
+    assert.deepEqual([r.debtAsset, r.collateralAsset], [USDC, WBTC]);
+    assert.deepEqual([r.pairActualDebtRepaid, r.pairDebtToCover], [1_090_909_091n, 5_000n * 10n ** 6n]);
+    assert.deepEqual([r.plan.borrowAmount, r.plan.debtToCover, r.plan.collateralSeized, r.plan.flashFee], [1_090_909_091n, 5_000n * 10n ** 6n, 2_000_000n, 545_455n]);
+    // $1,200 of WBTC at the oracle mark - 1,090,909,091 - 545,455 flash fee (the ORACLE_MARK pool floors 1 unit)
+    assert.equal(r.plan.netProfitDebt + r.plan.gasCostDebt, 108_545_453n);
+    assert.equal(r.pairNetBase, 10_854_545_400n);
+    st = codexChain(1_090_909_090n); // control: WBTC's full seizure needs 1,090,909,091
+    ({ by } = await size(st, [node(st), node(st)], [CODEX]));
+    r = by[CODEX];
+    assert.equal(r.status, "SIZED", r.error);
+    assert.equal(r.collateralAsset, WETH);
+    assert.ok(r.plan.borrowAmount <= 1_090_909_090n);
+  });
+
+  it("the planner (AAVE_V3_8) searches requests up to the close-factor cap and bounds the PULLED amount by the lender capacity; replay matches", () => {
+    const res = sizeEvmFlashloanLiquidation(planInput(1_090_909_091n));
+    assert.equal(res.profitable, true, res.reason);
+    assert.deepEqual([res.plan.borrowAmount, res.plan.debtToCover, res.plan.collateralSeized], [1_090_909_091n, 5_000n * 10n ** 6n, 2_000_000n]);
+    // the repayment is NOT monotone in the request: from 1,090,909,200 the whole balance is seized at the request
+    // (maxCollateral == balance, LiquidationLogic.sol:609-612), from 1,090,909,800 the balance binds and it drops back
+    const s = aaveV38StructuralRequests(wbtcP, 1_090_909_091n);
+    assert.equal(s.fullSeizureFrom, 1_090_909_200n);
+    assert.ok(s.requests.includes(5_000n * 10n ** 6n));
+    const pulled = [1_090_909_200n, 1_090_909_799n, 1_090_909_800n].map((r) => aaveV38Executed(wbtcP, r).actualDebtRepaid);
+    assert.deepEqual(pulled, [1_090_909_200n, 1_090_909_799n, 1_090_909_091n]);
+    // the legacy V3.3 path keeps its own search (capacity-bounded request, unchanged)
+    const legacy = sizeEvmFlashloanLiquidation({ ...planInput(1_090_909_091n), ruleset: undefined });
+    assert.ok(legacy.plan === null || legacy.plan.debtToCover <= 1_090_909_091n);
+  });
+
+  it("property: 2,000 seeded random account states (decimals 6/8/18, eMode on/off, collateral-, dust- and capacity-limited) — chooser == exhaustive brute force over every request", () => {
+    const rnd = mulberry32(0x5c436263);
+    const seen = new Map();
+    for (let k = 0; k < 2_000; k++) {
+      const kind = checkAgainstReference(randomState(rnd, { realistic: false }), `exhaustive state ${k}`, { exhaustiveUpTo: 10n ** 9n });
+      seen.set(kind, (seen.get(kind) ?? 0) + 1);
+    }
+    for (const kind of ["refused", "collateral-limited", "at-cap", "prefix"]) assert.ok((seen.get(kind) ?? 0) >= 20, `${kind}: ${seen.get(kind)}`);
+  });
+
+  it("property: 300 seeded realistic states ($1 / $2.5 / $3,000 / $60,000 assets, $500-$40,000 positions) — chooser >= dense-grid + boundary brute force, and == it once its point is on the grid", () => {
+    const rnd = mulberry32(0x832);
+    for (let k = 0; k < 300; k++) checkAgainstReference(randomState(rnd, { realistic: true }), `realistic state ${k}`, { W: 400n, gridN: 512n });
+    assert.ok(gridMisses.n < 150, `the grid reference missed the chooser's optimum in ${gridMisses.n} of 300 states`);
+  });
+
+  it("ties: equal nets go to the smaller actual repayment, then the earlier debt / collateral reserve", () => {
+    const twin = (asset, id) => reserveOf({ asset, id, decimals: 8n, price: 60_000n * E8, bonus: 11_000n });
+    const market = { premium: 5n, wethPrice: 3_000n * E8, eModes: new Map(), reserves: [reserveOf({ asset: USDC, id: 0n, decimals: 6n, price: E8, bonus: 10_500n }), twin(addr(0xb1), 1n), twin(addr(0xb2), 2n)] };
+    const u = { config: ucfg({ coll: [1n, 2n], debt: [0n] }), eMode: 0n, balances: [{ coll: 0n, debt: 5_000n * 10n ** 6n }, { coll: 2_000_000n, debt: 0n }, { coll: 2_000_000n, debt: 0n }] };
+    const got = I.selectAaveV3Pair({ market, user: u, account: { totalDebtBase: 5_000n * E8, healthFactor: HF } });
+    assert.equal(got.collateral.r.asset, addr(0xb1));
+    assert.equal(referenceBest(market, u, { totalDebtBase: 5_000n * E8, healthFactor: HF }).collateral, addr(0xb1));
   });
 });
 

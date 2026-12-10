@@ -174,7 +174,7 @@ describe("W69 Aave v3 execution: executor capability guard (sealed ApexAtomicFla
   });
   it("the bound call: Pool flash loan of debtToCover, liquidationCall (fixed amount, collateral measured), SwapRouter02 at the live amount", () => {
     const b = X.buildAaveV3LiquidationCall({
-      executor: EXEC, pool: D1.pool, router: V1.router, borrower: LIQ, debtAsset: USDC, collateralAsset: WETH, debtToCover: 14_000n * E6, feeTier: 500n,
+      executor: EXEC, pool: D1.pool, router: V1.router, borrower: LIQ, debtAsset: USDC, collateralAsset: WETH, debtToCover: 14_000n * E6, flashAmount: 14_000n * E6, feeTier: 500n,
       debtUnitsPerEth: 3_000n * E6, minNetProfitWei: 10n ** 15n,
     });
     assert.equal(b.selector, E.V3_SELECTORS.executeFlashSteps);
@@ -191,10 +191,22 @@ describe("W69 Aave v3 execution: executor capability guard (sealed ApexAtomicFla
     assert.equal(b.profitToWei(1n), 0n);
     assert.equal(E.decodeV3Revert(E.encodeV3Error("InsufficientProfit(uint256,uint256)", [5n, MAXU])).name, "InsufficientProfit");
     // same asset: no swap step, the liquidation step measures nothing
-    const same = X.buildAaveV3LiquidationCall({ executor: EXEC, pool: D1.pool, router: V1.router, borrower: LIQ, debtAsset: WETH, collateralAsset: WETH, debtToCover: WAD, debtUnitsPerEth: WAD, minNetProfitWei: 1n });
+    const same = X.buildAaveV3LiquidationCall({ executor: EXEC, pool: D1.pool, router: V1.router, borrower: LIQ, debtAsset: WETH, collateralAsset: WETH, debtToCover: WAD, flashAmount: WAD, debtUnitsPerEth: WAD, minNetProfitWei: 1n });
     const st2 = E.abiDecode(FLASH_STEPS_ARGS, `0x${same.data.slice(10)}`)[4];
     assert.equal(st2.length, 1);
     assert.equal(st2[0][2], "0x0000000000000000000000000000000000000000");
+  });
+  it("round 3 (#832): the Pool flash loan is the ACTUAL repayment, liquidationCall keeps the larger request (Codex's WBTC case: 5,000 USDC asked, 1,090,909,091 pulled)", () => {
+    const b = X.buildAaveV3LiquidationCall({
+      executor: EXEC, pool: D1.pool, router: V1.router, borrower: LIQ, debtAsset: USDC, collateralAsset: WETH, debtToCover: 5_000n * E6, flashAmount: 1_090_909_091n, feeTier: 500n,
+      debtUnitsPerEth: 3_000n * E6, minNetProfitWei: 10n ** 15n,
+    });
+    const [, , loan, amount, [s0]] = E.abiDecode(FLASH_STEPS_ARGS, `0x${b.data.slice(10)}`);
+    assert.deepEqual([loan, amount], [USDC, 1_090_909_091n], "flashLoanSimple(debt, actual repayment)");
+    assert.equal(s0[4], 5_000n * E6, "MODE_CALL approves the request (an allowance; the Pool pulls the actual amount)");
+    assert.equal(E.abiDecode(["address", "address", "address", "uint256", "bool"], `0x${s0[6].slice(10)}`)[3], 5_000n * E6);
+    const base = { executor: EXEC, pool: D1.pool, router: V1.router, borrower: LIQ, debtAsset: USDC, collateralAsset: WETH, debtToCover: 5_000n * E6, feeTier: 500n, debtUnitsPerEth: 3_000n * E6, minNetProfitWei: 1n };
+    for (const flashAmount of [undefined, 0n, 5_000n * E6 + 1n]) assert.throws(() => X.buildAaveV3LiquidationCall({ ...base, flashAmount }), /FLASH_AMOUNT_INVALID/);
   });
   it("no executor configured -> EXECUTOR_NOT_CONFIGURED with the quote recorded, 0 simulations; unknown chain -> CHAIN_UNSUPPORTED", async () => {
     const st = chain();
@@ -219,7 +231,8 @@ describe("W69 Aave v3 execution: quote, 2-provider simulation, gas and bid", () 
     assert.equal(r.quote.feeTier, 500n, "the 500 tier out-quotes 3000");
     assert.equal(r.quote.amountIn, sizing.plan.collateralSeized);
     assert.equal(r.quote.amountOut, (sizing.plan.collateralSeized * 2_990n * E6) / WAD);
-    assert.equal(r.quote.flashFee, (sizing.plan.debtToCover * 5n + 9_999n) / 10_000n, "percentMulCeil (FlashLoanLogic.sol:178)");
+    assert.equal(r.quote.flashFee, (sizing.plan.borrowAmount * 5n + 9_999n) / 10_000n, "percentMulCeil (FlashLoanLogic.sol:178) on the actual repayment");
+    assert.deepEqual([r.quote.flashAmount, r.quote.debtToCover], [sizing.plan.borrowAmount, sizing.plan.debtToCover]);
     assert.equal(r.simulatedProfit, 400n * E6);
     assert.equal(r.profitWei, (400n * E6 * WAD) / sizing.debtUnitsPerEth);
     assert.equal(r.gasEstimate, 900_000n);

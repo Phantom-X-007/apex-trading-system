@@ -4,14 +4,19 @@
  * the existing evm_live_signer only through keeper_runner's armed path (KEEPER_LIVE_ARMED=1 + KEEPER_CASCADE_LIVE_PLANS=1).
  *
  * Executor (sealed, read-only): contracts/ApexAtomicFlashExecutorV3.sol executeFlashSteps (:207-235) with FLASH_AAVE
- * (:56, :223-225): flashLoanSimple(debtAsset, debtToCover) from the Aave Pool itself -> executeOperation (:264-271) runs
+ * (:56, :223-225): flashLoanSimple(debtAsset, borrowAmount) from the Aave Pool itself -> executeOperation (:264-271) runs
  *   step 0  Pool.liquidationCall(collateral, debt, borrower, debtToCover, false): MODE_CALL approves the fixed
- *           debtToCover (reset to 0 after), tokenOut = collateral, so the seized delta is the live amount (:312-342)
+ *           debtToCover (an allowance only, no balance check; reset to 0 after), tokenOut = collateral, so the seized
+ *           delta is the live amount (:312-342); the Pool pulls the ACTUAL repayment (LiquidationLogic.sol:445-449)
  *   step 1  SwapRouter02.exactInputSingle(collateral -> debt), live amountIn patched at byte 132, recipient = executor
- * then the Pool pulls debtToCover + premium (:269); _checkNoLoss + _settle (:345-356) revert unless the debt-asset gain is
+ * then the Pool pulls borrowAmount + premium (:269); _checkNoLoss + _settle (:345-356) revert unless the debt-asset gain is
  * >= minProfit (> 0) and sweep it to the treasury. Aave v3.8 allows this nesting: flashLoanSimple is onlyNotReentrant
  * (checks, never takes, the guard; aave-v3-origin feat/V3.8 @ aedc9dd4 Pool.sol:58-61, :427-433) and liquidationCall is
  * nonReentrant (:363-369); the premium is percentMulCeil (FlashLoanLogic.sol:178). Same-asset pairs need no swap step.
+ * Round 3 (#832): the flash loan is the sized ACTUAL repayment (`plan.borrowAmount`, within the Pool's flash capacity),
+ * never the request: a request above the capacity that seizes the whole collateral balance repays less than it asks
+ * (LiquidationLogic.sol:605-608). If the pulled amount grows before inclusion the transfer fails and the whole call
+ * reverts (nothing is lost); the 2-provider simulation at the pin checks the exact amounts.
  *
  * Per chain, on the scan's own quorum (same pin, >= 2 distinct providers), for the SIZED candidates:
  *   QUOTE    ONE parallel round: a shared callMany (SwapRouter02.factory(), QuoterV2.factory() == the verified Uniswap
@@ -68,8 +73,12 @@ export function aaveV3ExecutorsFromEnv(env, chainIds) {
   }));
 }
 
-/** Step[] + bound executeFlashSteps call for one sized plan (profit = the debt asset; the Pool is the flash lender). */
-export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, debtAsset, collateralAsset, debtToCover, feeTier, debtUnitsPerEth, minNetProfitWei }) {
+/**
+ * Step[] + bound executeFlashSteps call for one sized plan (profit = the debt asset; the Pool is the flash lender).
+ * flashAmount = the sized actual repayment (plan.borrowAmount); debtToCover = the liquidationCall request (>= it).
+ */
+export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, debtAsset, collateralAsset, debtToCover, flashAmount, feeTier, debtUnitsPerEth, minNetProfitWei }) {
+  if (typeof flashAmount !== "bigint" || flashAmount <= 0n || flashAmount > debtToCover) throw refuse("FLASH_AMOUNT_INVALID", "flashAmount must be the actual repayment, 0 < flashAmount <= debtToCover");
   const steps = [STEP_BUILDERS.raw({
     target: pool, tokenIn: debtAsset, tokenOut: collateralAsset === debtAsset ? undefined : collateralAsset, mode: MODE_CALL, amountIn: debtToCover,
     callData: encodeFunctionCall(LIQUIDATION_CALL_SIG, [collateralAsset, debtAsset, borrower, debtToCover, false]),
@@ -77,7 +86,7 @@ export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, d
   if (collateralAsset !== debtAsset) steps.push(STEP_BUILDERS.uniV3ExactInputSingle({ router, tokenIn: collateralAsset, tokenOut: debtAsset, fee: feeTier, recipient: executor }));
   // the signer spends only profitToWei(minProfit) - gas: the owner's minimum net (all but its own 1 wei) is reserved here
   const profitToWei = (raw) => (typeof raw !== "bigint" || raw < 0n ? null : (w => (w > 0n ? w : 0n))(debtUnitsToWei(raw, debtUnitsPerEth) - (minNetProfitWei - 1n)));
-  return bindV3Call("FLASH_STEPS", { flashKind: FLASH_KIND.AAVE, provider: pool, loanToken: debtAsset, amount: debtToCover, steps, profitToken: debtAsset, minProfit: 1n, profitToWei });
+  return bindV3Call("FLASH_STEPS", { flashKind: FLASH_KIND.AAVE, provider: pool, loanToken: debtAsset, amount: flashAmount, steps, profitToken: debtAsset, minProfit: 1n, profitToWei });
 }
 
 /** One simulation answer per provider: PROFIT (the InsufficientProfit probe), REVERT (any other), SUCCESS; null = no answer. */
@@ -126,7 +135,7 @@ async function simulate(quorum, { executor, operator, binding }) {
 async function planOne({ quorum, chainId, deployment, venue, executor, operator, settings, c, quoteRows }) {
   const z = c.sizing;
   const p = z.plan;
-  const fee = flashFee(p.debtToCover, BigInt(p.flashFeeBps));
+  const fee = flashFee(p.borrowAmount, BigInt(p.flashFeeBps));
   const same = z.collateralAsset === z.debtAsset;
   let best = null;
   if (!same) {
@@ -136,14 +145,14 @@ async function planOne({ quorum, chainId, deployment, venue, executor, operator,
     if (!best) throw refuse("NO_SWAP_ROUTE", "no Uniswap V3 pool quotes the seized collateral into the debt asset");
   }
   const amountOut = same ? p.collateralSeized : best.amountOut;
-  const quote = { venue: same ? "NONE_SAME_ASSET" : "UNISWAP_V3", amountIn: p.collateralSeized, amountOut, feeTier: best?.feeTier ?? null, flashAmount: p.debtToCover, flashFee: fee, required: p.borrowAmount + fee + 1n };
-  // repaid from the swap: the flash loan's unused part (debtToCover - borrowAmount) stays with the executor
+  const quote = { venue: same ? "NONE_SAME_ASSET" : "UNISWAP_V3", amountIn: p.collateralSeized, amountOut, feeTier: best?.feeTier ?? null, flashAmount: p.borrowAmount, debtToCover: p.debtToCover, flashFee: fee, required: p.borrowAmount + fee + 1n };
+  // the flash loan is exactly the sized repayment; the swap must return it + premium + minProfit
   if (amountOut < quote.required) throw Object.assign(refuse("QUOTE_SHORTFALL", `quote ${amountOut} < repayment + minProfit ${quote.required}`), { quote });
   if (!executor) throw Object.assign(refuse("EXECUTOR_NOT_CONFIGURED", `KEEPER_EXECUTOR_V3_ADDRESS_${chainId} is not set`), { quote });
   if (!operator) throw Object.assign(refuse("EXECUTOR_OPERATOR_UNSET", "executor.operator() is zero or unreadable"), { quote });
   const binding = buildAaveV3LiquidationCall({
     executor, pool: deployment.pool, router: venue.router, borrower: c.borrower, debtAsset: z.debtAsset, collateralAsset: z.collateralAsset,
-    debtToCover: p.debtToCover, feeTier: best?.feeTier, debtUnitsPerEth: z.debtUnitsPerEth, minNetProfitWei: settings.minNetProfitWei,
+    debtToCover: p.debtToCover, flashAmount: p.borrowAmount, feeTier: best?.feeTier, debtUnitsPerEth: z.debtUnitsPerEth, minNetProfitWei: settings.minNetProfitWei,
   });
   let sim;
   try {
