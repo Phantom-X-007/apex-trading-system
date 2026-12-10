@@ -429,6 +429,10 @@ let reorgEvidenceSeq = 0;
 const reorgEvidenceAt = new Map();
 const evidenceKey = (file, marketId) => `${path.resolve(file)}|${marketId}`;
 const evidenceAfter = (file, marketId, seq0) => (reorgEvidenceAt.get(evidenceKey(file, marketId)) ?? 0) > seq0;
+/** r4 (#847): the current evidence sequence. A caller whose one pass makes several runs (one per file, e.g. each Comet)
+ * takes it once when the pass starts and hands it to every run as `evidenceSeq`, so a run that starts later in that
+ * pass still counts evidence recorded after the pass's pin as newer (and cannot clear it). */
+export const reorgEvidenceSeqNow = () => reorgEvidenceSeq;
 
 /**
  * W69 r4 (#830): the caller saw reorg evidence for `marketId` (or unknown ancestry): record it and persist
@@ -798,7 +802,11 @@ async function indexMarket(ro, index, cfg, m, head, q = null, seq0 = Infinity) {
  * unusable index file; per-market RPC trouble is reported in that market's status and never corrupts the file.
  */
 export async function runBorrowerIndexer(opts = {}) {
-  const seq0 = reorgEvidenceSeq; // r4: evidence recorded after this (synchronous) point is newer than this run's pin
+  // r4: evidence recorded after this (synchronous) point, or after the caller's pass started (`evidenceSeq`), is newer
+  // than this run's pin
+  const passSeq = opts.evidenceSeq;
+  if (passSeq !== undefined && !(Number.isSafeInteger(passSeq) && passSeq >= 0)) throw new SafetyError("INVALID_INPUT", "evidenceSeq must be reorgEvidenceSeqNow() of the pass");
+  const seq0 = passSeq === undefined ? reorgEvidenceSeq : Math.min(passSeq, reorgEvidenceSeq);
   const cfg = normalizeRunConfig(opts);
   const ro = readOnlyRpc(opts.rpc);
   if (cfg.verifyChainId) {

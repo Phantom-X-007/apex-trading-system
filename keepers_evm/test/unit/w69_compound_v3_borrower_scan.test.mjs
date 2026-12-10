@@ -11,7 +11,7 @@ import { after, describe, it } from "node:test";
 import * as A from "../../aave_v3_borrower_scan.mjs";
 import * as C from "../../compound_v3_borrower_scan.mjs";
 import { main } from "../../keeper_runner.mjs";
-import { BORROW_TOPIC0, borrowersForMarket, loadBorrowerIndex, parseBorrowLog, runBorrowerIndexer } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
+import { BORROW_TOPIC0, borrowersForMarket, loadBorrowerIndex, markReorgEvidence, parseBorrowLog, runBorrowerIndexer } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
 import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 
 const E6 = 10n ** 6n;
@@ -731,6 +731,93 @@ describe("W69 Compound v3 r3: reorg evidence persists per Comet until an agreed 
     const r2 = by(await src2({ nowMs: NOW_MS + 600 }));
     assert.equal(r2[1].status, "OK", r2[1].error);
     assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ, LIQW, LIQ2]);
+  });
+
+  // r4 (Codex r3 on #830, same gap here): reorg evidence seen while an ordinary index pass is in flight must reach every
+  // indexed Comet's file before the scan returns, not when that pass ends.
+  const heldOrdinaryPass = async (eth, src) => {
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    for (const n of eth) n.holdLogs = hold;
+    assert.equal(by(await src({ nowMs: NOW_MS + 1_100 }))[1].status, "OK"); // past the interval: an ordinary pass starts
+    assert.equal(by(await src({ nowMs: NOW_MS + 1_150 }))[1].indexRunning, true, "the ordinary pass is held in flight");
+    return release;
+  };
+  const allFlagged = (dir) => Object.values(D1).every((mk) => marketOf(dir, mk.comet).reconciling === true);
+
+  it("Codex r3 fixture 1 on Comet: same-height fork during an in-flight pass -> every Comet flagged on disk before the scan returns; a restart stays RECONCILING_INDEX", async () => {
+    const { eth, dir, cfg, src } = await seeded();
+    const release = await heldOrdinaryPass(eth, src);
+    for (const n of eth) n.forkFrom = HEAD - 3n;
+    const r1 = by(await src({ nowMs: NOW_MS + 1_200 }));
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR", r1[1].error);
+    assert.deepEqual(r1[1].candidates, []);
+    assert.ok(allFlagged(dir), "the evidence is durable on every Comet when the scan returns");
+    for (const n of eth) n.forkFrom = null;
+    const src2 = C.createCompoundV3DiscoverySource(cfg); // a fresh process over the same files
+    const r2 = by(await src2({ nowMs: NOW_MS + 1_300 }));
+    assert.equal(r2[1].status, "RECONCILING_INDEX", r2[1].error);
+    assert.deepEqual(r2[1].candidates, []);
+    assert.deepEqual(SORTED(r2[8453].candidates.map((c) => c.borrower)), SORTED([LIQ, LIQW, LIQ2]), "Base unaffected");
+    release();
+    await src.indexing();
+    await src2.indexing();
+    await src2({ nowMs: NOW_MS + 1_400 });
+    await src2.indexing();
+    const r4 = by(await src2({ nowMs: NOW_MS + 1_500 }));
+    assert.equal(r4[1].status, "OK", r4[1].error);
+    assert.deepEqual(r4[1].candidates.map((c) => c.borrower), [LIQ, LIQW, LIQ2]);
+  });
+
+  it("Codex r3 fixture 2 on Comet: forward pin whose ancestry left the anchors, during an in-flight pass -> flagged on disk; a restart stays RECONCILING_INDEX", async () => {
+    const { eth, dir, cfg, src } = await seeded();
+    const release = await heldOrdinaryPass(eth, src);
+    for (const n of eth) {
+      n.head = HEAD + 2n;
+      n.forkFrom = HEAD - 3n;
+    }
+    const r1 = by(await src({ nowMs: NOW_MS + 2_300 }));
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR", r1[1].error);
+    assert.deepEqual(r1[1].candidates, []);
+    assert.ok(allFlagged(dir), "the evidence is durable on every Comet when the scan returns");
+    for (const n of eth) n.forkFrom = null;
+    const src2 = C.createCompoundV3DiscoverySource(cfg);
+    const r2 = by(await src2({ nowMs: NOW_MS + 2_400 }));
+    assert.equal(r2[1].status, "RECONCILING_INDEX", r2[1].error);
+    assert.deepEqual(r2[1].candidates, []);
+    release();
+    await src.indexing();
+    await src2.indexing();
+    await src2({ nowMs: NOW_MS + 2_500 });
+    await src2.indexing();
+    const r4 = by(await src2({ nowMs: NOW_MS + 2_600 }));
+    assert.equal(r4[1].status, "OK", r4[1].error);
+    assert.deepEqual(r4[1].candidates.map((c) => c.borrower), [LIQ, LIQW, LIQ2]);
+  });
+
+  it("a reconciling pass pinned before newer evidence clears no Comet, including the Comets it reaches only after that evidence", async () => {
+    const { eth, dir, src } = await seeded();
+    for (const n of eth) n.forkFrom = HEAD; // same height, another hash: refusal + a reconciling pass on this pin
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    for (const n of eth) n.holdLogs = hold;
+    assert.equal(by(await src({ nowMs: NOW_MS + 200 }))[1].status, "REORG_BELOW_CURSOR");
+    await new Promise((r) => setTimeout(r, 30)); // the pass holds its first Comet's log read
+    for (const mk of Object.values(D1)) markReorgEvidence(fileOf(dir, mk.comet), { chainId: 1, morpho: mk.comet, marketId: C.ALL_ACCOUNTS_MARKET });
+    release();
+    await src.indexing();
+    assert.ok(allFlagged(dir), "no Comet cleared by a pass pinned before the newer evidence");
+    const r2 = by(await src({ nowMs: NOW_MS + 400 }));
+    assert.equal(r2[1].status, "RECONCILING_INDEX");
+    await src.indexing(); // a reconciling pass started after it clears
+    const r3 = by(await src({ nowMs: NOW_MS + 600 }));
+    assert.equal(r3[1].status, "OK", r3[1].error);
+    for (const mk of Object.values(D1)) assert.equal(marketOf(dir, mk.comet).reconciling, false);
+    for (const bad of [-1, 1.5, "0", Number.MAX_VALUE]) {
+      const before = fs.readFileSync(fileOf(dir), "utf8");
+      await assert.rejects(runBorrowerIndexer({ rpc: rpcOver(eth), file: fileOf(dir), chainId: 1, morpho: USDC_C, event: C.COMET_EVENT, markets: [{ marketId: C.ALL_ACCOUNTS_MARKET, startBlock: HEAD - 999n }], evidenceSeq: bad }), { code: "INVALID_INPUT" });
+      assert.equal(fs.readFileSync(fileOf(dir), "utf8"), before, "refused before any read or write");
+    }
   });
 
   it("a Comet cursor with no persisted anchor (a file from before r3) is never trusted: refused, re-read, then OK", async () => {

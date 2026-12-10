@@ -323,6 +323,10 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   no candidates on that chain and starts a reconciling run at once. A failed, short or interrupted re-read
   (`DISCOVERY_BEHIND`, `RANGE_LIMIT_AT_FLOOR`, a restart) leaves the flag set; only an agreed re-read on the pin's hash
   clears it.
+- **Round 4 (same fix as the Aave scan's round 4, #830):** the refusing scan itself saves `reconciling: true` into every
+  indexed Comet's file before it returns, even while an index pass is in flight, so a restart in that window still
+  reports `RECONCILING_INDEX`. A pass pinned before that evidence never clears a flag, including on the Comets it reaches
+  only afterwards (all its runs share the pass's `evidenceSeq`); ordinary passes start only once every anchor is confirmed.
 - **Settings:** `KEEPER_COMPOUND_V3_CHAINS` (default `1,8453,42161`), `KEEPER_COMPOUND_V3_RPC_URLS_<chainId>` (else the
   Aave scan's `KEEPER_AAVE_V3_RPC_URLS_<chainId>`; >= 2 distinct providers, else that chain alone is refused),
   `KEEPER_COMPOUND_V3_START_BLOCK_<chainId>` (only later than each Comet's creation) and
