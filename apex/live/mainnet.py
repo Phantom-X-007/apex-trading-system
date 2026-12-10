@@ -2186,6 +2186,17 @@ def require_mainnet(ex) -> None:
         raise RuntimeError("refusing: sandbox mode is on")
 
 
+# One account reading for the reads a pass makes back to back (2026-12-09, tests/hl_order_path_bench.py). A pass read the whole account
+# 15 times, 12 of them one after another before its first order: six requests and weight 66 each (990 of the pass's 1,180), and each a
+# round trip its first order waits for. With the owner's switch account_snapshot (OFF until the JSON value true)
+# MainnetVenue.real_account returns a reading at most ACCOUNT_SNAPSHOT_S old again, as long as nothing has been sent and no new look
+# was asked for since it was taken: anything sent (an order, a batch, a spot order) and refresh() (the second look before a limit
+# trips, hl_core_exec.confirmed_halt) make the next call read the exchange. Off: every call reads, exactly as before.
+ACCOUNT_SNAPSHOT_S = 1.0
+DEFAULTS["account_snapshot"] = False
+SWITCHES += ("account_snapshot",)
+
+
 class MainnetVenue(Venue):
     """Real orders, sized on min(equity, cap). Market IOC within MAX_SLIPPAGE; an order is a success only with a confirmed size and price."""
     name = "hyperliquid-mainnet"
@@ -2210,6 +2221,8 @@ class MainnetVenue(Venue):
         self.clock: Callable[[], float] = time.monotonic
         self.exit_slippage: Optional[str] = None      # a flatten's closes, set by stack_exec.flatten_now (oms_switches.EXIT_BAND)
         self._held: Dict[str, float] = {}
+        self.snapshot = switch_on("account_snapshot")      # the owner's switch, read once a pass
+        self._snap: Optional[tuple] = None           # (when, equity, positions, margin use): the reading real_account may return again
         self._use: Optional[float] = None            # margin in use over equity: the last reading plus what was sent since (MARGIN_TTL_S)
         self._use_d = Decimal(0)
         self._use_at, self._use_eq = 0.0, 0.0
@@ -2241,6 +2254,7 @@ class MainnetVenue(Venue):
     def refresh(self) -> None:
         """Forget the prices kept for this pass: the second look before a limit trips (hl_core_exec.confirmed_halt) must be a new read."""
         self._m = None
+        self._stale()
 
     def _builder(self) -> set:
         """Builder markets this pass may trade: the ones allowed to open, and any the account already holds, so a held one is always
@@ -2355,6 +2369,9 @@ class MainnetVenue(Venue):
         return o, f"{STALE_SKIP}: {o.coin}'s mid is {age:.0f} s old and could not be read again; priced again next pass"
 
     def real_account(self) -> Tuple[float, Dict[str, float], float]:
+        snap = self._snap                            # account_snapshot (above); None with the switch off
+        if snap is not None and 0 <= self.clock() - snap[0] <= ACCOUNT_SNAPSHOT_S:
+            return snap[1], dict(snap[2]), snap[3]
         a = account_read(self.address, self._post)
         self._acct, self._hype_sent = a, Decimal(0)
         if self.hedge is not None:                   # a fresh read is the spot leg's truth again (after a trade it may have held a lower bound)
@@ -2367,7 +2384,13 @@ class MainnetVenue(Venue):
         if set(a["positions"]) != set(self._held):
             self._m = None                           # a builder market newly held (or gone) changes which prices are read
         self._held = dict(a["positions"])
-        return a["equity"], a["positions"], (a["margin_used"] / a["equity"] if a["equity"] > 0 else float("inf"))
+        out = a["equity"], a["positions"], (a["margin_used"] / a["equity"] if a["equity"] > 0 else float("inf"))
+        self._snap = (self.clock(), out[0], dict(out[1]), out[2]) if self.snapshot else None
+        return out
+
+    def _stale(self) -> None:
+        """The next real_account reads the exchange: called before anything is sent, and when a new look is asked for (refresh)."""
+        self._snap = None
 
     def account(self):
         eq, pos, _ = self.real_account()
@@ -2630,6 +2653,7 @@ class MainnetVenue(Venue):
     def _send(self, p) -> Fill:
         """One prepared order on its own, as submit always sent it."""
         o, sym, cid, amount, price, slippage, recorded = p
+        self._stale()
         try:
             with localcontext():
                 r = self.ex.create_order(sym, "market", "buy" if o.side > 0 else "sell", amount, price,
@@ -2714,6 +2738,7 @@ class MainnetVenue(Venue):
                 raise
         legs = [BatchLeg(Order(o.coin, o.side, amount, o.reduce_only, o.mid, cid), sym, amount, price, slippage)
                 for _, (o, sym, cid, amount, price, slippage, _r) in group]
+        self._stale()
         try:
             with localcontext():
                 res = send_batch(self.ex, legs, guard, lambda body: info(body, self._post), self.address)
@@ -3062,6 +3087,7 @@ class MainnetSpot:
             if held_why:
                 return False, (f"already sent under {cid}: reconcile before retry" if held_why == DUPLICATE_SKIP else held_why)
             self._floor = max(Decimal(0), held - amount_d) if side < 0 else held
+            getattr(v, "_stale", lambda: None)()     # a venue that keeps its account reading reads again after this order
             try:
                 record_sent(cid, order={"coin": sym, "side": side, "qty": amount, "pass": getattr(v, "pass_id", None)})
                 recorded = True
