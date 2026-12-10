@@ -39,6 +39,11 @@ impl Rate {
     }
 }
 fn s(v: &Value, k: &str) -> u128 { v[k].as_str().unwrap_or_else(|| panic!("{k}")).parse().unwrap() }
+// reserve.rs:1277-1282 total_supply, :1559-1568 collateral_exchange_rate
+fn reserve_rate(available: u64, borrowed: Fraction, fees: Fraction, supply: u64) -> Rate {
+    let total = Fraction::from(available) + borrowed - fees;
+    if supply == 0 || total == Fraction::ZERO { Rate { supply: 1, liq: Fraction::ONE } } else { Rate { supply: supply.into(), liq: total } }
+}
 
 fn run(c: &Value) -> Value {
     let in_group = c["inGroup"].as_bool().unwrap();
@@ -56,9 +61,7 @@ fn run(c: &Value) -> Value {
     let mut dvals = vec![]; let mut rates = vec![];
     for d in c["deposits"].as_array().unwrap() {
         // reserve.rs:1277-1282 total_supply, :1559-1568 exchange_rate
-        let total = Fraction::from(s(d, "available") as u64) + Fraction::from_bits(s(d, "borrowedSf")) - Fraction::from_bits(s(d, "feesSf"));
-        let supply = s(d, "collSupply") as u64;
-        let rate = if supply == 0 || total == Fraction::ZERO { Rate { supply: 1, liq: Fraction::ONE } } else { Rate { supply: supply.into(), liq: total } };
+        let rate = reserve_rate(s(d, "available") as u64, Fraction::from_bits(s(d, "borrowedSf")), Fraction::from_bits(s(d, "feesSf")), s(d, "collSupply") as u64);
         let liq = rate.frac_c2l(Fraction::from(s(d, "deposited") as u64)); // lending_operations.rs:3616-3628
         let mint_factor_sf = U256::from(10u128.pow(s(d, "decimals") as u32)) * u256(1u128 << NB);
         let mv = full_mul_int_ratio(liq, u256(s(d, "priceSf")), mint_factor_sf);
@@ -115,15 +118,25 @@ fn run(c: &Value) -> Value {
             (debt_liq, debt_liq.ceil().to_num(), if below_full && wf < 1u64 { 1 } else { wf.floor().to_num() })
         }
     };
+    // Same reserve (deposits[wi] and borrows[ri] are one reserve; klend allows it, handler_liquidate_..._collateral.rs:236-251):
+    // repay_and_withdraw_from_obligation_post_liquidation (lending_operations.rs:2309-2317 -> 3575-3593) runs
+    // ReserveLiquidity::repay (reserve.rs:1299-1320) on it BEFORE refresh_reserve + total_redeemable_collateral_amount
+    // (:2323-2334) and post_liquidate_redeem's collateral_exchange_rate (:2626), so both read the post-repay reserve.
+    let same = c["sameReserve"].as_bool().unwrap_or(false);
+    let mut avail = s(wd, "available") as u64;
+    let rate = if same {
+        avail = avail.checked_add(repay).expect("MathOverflow total_available_amount");
+        let b = Fraction::from_bits(s(wd, "borrowedSf"));
+        reserve_rate(avail, b - min(settle, b), Fraction::from_bits(s(wd, "feesSf")), s(wd, "collSupply") as u64)
+    } else { rates[wi] };
+    if same { out["sameReserve"] = json!(true); }
     // post_liquidate_redeem (lending_operations.rs:2614-2685); calculate_protocol_liquidation_fee (:821-845)
-    let rate = rates[wi];
     let fee = {
         let a = Fraction::from(withdraw); let b = a - a / mult; (b * from_percent(u(cw, "feePct"))).ceil().to_num::<u64>()
     };
     let fee = min(fee, withdraw);
     let liq_coll = withdraw - fee;
     // reserve.rs:396-405 total_redeemable_collateral_amount
-    let avail = s(wd, "available") as u64;
     let ce = rate.l2c_ceil(avail);
     let redeemable = if rate.c2l(ce) <= avail { ce } else { rate.l2c(avail) };
     let redeemed = min(liq_coll, min(withdraw, redeemable)); // lending_operations.rs:2330-2333, 2643

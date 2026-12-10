@@ -15,7 +15,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import * as K from "../../kamino_liquidation_feed.mjs";
-import { CODEX_R2_CASE, ONE, accruedSf, borrowKey, decodedWorld, depositKey, genCase, rng } from "../helpers/klend_fixed_cases.mjs";
+import { CODEX_R2_CASE, ONE, accruedSf, borrowKey, borrowReserveKey, decodedWorld, depositKey, genCase, rng } from "../helpers/klend_fixed_cases.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GOLD = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_fixed_point_golden.v1.json"), "utf8"));
@@ -93,7 +93,7 @@ test("2. evaluator == Rust reference on every golden case (health, bonus bits, v
     assert.deepEqual([row.deposited, row.unhealthy, row.debt, row.bfDebt], [e.depositedSf, e.unhealthySf, e.debtSf, e.bfDebtSf].map(B), `${id} refresh_obligation`);
     assert.equal(row.liqBonusRateSf, B(e.bonusSf), `${id} bonus`);
     assert.equal(L.withdrawReserve, depositKey(v.evaluator.withdrawIdx));
-    assert.equal(L.repayReserve, borrowKey(v.evaluator.repayIdx));
+    assert.equal(L.repayReserve, borrowReserveKey(v.case, v.evaluator.repayIdx));
     assert.equal(L.expectedWithdrawCollateral, B(e.withdrawAmount), `${id} withdraw`);
     assert.equal(L.protocolFeeCollateral, B(e.protocolFeeCollateral), `${id} fee`);
     assert.equal(L.expectedWithdrawLiquidity, B(e.redeemedLiquidity), `${id} redeemed`);
@@ -126,7 +126,7 @@ test("2. klendLiquidationRedeemOutcome + KlendFraction == Rust reference for ran
     }
     const o = K.klendLiquidationRedeemOutcome({ withdrawRes: reserves.get(depositKey(ra.withdrawIdx)), depositedShares: B(c.deposits[ra.withdrawIdx].deposited),
       depositValueSf: B(e.depositValuesSf[ra.withdrawIdx]), repayValueSf: B(e.borrowValuesSf[ra.repayIdx]), borrowedSf,
-      debtLiquidationSf: B(e.debtLiquidationSf), bonusRateSf: B(e.bonusSf), fullLiquidation });
+      debtLiquidationSf: B(e.debtLiquidationSf), bonusRateSf: B(e.bonusSf), fullLiquidation, sameReserve: e.sameReserve === true });
     assert.deepEqual(
       [o.tlvSf, o.settleSf, o.repayAmount, o.withdrawShares, o.protocolFeeShares, o.liquidatorShares, o.redeemableShares, o.redeemedShares, o.redeemedLiquidity, o.liquidityEquivalent],
       [e.tlvSf, e.settleSf, e.repayAmount, e.withdrawAmount, e.protocolFeeCollateral, e.liquidatorCollateral, e.redeemable, e.redeemedCollateral, e.redeemedLiquidity, e.receivedLiquidityEquivalent].map(B),
