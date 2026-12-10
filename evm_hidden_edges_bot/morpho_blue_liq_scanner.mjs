@@ -15,6 +15,8 @@
  *             quorumBorrowLogs (>= 2 providers, each re-confirming the pin after its logs). A log's id must equal
  *             keccak256(abi.encode(marketParams)) or it is RPC_MALFORMED. Disagreement: cursor stays, range re-read.
  *             The cursor and market list are durable (morpho_blue_markets_<chainId>.json; corrupt: MARKETS_CORRUPT).
+ *             A pin behind the saved cursor reads and writes nothing (MARKETS_PIN_BEHIND_CURSOR, DEGRADED); a list the
+ *             loader would reject is never written (MARKETS_SELF_CHECK_FAILED).
  *   3. index  runBorrowerIndexer (durable 2-provider Borrow-log index, one file per chain) over the selected markets:
  *             those whose previous pinned read showed totalBorrowAssets > 0, ranked by USD borrow (pinned oracle
  *             usdPx, see USD_STABLES), at most maxMarkets. Each market's startBlock is its CreateMarket block.
@@ -166,6 +168,22 @@ export function loadMarketList(file, opts) {
   }
   return parseMarketList(text, opts);
 }
+/**
+ * r2 (Codex at f38ba4ea): serialize, then round-trip the exact bytes through the loader's own validator (and match
+ * cursor and market count) BEFORE the atomic temp-write + rename. A list the next restart would reject as
+ * MARKETS_CORRUPT is never written: MARKETS_SELF_CHECK_FAILED, and the existing file is left byte for byte.
+ */
+export function persistMarketList(file, st, { chainId, morpho, deployBlock }) {
+  const text = serializeMarketList(st, { chainId, morpho });
+  let back;
+  try {
+    back = parseMarketList(text, { chainId, morpho, deployBlock });
+  } catch (e) {
+    throw new SafetyError("MARKETS_SELF_CHECK_FAILED", `loader would reject it: ${errText(e, 120)}`);
+  }
+  if (back.cursor !== st.cursor || back.markets.size !== st.markets.size) throw new SafetyError("MARKETS_SELF_CHECK_FAILED", "round trip changed the cursor or market count");
+  writeFileAtomic0600(file, text);
+}
 
 /** One CreateMarket log -> { marketId, blockNumber, params } (null if removed). Its id must hash its own params. */
 export function parseCreateMarketLog(log, { morpho, fromBlock, toBlock }) {
@@ -212,9 +230,12 @@ export function sizeMorphoBlueLiquidation({ collateral, borrowShares: bs, totalB
 
 const scale18 = (amount, dec) => (dec <= 18 ? amount * 10n ** BigInt(18 - dec) : amount / 10n ** BigInt(dec - 18));
 const cmpDesc = (x, y) => (x === y ? 0 : x === null ? 1 : y === null ? -1 : x > y ? -1 : 1);
+const cmpAsc = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 /**
  * Markets the previous pinned read showed borrowing: largest USD borrow first (pinned-oracle usdPx); markets whose loan
- * token has no USD price after them, by 18-decimal borrow; id ascending on ties.
+ * token has no USD price after them, by 18-decimal borrow; id ascending on ties. r2 (Codex at f38ba4ea): a total
+ * order. Two priced markets with equal USD go straight to the id (the 18-decimal size never breaks a USD tie); the
+ * 18-decimal size orders unpriced markets only.
  */
 export function selectMarkets(st, maxMarkets) {
   return [...st.totals].filter(([id, tba]) => tba > 0n && st.markets.has(id) && st.decimals.has(st.markets.get(id).params.loanToken))
@@ -222,7 +243,7 @@ export function selectMarkets(st, maxMarkets) {
       const tok = st.markets.get(id).params.loanToken;
       return [id, usdOf(st, tok, tba), scale18(tba, st.decimals.get(tok))];
     })
-    .sort(([a, u, x], [b, v, y]) => cmpDesc(u, v) || cmpDesc(x, y) || (a < b ? -1 : 1)).slice(0, maxMarkets).map(([id]) => id);
+    .sort(([a, u, x], [b, v, y]) => cmpDesc(u, v) || (u === null && v === null ? cmpDesc(x, y) : 0) || cmpAsc(a, b)).slice(0, maxMarkets).map(([id]) => id);
 }
 
 /** Advance the CreateMarket cursor through the pinned quorum. Returns this cycle's discovery report. */
@@ -233,6 +254,12 @@ async function discoverMarkets(st, ro, q, { morpho, deployBlock, lookback, maxCh
     return { provider: p.provider, call: ro.guard(p), pinned: () => (w ??= Promise.resolve().then(() => q.confirmPin(p))), reconfirm: () => Promise.resolve().then(() => q.confirmPin(p)) };
   });
   const rep = { status: "OK", error: null, chunks: 0, newMarkets: 0 };
+  // r2 (Codex at f38ba4ea): a pin behind the saved cursor (a lagging quorum or a restart onto slower providers) never
+  // moves the cursor backwards: markets created after the pin would sit past the cursor and the next load would be
+  // MARKETS_CORRUPT. Nothing is read or written this cycle; the existing file is kept.
+  if (st.cursor !== null && head < st.cursor) {
+    return { ...rep, status: "MARKETS_PIN_BEHIND_CURSOR", error: `pin ${head} < cursor ${st.cursor}`, cursor: st.cursor, behindBlocks: 0n, complete: false, markets: st.markets.size };
+  }
   let from = st.cursor === null ? deployBlock : st.cursor + 1n - lookback;
   if (from < deployBlock) from = deployBlock;
   while (from <= head && rep.chunks < maxChunks) {
@@ -268,7 +295,7 @@ async function discoverMarkets(st, ro, q, { morpho, deployBlock, lookback, maxCh
         st.markets.set(id, { createdBlock: block, params: found.get(id).params });
       }
     }
-    st.cursor = to;
+    if (st.cursor === null || to > st.cursor) st.cursor = to; // r2: never backwards (a lookback re-read ends at or past it)
     rep.chunks++;
     from = to + 1n;
   }
@@ -329,9 +356,9 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     lap("discoverAndIndex", t1);
     if (discovery.chunks > 0) {
       try {
-        writeFileAtomic0600(mfile, serializeMarketList(st, { chainId: cfg.chainId, morpho }));
+        persistMarketList(mfile, st, { chainId: cfg.chainId, morpho, deployBlock: chainCfg.deployBlock });
       } catch (e) {
-        Object.assign(discovery, { status: "PERSIST_FAILED", error: errText(e, 120) });
+        Object.assign(discovery, { status: e?.code === "MARKETS_SELF_CHECK_FAILED" ? e.code : "PERSIST_FAILED", error: errText(e, 120) });
       }
     }
     s.discovery = discovery;
