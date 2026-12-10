@@ -761,9 +761,14 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
    * read is pinned to >= the obligation read, and every reply is judged by `validateKlendAccountReplies` (#845 round 3). The plan
    * uses Clock (unix time: oracle age, interest accrual), so Clock is compared at the same slot, never excluded.
    */
-  async function readObligation(address, { headSlot = null, maxSlotLag = null } = {}) {
+  /** The head bound of a read: `headSlot - maxSlotLag` (maxSlotSpread when no lag is given), at least slot 1; null without a head. */
+  const headFloorOf = (headSlot, maxSlotLag) => {
+    if (headSlot === null || headSlot === undefined) return null;
     const lag = maxSlotLag === null || maxSlotLag === undefined ? maxSlotSpread : BigInt(maxSlotLag);
-    const floor = headSlot === null || headSlot === undefined ? null : BigInt(headSlot) - lag > 0n ? BigInt(headSlot) - lag : 1n;
+    return BigInt(headSlot) - lag > 0n ? BigInt(headSlot) - lag : 1n;
+  };
+  async function readObligation(address, { headSlot = null, maxSlotLag = null } = {}) {
+    const floor = headFloorOf(headSlot, maxSlotLag);
     const reserveKeys = (ob) => [...new Set([...ob.deposits, ...ob.borrows].map((x) => x.reserve))];
     const ob = await multipleAtOneSlot([address], { headFloor: floor, label: "obligation read" });
     const keys = reserveKeys(decodeKlendObligation(ob.accounts[0] ?? {}));
@@ -778,6 +783,12 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
     const reserves = new Map(keys.map((k, i) => [k, decodeKlendReserve(got.accounts[i + 3] ?? {})]));
     return { slot: got.slot, obligationSlot: got.slot, obligation, market, clock, reserves };
   }
-  // W69: any accounts (the liquidation's lookup tables) read on >= 2 providers, byte-equal, as `{ slot, accounts }`.
-  return Object.freeze({ scan, readObligation, readAccounts: (keys) => multiple(keys) });
+  /**
+   * W69: any accounts (the liquidation's lookup tables) as `{ slot, accounts }`. #845 round 3: through the same validator
+   * as the plan (`multipleAtOneSlot`): every used provider at ONE slot, byte-equal, >= `minSlot` (the plan read's slot) and
+   * >= headSlot - maxSlotLag; never the scan's lowest-slot view compared across slots.
+   */
+  const readAccounts = (keys, { headSlot = null, maxSlotLag = null, minSlot = null } = {}) =>
+    multipleAtOneSlot(keys, { headFloor: headFloorOf(headSlot, maxSlotLag), minSlot: minSlot === null || minSlot === undefined ? null : BigInt(minSlot), label: "lookup table read" });
+  return Object.freeze({ scan, readObligation, readAccounts });
 }

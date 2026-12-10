@@ -2818,7 +2818,9 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         });
         // Kamino's published Main Market table + this route's Jupiter tables, all read byte-equal on >= 2 providers; the
         // compiled v0 transaction must fit 1,232 bytes (KLEND_LIQ_TX_TOO_LARGE otherwise).
-        const addressLookupTables = await fetchLookupTables(rpc, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorumRead: cfg.klendLookupTableReader });
+        // #845 round 3: the tables are judged by the plan's reply validator: one slot, >= the plan read, >= head - maxSlotLag.
+        const quorumRead = (keys) => cfg.klendLookupTableReader(keys, { headSlot, maxSlotLag, minSlot: st.slot });
+        const addressLookupTables = await fetchLookupTables(rpc, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorumRead });
         const size = assertKlendLiquidationTxFits({ payer, instructions, addressLookupTables });
         return {
           instructions,

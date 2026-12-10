@@ -683,3 +683,32 @@ test("R3 property: random providers (honour / ignore / lag / lead / lie / regres
   assert.deepEqual([...kindsSeen].sort(), [...KINDS].sort());
   for (const c of ["OK", "STALE_SLOT", "REPLY_BELOW_MIN_SLOT", "PROVIDER_SLOT_MISMATCH", "PROVIDER_DISAGREEMENT", "RPC_QUORUM_UNMET"]) assert.ok(outcomes[c] > 0, `outcome ${c} reached: ${JSON.stringify(outcomes)}`);
 });
+
+test("R3 restack (#850): lookup-table reads pass the same reply validator: one slot, >= the plan slot, >= head - maxSlotLag (fails on 33102f01)", async () => {
+  const T = X.KAMINO_MAIN_MARKET_LOOKUP_TABLE;
+  /** providers answering the table at `slotOf(i, pin)` (same bytes at every slot: only the slot rule can refuse). */
+  const lutFeed = (...slotOf) => K.createKlendLiquidationFeed({ sameSlotRetryMs: 0, rpc: { call: async () => null, providers: slotOf.map((f, i) => ({
+    provider: `p${i}`,
+    async call(method, params) {
+      assert.equal(method, "getMultipleAccounts");
+      const pin = params[1]?.minContextSlot === undefined ? null : BigInt(params[1].minContextSlot);
+      return { context: { slot: Number(f(pin)) }, value: params[0].map(() => ({ owner: LUT.owner, data: [altBytes().toString("base64"), "base64"] })) };
+    },
+  })) } });
+  const at = (s) => () => s;
+  const honour = (s) => (pin) => (pin !== null && pin > s ? pin : s);
+  const code = (p) => p.then((r) => `OK@${r.slot}`, (e) => e.code);
+  // identical bytes 100 slots behind the cycle head: refused, never compared as current
+  assert.equal(await code(lutFeed(at(SLOT), at(SLOT)).readAccounts([T], { headSlot: SLOT + 100n, maxSlotLag: 10n })), "STALE_SLOT");
+  // below the plan read's slot (a provider ignoring the pin): discarded
+  assert.equal(await code(lutFeed(at(SLOT), at(SLOT)).readAccounts([T], { headSlot: SLOT + 1n, minSlot: SLOT + 1n })), "REPLY_BELOW_MIN_SLOT");
+  // bytes at two different slots are never compared as one view: re-read at the higher slot, or refused
+  assert.equal(await code(lutFeed(at(SLOT), at(SLOT + 1n)).readAccounts([T])), "PROVIDER_SLOT_MISMATCH");
+  assert.equal(await code(lutFeed(honour(SLOT), at(SLOT + 1n)).readAccounts([T], { headSlot: SLOT + 1n, minSlot: SLOT })), `OK@${SLOT + 1n}`);
+  // the executor hands the reader its cycle head, lag and the plan read's slot
+  const seen = [];
+  const feed = lutFeed(at(SLOT), at(SLOT));
+  const built = await build(resolve({ cfg: { klendLookupTableReader: (keys, o) => (seen.push(o), feed.readAccounts(keys, o)) } }));
+  assert.equal(built.addressLookupTables[0].key, T);
+  assert.deepEqual(seen, [{ headSlot: SLOT, maxSlotLag: 10n, minSlot: SLOT }]);
+});

@@ -2307,8 +2307,8 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       // #845 round 2: the reader gets the cycle head bound ({ headSlot, maxSlotLag }) and reads every account at one slot.
       klendLiquidationReader: liquidationFeed ? (address, opts) => liquidationFeed.readObligation(address, opts) : null,
       klendLiquidationCodec: liquidationFeed ? Object.freeze({ evaluate: evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation }) : null,
-      // W69: Kamino's + Jupiter's lookup tables are read through the same quorum (byte-equal on every provider).
-      klendLookupTableReader: liquidationFeed ? (keys) => liquidationFeed.readAccounts(keys) : null,
+      // W69: Kamino's + Jupiter's lookup tables are read through the same quorum and reply validator as the plan (#845 round 3).
+      klendLookupTableReader: liquidationFeed ? (keys, opts) => liquidationFeed.readAccounts(keys, opts) : null,
       triangularLegBuilders: deps.triangularLegBuilders ?? null,
       onEvent: (type, payload) => {
         try {
