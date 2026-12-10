@@ -1613,7 +1613,8 @@ export async function runKeeperCycle({
   // heartbeatStaleMs the deadman stops and restarts the keeper; the anchor is process memory, so the restart clears
   // it. A short block (under heartbeatStaleMs) restarts nothing.
   const aaveV3Status = aaveV3P ? await aaveV3P.catch((e) => ({ schema: AAVE_V3_SCAN_SCHEMA, error: errText(e, 200), chains: [] })) : null;
-  const compoundV3Status = compoundV3P ? await compoundV3P.catch((e) => ({ schema: COMPOUND_V3_SCAN_SCHEMA, error: errText(e, 200), chains: [] })) : null;
+  // R7 / R8 (#847 hardening): a rejected Compound scan is a closed code in the status file (never its message), the cycle goes on
+  const compoundV3Status = compoundV3P ? await compoundV3P.catch(() => ({ schema: COMPOUND_V3_SCAN_SCHEMA, error: "COMPOUND_V3_SCAN_ERROR", chains: [] })) : null;
   const anchorBlockedChains = Object.keys(anchorBlocked);
   const anchorBlockedSinceMs = anchorBlockedChains.length ? Math.min(...anchorBlockedChains.map((c) => anchorBlocked[c].sinceMs)) : null;
   const statusDoc = jsonSafe({

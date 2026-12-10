@@ -10,9 +10,12 @@ import { after, describe, it } from "node:test";
 
 import * as A from "../../aave_v3_borrower_scan.mjs";
 import * as C from "../../compound_v3_borrower_scan.mjs";
-import { main } from "../../keeper_runner.mjs";
-import { BORROW_TOPIC0, borrowersForMarket, loadBorrowerIndex, markReorgEvidence, parseBorrowLog, runBorrowerIndexer } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
-import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { keeperCascadeSettings, loadRunnerConfig, main, runKeeperCycle } from "../../keeper_runner.mjs";
+import {
+  BORROW_TOPIC0, INDEX_FILE_MAX_BYTES, INDEX_SCHEMA, MAX_BORROWERS_PER_MARKET_LIMIT, borrowersForMarket, loadBorrowerIndex, markReorgEvidence, parseBorrowLog,
+  runBorrowerIndexer, saveBorrowerIndex,
+} from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
+import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, abiDecode, abiEncode, defineFn, makeFailoverRpc, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 
 const E6 = 10n ** 6n;
 const E18 = 10n ** 18n;
@@ -38,6 +41,9 @@ const OTHER = addr(0x7777);
 const SEND_METHODS = /send|sign|Bundle|PrivateTransaction/i;
 const MC3_VIEWS = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [defineFn(sig, [], ["uint256"]).selector.toLowerCase(), sig]));
 const SEL = new Map(Object.entries(C.FN).map(([k, fn]) => [fn.selector.toLowerCase(), [k, fn]]));
+/** Pinned Chainlink-style prices (8 decimals) per feed: WETH $2,000, WBTC $30,000; the base feed is per Comet. */
+const PRICES = new Map([[addr(0xfeed1), 2_000n * 10n ** 8n], [addr(0xfeed2), 30_000n * 10n ** 8n]]);
+const BASE_FEED = addr(0xbfee);
 const ASSETS = () => [
   { asset: WETH, feed: addr(0xfeed1), scale: E18, lf: 930_000_000_000_000_000n },
   { asset: WBTC, feed: addr(0xfeed2), scale: 10n ** 8n, lf: 900_000_000_000_000_000n },
@@ -54,8 +60,9 @@ after(() => tmp.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
 /** Chain truth: every Comet of the chain (verified base token, two assets); USDC / WETH Comets carry the fixtures. */
 function truth(chainId) {
   const S0 = HEADS[chainId] - 999n;
-  const comets = new Map(Object.values(C.COMPOUND_V3_DEPLOYMENTS[chainId].markets).map((mk) => [mk.comet, { baseToken: mk.baseToken, assets: ASSETS(), accounts: new Map(), events: [] }]));
+  const comets = new Map(Object.values(C.COMPOUND_V3_DEPLOYMENTS[chainId].markets).map((mk) => [mk.comet, { baseToken: mk.baseToken, assets: ASSETS(), accounts: new Map(), events: [], baseScale: E6, basePrice: 10n ** 8n, borrowIndex: 10n ** 15n }]));
   const usdc = comets.get(C.COMPOUND_V3_DEPLOYMENTS[chainId].markets.usdc.comet);
+  // (liq: the fixture's intent; the mock Comet computes isLiquidatable itself from the exact accounting, cometModel)
   const acct = (liq, debt, coll = {}) => ({ liq, debt, coll });
   usdc.accounts = new Map([
     [SAFE, acct(false, 1_000n * E6, { [WETH]: 10n * E18 })],
@@ -71,6 +78,7 @@ function truth(chainId) {
     { kind: "Supply", who: LENDER, block: S0 + 30n },
   ];
   const weth = comets.get(C.COMPOUND_V3_DEPLOYMENTS[chainId].markets.weth.comet);
+  Object.assign(weth, { baseScale: E18, basePrice: 2_000n * 10n ** 8n });
   weth.accounts = new Map([[LIQW, acct(true, 3n * E18, { [WBTC]: 20_000_000n })]]);
   weth.events = [{ kind: "Withdraw", who: LIQW, block: S0 + 40n }];
   return comets;
@@ -88,7 +96,8 @@ const topicsOf = (e) => {
  */
 function node({ chainId = 1, head = HEADS[chainId], comets = truth(chainId) } = {}) {
   const n = {
-    head, comets, lie: null, lieLogs: null, staleS: 0n, forkFrom: null, holdLogs: null, methods: [], views: [], filters: [], stateCalls: 0,
+    head, comets, lie: null, lieLogs: null, staleS: 0n, forkFrom: null, holdLogs: null, methods: [], views: [], filters: [], stateCalls: 0, refuseConfirm: false,
+    priceOf: (st, feed) => (feed === BASE_FEED ? st.basePrice : PRICES.get(feed) ?? null),
     hashAt: (b) => `0x${b.toString(16).padStart(62, "0")}${n.forkFrom !== null && b >= n.forkFrom ? "fb" : "00"}`,
     tsOf: (b) => NOW_S - n.staleS - (n.head - b) * 2n,
     view(target, cd) {
@@ -99,17 +108,26 @@ function node({ chainId = 1, head = HEADS[chainId], comets = truth(chainId) } = 
       n.views.push(kind);
       const args = abiDecode(fn.inTypes, `0x${cd.slice(10)}`);
       const a = st.accounts.get(args[0]);
+      const model = (acc) => cometModel(st, acc, n.priceOf);
       let v;
       if (kind === "baseToken") v = [st.baseToken];
-      else if (kind === "baseTokenPriceFeed") v = [addr(0xbfee)];
+      else if (kind === "baseTokenPriceFeed") v = [BASE_FEED];
       else if (kind === "numAssets") v = [BigInt(st.assets.length)];
       else if (kind === "getAssetInfo") {
         const x = st.assets[Number(args[0])];
         if (!x) return [false, "0x"]; // BadAsset
         v = [args[0], x.asset, x.feed, x.scale, 700_000_000_000_000_000n, 800_000_000_000_000_000n, x.lf, 10n ** 30n];
-      } else if (kind === "isLiquidatable") v = [a?.liq ?? false];
+      } else if (kind === "isLiquidatable") v = [a ? model(a).liquidatable : false];
       else if (kind === "borrowBalanceOf") v = [a?.debt ?? 0n];
       else if (kind === "userCollateral") v = [a?.coll?.[args[1]] ?? 0n, 0n];
+      else if (kind === "baseScale") v = [st.baseScale];
+      else if (kind === "totalsBasic") v = [10n ** 15n, st.borrowIndex, 0n, 0n, 0n, 0n, NOW_S, 0n];
+      else if (kind === "userBasic") v = a ? [model(a).principal, 0n, 0n, model(a).assetsIn, 0n] : [0n, 0n, 0n, 0n, 0n];
+      else if (kind === "getPrice") {
+        const p = n.priceOf(st, args[0]);
+        if (p === null) return [false, "0x"]; // BadPrice / a dead feed
+        v = [p];
+      }
       if (n.lie) v = n.lie(kind, String(target).toLowerCase(), args, v);
       return [true, abiEncode(fn.outTypes, v)];
     },
@@ -127,6 +145,7 @@ function node({ chainId = 1, head = HEADS[chainId], comets = truth(chainId) } = 
         for (let b = n.head; b >= n.head - 5n; b--) if (n.hashAt(b) === params[1]?.blockHash) at = b;
         if (at === null) throw new Error("header not found");
         const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
+        if (n.refuseConfirm && calls.length === MC3_VIEWS.size) throw new Error("header not found"); // R1 fixture: only its pin confirmations fail
         if (calls.length > MC3_VIEWS.size) n.stateCalls++; // (a header-only batch is a pin confirmation)
         return abiEncode(FN_AGGREGATE3.outTypes, [calls.map(([target, , cd]) => {
           const mv = String(target).toLowerCase() === MULTICALL3_ADDRESS ? MC3_VIEWS.get(cd.slice(0, 10).toLowerCase()) : null;
@@ -175,6 +194,23 @@ async function twoCycles(src) {
   return { first: first.chains[0], second: second.chains[0] };
 }
 const SORTED = (xs) => [...xs].sort();
+/**
+ * The mock Comet's own accounting (independent of the module under test): principal from the debt at the stored index
+ * (= the accrued one here), assetsIn from the non-zero balances, isLiquidatable by CWEAL:418-453 in exact BigInt.
+ */
+function cometModel(st, a, priceOf) {
+  const principal = -((a.debt * 10n ** 15n) / st.borrowIndex);
+  let assetsIn = 0n;
+  st.assets.forEach((x, i) => { if ((a.coll?.[x.asset] ?? 0n) > 0n) assetsIn |= 1n << BigInt(i); });
+  if (principal >= 0n) return { principal, assetsIn, liquidatable: false };
+  let liquidity = (-((-principal * st.borrowIndex) / 10n ** 15n) * st.basePrice) / st.baseScale;
+  for (const [i, x] of st.assets.entries()) {
+    if (((assetsIn >> BigInt(i)) & 1n) === 0n) continue;
+    if (liquidity >= 0n) return { principal, assetsIn, liquidatable: false };
+    liquidity += (((a.coll[x.asset] * priceOf(st, x.feed)) / x.scale) * 800_000_000_000_000_000n) / E18;
+  }
+  return { principal, assetsIn, liquidatable: liquidity < 0n };
+}
 
 // =====================================================================================================================
 describe("W69 Compound v3: verified constants", () => {
@@ -236,7 +272,7 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
     const nodes = [node(), node()];
     const { dir, src } = sourceFor({ 1: nodes });
     const { first, second } = await twoCycles(src);
-    assert.equal(first.status, "OK", first.error);
+    assert.equal(first.status, "BACKFILL_IN_PROGRESS", "R7: no log coverage yet is incomplete, never OK");
     assert.equal(first.scanned, 0, "empty index: nothing to scan yet, the index runs in the background");
     assert.deepEqual(stored(dir), SORTED([SAFE, LIQ, LIQ2]), "REPAID, ABSORBED, LENDER pruned (borrowBalanceOf == 0 on both providers)");
     assert.deepEqual(stored(dir, WETH_C), [LIQW]);
@@ -250,7 +286,8 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
     assert.equal(second.scanned, 4);
     assert.equal(second.liquidatableCount, 3);
     const usdc = second.markets.find((x) => x.market === "usdc");
-    assert.deepEqual([usdc.status, usdc.scanned, usdc.unreadable, usdc.liquidatableCount], ["OK", 3, 0, 2]);
+    assert.deepEqual([usdc.status, usdc.scanned, usdc.healthy, usdc.flagged, usdc.live, usdc.dead, usdc.refused], ["OK", 3, 1, 2, 2, 0, 0]);
+    assert.deepEqual(second.coverage.incompleteComets, []);
     assert.ok(second.markets.every((x) => x.status === "OK"));
     assert.equal(second.index.usdc.status, "OK");
     assert.equal(second.index.usdc.complete, true);
@@ -272,11 +309,12 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
   it("nothing liquidatable: ONE health round per provider (every chunk in flight together), no collateral read", async () => {
     const comets = truth(1);
     const usdc = comets.get(USDC_C);
-    for (const a of usdc.accounts.values()) a.liq = false;
-    comets.get(WETH_C).accounts.get(LIQW).liq = false;
+    // (the mock Comet computes isLiquidatable from its accounting: enough collateral makes every account healthy)
+    for (const a of usdc.accounts.values()) a.coll = { [WETH]: 1_000n * E18 };
+    comets.get(WETH_C).accounts.get(LIQW).coll = { [WBTC]: 10n ** 10n };
     const many = Array.from({ length: 300 }, (_, i) => addr(0x5000 + i));
     for (const [i, a] of many.entries()) {
-      usdc.accounts.set(a, { liq: false, debt: 5n * E6, coll: {} });
+      usdc.accounts.set(a, { liq: false, debt: 5n * E6, coll: { [WETH]: E18 } });
       usdc.events.push({ kind: "Withdraw", who: a, block: HEADS[1] - 999n + BigInt(i) });
     }
     const nodes = [node({ comets }), node({ comets })];
@@ -296,7 +334,7 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
     assert.equal(c.scanned, 304);
     assert.deepEqual(c.candidates, []);
     assert.equal(c.timing.healthRounds, 1);
-    const rows = 6 * (3 + C.MAX_COMET_ASSETS) + 2 * 304;
+    const rows = 6 * (5 + C.MAX_COMET_ASSETS) + 2 * 304; // per Comet: 3 views + 24 asset infos + baseScale + totalsBasic
     for (const n of nodes) {
       assert.equal(n.methods.filter((m) => m === "eth_getBlockByNumber").length, 1, "one head read per provider");
       assert.equal(n.views.filter((v) => v === "userCollateral").length, 0, "no collateral round without a candidate");
@@ -345,7 +383,7 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
     });
   }
 
-  it("both providers agree on an impossible row (liquidatable, zero debt) or a revert -> inconsistent / unreadable, never a candidate", async () => {
+  it("both providers agree on an impossible row (liquidatable, zero debt) or a revert -> refused (closed code), never a candidate, chain DEGRADED", async () => {
     const nodes = [node(), node()];
     const { src } = sourceFor({ 1: nodes });
     await src({ nowMs: NOW_MS });
@@ -356,9 +394,11 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
       n.view = (target, cd) => (cd.slice(0, 10) === C.FN.isLiquidatable.selector && cd.endsWith(LIQ2.slice(2)) ? [false, "0x"] : view(target, cd));
     }
     const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
-    assert.equal(c.status, "OK", c.error);
+    assert.equal(c.status, "DEGRADED", "R7: a refused account is never an OK scan");
     const usdc = c.markets.find((x) => x.market === "usdc");
-    assert.deepEqual([usdc.inconsistent, usdc.unreadable, usdc.liquidatableCount], [1, 1, 0]);
+    assert.equal(usdc.status, "DEGRADED");
+    assert.deepEqual(usdc.refusedBy, { LIQUIDATABLE_WITHOUT_DEBT: 1, ROW_UNREADABLE: 1 });
+    assert.deepEqual([usdc.healthy, usdc.live, usdc.refused], [1, 0, 2]);
     assert.deepEqual(c.candidates.map((x) => x.borrower), [LIQW]);
   });
 
@@ -369,8 +409,9 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
     await src.indexing();
     for (const n of nodes) n.lie = (k, comet, args, v) => (k === "baseToken" && comet === USDC_C ? [PHANTOM] : v);
     const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
-    assert.equal(c.status, "OK");
+    assert.equal(c.status, "DEGRADED");
     assert.equal(c.markets.find((x) => x.market === "usdc").status, "COMET_WIRING_CHANGED");
+    assert.deepEqual(c.markets.find((x) => x.market === "usdc").refusedBy, { COMET_WIRING_CHANGED: 3 }, "every account of that Comet is refused");
     assert.deepEqual(c.candidates.map((x) => x.borrower), [LIQW], "the WETH Comet still reports");
   });
 
@@ -610,7 +651,8 @@ describe("W69 Compound v3 r2: reorg below the durable index cursor (the Aave sca
       n.methods = [];
     }
     const r2 = by(await src({ nowMs: NOW_MS + 1_000 }));
-    assert.equal(r2[1].status, "OK", r2[1].error);
+    // R7: the index covers through HEAD, the pin is HEAD + 3 (> two index intervals on chain 1): incomplete, not OK
+    assert.equal(r2[1].status, "BACKFILL_IN_PROGRESS", r2[1].error);
     assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ, LIQW, LIQ2]);
     for (const n of eth) assert.equal(n.methods.filter((m) => m === "eth_getBlockByNumber").length, 2, "head + the one shared cursor block of all 6 Comets, same round as the health batch");
   });
@@ -878,7 +920,7 @@ describe("W69 Compound v3 r2: RPC reply memory is bounded by the byte cap (the A
   /** The reviewer's shape: the production transport (default rpcFactory, real makeRpc) over a fixture fetch. */
   async function run(total) {
     const comets = truth(1);
-    comets.get(USDC_C).accounts = { get: () => ({ liq: false, debt: 5n * E6, coll: {} }) }; // every indexed account owes
+    comets.get(USDC_C).accounts = { get: () => ({ liq: false, debt: 5n * E6, coll: { [WETH]: E18 } }) }; // every indexed account owes (healthy)
     const nodes = Object.fromEntries(HOSTS.slice(0, 2).map((h) => [h, node({ comets })]));
     const replies = [];
     const fetchImpl = async (url, init) => {
@@ -921,10 +963,10 @@ describe("W69 Compound v3 r2: RPC reply memory is bounded by the byte cap (the A
   it("25,000 Withdraw logs per provider: every reply refused at the cap (RPC_RESPONSE_TOO_LARGE), range halved to the floor, nothing kept", async () => {
     const cap = C.COMPOUND_V3_MAX_RPC_RESPONSE_BYTES;
     const { c1, c2, dir, logReplies, maxPulled, logBytes } = await run(25_000);
-    assert.equal(c1.status, "OK", "the health scan is unaffected");
-    assert.equal(c2.status, "OK", c2.error);
+    assert.equal(c1.status, "BACKFILL_IN_PROGRESS", "the health scan is unaffected (no coverage yet)");
+    assert.equal(c2.status, "DEGRADED", "R7: a Comet whose index run failed is never an OK scan");
     assert.equal(c2.index.usdc.status, "RANGE_LIMIT_AT_FLOOR");
-    assert.match(c2.index.usdc.error, /RPC_RESPONSE_TOO_LARGE|exceeds the 2097152-byte cap/);
+    assert.equal("error" in c2.index.usdc, false, "R8: the index run's free text (it can carry provider text) never reaches the status");
     assert.equal(c2.index.usdc.lastIndexedBlock ?? null, null, "cursor did not move");
     assert.deepEqual(stored(dir), []);
     assert.equal(c2.index.weth.status, "OK", "the other Comets of the chain still index");
@@ -933,5 +975,280 @@ describe("W69 Compound v3 r2: RPC reply memory is bounded by the byte cap (the A
     // the full replies are ~7.3 MB (1000 blocks) and ~3.6 MB (500 blocks) each: ~22 MB if buffered whole
     assert.ok(logBytes <= 4 * (cap + PIECE), `log bytes read ${logBytes}`);
     console.log(`[w69 compound memory] 25,000 logs/provider: max bytes read per reply ${maxPulled}, USDC Comet log bytes read ${logBytes}`);
+  });
+});
+
+// =====================================================================================================================
+// Restack + pre-review hardening (rules from the #833 / #842 / #874 reviews): R1 pin confirmation, R2 shared answer
+// classification + strictAnswers + distinct providers, R7 bucket accounting + coverage, R8 inputs, R9 cross-check.
+describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 / #842)", () => {
+  const H = HEADS[1];
+  /** Index everything at HEAD on `nodes`, then move every provider's head past the anchor (an ancestry read is due). */
+  async function indexedThenPast(nodes, extra = {}) {
+    const { src, dir } = sourceFor({ 1: nodes }, extra);
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    for (const n of nodes) n.head = H + 1n;
+    return { src, dir };
+  }
+  const answerError = (message, code = -32000, httpStatus = 500) => new RpcAnswerError(message, code, undefined, { rpcError: { code, message }, httpStatus });
+  const onMethod = (n, method, fn) => {
+    const call = n.call.bind(n);
+    n.call = async (m, params) => ((m === method && fn(params)) ? fn(params)() : call(m, params));
+  };
+
+  it("R1: an anchor-block answer counts only when that provider's pin confirmation succeeds after it landed -> CURSOR_UNCONFIRMED", async () => {
+    const nodes = [node(), node()];
+    const { src } = await indexedThenPast(nodes);
+    nodes[1].refuseConfirm = true; // answers the anchor read with the right hash, but cannot confirm the pin afterwards
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.status, "CURSOR_UNCONFIRMED");
+    assert.deepEqual(c.candidates, []);
+    nodes[1].refuseConfirm = false;
+    const ok = (await src({ nowMs: NOW_MS + 600 })).chains[0];
+    assert.notEqual(ok.status, "CURSOR_UNCONFIRMED");
+    assert.deepEqual(ok.candidates.map((x) => x.borrower), [LIQ, LIQW, LIQ2]);
+    await src.indexing();
+  });
+
+  it("R2: a well-formed JSON-RPC error (HTTP 500) answering the anchor read is an ANSWER: it refuses (CURSOR_ANSWER_MISMATCH), never outvoted by two agreeing providers", async () => {
+    const nodes = [node(), node(), node()];
+    const { src } = await indexedThenPast(nodes);
+    onMethod(nodes[2], "eth_getBlockByNumber", (p) => (p[0] !== "latest" ? () => { throw answerError("block range unsupported"); } : null));
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.status, "CURSOR_ANSWER_MISMATCH");
+    assert.deepEqual(c.candidates, []);
+    await src.indexing();
+  });
+
+  it("R2: one provider's JSON-RPC error answer on the health batch refuses it (strictAnswers -> SCAN_STATE_MISMATCH), whatever two others agree", async () => {
+    const nodes = [node(), node(), node()];
+    const { src } = sourceFor({ 1: nodes });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    onMethod(nodes[2], "eth_call", (p) => {
+      const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${p[0].data.slice(10)}`);
+      return calls.length > MC3_VIEWS.size ? () => { throw answerError("execution reverted: rate guard", 3, 500); } : null;
+    });
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.status, "SCAN_STATE_MISMATCH");
+    assert.deepEqual(c.candidates, []);
+    await src.indexing();
+  });
+
+  it("R2: two provider clients of ONE registrable domain are one provider: the chain is refused alone (RPC_PROVIDERS_INSUFFICIENT)", () => {
+    const call = async () => { throw new Error("no I/O expected"); };
+    const rpcFactory = () => ({ providers: [{ provider: "https://eth-mainnet.g.alchemy.com/v2/***", call }, { provider: "https://eth-us.g.alchemy.com/v2/***", call }] });
+    const cfg = C.compoundV3DiscoveryConfig(envFor([1]), { stateDir: tmpDir(), rpcFactory });
+    assert.equal(cfg.chains[0].rpc, null);
+    assert.equal(cfg.chains[0].refused.status, "RPC_PROVIDERS_INSUFFICIENT");
+    assert.equal(C.providerIdentityOf({ provider: "  " }), null, "a blank identity never counts");
+  });
+
+  it("R7 property: every scanned account lands in exactly one bucket; flagged = live + dead + refused; refused codes are closed-list", async () => {
+    const rnd = (() => {
+      let a = 0x5eed;
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(a ^ (a >>> 15), a | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    })();
+    const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+    const big = (max) => BigInt(Math.floor(rnd() * max));
+    const markets = Object.entries(D1).slice(0, 3).map(([name, mk]) => ({ name, ...mk }));
+    for (let iter = 0; iter < 150; iter++) {
+      const borrowers = new Map(markets.map((mk) => [mk.comet, Array.from({ length: 1 + Math.floor(rnd() * 40) }, () => addr(0x9000 + Math.floor(rnd() * 60)))])); // (repeats on purpose: one account, one entry)
+      const nAssets = new Map(markets.map((mk) => [mk.comet, Math.floor(rnd() * 4)]));
+      const row = (it) => {
+        if (rnd() < 0.06) return { ok: false, error: "CALL_REVERTED", value: null };
+        const k = Object.entries(C.FN).find(([, fn]) => fn === it.fn)[0];
+        const mk = markets.find((x) => x.comet === it.target);
+        const n = nAssets.get(it.target);
+        switch (k) {
+          case "baseToken": return { ok: true, value: [rnd() < 0.05 ? PHANTOM : mk.baseToken] };
+          case "baseTokenPriceFeed": return { ok: true, value: [BASE_FEED] };
+          case "numAssets": return { ok: true, value: [BigInt(n)] };
+          case "getAssetInfo": return Number(it.args[0]) < n ? { ok: true, value: [it.args[0], addr(0xa000 + Number(it.args[0])), addr(0xf000 + Number(it.args[0])), pick([E18, 10n ** 8n]), 7n * 10n ** 17n, 8n * 10n ** 17n, 9n * 10n ** 17n, 10n ** 30n] } : { ok: false, error: "CALL_REVERTED", value: null };
+          case "baseScale": return { ok: true, value: [E6] };
+          case "totalsBasic": return { ok: true, value: [10n ** 15n, 10n ** 15n + big(10 ** 15), 0n, 0n, 0n, 0n, NOW_S, 0n] };
+          case "isLiquidatable": return { ok: true, value: [rnd() < 0.6] };
+          case "borrowBalanceOf": return { ok: true, value: [pick([0n, big(10 ** 12), big(10 ** 6)])] };
+          case "getPrice": return { ok: true, value: [pick([1n, big(10 ** 12) + 1n])] };
+          case "userBasic": return { ok: true, value: [pick([-big(10 ** 12) - 1n, big(10 ** 6), 0n]), 0n, 0n, big(16), 0n] };
+          case "userCollateral": return { ok: true, value: [pick([0n, big(10 ** 20)]), 0n] };
+          default: throw new Error(`unexpected view ${k}`);
+        }
+      };
+      const quorum = { head: { number: H, hash: `0x${"ab".repeat(32)}` }, callMany: async (items, o) => (assert.equal(o?.strictAnswers, true, "R2: every batch strict"), items.map(row)) };
+      const h = await C.scanCompoundV3Health({ quorum, markets, borrowers });
+      let live = 0;
+      for (const st of h.markets) {
+        const who = new Set(borrowers.get(st.comet));
+        assert.equal(st.ledger.size, who.size, "every scanned account has exactly one ledger entry");
+        assert.deepEqual(SORTED([...st.ledger.keys()]), SORTED([...who]));
+        assert.equal(st.scanned, who.size);
+        assert.equal(st.healthy + st.live + st.dead + st.refused, st.scanned);
+        assert.equal(st.flagged, st.live + st.dead + st.refused);
+        assert.equal(Object.values(st.refusedBy).reduce((a, b) => a + b, 0), st.refused);
+        assert.equal(Object.values(st.deadBy).reduce((a, b) => a + b, 0), st.dead);
+        for (const [code] of Object.entries(st.refusedBy)) assert.ok(C.ACCOUNT_REFUSAL_CODES.includes(code), code);
+        for (const [code] of Object.entries(st.deadBy)) assert.ok(C.DEAD_CODES.includes(code), code);
+        for (const { bucket, code } of st.ledger.values()) assert.equal(bucket === "healthy" || bucket === "live" ? code === null : typeof code === "string", true);
+        if (st.refused > 0) assert.notEqual(st.status, "OK", "a refused account is never an OK Comet");
+        if (st.status === "OK") assert.equal(st.refused, 0);
+        live += st.live;
+      }
+      assert.equal(h.candidates.length, live, "the candidates are exactly the live accounts");
+      assert.equal(h.liquidatableCount, live);
+      for (const c of h.candidates) assert.equal(h.markets.find((x) => x.comet === c.comet).ledger.get(c.borrower).bucket, "live");
+      assert.ok(h.candidates.length <= C.MAX_CANDIDATES);
+    }
+  });
+
+  it("R7: a chunk-budget-limited backfill is BACKFILL_IN_PROGRESS (incomplete coverage named per Comet), never OK", async () => {
+    const nodes = [node(), node()];
+    const { src } = sourceFor({ 1: nodes }, { KEEPER_COMPOUND_V3_START_BLOCK_1: String(H - 25_000n), KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN: "1" });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.index.usdc.complete, false, "the run was cut by its chunk budget");
+    assert.equal(c.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(c.coverage.complete, false);
+    assert.equal(c.coverage.incompleteComets.length, 6);
+    await src.indexing();
+  });
+
+  it("R7: over the per-chain cap, the rest are refused OVER_CANDIDATE_CAP (DEGRADED); a liquidatable account with nothing to seize is dead (NO_COLLATERAL), not refused", async () => {
+    const comets = truth(1);
+    const usdc = comets.get(USDC_C);
+    const many = Array.from({ length: 70 }, (_, i) => addr(0x6000 + i));
+    for (const [i, a] of many.entries()) {
+      usdc.accounts.set(a, { debt: 100n * E6 + BigInt(70 - i), coll: i === 0 ? {} : { [WETH]: E18 / 100n } }); // many[0]: the largest of them, nothing to seize
+      usdc.events.push({ kind: "Withdraw", who: a, block: H - 999n + BigInt(i) });
+    }
+    const nodes = [node({ comets }), node({ comets })];
+    const { src } = sourceFor({ 1: nodes });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    const st = c.markets.find((x) => x.market === "usdc");
+    assert.equal(c.status, "DEGRADED");
+    assert.equal(st.scanned, 73);
+    assert.equal(st.live + st.dead + st.refused, st.flagged);
+    assert.equal(c.candidates.length + c.dead, C.MAX_CANDIDATES, "exactly the cap is cross-checked");
+    assert.equal(st.refusedBy.OVER_CANDIDATE_CAP, 72 - (C.MAX_CANDIDATES - 1), "72 liquidatable on this Comet, the WETH Comet's one shares the cap");
+    assert.deepEqual(st.ledger.get(many[0]), { bucket: "dead", code: "NO_COLLATERAL" });
+    assert.deepEqual([st.dead, st.deadBy], [1, { NO_COLLATERAL: 1 }]);
+    assert.equal(c.candidates.some((x) => x.borrower === many[0]), false);
+    assert.deepEqual(st.ledger.get(many[69]), { bucket: "refused", code: "OVER_CANDIDATE_CAP" }, "the smallest debt is past the cap");
+    await src.indexing();
+  });
+
+  it("R7: a held or exploding Compound scan never delays the existing live.execute call; its failure is a closed code in keeper_status.json", async () => {
+    const recordingLive = (calls) => ({ execute: async (a) => (calls.push(a), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) });
+    const cfgOf = () => {
+      const config = loadRunnerConfig({ KEEPER_LIVE_ARMED: "0", KEEPER_STATE_DIR: tmpDir(), KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" });
+      config.cascade = keeperCascadeSettings({ KEEPER_CASCADE_LIVE_PLANS: "1" });
+      return config;
+    };
+    let release;
+    const held = new Promise((r) => (release = r));
+    const calls = [];
+    const done = runKeeperCycle({ config: cfgOf(), live: recordingLive(calls), compoundV3Discovery: () => held, now: () => NOW_MS });
+    for (let i = 0; i < 500 && calls.length < 1; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(calls.length, 1, "the existing call happens before the Compound scan resolves");
+    release({ chains: [] });
+    await done;
+    const config = cfgOf();
+    const out = await runKeeperCycle({ config, live: recordingLive([]), compoundV3Discovery: () => Promise.reject(Object.assign(new Error("provider said: secret-token-abc"), { code: -32000 })), now: () => NOW_MS });
+    assert.ok(out);
+    const doc = JSON.parse(fs.readFileSync(config.statusPath, "utf8"));
+    assert.equal(doc.compoundV3Discovery.error, "COMPOUND_V3_SCAN_ERROR");
+    assert.equal(JSON.stringify(doc).includes("secret-token-abc"), false, "R8: no provider text in the status file");
+  });
+
+  it("R8: provider / disk JSON is type-checked before any regex; nothing is String()-ed (an object whose toString is not a function)", () => {
+    const evil = { toString: 1, valueOf: 1 };
+    const log = { address: USDC_C, topics: [evil, word(LIQ), word(OTHER)], blockNumber: toQuantity(H), data: "0x" };
+    assert.throws(() => parseBorrowLog(log, { morpho: USDC_C, marketId: C.ALL_ACCOUNTS_MARKET, fromBlock: H - 10n, toBlock: H, event: C.COMET_EVENT }), (e) => e.code === "RPC_MALFORMED");
+    const f = path.join(tmpDir(), "idx.json");
+    fs.writeFileSync(f, JSON.stringify({ schema: INDEX_SCHEMA, chainId: { toString: 1 }, morpho: USDC_C, markets: {} }));
+    assert.throws(() => loadBorrowerIndex(f, { chainId: 1, morpho: USDC_C }), (e) => e.code === "INDEX_CHAIN_MISMATCH");
+  });
+
+  it("R8: a full Comet index (MAX_BORROWERS_PER_COMET accounts, widest fields) stays under the load limit and loads back", () => {
+    assert.ok(C.MAX_BORROWERS_PER_COMET <= MAX_BORROWERS_PER_MARKET_LIMIT);
+    const big = 10n ** 12n - 1n;
+    const borrowers = new Map(Array.from({ length: C.MAX_BORROWERS_PER_COMET }, (_, i) => [addr(0x10_0000_0000n + BigInt(i)), { firstSeenBlock: big - 1n, lastSeenBlock: big, borrowShares: (1n << 256n) - 1n }]));
+    const index = { schema: INDEX_SCHEMA, chainId: 42161, morpho: USDC_C, markets: new Map([[C.ALL_ACCOUNTS_MARKET, { startBlock: 1n, lastIndexedBlock: big, borrowers, anchor: { block: big, hash: `0x${"ff".repeat(32)}` }, reconciling: true }]]) };
+    const f = path.join(tmpDir(), "full.json");
+    saveBorrowerIndex(f, index);
+    const bytes = fs.statSync(f).size;
+    assert.ok(bytes <= INDEX_FILE_MAX_BYTES, `${bytes} bytes > ${INDEX_FILE_MAX_BYTES}`);
+    assert.equal(loadBorrowerIndex(f, { chainId: 42161, morpho: USDC_C }).markets.get(C.ALL_ACCOUNTS_MARKET).borrowers.size, C.MAX_BORROWERS_PER_COMET);
+  });
+
+  it("R8: a chain whose client throws anything (even an unprintable value) reports SCAN_ERROR with no text; the source never rejects", async () => {
+    const cfg = { chains: [{ chainId: 1, blockTimeMs: 12_000n, markets: [], refused: null, rpc: { get providers() { throw Object.assign(Object.create(null), { message: "provider said: secret-token-abc" }); } } }], indexEveryMs: 1_000, chunksPerRun: 1 };
+    const out = await C.createCompoundV3DiscoverySource(cfg)({ nowMs: NOW_MS });
+    assert.equal(out.chains[0].status, "SCAN_ERROR");
+    assert.equal(out.chains[0].error, null);
+    assert.equal(JSON.stringify(out).includes("secret-token-abc"), false);
+  });
+
+  it("R9: a refused pinned price read is never replaced: the account is refused PRICE_UNREADABLE and no candidate is published for it", async () => {
+    const nodes = [node(), node()];
+    const { src } = sourceFor({ 1: nodes });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    for (const n of nodes) {
+      const view = n.view;
+      n.view = (target, cd) => (cd.slice(0, 10) === C.FN.getPrice.selector && String(target).toLowerCase() === USDC_C && cd.endsWith(BASE_FEED.slice(2)) ? [false, "0x"] : view(target, cd));
+    }
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.status, "DEGRADED");
+    assert.deepEqual(c.markets.find((x) => x.market === "usdc").refusedBy, { PRICE_UNREADABLE: 2 });
+    assert.deepEqual(c.candidates.map((x) => x.borrower), [LIQW], "the WETH Comet's price is readable");
+    await src.indexing();
+  });
+
+  it("R9: isLiquidatable is cross-checked with the protocol's own accounting at the pin (both providers agreeing on a wrong flag, or an accrued debt below the stored one, is ACCOUNTING_MISMATCH)", async () => {
+    for (const lie of [
+      (k, comet, args, v) => (k === "isLiquidatable" && args[0] === SAFE ? [true] : v),
+      (k, comet, args, v) => (k === "borrowBalanceOf" && args[0] === LIQ ? [v[0] - 1n] : v),
+    ]) {
+      const nodes = [node(), node()];
+      const { src } = sourceFor({ 1: nodes });
+      await src({ nowMs: NOW_MS });
+      await src.indexing();
+      for (const n of nodes) n.lie = lie;
+      const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+      assert.equal(c.status, "DEGRADED");
+      assert.deepEqual(c.markets.find((x) => x.market === "usdc").refusedBy, { ACCOUNTING_MISMATCH: 1 });
+      const bad = c.markets.find((x) => x.market === "usdc").ledger;
+      assert.equal(c.candidates.some((x) => x.borrower === SAFE), false);
+      assert.equal([...bad.values()].filter((x) => x.code === "ACCOUNTING_MISMATCH").length, 1);
+      await src.indexing();
+    }
+  });
+
+  it("R9 exact arithmetic: Comet's scaling and Solidity's truncation toward zero, liquidity 0 is not liquidatable, assets 16..23 read _reserved", () => {
+    const base = { baseBorrowIndex: 10n ** 15n, basePrice: 1n, baseScale: 2n, assets: [], balances: [], prices: [], assetsIn: 0n, reserved: 0n };
+    // -1 * 1 / 2 truncates to 0 (a floor would give -1 and call it liquidatable)
+    assert.equal(C.cometLiquidity({ ...base, principal: -1n }).liquidatable, false);
+    assert.equal(C.cometLiquidity({ ...base, principal: -2n }).liquidatable, true);
+    assert.equal(C.cometLiquidity({ ...base, principal: 5n }).liquidatable, false);
+    const a = { scale: E18, liquidateCollateralFactor: E18 };
+    const assets = Array.from({ length: 17 }, () => a);
+    // debt $100 (1e8 at basePrice 1, scale 1) vs asset 16 worth exactly $100: liquidity 0 -> not liquidatable
+    const at16 = { baseBorrowIndex: 10n ** 15n, basePrice: 1n, baseScale: 1n, assets, balances: [...Array(16).fill(0n), E18], prices: Array(17).fill(100n), assetsIn: 0n };
+    assert.equal(C.cometLiquidity({ ...at16, principal: -100n, reserved: 1n }).liquidatable, false, "bit 0 of _reserved is asset 16");
+    assert.equal(C.cometLiquidity({ ...at16, principal: -101n, reserved: 1n }).liquidatable, true);
+    assert.equal(C.cometLiquidity({ ...at16, principal: -100n, reserved: 0n }).liquidatable, true, "not in the asset: not counted");
+    // a needed price that was refused is never guessed
+    assert.deepEqual(C.cometLiquidity({ ...at16, principal: -100n, reserved: 1n, prices: [...Array(16).fill(100n), null] }), { liquidatable: null, liquidity: null, missingPrice: true });
+    assert.equal(C.cometLiquidity({ ...at16, principal: -100n, reserved: 1n, basePrice: null }).missingPrice, true);
   });
 });

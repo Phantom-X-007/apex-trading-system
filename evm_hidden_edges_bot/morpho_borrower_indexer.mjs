@@ -75,7 +75,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
-  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic, isLogRangeLimitError,
+  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic, isLogRangeLimitError, providerText,
   quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
 } from "./rpc_and_safety.mjs";
 
@@ -233,7 +233,7 @@ export function parseIndexDoc(j, { chainId, morpho }) {
   const mo = reqAddress("morpho", morpho);
   if (!j || typeof j !== "object" || Array.isArray(j)) throw new SafetyError("INDEX_CORRUPT", "index is not an object");
   if (j.schema !== INDEX_SCHEMA) throw new SafetyError("INDEX_CORRUPT", "schema mismatch");
-  if (j.chainId !== cid) throw new SafetyError("INDEX_CHAIN_MISMATCH", `index is for chain ${String(j.chainId).slice(0, 12)}, config is ${cid}`);
+  if (j.chainId !== cid) throw new SafetyError("INDEX_CHAIN_MISMATCH", `index is for chain ${providerText(Number.isSafeInteger(j.chainId) ? j.chainId : typeof j.chainId).slice(0, 12)}, config is ${cid}`);
   if (typeof j.morpho !== "string" || j.morpho !== mo) throw new SafetyError("INDEX_MORPHO_MISMATCH", "index was built for another Morpho address");
   if (!j.markets || typeof j.markets !== "object" || Array.isArray(j.markets)) throw new SafetyError("INDEX_CORRUPT", "markets must be an object");
   const ids = Object.keys(j.markets);
@@ -451,11 +451,12 @@ export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock, even
   if (log.removed === true) return null;
   if (typeof log.address !== "string" || log.address.toLowerCase() !== morpho) throw malformed("log was emitted by another contract");
   const t = log.topics;
-  const shape = Array.isArray(t) ? shapeOf(event, String(t[0]).toLowerCase()) : null;
+  // R8 (#847 hardening): a provider value is type-checked before it is lower-cased or matched, never String()-ed
+  const shape = Array.isArray(t) && typeof t[0] === "string" ? shapeOf(event, t[0].toLowerCase()) : null;
   if (!Array.isArray(t)) throw malformed("Borrow log has no topics");
   if (!shape) throw malformed("topic0 is not Borrow");
   if (t.length !== shape.topicCount) throw malformed(`Borrow log needs ${shape.topicCount} topics`);
-  if (event.byMarket && String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
+  if (event.byMarket && (typeof t[1] !== "string" || t[1].toLowerCase() !== marketId)) throw malformed("log is for another market");
   const w = t[shape.borrowerTopic];
   if (typeof w !== "string" || !ONBEHALF_WORD_RE.test(w)) throw malformed("onBehalf topic is not a clean address word");
   const blockNumber = quantityToBig(log.blockNumber, "log.blockNumber");

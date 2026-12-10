@@ -436,6 +436,18 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   `KEEPER_COMPOUND_V3_START_BLOCK_<chainId>` (only later than each Comet's creation) and
   `KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN` (default 32 ranges of 10,000 blocks per Comet per run; Arbitrum's backfill is
   ~44k ranges for its oldest Comet, so raise it or set a later start block).
+- **Restack + pre-review hardening (rules of the #833 / #842 / #874 reviews; `DISCOVERY_RULES` in the module):**
+  R1 every state read is pinned by the agreed head's hash; the anchor-block read counts for a provider only when its
+  pin confirmation succeeds after the reply. R2 the anchor read maps the shared `classifyProviderOutcome` (an error
+  answer refuses: `CURSOR_ANSWER_MISMATCH`), >= 2 distinct provider identities everywhere, every pinned batch (health,
+  cross-check, index prune) `strictAnswers`. R7 per Comet every account is in exactly one bucket: healthy, or flagged =
+  live (a candidate) + dead (`NO_COLLATERAL`) + refused (closed list: `ROW_UNREADABLE`, `LIQUIDATABLE_WITHOUT_DEBT`,
+  `PRICE_UNREADABLE`, `COLLATERAL_UNREADABLE`, `ACCOUNTING_MISMATCH`, `OVER_CANDIDATE_CAP`, a Comet-level code); any
+  refused account or failed index run makes the chain `DEGRADED`, a Comet whose cursor is not within two index
+  intervals of the pin `BACKFILL_IN_PROGRESS`; only a whole scan is `OK`. R8 no provider text in the status file
+  (closed codes), JSON type-checked before any pattern, nothing throws out of the cycle. R9 `isLiquidatable` is
+  cross-checked by recomputing Comet's own accounting at the same pin (`userBasic`, `totalsBasic`, `baseScale`,
+  `getPrice`, `userCollateral`, exact BigInt with Comet's scales); a refused price is never replaced.
 - **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list; nothing is planned or signed.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
