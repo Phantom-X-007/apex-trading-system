@@ -189,7 +189,8 @@ function decodeHint(event, table, { headBlock = null, blockSpan = DEFAULT_BLOCK_
 /**
  * Incremental SSE parser (`data:` lines, `:` comments) over raw bytes: the caps count UTF-8 bytes, not UTF-16 units. CR/LF
  * bytes never occur inside a UTF-8 multi-byte sequence, so lines split on bytes and only complete lines are decoded. Chunks
- * are Uint8Array (as fetch delivers) or strings. An event over maxEventBytes (the sum of its data payloads + 1 per line) is
+ * are Uint8Array (as fetch delivers) or strings; a string chunk ending in a high surrogate holds that unit back until the
+ * next chunk, so strings are encoded exactly as the whole text would be, whatever the split. An event over maxEventBytes (the sum of its data payloads + 1 per line) is
  * dropped WHOLE: nothing of it is emitted, however the bytes are chunked. A line longer than lineMax = maxEventBytes + 5
  * (the longest `data: ` line that can fit) drops its event whatever its field, so at most lineMax bytes are ever buffered.
  * The parser tracks line position explicitly: when an over-long line is abandoned mid-way, the bytes up to its terminator
@@ -200,7 +201,8 @@ export function createSseParser({ onData, maxEventBytes = 1_048_576 }) {
   const dec = new TextDecoder();
   // pending: the bytes of an unterminated line (copies); skipping: inside an abandoned over-long line, until its terminator;
   // afterCR: the previous chunk ended with a CR terminator, so a leading LF is the second half of that CRLF
-  let pending = [], pendingLen = 0, skipping = false, afterCR = false, data = [], size = 0, oversize = false;
+  // hiSur: a high surrogate that ended the previous string chunk; its low half (if any) opens the next chunk
+  let pending = [], pendingLen = 0, skipping = false, afterCR = false, data = [], size = 0, oversize = false, hiSur = "";
   const stats = { events: 0, comments: 0, oversize: 0 };
   const drop = () => { oversize = true; data = []; size = 0; };
   const line = (l) => {
@@ -230,9 +232,21 @@ export function createSseParser({ onData, maxEventBytes = 1_048_576 }) {
   return {
     stats,
     bufferedBytes: () => pendingLen,
-    reset() { pending = []; pendingLen = 0; skipping = false; afterCR = false; data = []; size = 0; oversize = false; },
+    reset() { pending = []; pendingLen = 0; skipping = false; afterCR = false; data = []; size = 0; oversize = false; hiSur = ""; },
     push(chunk) {
-      const b = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      let b;
+      if (typeof chunk === "string") {
+        let s = hiSur + chunk;
+        const last = s.charCodeAt(s.length - 1);
+        hiSur = last >= 0xd800 && last <= 0xdbff ? s[s.length - 1] : "";
+        if (hiSur) s = s.slice(0, -1);
+        b = Buffer.from(s, "utf8");
+      } else {
+        const raw = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        // a lone high surrogate before a byte chunk encodes as it would have alone (U+FFFD), as Buffer.from always did
+        b = hiSur ? Buffer.concat([Buffer.from(hiSur, "utf8"), raw]) : raw;
+        hiSur = "";
+      }
       if (!b.length) return;
       let start = 0;
       if (afterCR) { afterCR = false; if (b[0] === LF) start = 1; }

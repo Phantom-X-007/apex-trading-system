@@ -717,7 +717,8 @@ function genSseStream(rand, cap) {
     last = opts[Math.floor(rand() * opts.length)];
     return last;
   };
-  const alphabet = ["a", "b", "é", "€", ":", " ", "{", "}"];
+  // "🚀" is four UTF-8 bytes and two UTF-16 units, so string chunking can split it between its surrogates
+  const alphabet = ["a", "b", "é", "€", "🚀", ":", " ", "{", "}"];
   const text = (bytes) => { // a string of exactly `bytes` UTF-8 bytes
     let s = "", n = 0;
     while (n < bytes) {
@@ -813,4 +814,39 @@ test("R3 #2 property: any chunking (bytes or strings) emits exactly the good eve
     assert.equal(p.stats.oversize, oversize, `case ${k}`);
     assert.equal(p.stats.events, good.length);
   }
+});
+
+test("R4 (Codex): a four-byte character split between its surrogates (string chunks) counts and decodes like the bytes", () => {
+  const run = (chunks, cap) => {
+    const got = [];
+    const p = createSseParser({ onData: (d) => got.push(d), maxEventBytes: cap });
+    for (const c of chunks) p.push(c);
+    return { got, oversize: p.stats.oversize, events: p.stats.events };
+  };
+  // cap 5: "🚀" is 4 payload bytes + 1 line byte, exactly at the cap; then a JSON payload with room under the cap
+  for (const [text, cap] of [["data: \u{1F680}\n\ndata: next\n\n", 5], ['data: {"s":"\u{1F680}"}\n\ndata: next\n\n', 64]]) {
+    const whole = run([text], cap);
+    assert.equal(whole.oversize, 0);
+    assert.ok(whole.got[0].includes("\u{1F680}"));
+    const bytes = new TextEncoder().encode(text);
+    for (let i = 1; i < text.length; i++) assert.deepEqual(run([text.slice(0, i), text.slice(i)], cap), whole, `string split ${i}`);
+    for (let i = 1; i < bytes.length; i++) assert.deepEqual(run([bytes.slice(0, i), bytes.slice(i)], cap), whole, `byte split ${i}`);
+    assert.deepEqual(run(text.split(""), cap), whole); // one UTF-16 unit per chunk: a chunk that is only the high surrogate
+  }
+  // one byte over the cap still drops, however the surrogates are split
+  const over = "data: \u{1F680}\u{1F680}\n\ndata: next\n\n";
+  for (let i = 1; i < over.length; i++) {
+    assert.deepEqual(run([over.slice(0, i), over.slice(i)], 8), { got: ["next"], oversize: 1, events: 1 }, `split ${i}`);
+  }
+  // a lone high surrogate that is never completed encodes as U+FFFD, exactly as the unsplit string does (string or byte next)
+  const lone = run(["data: a\uD83D", "\nb\n\n"], 64);
+  assert.deepEqual(lone, run(["data: a\uD83D\nb\n\n"], 64));
+  assert.deepEqual(run(["data: a\uD83D", new TextEncoder().encode("\nb\n\n")], 64), lone);
+  // reset() discards a held surrogate
+  const got = [];
+  const p = createSseParser({ onData: (d) => got.push(d), maxEventBytes: 64 });
+  p.push("data: x\uD83D");
+  p.reset();
+  p.push("\uDE80\n\ndata: ok\n\n");
+  assert.deepEqual(got, ["ok"]);
 });
