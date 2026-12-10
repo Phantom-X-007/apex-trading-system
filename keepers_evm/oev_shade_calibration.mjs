@@ -58,9 +58,9 @@ export function parseCensusCsv(text) {
 
 /** Pure, exact: USD rows of one venue -> samples [{ bucket, shareBps }] bucketed by the USD edges (malformed rows skipped). */
 export function samplesFromUsdRows(rows, venue, edgesUsd = BUCKET_EDGES_USD) {
-  const edges = Array.isArray(edgesUsd) ? edgesUsd.map(usdScaled) : [null];
+  const edges = Array.isArray(edgesUsd) ? Array.from(edgesUsd, (e) => usdScaled(e)) : [null];
   if (edges.some((e) => e === null)) return [];
-  return (Array.isArray(rows) ? rows : []).filter((r) => r?.venue === venue && typeof r.grossUsdE18 === "bigint" && r.grossUsdE18 > 0n && typeof r.paidUsdE18 === "bigint" && r.paidUsdE18 >= 0n)
+  return (Array.isArray(rows) ? Array.from(rows) : []).filter((r) => r?.venue === venue && typeof r.grossUsdE18 === "bigint" && r.grossUsdE18 > 0n && typeof r.paidUsdE18 === "bigint" && r.paidUsdE18 >= 0n)
     .map((r) => {
       const k = edges.findIndex((e) => r.grossUsdE18 < e);
       return { bucket: k < 0 ? edges.length : k, shareBps: (r.paidUsdE18 * 10_000n) / r.grossUsdE18 };
@@ -80,10 +80,11 @@ export function proposeShadeTable(args) {
     const { samples, ethUsd, quantile = 0.5, edgesUsd = BUCKET_EDGES_USD } = args !== null && typeof args === "object" ? args : {};
     const eth = usdScaled(ethUsd);
     const q = parseUsdDecimal(typeof quantile === "number" && Number.isFinite(quantile) ? `${quantile}` : quantile); // (exponent forms refuse)
-    const edges = Array.isArray(edgesUsd) ? edgesUsd.map(usdScaled) : [null];
+    // Array.from visits every index: a hole in a sparse array is an invalid entry (map / every / some would skip it)
+    const edges = Array.isArray(edgesUsd) ? Array.from(edgesUsd, (e) => usdScaled(e)) : [null];
     if (eth === null || eth <= 0n || q === null || q > USD_SCALE || !edges.length || edges.length >= 8 || edges.some((e) => e === null)) return refuse("CALIBRATION_ARGS_INVALID");
     if (!Array.isArray(samples)) return refuse("CALIBRATION_SAMPLE_INVALID");
-    const list = samples.map((x) => (x !== null && typeof x === "object" ? { bucket: x.bucket, shareBps: x.shareBps } : null)); // (each field read once)
+    const list = Array.from(samples, (x) => (x !== null && typeof x === "object" ? { bucket: x.bucket, shareBps: x.shareBps } : null)); // (each field read once)
     if (!list.every((x) => x && Number.isSafeInteger(x.bucket) && x.bucket >= 0 && x.bucket <= edges.length && typeof x.shareBps === "bigint" && x.shareBps >= 0n)) return refuse("CALIBRATION_SAMPLE_INVALID");
     const shadeTable = [...edges.map((e) => (e * 10n ** 18n) / eth), null].map((upToNetWei, k) => {
       const s = list.filter((x) => x.bucket === k).map((x) => x.shareBps).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));

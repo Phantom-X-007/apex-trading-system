@@ -130,11 +130,24 @@ describe("OEV P3 bid optimizer: owner caps bind first, named refusals", () => {
     // a DEGRADED evaluation (an unreadable borrower) is not a certain net
     assert.equal(B.planOevBid(input(o, { evalStatus: "DEGRADED" }), CFG).reason, "NET_UNCERTAIN");
     // no report digest / no pin / pin at or past the window: unconfirmed
-    for (const over of [{ report: null }, { report: { calldataKeccak: "0x12" } }, { pin: { number: 999n } }, { pin: { number: 1_003n, hash: H(0x919) } }, { trigger: {} }]) {
+    for (const over of [{ report: null }, { report: { calldataKeccak: "0x12" } }, { pin: { number: 999n } }, { trigger: null }]) {
       assert.equal(B.planOevBid({ ...input(o), evaluation: evalOf([o], over) }, CFG).reason, "REPORT_UNCONFIRMED", Object.keys(over)[0]);
     }
-    // the caller's head at or past the bundle window, or unknown: stale
-    for (const headBlock of [1_003n, 1_010n, undefined, 1_000]) assert.equal(B.planOevBid(input(o, { headBlock }), CFG).reason, "REPORT_STALE", String(headBlock));
+    // a pin at or past the window's last block (with a head that has reached it): unconfirmed; a pin above the head: an invalid height
+    const latePin = evalOf([o], { pin: { number: 1_003n, hash: H(0x919) } });
+    assert.equal(B.planOevBid({ ...input(o, { headBlock: 1_003n }), evaluation: latePin }, CFG).reason, "REPORT_UNCONFIRMED");
+    assert.equal(B.planOevBid({ ...input(o), evaluation: latePin }, CFG).reason, "BLOCK_HEIGHT_INVALID");
+    // the caller's head at or past the bundle window: stale
+    for (const headBlock of [1_003n, 1_010n]) assert.equal(B.planOevBid(input(o, { headBlock }), CFG).reason, "REPORT_STALE", String(headBlock));
+    // round 3 (Codex): a height of the wrong TYPE is BLOCK_HEIGHT_INVALID wherever it is — the head, the pin's number or the
+    // window's last block (a number, a string, missing); before, those read as REPORT_STALE / REPORT_UNCONFIRMED
+    for (const headBlock of [undefined, null, 1_000, 122, "1000", 1_000.5, {}]) assert.equal(B.planOevBid(input(o, { headBlock }), CFG).reason, "BLOCK_HEIGHT_INVALID", `head ${String(headBlock)}`);
+    for (const number of ["120", 999, undefined, null, -1n, [999n]]) {
+      assert.equal(B.planOevBid({ ...input(o), evaluation: evalOf([o], { pin: { number, hash: H(0x919) } }) }, CFG).reason, "BLOCK_HEIGHT_INVALID", `pin ${String(number)}`);
+    }
+    for (const maxBlock of [undefined, 1_003, "1003", -1n]) {
+      assert.equal(B.planOevBid({ ...input(o), evaluation: evalOf([o], { trigger: { maxBlock } }) }, CFG).reason, "BLOCK_HEIGHT_INVALID", `maxBlock ${String(maxBlock)}`);
+    }
     // an option not taken from this evaluation (a copy, or another evaluation's) is refused
     assert.equal(B.planOevBid({ ...input(o), option: { ...o } }, CFG).reason, "OPTION_NOT_IN_EVALUATION");
     const p = B.planOevBid(input(o), CFG);
@@ -532,6 +545,55 @@ describe("OEV P3 round 2: provider replies, quorum vs veto, evidence, traces", (
     assert.equal(R.evidenceViolation(rec, { logs: [pl(RIVAL, 101n)], rival: { txHash: RIVAL, blockNumber: 101n, blockHash: null, status: 0n } }), "RECEIPT_REVERTED_WITH_LOG");
     assert.equal(R.evidenceViolation(rec, { logs: [pl(RIVAL, 101n)], rivalBlock: { number: 100n, hash: null } }), "LOG_RECEIPT_MISMATCH");
     assert.equal(R.evidenceViolation(rec, { logs: null }), "RPC_MALFORMED", "never throws");
+  });
+  it("round 3 (Codex): providers whose evidence names different blocks or different borrowers do not agree", async () => {
+    // each provider is internally consistent (log, receipt and block share ONE hash), but the two providers' hashes differ
+    const lostAt = (hash, user = BR1) => {
+      const c = chain({ logs: [log(RIVAL, 101, 7, user, { blockHash: hash })], blocks: { 101: { number: q(101), hash, miner: MINER, baseFeePerGas: q(10n * GWEI) } } });
+      c.receipts[RIVAL] = { ...c.receipts[RIVAL], blockHash: hash };
+      return c;
+    };
+    const split = await recon([lostAt(H(7)), lostAt(H(8))]);
+    assert.deepEqual([split.status, split.reason], ["UNKNOWN", "PROVIDER_DISAGREEMENT"], "different block hashes across providers");
+    assert.equal((await recon([lostAt(H(7)), lostAt(H(7))])).status, "LOST", "the same hash: agreed");
+    // the same tx and log position, but a different record borrower in the log
+    const other = await recon([lostAt(H(7), BR1), lostAt(H(7), BR2)]);
+    assert.deepEqual([other.status, other.reason], ["UNKNOWN", "PROVIDER_DISAGREEMENT"], "different indexed borrowers across providers");
+    // our own receipt's block hash differs across providers
+    const wonAt = (hash) => chain({ own: { ...ownRc(), blockHash: hash }, logs: [log(OWN, 101, 4, BR1, { blockHash: hash })] });
+    assert.deepEqual([(await recon([wonAt(H(7)), wonAt(H(8))])).reason, (await recon([wonAt(H(7)), wonAt(H(7))])).status], ["PROVIDER_DISAGREEMENT", "WON"]);
+    // a provider that returns no block hash at all is not a conflict with one that does (the fields are optional)
+    assert.equal((await recon([lostAt(H(7)), chain({ logs: [log(RIVAL, 101, 7)] })])).status, "LOST");
+    // three providers, two different hashes and one silent on hashes: still a disagreement (every pair is compared)
+    assert.equal((await recon([lostAt(H(7)), chain({ logs: [log(RIVAL, 101, 7)] }), lostAt(H(8))])).reason, "PROVIDER_DISAGREEMENT");
+    // the pure comparison
+    const v = (hashes, borrower = BR1) => ({ view: { final: true, own: null, liquidations: [{ txHash: RIVAL, blockNumber: 101n, logIndex: 7n, borrower }], winner: null }, hashes });
+    assert.deepEqual([R.viewsAgree(v([null, H(7)]), v([null, H(7)])), R.viewsAgree(v([null, H(7)]), v([null, H(8)])), R.viewsAgree(v([null, H(7)]), v([null, null])), R.viewsAgree(v([null, H(7)]), v([null, H(7)], BR2)), R.viewsAgree(v([null, H(7)]), v([null]))],
+      [true, false, true, false, false]);
+  });
+  it("round 3 (Codex): sparse arrays and falsy entries cannot slip past validation", () => {
+    // the exported reply rule: a falsy or missing reply is a malformed answer, never OK
+    for (const bad of [[false], [null], [0], [undefined], Array(1), [{ kind: "OK", value: 1 }, false], [{ kind: "OK" }, , { kind: "OK" }]]) { // eslint-disable-line no-sparse-arrays
+      assert.deepEqual(R.classifyProviderReplies(bad), { kind: "ANSWER_ERROR", code: "RPC_MALFORMED" }, JSON.stringify(bad));
+    }
+    assert.deepEqual(R.classifyProviderReplies([{ kind: "OK", value: 1 }]), { kind: "OK" });
+    // the rolling table: a row with a hole is a malformed row -> replaced by an empty row (Codex: it was kept as length 2)
+    const cfg = { shadeTable: B.DEFAULT_OEV_BID_CONFIG.shadeTable, maxPerBucket: 2 };
+    const sparse = [{ shareBps: 5n, won: true }];
+    sparse.length = 2; // one valid observation followed by an empty slot
+    const n = cfg.shadeTable.length;
+    const out = R.updateWinningBidTable({ rows: [sparse, ...Array.from({ length: n - 1 }, () => [])] }, null, cfg);
+    assert.deepEqual(out.rows.map((r) => r.length), Array.from({ length: n }, () => 0), "the sparse row is dropped whole");
+    const holes = Array(n); // a table whose rows array is all holes
+    assert.deepEqual(R.updateWinningBidTable({ rows: holes }, null, cfg).rows.map((r) => r.length), Array.from({ length: n }, () => 0));
+    // the proposal: a sparse samples array is refused (Codex: Array(1) returned PROPOSAL)
+    for (const samples of [Array(1), [{ bucket: 0, shareBps: 1n }, , { bucket: 0, shareBps: 2n }]]) { // eslint-disable-line no-sparse-arrays
+      const p = C.proposeShadeTable({ samples, ethUsd: 3_000n });
+      assert.deepEqual([p.status, p.reason], ["REFUSED", "CALIBRATION_SAMPLE_INVALID"]);
+    }
+    const sparseEdges = [100n, , 10_000n]; // eslint-disable-line no-sparse-arrays
+    assert.deepEqual([C.proposeShadeTable({ samples: [], ethUsd: 3_000n, edgesUsd: sparseEdges }).reason, C.samplesFromUsdRows([], "svr-eth", sparseEdges)], ["CALIBRATION_ARGS_INVALID", []]);
+    assert.equal(C.proposeShadeTable({ samples: [], ethUsd: 3_000n }).status, "PROPOSAL", "a dense empty samples array is still a proposal");
   });
   it("blocker 4: an unusable trace leaves the coinbase part unknown (Codex fixtures: JSON null, a CALL frame without `to`)", async () => {
     for (const trace of [null, frame(addr(0xbee), 0, [{ type: "CALL", from: addr(1), value: q(255) }])]) {

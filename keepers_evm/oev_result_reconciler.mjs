@@ -125,9 +125,12 @@ const VALUE_TYPES = new Set(["CALL", "CREATE", "CREATE2", "SELFDESTRUCT"]);
  * { kind: "OK" }. Never throws.
  */
 export function classifyProviderReplies(replies) {
-  const list = Array.isArray(replies) ? replies : [];
-  const err = list.find((r) => r?.kind !== "OK" && r?.kind !== "NO_ANSWER");
-  if (err) return { kind: "ANSWER_ERROR", code: err?.kind === "ANSWER_ERROR" && RECON_ANSWER_ERRORS.has(err.code) ? err.code : "RPC_MALFORMED" };
+  const list = Array.isArray(replies) ? Array.from(replies) : []; // (Array.from: a hole becomes undefined, never skipped)
+  const at = list.findIndex((r) => r?.kind !== "OK" && r?.kind !== "NO_ANSWER"); // by index: a falsy reply (false, null, 0) is still found
+  if (at !== -1) {
+    const err = list[at];
+    return { kind: "ANSWER_ERROR", code: err?.kind === "ANSWER_ERROR" && RECON_ANSWER_ERRORS.has(err.code) ? err.code : "RPC_MALFORMED" };
+  }
   return list.length === 0 || list.some((r) => r.kind === "NO_ANSWER") ? { kind: "ABSENT" } : { kind: "OK" };
 }
 /** One settled read -> a reply: a rejection by the shared rule (an ANSWER is an error answer), a value through `parse`. */
@@ -228,10 +231,16 @@ async function readViewChecked(p, rec, confirmations) {
   const d2 = classifyProviderReplies([ownR, logsR, ...(logsR.kind === "OK" ? evidence({ logs: logsR.value, own: ownR.kind === "OK" ? ownR.value : undefined }) : [])]);
   if (d2.kind !== "OK") return d2;
   const [own, logs] = [ownR.value, logsR.value];
-  const liquidations = logs.filter((l) => !l.removed).map(({ txHash, blockNumber, logIndex }) => ({ txHash, blockNumber, logIndex })).sort(byPosition);
+  // The view is what providers must AGREE on. Besides position (tx, block number, log index) it carries each log's
+  // indexed borrower, and `hashes` lists every block hash the provider returned for this evidence (our receipt's, each
+  // log's, then the rival receipt's and block's), in a fixed order: two providers whose evidence names different blocks
+  // or different borrowers do not agree (round 3).
+  const live = logs.filter((l) => !l.removed).sort(byPosition);
+  const liquidations = live.map(({ txHash, blockNumber, logIndex, topics }) => ({ txHash, blockNumber, logIndex, borrower: `0x${USER_TOPIC.exec(topics[3])[1]}` }));
   const view = { final: true, own: own ? { blockNumber: own.blockNumber, status: own.status } : null, liquidations, winner: null };
+  const hashes = [own ? own.blockHash : null, ...live.map((l) => l.blockHash)];
   const first = liquidations.find((l) => l.txHash !== rec.ownTxHash);
-  if (!first) return { kind: "VIEW", view, coinbase: null };
+  if (!first) return { kind: "VIEW", view, hashes, coinbase: null };
 
   const [rcS, blkS, traceS] = await settle([["eth_getTransactionReceipt", [first.txHash]], ["eth_getBlockByNumber", [hx(first.blockNumber), false]], ["debug_traceTransaction", [first.txHash, { tracer: "callTracer" }]]]);
   const [rcR, blkR] = [replyOf(rcS, (v) => parseReceipt(v, first.txHash, true)), replyOf(blkS, parseBlock)];
@@ -241,7 +250,14 @@ async function readViewChecked(p, rec, confirmations) {
   const [rc, blk] = [rcR.value, blkR.value];
   view.winner = { txHash: first.txHash, from: rc.from, to: rc.to, blockNumber: first.blockNumber, gasUsed: rc.gasUsed, effectiveGasPrice: rc.effectiveGasPrice, baseFeePerGas: blk.baseFeePerGas, miner: blk.miner };
   // the trace is optional: unsupported, an error, or an unusable shape all leave the coinbase part unknown (null)
-  return { kind: "VIEW", view, coinbase: traceS.status === "fulfilled" ? coinbaseTransferWei(traceS.value, blk.miner) : null };
+  hashes.push(rc.blockHash, blk.hash);
+  return { kind: "VIEW", view, hashes, coinbase: traceS.status === "fulfilled" ? coinbaseTransferWei(traceS.value, blk.miner) : null };
+}
+/** Pure: two providers' views agree — the same view, and no block hash that both returned differs (a provider that omits a hash is not a conflict). */
+export function viewsAgree(a, b) {
+  if (bigStr(a?.view) !== bigStr(b?.view)) return false;
+  const [ha, hb] = [Array.isArray(a?.hashes) ? a.hashes : [], Array.isArray(b?.hashes) ? b.hashes : []];
+  return ha.length === hb.length && ha.every((h, i) => !hashesDiffer(h ?? null, hb[i] ?? null));
 }
 
 /** Pure: classify one agreed view (see the header). */
@@ -293,7 +309,8 @@ async function reconcileChecked({ record, providers = [], confirmations = 3n }) 
   const ids = new Set(views.map((v) => v.id).filter((id) => id !== null));
   if (ids.size < 2) return out({ status: "UNKNOWN", reason: "RECON_QUORUM_UNMET", providersAnswered: ids.size, unidentified: views.filter((v) => v.id === null).length });
   if (views.some((v) => !v.view.final)) return out({ status: "UNKNOWN", reason: "WINDOW_OPEN" });
-  if (views.some((v) => bigStr(v.view) !== bigStr(views[0].view))) return out({ status: "UNKNOWN", reason: "PROVIDER_DISAGREEMENT", errorAnswers: 0, answerErrors: [] });
+  // every pair must agree (hash agreement is not transitive when a provider omits a hash, so compare all pairs)
+  if (views.some((a, i) => views.some((b, j) => j > i && !viewsAgree(a, b)))) return out({ status: "UNKNOWN", reason: "PROVIDER_DISAGREEMENT", errorAnswers: 0, answerErrors: [] });
   const traced = views.map((v) => v.coinbase).filter((c) => c !== null);
   const coinbase = traced.length && traced.every((c) => c === traced[0]) ? traced[0] : null;
   return out(classifyOevResult(rec, views[0].view, coinbase));
@@ -331,7 +348,8 @@ function rowsOf(table, n, max) {
       try {
         const row = src[k];
         if (!Array.isArray(row)) return Object.freeze([]);
-        const copy = row.map((x) => (isObj(x) ? { shareBps: x.shareBps, won: x.won } : null));
+        // Array.from visits every index: a hole in a sparse row is an invalid entry (map / every would skip it)
+        const copy = Array.from(row, (x) => (isObj(x) ? { shareBps: x.shareBps, won: x.won } : null));
         if (!copy.every((x) => x && typeof x.shareBps === "bigint" && x.shareBps >= 0n && typeof x.won === "boolean")) return Object.freeze([]);
         return Object.freeze(copy.slice(-max).map(Object.freeze));
       } catch {

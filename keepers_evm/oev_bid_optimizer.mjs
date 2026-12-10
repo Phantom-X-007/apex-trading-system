@@ -93,12 +93,13 @@ function planChecked({ evaluation, option, flags = [], headBlock }, config) {
   if (perTxCapWei === 0n || dailyCapWei === 0n) return no("BID_CAP_ZERO");
   if (!isObj(evaluation) || evaluation.status !== "OK" || !Array.isArray(flags) || flags.length) return no("NET_UNCERTAIN");
   const { report, pin, trigger } = evaluation;
-  if (!isObj(report) || !isHash(report.calldataKeccak) || !isObj(pin) || !isHash(pin.hash) || !isBig(pin.number) || !isObj(trigger) || !isBig(trigger.maxBlock) || pin.number >= trigger.maxBlock) {
-    return no("REPORT_UNCONFIRMED");
-  }
+  if (!isObj(report) || !isHash(report.calldataKeccak) || !isObj(pin) || !isHash(pin.hash) || !isObj(trigger)) return no("REPORT_UNCONFIRMED");
+  // Heights FIRST (round 3): the pin's number, the window's last block and the caller's head must each be a bigint >= 0
+  // and the pin not above the head. A height of the wrong type (a number, a string, missing) or sign is always
+  // BLOCK_HEIGHT_INVALID; no other refusal is reachable before every height is known to be valid.
+  if (blockHeightRefusal(pin.number, headBlock) || !isU(trigger.maxBlock)) return no("BLOCK_HEIGHT_INVALID");
+  if (pin.number >= trigger.maxBlock) return no("REPORT_UNCONFIRMED");
   const src = { reportKeccak: report.calldataKeccak, pinHash: pin.hash, pinNumber: pin.number, windowMaxBlock: trigger.maxBlock };
-  if (!isBig(headBlock)) return no("REPORT_STALE", src);
-  if (blockHeightRefusal(pin.number, headBlock)) return no("BLOCK_HEIGHT_INVALID", src);
   if (headBlock >= trigger.maxBlock) return no("REPORT_STALE", src);
   const net = option?.expectedNetBeforeBidWei;
   if (!isObj(option) || !isBig(net) || !isU(option.gasCostWei) || !isBig(option.gasUnits) || option.gasUnits <= 0n || !isHash(option.calldataKeccak)
