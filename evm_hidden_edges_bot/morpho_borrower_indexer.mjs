@@ -41,6 +41,11 @@
  *   that block). `reconcile: true` (the caller saw reorg evidence) first saves `reconciling: true` on the stored market,
  *   before any read; only a chunk committed on the pin's hash clears it, so a failed or interrupted re-read leaves it set
  *   across restarts. Without headHash no anchor is written, and a file without these fields keeps its exact bytes.
+ *   r4 (#830, Codex r3): markReorgEvidence(file, ...) makes evidence durable SYNCHRONOUSLY (load, set, atomic save in
+ *   one event-loop turn, so no other write of this process interleaves), whatever run is in flight or queued. Every save
+ *   of a run re-applies evidence recorded after that run started (it never writes the flag back off), and only a
+ *   `reconcile` run that started after the latest evidence, committing on its pin's hash, may clear it (an ordinary
+ *   pass never clears it).
  *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
  *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
  *   entry, which replaces the stored market only once its first chunk completes.
@@ -395,6 +400,33 @@ export function saveBorrowerIndex(file, index) {
   writeFileAtomic0600(file, serializeIndex(index));
 }
 
+// W69 r4 (#830): reorg evidence recorded in this process, (resolved file, marketId) -> sequence number. A run takes the
+// sequence when it starts (synchronously, before its first await); evidence with a later number is newer than its pin.
+let reorgEvidenceSeq = 0;
+const reorgEvidenceAt = new Map();
+const evidenceKey = (file, marketId) => `${path.resolve(file)}|${marketId}`;
+const evidenceAfter = (file, marketId, seq0) => (reorgEvidenceAt.get(evidenceKey(file, marketId)) ?? 0) > seq0;
+
+/**
+ * W69 r4 (#830): the caller saw reorg evidence for `marketId` (or unknown ancestry): record it and persist
+ * `reconciling: true` on that market NOW, synchronously, before the caller returns. Independent of any run in flight
+ * or queued: that run's later saves keep the flag, and it can clear only by a reconcile run started after this call.
+ * Returns { flagged } (false when the market has no indexed range yet: nothing on disk to distrust). Throws the
+ * loader's code on an unusable file (the caller still refuses: no candidates).
+ */
+export function markReorgEvidence(file, { chainId, morpho, marketId }) {
+  const id = reqBytes32("marketId", marketId);
+  reorgEvidenceAt.set(evidenceKey(file, id), ++reorgEvidenceSeq);
+  const index = loadBorrowerIndex(file, { chainId, morpho });
+  const m = index.markets.get(id);
+  if (!m || m.lastIndexedBlock === null) return { flagged: false };
+  if (!m.reconciling) {
+    m.reconciling = true;
+    saveBorrowerIndex(file, index);
+  }
+  return { flagged: true };
+}
+
 /** Borrower addresses of one market, sorted (the watcher's target list input). */
 export function borrowersForMarket(index, marketId) {
   const m = index.markets.get(reqBytes32("marketId", marketId));
@@ -579,7 +611,14 @@ async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, bat
   return { pruned: toDelete.length, updated, unreadable };
 }
 
-async function indexMarket(ro, index, cfg, m, head, q = null) {
+async function indexMarket(ro, index, cfg, m, head, q = null, seq0 = Infinity) {
+  // r4: every save of this run first re-applies evidence recorded after the run started, on every indexed market of
+  // the in-memory index (that evidence is already on disk: this save must not write it back off)
+  const newerEvidence = (id) => evidenceAfter(cfg.file, id, seq0);
+  const save = () => {
+    for (const [id, mk] of index.markets) if (mk.lastIndexedBlock !== null && newerEvidence(id)) mk.reconciling = true;
+    saveBorrowerIndex(cfg.file, index);
+  };
   const stored = index.markets.get(m.marketId);
   const startBlockChanged = stored !== undefined && stored.startBlock !== m.startBlock;
   // A new market, or one whose deployment block changed, is rebuilt in a staged entry that replaces the stored one only
@@ -600,7 +639,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
   // (A staged rebuild flags the stored entry, which it replaces only on its first committed chunk.)
   if (cfg.reconcile && stored !== undefined && stored.lastIndexedBlock !== null && !stored.reconciling) {
     stored.reconciling = true;
-    saveBorrowerIndex(cfg.file, index);
+    save();
   }
   if (head < st.startBlock) {
     res.status = "HEAD_BEFORE_START";
@@ -689,9 +728,10 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     st.lastIndexedBlock = rewind ? to : max(to, prevLast ?? to);
     // W69 r3: this chunk rests on >= 2 providers that confirmed the pin's hash after its logs landed, and a run's first
     // chunk always holds the reorg re-read window, so the committed range is reconciled to the pin: anchor it there.
-    // Without the pin's hash the range is unanchored and an existing reconciling flag stays.
+    // Without the pin's hash the range is unanchored and an existing reconciling flag stays. r4: only a reconcile run
+    // that started after the latest evidence clears it (an ordinary pass, or one pinned before newer evidence, never).
     st.anchor = cfg.headHash === null ? null : { block: head, hash: cfg.headHash };
-    if (cfg.headHash !== null) st.reconciling = false;
+    if (cfg.headHash !== null && cfg.reconcile && !newerEvidence(m.marketId)) st.reconciling = false;
     res.evicted += applyBorrowerCap(st, cfg.maxBorrowersPerMarket);
     res.chunks += 1;
     res.logs += parsed.length;
@@ -700,7 +740,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
       index.markets.set(m.marketId, st); // the staged rebuild replaces the stored market only now
       committed = true;
     }
-    saveBorrowerIndex(cfg.file, index); // durable after every completed chunk
+    save(); // durable after every completed chunk
     dirty = false;
     from = to + 1n;
   }
@@ -718,12 +758,12 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
       res.pruneError = errText(e, 160); // pruning is an optimization: a failed read prunes and updates nothing
     }
   }
-  if (dirty) saveBorrowerIndex(cfg.file, index);
+  if (dirty) save();
   const live = committed ? st : persisted;
   res.lastIndexedBlock = live.lastIndexedBlock;
   res.complete = committed && st.lastIndexedBlock !== null && st.lastIndexedBlock >= head;
   res.borrowers = live.borrowers.size;
-  if (cfg.headHash !== null) res.reconciling = live.reconciling === true; // (quorum-anchored runs only)
+  if (cfg.headHash !== null) res.reconciling = live.reconciling === true || (live.lastIndexedBlock !== null && newerEvidence(m.marketId)); // (quorum-anchored runs only)
   return res;
 }
 
@@ -732,6 +772,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
  * unusable index file; per-market RPC trouble is reported in that market's status and never corrupts the file.
  */
 export async function runBorrowerIndexer(opts = {}) {
+  const seq0 = reorgEvidenceSeq; // r4: evidence recorded after this (synchronous) point is newer than this run's pin
   const cfg = normalizeRunConfig(opts);
   const ro = readOnlyRpc(opts.rpc);
   if (cfg.verifyChainId) {
@@ -756,7 +797,7 @@ export async function runBorrowerIndexer(opts = {}) {
     callMany: cfg.quorum.callMany,
   };
   const markets = {};
-  for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head, q || null);
+  for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head, q || null, seq0);
   return {
     schema: RUN_SCHEMA,
     chainId: cfg.chainId,
