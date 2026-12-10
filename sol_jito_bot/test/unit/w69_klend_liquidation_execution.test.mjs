@@ -930,7 +930,8 @@ function agaveActiveLen(bytes, slot) {
   const len = (bytes.length - 56) / 32;
   const active = deact === U64_MAX || deact === slot || (deact < slot && slot - deact <= 512n);
   if (!active) return null;
-  return Math.min(slot > last ? len : start, len);
+  const n = slot > last ? len : start;
+  return n > len ? null : n; // Agave slices addresses[0..n] with a bounds check: a start index past the end is InvalidAccountData, nothing resolves
 }
 const rawEntry = (bytes, i) => base58Encode(bytes.subarray(56 + 32 * i, 88 + 32 * i));
 /**
@@ -1022,16 +1023,42 @@ test("#850 R4: ONE slot rule — altTableAddressesAtSlot (the executor's and toA
     const ref = agaveActiveLen(t.data, slot);
     assert.deepEqual(at.addresses, addresses.slice(0, at.addresses.length), "always a prefix: index into the prefix == index into the table");
     assert.equal(at.warmingUp, len - at.addresses.length);
+    const malformed = last === slot && start > len; // in the extension slot, a start index past the end of the table (round 5)
     if (at.usable) {
-      assert.ok(deactivate === null && last <= slot, `case ${n}`);
+      assert.ok(deactivate === null && last <= slot && !malformed, `case ${n}`);
       assert.ok(ref !== null && at.addresses.length <= ref, `case ${n}: served ${at.addresses.length} > reference ${ref}`);
     } else {
       assert.equal(at.addresses.length, 0);
-      assert.equal(at.reason, deactivate !== null ? "ALT_DEACTIVATED" : "ALT_EXTENDED_AFTER_SLOT", `case ${n}`);
+      assert.equal(at.reason, deactivate !== null ? "ALT_DEACTIVATED" : last > slot ? "ALT_EXTENDED_AFTER_SLOT" : "ALT_DATA_INVALID", `case ${n}`);
+      if (at.reason === "ALT_DATA_INVALID") assert.ok(malformed && ref === null, `case ${n}: refused as malformed exactly where the reference resolves nothing`);
     }
     // never more conservative than needed on a settled, active table
     if (deactivate === null && last < slot) assert.equal(at.addresses.length, len);
   }
+});
+
+test("#850 R5 (Codex fixture): a table whose start index is past its own end is malformed: nothing is served and no transaction is built (fails on 47396576)", async () => {
+  const { altTableAddressesAtSlot, decodeAddressLookupTableAccount } = await import("../../alt_shredstream_adapter.mjs");
+  // 2 addresses, start index 3, extended in the agreed slot: Agave refuses the table (InvalidAccountData); round 4 clamped it
+  const bad = altAt({ addresses: JUP_ROUTE, lastExtendedSlot: SLOT, startIndex: 3 });
+  assert.equal(agaveActiveLen(bad.data, SLOT), null, "the reference resolves nothing in the extension slot");
+  const at = altTableAddressesAtSlot(decodeAddressLookupTableAccount(bad.data, { owner: bad.owner }), SLOT);
+  assert.deepEqual([at.usable, at.reason, at.addresses.length], [false, "ALT_DATA_INVALID", 0], "refused, never clamped to the 2 addresses it has");
+  const tables = new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()], [JUP_ALT, bad]]);
+  let built = null;
+  let err = null;
+  try { built = await buildAt(SLOT, tables, [JUP_ALT]); } catch (e) { err = e; }
+  assert.equal(built, null, "no transaction from a malformed table");
+  assert.ok(typeof err?.code === "string" && err.code.length > 0, `a coded refusal (${err?.code}: ${err?.message})`);
+  // the boundary is still served: start index == length (every address predates the extension)
+  const edge = altAt({ addresses: JUP_ROUTE, lastExtendedSlot: SLOT, startIndex: 2 });
+  assert.equal(altTableAddressesAtSlot(decodeAddressLookupTableAccount(edge.data, { owner: edge.owner }), SLOT).addresses.length, 2);
+  // once the extension slot has passed, Agave no longer reads the start index: the same bytes resolve all entries, and the
+  // message built then expands through the reference to the legacy accounts
+  assert.equal(agaveActiveLen(bad.data, SLOT + 1n), 2);
+  const later = await buildAt(SLOT + 1n, tables, [JUP_ALT]);
+  const wire = S.serializeV0Message(S.compileV0Message({ payer: PAYER, instructions: later.instructions, recentBlockhash: "11111111111111111111111111111111", addressLookupTables: later.addressLookupTables }));
+  assert.deepEqual(referenceExpand(wire, new Map([...tables].map(([k, v]) => [k, v.data])), SLOT + 1n), legacyExpand(later.instructions));
 });
 
 test("#850 R4 property: random tables x random agreed slots -> every emitted index resolves under the reference at that slot and expands to the legacy accounts and privileges (fails on fdc8103e)", async () => {
@@ -1062,8 +1089,12 @@ test("#850 R4 property: random tables x random agreed slots -> every emitted ind
     try {
       built = await buildAt(slot, tables, alts);
     } catch (e) {
-      assert.ok(["KLEND_ALT_WARMING_UP", "KLEND_LIQ_TX_TOO_LARGE", "ALT_DEACTIVATED"].includes(e.code), `case ${n}: ${e.code} ${e.message}`);
-      if (e.code === "ALT_DEACTIVATED") {
+      assert.ok(["KLEND_ALT_WARMING_UP", "KLEND_LIQ_TX_TOO_LARGE", "ALT_DEACTIVATED", "ALT_DATA_INVALID"].includes(e.code), `case ${n}: ${e.code} ${e.message}`);
+      if (e.code === "ALT_DATA_INVALID") {
+        // round 5: only a table extended IN the agreed slot whose start index is past its own end (the reference resolves nothing)
+        assert.ok([...bytes.values()].some((b) => b.readBigUInt64LE(12) === slot && b.readUInt8(20) > (b.length - 56) / 32), `case ${n}: malformed refusal without a malformed table`);
+        tallies.malformed = (tallies.malformed ?? 0) + 1;
+      } else if (e.code === "ALT_DEACTIVATED") {
         assert.ok([...bytes.values()].some((b) => b.readBigUInt64LE(4) !== U64_MAX), `case ${n}`);
         tallies.deactivated++;
       } else if (e.code === "KLEND_ALT_WARMING_UP") {

@@ -1091,6 +1091,10 @@ export function altTableAddressesAtSlot(table, slot) {
   if (!table.active) return none("ALT_DEACTIVATED");
   if (typeof table.lastExtendedSlot !== "bigint" || !Number.isInteger(table.lastExtendedSlotStartIndex)) return none("ALT_DATA_INVALID");
   if (table.lastExtendedSlot > at) return none("ALT_EXTENDED_AFTER_SLOT");
+  // In the slot of the extension Agave serves addresses[0 .. start index] with a bounds check: a start index past the end
+  // of the table is InvalidAccountData and nothing resolves. Same here: such a table is refused, never clamped to the
+  // addresses it does have. (Once the extension slot has passed, Agave no longer reads the start index; neither does this.)
+  if (table.lastExtendedSlot === at && (table.lastExtendedSlotStartIndex < 0 || table.lastExtendedSlotStartIndex > total)) return none("ALT_DATA_INVALID");
   const addresses = table.lastExtendedSlot === at ? table.addresses.slice(0, table.lastExtendedSlotStartIndex) : [...table.addresses];
   return { usable: true, reason: "OK", addresses, warmingUp: total - addresses.length };
 }
