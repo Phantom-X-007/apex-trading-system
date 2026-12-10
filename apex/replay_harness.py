@@ -558,15 +558,6 @@ PILLAR_CERT_SPECS: tuple[dict, ...] = (
 )
 
 
-def _dec_series_from_floats(values: Sequence[float]) -> tuple[Decimal, ...]:
-    out = []
-    for v in values:
-        f = float(v)
-        if math.isfinite(f):
-            out.append(Decimal(repr(round(f, 8))))
-    return tuple(out)
-
-
 def _causal_momentum_rule(rows: Sequence[Mapping], lookback: int = 5) -> list[Decimal]:
     """Strictly causal sign-of-trailing-return signal (row i reads only <= i)."""
     out: list[Decimal] = []
