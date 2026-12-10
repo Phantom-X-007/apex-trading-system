@@ -65,13 +65,19 @@ export function fakeWs() {
   return W;
 }
 
-/** A client on a fake socket and a fake clock, subscribed. */
+/** Per-row control: stop hooks run inside the row's stop() (after the client is closed), for "rejects after stop()" inputs. */
+const control = () => { const hooks = []; return { onStop: (f) => hooks.push(f), runStop: () => { for (const f of hooks.splice(0)) f(); } }; };
+
+/** A client on a fake socket and a fake clock (wall `now` and `monotonicNow` both read the simulated time), subscribed.
+ * opts may be a function of the control object (adapter-shape rows build adapters that hook stop()). */
 function harness(opts = {}, W = fakeWs()) {
   let t = 1_000_000;
   const got = []; const refused = [];
-  const c = createAtlasSvrClient({ WebSocketImpl: W, now: () => t, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 10,
-    onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code), ...opts });
-  const h = { c, W, got, refused, sub: null, adv: (ms) => { t += ms; }, stop: () => c.close() };
+  const ctl = control();
+  const o = typeof opts === "function" ? opts(ctl, () => t) : opts;
+  const c = createAtlasSvrClient({ WebSocketImpl: W, now: () => t, monotonicNow: () => t, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 10,
+    onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code), ...o });
+  const h = { c, W, got, refused, sub: null, ctl, adv: (ms) => { t += ms; }, stop: () => { c.close(); ctl.runStop(); } };
   /** Opens + acks the newest socket (callers first wait for the reconnect they expect). */
   h.subscribe = async (sub = SUB) => {
     assert.ok(await waitFor(() => W.all.length > 0 && !W.all.at(-1).frozen), "a usable socket exists");
@@ -497,6 +503,258 @@ nativeRow("onRefusal: rejecting promise", "callbackErrors.onRefusal 2", [ACK.raw
   (st) => { assert.equal(st.refusals.MALFORMED_JSON, 2); assert.equal(st.callbackErrors.onRefusal, 2); });
 nativeRow("frame: method {toString:1}", "UNKNOWN_METHOD", [ACK.raw, env({ method: { toString: 1 } })], {},
   (st) => { assert.equal(st.refusals.UNKNOWN_METHOD, 1); assert.equal(st.internalErrors, 0); });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 8. R6 (Codex REQUEST_CHANGES at 43aadcf0). WHY sections 2-7 missed Codex's two cases: they fed each adapter ONE bad value,
+// synchronously, at one moment. (a) A thenable was modelled only by what its `then` does synchronously (getter throws, body
+// throws) — never by what `then` RETURNS, nor by a rejection arriving later or after stop(); R5's helper was written to that
+// model and dropped the return value of `then`, so an async `then` that throws ended the process. (b) Clocks were fed single
+// bad readings (NaN, throw) with time otherwise moving forward; no row produced a SEQUENCE whose readings are each valid but
+// go backwards, so "elapsed = difference of two finite wall readings" was never tested against a rollback.
+// The generator below therefore has two new dimensions, crossed with every input of that kind:
+//   ADAPTER_SHAPES x ADAPTERS: how a value comes back (sync value / throw, promise resolve / reject / reject after a delay /
+//     reject after stop() / never settles, and the thenable variants) x every callback or adapter the module calls.
+//   TIME_SEQUENCES x CLOCKS: forward, equal, backwards small / large / huge, far forward, forward-then-back, alternating, and
+//     NaN / throw / async readings mid-sequence x both clocks (wall `now`, `monotonicNow`).
+const rejectIn = (ms, why = "late") => new Promise((_, rej) => setTimeout(() => rej(new Error(why)), ms));
+const rejectAfterStop = (ctl) => new Promise((_, rej) => ctl.onStop(() => setTimeout(() => rej(new Error("after stop")), 2)));
+/** cls: ok (sync good value), async-ok (resolves to the good value later), err (fails before the row observes: counted),
+ * pending (never settles), late (rejects only after stop(): must not end the process, nothing to count before). */
+export const ADAPTER_SHAPES = Object.freeze([
+  ["sync value", "ok", (ok) => () => ok],
+  ["sync throw", "err", () => () => { throw new Error("sync"); }],
+  ["promise resolves", "async-ok", (ok) => () => Promise.resolve(ok)],
+  ["promise rejects", "err", () => () => Promise.reject(new Error("rej"))],
+  ["promise rejects after 15 ms", "err", () => () => rejectIn(15)],
+  ["promise rejects after stop()", "late", (ok, ctl) => () => rejectAfterStop(ctl)],
+  ["promise never settles", "pending", () => () => new Promise(() => {})],
+  ["native subclass promise rejects", "err", () => () => { class P extends Promise {} return P.reject(new Error("sub")); }],
+  ["native promise rejects, own then() ignores handlers", "err", () => () => { const p = Promise.reject(new Error("own then")); p.then = () => {}; return p; }],
+  ["thenable resolves", "async-ok", (ok) => () => ({ then(res) { res(ok); } })],
+  ["thenable rejects via onRejected", "err", () => () => ({ then(_res, rej) { rej(new Error("t")); } })],
+  ["thenable: then getter throws", "err", () => () => ({ get then() { throw new Error("getter"); } })],
+  ["thenable: then() throws", "err", () => () => ({ then() { throw new Error("then()"); } })],
+  ["thenable: async then() throws (Codex R5 P2)", "err", () => () => ({ async then() { throw new Error("async then"); } })],
+  ["thenable: then() returns a promise rejecting after 15 ms", "err", () => () => ({ then() { return rejectIn(15); } })],
+  ["thenable: then() returns a promise rejecting after stop()", "late", (ok, ctl) => () => ({ then() { return rejectAfterStop(ctl); } })],
+  ["thenable: then() returns itself, never settles", "pending", () => () => { const t = { then() { return t; } }; return t; }],
+  ["thenable resolves to a thenable whose async then() throws", "err", () => () => ({ then(res) { res({ async then() { throw new Error("nested"); } }); } })],
+].map(([label, cls, make]) => Object.freeze({ label, cls, make })));
+
+const adapterRows = [];
+const shapeRow = (input, shape, expect, run, check) => { adapterRows.push(`${input} | ${shape.label}`); row("adapter shape", input, shape.label, expect, run, check); };
+const failsBeforeObserve = (s) => s.cls === "err";
+
+for (const s of ADAPTER_SHAPES) {
+  // headBlock(): only a synchronous integer / null is a head; every other shape is BAD_HEAD, proves nothing, then recovers.
+  shapeRow("headBlock()", s, s.cls === "ok" ? "accepted" : "BAD_HEAD on pinned + foreign, stall still fires, recovers", async () => {
+    const state = { bad: true };
+    const h = harness((ctl) => { const p = s.make(null, ctl); return { headBlock: () => (state.bad ? p() : null), staleAfterMs: 120_000 }; });
+    await h.subscribe();
+    h.adv(119_000);
+    for (const n of FOREIGN) h.W.all[0].msg(n.raw);
+    h.W.all[0].msg(baseAuction(1));
+    await tick(30); // delayed rejections land while the client runs
+    const during = h.c.stats();
+    h.adv(2_000);
+    const stall = h.c.checkStale().code;
+    state.bad = false;
+    await waitFor(() => h.W.all.length === 2);
+    const recovered = await stillDelivers(h, 2);
+    return { during, stall, recovered, ok: s.cls === "ok", stop: h.stop };
+  }, (o) => {
+    if (o.ok) { assert.equal(o.during.auctions, 1); assert.equal(o.during.refusals.BAD_HEAD, undefined); }
+    else {
+      assert.equal(o.during.refusals.BAD_HEAD, FOREIGN.length + 1, "every frame refused BAD_HEAD");
+      assert.equal(o.during.refusals.CHAIN_NOT_PINNED, undefined);
+      assert.equal(o.during.auctions, 0);
+      assert.equal(o.stall, REFUSAL.STREAM_STALE, "a bad head masked a stall");
+    }
+    assert.equal(o.recovered, true);
+    assert.equal(o.during.internalErrors, 0);
+  });
+  // onAuction() / onRefusal(): a failure (now, later, through then()'s return value) is counted once per call, never thrown.
+  shapeRow("onAuction()", s, failsBeforeObserve(s) ? "callbackErrors.onAuction 2, keeps delivering" : "not counted, keeps delivering", async () => {
+    const h = harness((ctl) => ({ onAuction: s.make(undefined, ctl) }));
+    await h.subscribe();
+    const w = h.W.all[0];
+    w.msg(baseAuction(1)); w.msg(baseAuction(2)); w.msg(baseAuction(1));
+    await tick(30);
+    return { st: h.c.stats(), fails: failsBeforeObserve(s), stop: h.stop };
+  }, (o) => {
+    assert.equal(o.st.auctions, 2);
+    assert.equal(o.st.refusals.DUPLICATE_AUCTION, 1);
+    assert.equal(o.st.callbackErrors.onAuction, o.fails ? 2 : 0);
+    assert.equal(o.st.internalErrors, 0);
+  });
+  shapeRow("onRefusal()", s, failsBeforeObserve(s) ? "callbackErrors.onRefusal 3, stall retires, recovers" : "not counted, stall retires, recovers", async () => {
+    const h = harness((ctl) => ({ onRefusal: s.make(undefined, ctl) }));
+    await h.subscribe();
+    h.W.all[0].msg("garbage"); h.W.all[0].msg("{");
+    h.adv(121_000);
+    const stall = h.c.checkStale().code;
+    await waitFor(() => h.W.all.length === 2);
+    await tick(30);
+    const recovered = await stillDelivers(h, 3);
+    return { st: h.c.stats(), stall, recovered, fails: failsBeforeObserve(s), stop: h.stop };
+  }, (o) => {
+    assert.equal(o.stall, REFUSAL.STREAM_STALE);
+    assert.equal(o.recovered, true);
+    assert.equal(o.st.callbackErrors.onRefusal, o.fails ? 3 : 0, "2 frames + 1 stall");
+    assert.equal(o.st.internalErrors, 0);
+  });
+  // Clocks at start: only a synchronous valid reading starts the client.
+  for (const k of ["now", "monotonicNow"]) {
+    shapeRow(`${k}() at start`, s, s.cls === "ok" ? "starts" : `throws naming ${k}(), 0 sockets`, async () => {
+      const W = fakeWs(); const ctl = control(); let err = null; let c = null;
+      try { c = createAtlasSvrClient({ WebSocketImpl: W, [k]: s.make(1_000_000, ctl) }); } catch (e) { err = e; }
+      return { err: err && { name: err.name, message: err.message }, sockets: W.all.length, ok: s.cls === "ok", k, stop: () => { c?.close(); ctl.runStop(); } };
+    }, (o) => {
+      if (o.ok) { assert.equal(o.err, null); assert.equal(o.sockets, 1); return; }
+      assert.equal(o.err?.name, "RangeError");
+      assert.match(o.err.message, new RegExp(`${o.k}\\(\\)`));
+      assert.equal(o.sockets, 0);
+    });
+  }
+  // Wall clock at run time: a bad reading refuses that frame (cannot stamp it) and is BAD_CLOCK, never retires, and cannot
+  // mask a stall (elapsed time is monotonic): 121 s later the silent socket is STREAM_STALE while the wall clock is still bad.
+  shapeRow("now() at run time", s, s.cls === "ok" ? "accepted" : "BAD_CLOCK, frame refused, stall still detected, recovers", async () => {
+    const state = { bad: false };
+    const h = harness((ctl, sim) => { const p = s.make(null, ctl); return { now: () => (state.bad ? p() ?? sim() : sim()) }; });
+    await h.subscribe();
+    state.bad = true;
+    h.W.all[0].msg(baseAuction(1));
+    const first = h.c.checkStale().code;
+    await tick(30);
+    const during = h.c.stats();
+    h.adv(121_000);
+    const stall = h.c.checkStale().code;
+    state.bad = false;
+    await waitFor(() => h.W.all.length === 2);
+    const recovered = await stillDelivers(h, 2);
+    return { during, first, stall, recovered, ok: s.cls === "ok", st: h.c.stats(), stop: h.stop };
+  }, (o) => {
+    assert.equal(o.stall, REFUSAL.STREAM_STALE, "a bad wall clock masked a stall");
+    if (o.ok) { assert.equal(o.during.auctions, 1); assert.equal(o.first, undefined, "checkStale was not OK"); assert.equal(o.during.refusals.BAD_CLOCK, undefined); }
+    else { assert.equal(o.during.auctions, 0); assert.equal(o.first, REFUSAL.BAD_CLOCK); assert.equal(o.during.refusals.BAD_CLOCK, 2, "frame + checkStale"); }
+    assert.equal(o.recovered, true);
+    assert.equal(o.st.internalErrors, 0);
+  });
+  // Monotonic clock at run time: a bad reading is BAD_CLOCK and changes nothing (no retire); the next good reading adds the
+  // whole gap, so the stall is detected at the first good check after the threshold.
+  shapeRow("monotonicNow() at run time", s, s.cls === "ok" ? "accepted" : "BAD_CLOCK, no retire, next good reading detects the stall", async () => {
+    const state = { bad: false };
+    const h = harness((ctl, sim) => { const p = s.make(null, ctl); return { monotonicNow: () => (state.bad ? p() ?? sim() : sim()) }; });
+    await h.subscribe();
+    state.bad = true;
+    h.W.all[0].msg(baseAuction(1));
+    h.adv(121_000);
+    const masked = h.c.checkStale().code;
+    await tick(30);
+    const during = h.c.stats();
+    state.bad = false;
+    const stall = h.c.checkStale().code;
+    await waitFor(() => h.W.all.length === 2);
+    const recovered = await stillDelivers(h, 2);
+    return { during, masked, stall, recovered, ok: s.cls === "ok", st: h.c.stats(), stop: h.stop };
+  }, (o) => {
+    if (o.ok) { assert.equal(o.during.auctions, 1); assert.equal(o.masked, REFUSAL.STREAM_STALE); }
+    else {
+      assert.equal(o.during.auctions, 0);
+      assert.equal(o.masked, REFUSAL.BAD_CLOCK);
+      assert.equal(o.during.refusals.BAD_CLOCK, 2, "frame + checkStale");
+      assert.equal(o.during.retiring + o.during.closes, 0, "an unreadable clock retired the socket");
+      assert.equal(o.stall, REFUSAL.STREAM_STALE, "the next good reading did not add the gap");
+    }
+    assert.equal(o.recovered, true);
+    assert.equal(o.st.internalErrors, 0);
+  });
+  // Result query: fetchImpl() and the response's json(). Always resolves; success only from a good, correlated response.
+  for (const k of ["fetchImpl()", "json()"]) {
+    shapeRow(`queryAtlasResult ${k}`, s, ["ok", "async-ok"].includes(s.cls) ? "included" : s.cls === "err" ? (k === "json()" ? "MALFORMED_JSON" : "QUERY_FAILED") : "QUERY_FAILED (timeout)", async () => {
+      const ctl = control();
+      const body = { jsonrpc: "2.0", id: Q.auctionId, result: { auctionId: Q.auctionId, solverOperationFrom: Q.solverOperationFrom, result: "included" } };
+      const fetchImpl = k === "fetchImpl()" ? s.make({ json: async () => body }, ctl) : async () => ({ json: s.make(body, ctl) });
+      let r; let rejected = null;
+      try { r = await queryAtlasResult(Q, { fetchImpl, timeoutMs: 60 }); } catch (e) { rejected = e?.name ?? String(e); }
+      return { r, rejected, cls: s.cls, k, stop: () => ctl.runStop() };
+    }, (o) => {
+      assert.equal(o.rejected, null, "queryAtlasResult rejected");
+      if (["ok", "async-ok"].includes(o.cls)) assert.equal(o.r.included, true);
+      else if (o.cls === "err") assert.equal(o.r.code, o.k === "json()" ? REFUSAL.MALFORMED_JSON : REFUSAL.QUERY_FAILED);
+      else assert.deepEqual([o.r.code, o.r.detail], [REFUSAL.QUERY_FAILED, "timeout"]);
+    });
+  }
+}
+export const ADAPTERS = Object.freeze(["headBlock()", "onAuction()", "onRefusal()", "now() at start", "monotonicNow() at start", "now() at run time",
+  "monotonicNow() at run time", "queryAtlasResult fetchImpl()", "queryAtlasResult json()"]);
+export const ADAPTER_ROWS = Object.freeze(adapterRows);
+
+// 9. Clock SEQUENCES. A silent, subscribed socket; checkStale() every CHECK ms of simulated time (the shadow status timer);
+// one clock follows the sequence from X = 30 s on, the other reads the true simulated time. Required:
+//   wall `now`: the sequence cannot change detection at all: STREAM_STALE at exactly BASELINE (the first check > 120 s);
+//   monotonicNow: never later than BASELINE + one CHECK interval; never earlier unless the clock jumped forward (fail closed).
+// BAD_CLOCK is counted iff the sequence has an unreadable or backward reading. Then the replacement socket delivers.
+const B = 1_000_000_000_000; const X = 30_000; const CHECK = 5_000; const THRESHOLD = 120_000;
+const BASELINE = (Math.floor(THRESHOLD / CHECK) + 1) * CHECK; // 125 s
+const inStep = (s) => s >= X && s < X + CHECK; // the one check interval a transient disturbance lasts
+export const TIME_SEQUENCES = Object.freeze([
+  // label, reading(s) -> value (or throws / async), bad (BAD_CLOCK expected), early (monotonic may detect before BASELINE)
+  ["forward (control)", (s) => B + s, false, false],
+  ["equal: paused one check interval", (s) => B + (s < X ? s : inStep(s) ? X - CHECK : s - CHECK), false, false],
+  ["backwards small (1 ms) once", (s) => B + (s < X ? s : s - 1), false, false],
+  // A transient back step that returns over-counts by its size (the clock is re-baselined at the low reading): early = fail closed.
+  ["backwards 1 ms between two reads, then back on time", (s) => B + (s < X ? s : inStep(s) ? X - CHECK - 1 : s), true, true],
+  ["backwards 120 s once (Codex R5 P2)", (s) => B + (s < X ? s : s - 120_000), true, false],
+  ["backwards huge (to ~0) once", (s) => (s < X ? B + s : s - X), true, false],
+  ["jump far forward (+1e9 ms) and stay", (s) => B + (s < X ? s : s + 1e9), false, true],
+  ["jump far forward then back", (s) => B + (inStep(s) ? s + 1e9 : s), true, true],
+  ["alternating back 10 s / forward each check", (s) => B + (s < X ? s : s - (((s - X) / CHECK) % 2 === 0 ? 10_000 : 0)), true, true],
+  ["NaN mid-sequence", (s) => (inStep(s) ? NaN : B + s), true, false],
+  ["throws mid-sequence", (s) => { if (inStep(s)) throw new Error("clock"); return B + s; }, true, false],
+  ["async then() throws mid-sequence", (s) => (inStep(s) ? { async then() { throw new Error("async clock"); } } : B + s), true, false],
+  ["promise rejecting after 15 ms mid-sequence", (s) => (inStep(s) ? rejectIn(15) : B + s), true, false],
+].map(([label, read, bad, early]) => Object.freeze({ label, read, bad, early })));
+export const CLOCKS = Object.freeze(["now", "monotonicNow"]);
+for (const clock of CLOCKS) {
+  for (const q of TIME_SEQUENCES) {
+    const wall = clock === "now";
+    row("time sequence", `${clock}()`, q.label, wall ? `STREAM_STALE at exactly ${BASELINE} ms` : `STREAM_STALE by ${BASELINE + CHECK} ms`, async () => {
+      let s = 0;
+      const h = harness({ staleAfterMs: THRESHOLD, now: () => (wall ? q.read(s) : B + s), monotonicNow: () => (wall ? B + s : q.read(s)) });
+      await h.subscribe();
+      let firstStale = null;
+      for (s = CHECK; s <= 400_000 && firstStale === null; s += CHECK) if (h.c.checkStale().code === REFUSAL.STREAM_STALE) firstStale = s;
+      await tick(30);
+      await waitFor(() => h.W.all.length === 2);
+      const recovered = await stillDelivers(h, 4);
+      const badClock = h.c.stats().refusals.BAD_CLOCK ?? 0; // after recovery: a "then back" step can land on the new ack
+      return { firstStale, badClock, recovered, wall, q, st: h.c.stats(), stop: h.stop };
+    }, (o) => {
+      assert.ok(o.firstStale !== null, "stall never detected");
+      if (o.wall) assert.equal(o.firstStale, BASELINE, "the wall clock changed stall detection");
+      else {
+        assert.ok(o.firstStale <= BASELINE + CHECK, `detected at ${o.firstStale} ms > ${BASELINE + CHECK}`);
+        if (!o.q.early) assert.ok(o.firstStale >= BASELINE, `detected early at ${o.firstStale} ms`);
+      }
+      if (o.q.bad) assert.ok(o.badClock > 0, "a bad / backward reading was not BAD_CLOCK"); else assert.equal(o.badClock, 0);
+      assert.equal(o.recovered, true);
+      assert.equal(o.st.internalErrors, 0);
+    });
+  }
+}
+
+// Codex R5 P2 exactly: the wall clock steps back 120 s right after the subscription is live; checks at 121 / 239 / 241 s.
+// 43aadcf0 returned OK, OK, STREAM_STALE (detected at 241 s); required: STREAM_STALE from 121 s.
+row("time sequence", "now()", "Codex R5 exact: back 120 s after subscribe, checks at 121 / 239 / 241 s", "STREAM_STALE at 121 s", async () => {
+  let back = 0;
+  const h = harness((ctl, sim) => ({ staleAfterMs: 120_000, now: () => sim() - back }));
+  await h.subscribe();
+  back = 120_000;
+  const at = [];
+  for (const dt of [121_000, 118_000, 2_000]) { h.adv(dt); at.push(h.c.checkStale().code ?? "OK"); }
+  return { at, st: h.c.stats(), stop: h.stop };
+}, (o) => { assert.deepEqual(o.at, [REFUSAL.STREAM_STALE, REFUSAL.STREAM_STALE, REFUSAL.STREAM_STALE]); assert.equal(o.st.internalErrors, 0); });
 
 export const SWEEP_ROWS = Object.freeze(rows);
 export const rowByName = (name) => rows.find((r) => r.name === name);

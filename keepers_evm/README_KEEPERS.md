@@ -275,6 +275,13 @@ no solver-operation builder and no submit call (a test scans the source for them
   and reconnect; JSONL / status write failures count in `writeErrors` (+ `lastWriteError`) and a row that would push
   the active JSONL over `maxJsonlBytes` is dropped (`droppedRecords`). A child-process test runs all rows under
   `--unhandled-rejections=strict`. `node keepers_evm/atlas_svr_client.mjs` exits 2 on a bad config.
+- **Round 6 (adapter shapes, clock sequences):** every value an adapter returns (`headBlock`, `now`, `monotonicNow`,
+  `onAuction`, `onRefusal`, `fetchImpl`, `json()`) goes through one `settle()`, which also handles what a thenable's own
+  `then` returns and rejections that arrive later or after `close()`. Stall detection uses monotonic elapsed time only
+  (`monotonicNow`, default `performance.now`; a backward step counts 0 and is `BAD_CLOCK`); the wall clock `now` only
+  stamps frames, and a backward wall step is `BAD_CLOCK` without touching any timer. A test that simulates time must
+  drive `monotonicNow`. Known limit: a rejection the adapter creates and drops itself (for example
+  `Promise.resolve(thenable)` inside it) can still end a strict process; no consumer can attach a handler to it.
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.
 

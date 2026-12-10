@@ -6,6 +6,10 @@
 // Required: a static config error refuses to start with a named error and zero sockets; every runtime input is a named
 // refusal or a counted error and the client keeps running. Each row runs twice: in process (asserting the behaviour) and in
 // a child process under --unhandled-rejections=strict (asserting exit code 0 and that it was still alive at stop()).
+// R6 (Codex REQUEST_CHANGES at 43aadcf0): two generator dimensions crossed with every input of their kind (see section 8 of
+// the cases file for why R5's single-value rows missed them): ADAPTER_SHAPES x ADAPTERS (sync value / throw, promise
+// resolve / reject / reject later / reject after stop() / never settles, thenables incl. an async then()) and
+// TIME_SEQUENCES x CLOCKS (forward, equal, backwards small / large / huge, far forward, NaN / throw / async mid-sequence).
 // Run: node --test keepers_evm/test/unit/oev_p6_atlas_svr_input_sweep.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -14,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { SWEEP_ROWS } from "./atlas_svr_sweep_cases.mjs";
+import { ADAPTERS, ADAPTER_ROWS, ADAPTER_SHAPES, CLOCKS, SWEEP_ROWS, TIME_SEQUENCES } from "./atlas_svr_sweep_cases.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CHILD = path.join(HERE, "atlas_svr_sweep_child.mjs");
@@ -33,6 +37,20 @@ test("R5 sweep table: unique rows covering every external-input group", () => {
     assert.ok(inputs.has(i), `input ${i} missing`);
   }
   console.log(`atlas input sweep: ${SWEEP_ROWS.length} rows, ${groups.size} groups, ${inputs.size} inputs`);
+});
+
+test("R6 generator dimensions: every adapter x every return shape, every clock x every time sequence", () => {
+  const shapes = ADAPTER_SHAPES.map((x) => x.label);
+  for (const k of ["sync value", "sync throw", "promise resolves", "promise rejects", "promise rejects after 15 ms", "promise rejects after stop()",
+    "promise never settles", "thenable: async then() throws (Codex R5 P2)"]) assert.ok(shapes.includes(k), `shape ${k} missing`);
+  const have = new Set(ADAPTER_ROWS);
+  for (const a of ADAPTERS) for (const s of shapes) assert.ok(have.has(`${a} | ${s}`), `row ${a} | ${s} missing`);
+  const names = new Set(SWEEP_ROWS.map((r) => r.name));
+  const seqs = TIME_SEQUENCES.map((q) => q.label);
+  for (const k of ["forward (control)", "equal: paused one check interval", "backwards small (1 ms) once", "backwards 120 s once (Codex R5 P2)",
+    "backwards huge (to ~0) once", "jump far forward (+1e9 ms) and stay", "NaN mid-sequence"]) assert.ok(seqs.includes(k), `sequence ${k} missing`);
+  for (const c of CLOCKS) for (const q of seqs) assert.ok(names.has(`time sequence | ${c}() | ${q}`), `row ${c}() | ${q} missing`);
+  console.log(`atlas R6 dimensions: ${ADAPTERS.length} adapters x ${shapes.length} shapes = ${ADAPTER_ROWS.length} rows; ${CLOCKS.length} clocks x ${seqs.length} sequences`);
 });
 
 test("R5 sweep, in process: every row yields its named refusal / counted error and the client keeps running", async (t) => {
@@ -54,6 +72,18 @@ test("R5 process level: the strict-rejection harness does catch an unhandled rej
   const r = await runChild(["--unhandled-rejections=strict", "--input-type=module", "-e", "Promise.reject(new Error('canary')); await new Promise((r) => setTimeout(r, 20)); console.log('STOPPED');"]);
   assert.notEqual(r.code, 0);
   assert.ok(!r.stdout.includes("STOPPED"));
+});
+
+// The documented limit of "no input can end the process" (settle() in the client): a rejection the adapter creates and
+// drops ITSELF. Both cases below end a strict process with no client involved at all, so no consumer of the value can
+// prevent it: Promise.resolve(thenable) runs the async then() and drops its rejected result inside the adapter, and a native
+// promise whose `constructor` getter throws rejects every Promise.prototype.then call (no handler can be attached).
+test("R6 documented limit: rejections an adapter creates and drops itself end a strict process without any client", async () => {
+  for (const src of ["Promise.resolve({ async then() { throw new Error('dropped by the adapter'); } });",
+    "const p = Promise.reject(new Error('poisoned')); Object.defineProperty(p, 'constructor', { get() { throw new Error('species'); } }); try { Promise.prototype.then.call(p, undefined, () => {}); } catch {}"]) {
+    const r = await runChild(["--unhandled-rejections=strict", "--input-type=module", "-e", `${src} await new Promise((r) => setTimeout(r, 20)); console.log('STOPPED');`]);
+    assert.notEqual(r.code, 0, src);
+  }
 });
 
 test("R5 process level: every row in a child under --unhandled-rejections=strict exits 0 and is alive until stop()", async () => {
