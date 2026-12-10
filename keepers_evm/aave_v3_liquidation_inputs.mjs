@@ -12,8 +12,10 @@
  *           bonus + collateral bitmap) and, concurrently, one callMany per candidate (user config bitmap, eMode,
  *           aToken + variable debt balanceOf on every reserve). No sized value comes from the catalog cache: each
  *           cached field is re-read in this round and compared (AAVE_CATALOG_CHANGED) or used from this round.
- *   SELECT  per candidate the (debt, collateral) pair with the largest oracle-valued bonus - flash fee at the amount
- *           v3.8 would execute (close-factor cap, then MUST_NOT_LEAVE_DUST, within the Pool flash capacity)
+ *   SELECT  per candidate the (debt, collateral) pair and request with the largest oracle-valued net (collateral
+ *           received - actual repayment - flash fee) of what v3.8 EXECUTES for it (aaveV38Executed: close-factor cap,
+ *           collateral limit that can reduce the repayment, protocol fee, dust revert); the Pool flash capacity bounds
+ *           the actual repayment, never the request (exact search: bestAaveV38Request)
  *   PLAN    sizeEvmFlashloanLiquidation(ruleset AAVE_V3_8): lender = the Pool's own flashloan (capacity =
  *           min(virtual balance, aToken totalSupply) of the debt reserve, FLASHLOAN_ENABLED bit 63 on, active, not
  *           paused; fee = FLASHLOAN_PREMIUM_TOTAL); gas rounds UP once over the exact WETH/debt price ratio; the swap is an ORACLE_MARK valuation only
@@ -27,7 +29,7 @@
  * pair with no dust-safe size (MUST_NOT_LEAVE_DUST) or no liquidatable pair refuse that candidate.
  */
 import { SafetyError, defineFn, errText } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
-import { AAVE_RULESET_V3_8, BPS, aaveCloseFactor, aaveLiquidationOutcome, dustSafeDebt, flashFee, sizeEvmFlashloanLiquidation } from "./flashloan_cascade_planner.mjs";
+import { AAVE_RULESET_V3_8, BPS, aaveV38Executed, aaveV38StructuralRequests, flashFee, sizeEvmFlashloanLiquidation } from "./flashloan_cascade_planner.mjs";
 
 export const LIVE_BROADCAST_CAPABLE = false;
 /** aave-dao/aave-v3-origin branch feat/V3.8 @ aedc9dd4, src/contracts/instances/PoolInstance.sol:15; read on chain. */
@@ -198,20 +200,107 @@ export async function readAaveV3SizingInputs({ quorum, chainId, deployment, cata
   return { market, users };
 }
 
+/** Cap on aaveV38Executed evaluations per pair search; exceeding it refuses the candidate (SIZING_SEARCH_BUDGET). */
+export const MAX_PAIR_SEARCH_EVALS = 200_000;
+
 /**
- * The (debt, collateral) pair with the largest oracle-valued net (bonus - Pool flash fee, in base currency) at the
- * amount Aave v3.8 would ACTUALLY execute for it, in the order of LiquidationLogic.sol (feat/V3.8 @ aedc9dd4):
- *   1. close-factor cap maxLiquidatableDebt                            :259-278 (planner aaveCloseFactor, AAVE_V3_8)
- *   2. actualDebtToLiquidate = min(debtToCover, maxLiquidatableDebt)   :280-282
- *   3. _calculateAvailableCollateralToLiquidate (bonus, protocol fee)  :284-297, :583-625
- *   4. MUST_NOT_LEAVE_DUST                                             :299-325
- * debtToCover is the largest amount <= min(cap, flash capacity) that passes 4 (the planner's own dustSafeDebt), so
- * the ranked figure is the one the plan can reach; gas is the same base amount for every pair and does not rank.
- * A pair whose debt reserve cannot be flash-borrowed from the Pool (FLASHLOAN_ENABLED bit 63 off, or no capacity)
- * is not a plan; when every otherwise-liquidatable pair is blocked so, the candidate is refused with that code.
- * Ties -> debt asset, then collateral asset, in reserve-list order. Bonus: the user's eMode bonus when the collateral
- * is on that category's collateral bitmap, else the reserve's (LiquidationLogic.sol:226-238). account:
- * { totalDebtBase, healthFactor } of the same pinned block.
+ * Oracle-valued net (base currency, 1e8) of ONE executed liquidation (an aaveV38Executed result): proceeds rounded
+ * DOWN, every cost rounded UP:
+ *   proceedsBase = floor(collateralReceived * collateralPrice / collateralUnit)
+ *   repayBase    = ceil(actualDebtRepaid * debtPrice / debtUnit)
+ *   flashFeeDebt = ceil(actualDebtRepaid * premium / 1e4)  (FlashLoanLogic.sol:178 percentMulCeil, feat/V3.8)
+ *   flashFeeBase = ceil(flashFeeDebt * debtPrice / debtUnit);   netBase = proceeds - repay - flashFeeBase
+ * The flash loan is the ACTUAL repayment (what LiquidationLogic.sol:445-449 pulls), not the request.
+ */
+export function aaveV38OracleNet(p, e, premiumBps) {
+  const proceedsBase = (e.collateralReceived * p.collateral.price) / p.collateral.unit;
+  const repayBase = ceilDiv(e.actualDebtRepaid * p.debt.price, p.debt.unit);
+  const flashFeeDebt = flashFee(e.actualDebtRepaid, premiumBps);
+  const flashFeeBase = ceilDiv(flashFeeDebt * p.debt.price, p.debt.unit);
+  return { proceedsBase, repayBase, flashFeeDebt, flashFeeBase, bonusBase: proceedsBase - repayBase, netBase: proceedsBase - repayBase - flashFeeBase };
+}
+
+/**
+ * The best request for ONE (debt, collateral) pair: over every request r in 1..cap, maximise aaveV38OracleNet of
+ * aaveV38Executed(p, r) subject to — on step-1 OUTPUTS only — no revert, 1 <= actualDebtRepaid <= capacity and
+ * netBase >= max(1, atLeast). Ties: smaller actualDebtRepaid, then the LARGER request (an identical outcome: the full
+ * seizure region is represented by the cap). Exact, not sampled:
+ *   - the structural requests (aaveV38StructuralRequests: full-seizure start, cap, whole reserve debt, prefix top) are
+ *     evaluated directly;
+ *   - on the dust-safe prefix 1..prefixTop the repayment IS r and every r is feasible. There proceeds depend on r only
+ *     through floor chains that never decrease, and costs never decrease, so within one proceeds level the SMALLEST r is
+ *     best: the scan walks the levels top-down (gallop + bisection to each level's first request). It stops once the
+ *     rigorous linear bound netBase(r) <= r * kNum / kDen (all roundings dropped in the net's favour:
+ *     kNum = debtPrice * ((bonus - 1e4 - premium) * 1e4 - (bonus - 1e4) * protocolFee), kDen = debtUnit * 1e8) falls
+ *     below the incumbent, so no lower r can reach it. kNum <= 0: no prefix request can be positive; the scan is skipped.
+ * -> { best: { request, e, ...aaveV38OracleNet } | null, blocked: null | code, evals }
+ */
+export function bestAaveV38Request(p, { capacity, premiumBps, atLeast = 1n }) {
+  let evals = 0;
+  const ex = (r) => {
+    if (++evals > MAX_PAIR_SEARCH_EVALS) throw refuse("SIZING_SEARCH_BUDGET", `more than ${MAX_PAIR_SEARCH_EVALS} step-1 evaluations for one pair`);
+    return aaveV38Executed(p, r);
+  };
+  const s = aaveV38StructuralRequests(p, capacity);
+  let best = null;
+  let nonReverting = false;
+  let funded = false;
+  const consider = (r) => {
+    const e = ex(r);
+    if (e.reverts !== null) return;
+    nonReverting = true;
+    if (e.actualDebtRepaid < 1n || e.actualDebtRepaid > capacity) return;
+    funded = true;
+    const v = aaveV38OracleNet(p, e, premiumBps);
+    if (v.netBase < 1n) return;
+    if (!best || v.netBase > best.netBase || (v.netBase === best.netBase && (e.actualDebtRepaid < best.e.actualDebtRepaid || (e.actualDebtRepaid === best.e.actualDebtRepaid && r > best.request)))) {
+      best = { request: r, e, ...v };
+    }
+  };
+  for (const r of s.requests) consider(r);
+  const { bonus, protocolFeeBps: pf, price: cPrice, unit: cUnit } = p.collateral;
+  const kNum = p.debt.price * ((bonus - BPS - premiumBps) * BPS - (bonus - BPS) * pf);
+  const kDen = p.debt.unit * BPS * BPS;
+  if (s.prefixTop >= 1n && kNum > 0n) {
+    const level = (r) => (ex(r).collateralReceived * cPrice) / cUnit;
+    let r = s.prefixTop;
+    while (r >= 1n) {
+      const floorNet = [atLeast, best?.netBase ?? 1n, 1n].reduce((a, b) => (a > b ? a : b));
+      if (r * kNum < floorNet * kDen) break;
+      const L = level(r);
+      let good = r;
+      let bad = 0n;
+      for (let step = 1n; ; step *= 2n) {
+        const q = r - step;
+        if (q < 1n) break;
+        if (level(q) === L) good = q;
+        else { bad = q; break; }
+      }
+      while (good - bad > 1n) {
+        const mid = (good + bad) / 2n;
+        if (level(mid) === L) good = mid;
+        else bad = mid;
+      }
+      consider(good);
+      r = good - 1n;
+    }
+  }
+  const blocked = best ? null : !nonReverting && s.prefixTop === 0n ? "MUST_NOT_LEAVE_DUST" : !funded && s.prefixTop === 0n ? "FLASHLOAN_CAPACITY_SHORT" : "ORACLE_NET_NOT_POSITIVE";
+  return { best, blocked, evals };
+}
+
+/**
+ * The (debt, collateral) pair and request with the largest oracle-valued net (aaveV38OracleNet) that Aave v3.8 would
+ * ACTUALLY execute (bestAaveV38Request per pair; every limit — close factor, collateral limit, dust, Pool flash
+ * capacity — is read from aaveV38Executed's outputs, never applied to the request). Gas is the same base amount for
+ * every pair and does not rank. Ties between pairs: smaller actual repayment, then debt asset, then collateral asset
+ * in reserve-list order. A pair whose debt reserve cannot be flash-borrowed from the Pool (FLASHLOAN_ENABLED bit 63
+ * off, or zero capacity) is not a plan; when no pair has a plan the candidate is refused with the first code that
+ * applied, in the order FLASHLOAN_DISABLED, FLASHLOAN_NO_CAPACITY, FLASHLOAN_CAPACITY_SHORT, MUST_NOT_LEAVE_DUST,
+ * ORACLE_NET_NOT_POSITIVE (NO_LIQUIDATABLE_PAIR when no open pair has a bonus above 100 %). Bonus: the user's eMode
+ * bonus when the collateral is on that category's collateral bitmap, else the reserve's (LiquidationLogic.sol:226-238).
+ * account: { totalDebtBase, healthFactor } of the same pinned block. -> { debt, collateral, debtToCover (the request),
+ * actualDebtRepaid, collateralReceived, protocolFee, bonusBase, netBase, closeFactorBps, maxLiquidatableDebt }
  */
 export function selectAaveV3Pair({ market, user, account }) {
   const em = user.eMode === 0n ? null : market.eModes.get(Number(user.eMode)) ?? null;
@@ -239,22 +328,19 @@ export function selectAaveV3Pair({ market, user, account }) {
         debt: { unit: d.r.unit, price: d.r.price, userDebt: d.amount },
         collateral: { unit: c.r.unit, price: c.r.price, userBalance: c.amount, bonus: c.bonus, protocolFeeBps: c.r.cfg.liquidationProtocolFee },
       };
-      const cf = aaveCloseFactor(p);
-      const reach = cf.maxLiquidatableDebt < d.r.flash.capacity ? cf.maxLiquidatableDebt : d.r.flash.capacity;
-      const x = dustSafeDebt(p, cf.maxLiquidatableDebt, reach);
-      if (x === 0n) { blocked.add("MUST_NOT_LEAVE_DUST"); continue; }
-      const o = aaveLiquidationOutcome(p, cf.maxLiquidatableDebt, x);
-      if (o.dustRevert || o.debtToCover === 0n) { blocked.add("MUST_NOT_LEAVE_DUST"); continue; }
-      // proceeds floor, costs ceil: the ranked net is never above what the oracle mark would pay
-      const bonusBase = (o.collateralToLiquidator * c.r.price) / c.r.unit - ceilDiv(o.debtToCover * d.r.price, d.r.unit);
-      const netBase = bonusBase - ceilDiv(flashFee(o.debtToCover, market.premium) * d.r.price, d.r.unit);
-      if (!best || netBase > best.netBase) {
-        best = { debt: d, collateral: c, bonusBase, netBase, debtToCover: x, closeFactorBps: cf.closeFactorBps, maxLiquidatableDebt: cf.maxLiquidatableDebt };
+      const found = bestAaveV38Request(p, { capacity: d.r.flash.capacity, premiumBps: market.premium, atLeast: best?.netBase ?? 1n });
+      const b = found.best;
+      if (!b) { blocked.add(found.blocked); continue; }
+      if (!best || b.netBase > best.netBase || (b.netBase === best.netBase && b.e.actualDebtRepaid < best.actualDebtRepaid)) {
+        best = {
+          debt: d, collateral: c, debtToCover: b.request, actualDebtRepaid: b.e.actualDebtRepaid, collateralReceived: b.e.collateralReceived, protocolFee: b.e.protocolFee,
+          bonusBase: b.bonusBase, netBase: b.netBase, closeFactorBps: b.e.closeFactorBps, maxLiquidatableDebt: b.e.maxLiquidatableDebt,
+        };
       }
     }
   }
   if (!best) {
-    for (const code of ["FLASHLOAN_DISABLED", "FLASHLOAN_NO_CAPACITY", "MUST_NOT_LEAVE_DUST"]) {
+    for (const code of ["FLASHLOAN_DISABLED", "FLASHLOAN_NO_CAPACITY", "FLASHLOAN_CAPACITY_SHORT", "MUST_NOT_LEAVE_DUST", "ORACLE_NET_NOT_POSITIVE"]) {
       if (blocked.has(code)) throw refuse(code, "no (debt, collateral) pair has an executable Pool flash-loan liquidation");
     }
     throw refuse("NO_LIQUIDATABLE_PAIR", "no open (debt, collateral) pair with a bonus above 100%");
@@ -287,7 +373,7 @@ export function planAaveV3Candidate({ market, pair, account, gasPriceWei, eMode 
     ruleset: AAVE_RULESET_V3_8, totalDebtBase: account.totalDebtBase, healthFactorE18: account.healthFactor,
     debt: { decimals: d.r.cfg.decimals, priceBase: d.r.price, userDebt: d.amount },
     collateral: { decimals: c.r.cfg.decimals, priceBase: c.r.price, userBalance: c.amount, liquidationBonusBps: c.bonus, protocolFeeBps: c.r.cfg.liquidationProtocolFee },
-    lenders: [{ id: "AAVE_V3", feeBps: market.premium, capacity: d.r.flash.capacity }],
+    lenders: [{ id: "AAVE_V3", feeBps: market.premium, capacity: d.r.flash.capacity }], seedDebtToCover: [pair.debtToCover],
     pools: [{ kind: "V2", id: "ORACLE_MARK", reserveIn: c.r.unit * d.r.price * ORACLE_MARK_DEPTH, reserveOut: d.r.unit * c.r.price * ORACLE_MARK_DEPTH, feeBps: 0n }],
     debtUnitsPerEth, gasUnits: AAVE_V3_LIQUIDATION_GAS_UNITS, gasPriceWei, gasCostDebt,
   });
@@ -295,7 +381,8 @@ export function planAaveV3Candidate({ market, pair, account, gasPriceWei, eMode 
   return {
     status: "SIZED", profitableAtOracleMark: res.profitable, reason: res.reason, debtAsset: d.r.asset, collateralAsset: c.r.asset, eModeCategory: eMode,
     liquidationBonusBps: c.bonus, liquidationProtocolFeeBps: c.r.cfg.liquidationProtocolFee, closeFactorBps: res.closeFactorBps,
-    maxLiquidatableDebt: res.maxLiquidatableDebt, userDebt: d.amount, userCollateral: c.amount, pairBonusBase: pair.bonusBase, debtUnitsPerEth,
+    maxLiquidatableDebt: res.maxLiquidatableDebt, userDebt: d.amount, userCollateral: c.amount, pairBonusBase: pair.bonusBase, pairNetBase: pair.netBase,
+    pairDebtToCover: pair.debtToCover, pairActualDebtRepaid: pair.actualDebtRepaid, debtUnitsPerEth,
     plan: w && {
       lender: w.lender, flashFeeBps: w.feeBps, debtToCover: w.debtToCover, borrowAmount: w.borrowAmount, collateralSeized: w.collateralSeized,
       protocolFee: w.protocolFee, flashFee: w.flashFee, gasCostDebt: w.gasCostDebt, netProfitDebt: w.netProfitDebt,

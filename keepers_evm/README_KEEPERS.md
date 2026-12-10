@@ -265,17 +265,23 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   and `getAssetsPrices`, eMode bonus + collateral bitmap, and each user's configuration bitmap, eMode and aToken /
   variable-debt balances. No sized value comes from the catalog cache (round 2): each cached field is re-read in the
   pinned round and compared (`AAVE_CATALOG_CHANGED`) or used from that round. It picks the (debt, collateral) pair
-  with the largest oracle-valued bonus minus flash fee at the amount v3.8 would actually execute (close factor: 50 %
-  of the ACCOUNT's total debt when HF > 0.95e18 and both reserve positions are >= $2,000; then MUST_NOT_LEAVE_DUST;
-  within the flash capacity) and runs `sizeEvmFlashloanLiquidation` with the exact `AAVE_V3_8` ruleset, the Pool's own
+  and request with the largest oracle-valued net (collateral received - actual repayment - flash fee) of what v3.8
+  EXECUTES: `aaveV38Executed` (planner) is the one step-1 model (close factor: 50 % of the ACCOUNT's total debt when
+  HF > 0.95e18 and both reserve positions are >= $2,000; the collateral limit, which can REDUCE the repayment below the
+  request; protocol fee; MUST_NOT_LEAVE_DUST), and the flash capacity bounds the ACTUAL repayment, never the request
+  (round 3: a request above the capacity that seizes the whole balance can repay within it). The search is exact
+  (`bestAaveV38Request`; property-tested against a brute-force reference), then `sizeEvmFlashloanLiquidation` runs
+  with the exact `AAVE_V3_8` ruleset (searching requests up to the close-factor cap, seeded with the chooser's), the Pool's own
   flash loan (FLASHLOAN_ENABLED bit 63, active, not paused; capacity = min(virtual balance, aToken totalSupply); fee =
   `FLASHLOAN_PREMIUM_TOTAL`) and an ORACLE_MARK valuation: `candidate.sizing.plan.swapLeg.breakevenOut` is what a real
   swap must return. Costs round up and proceeds down (gas once over the exact WETH / debt price ratio). A shared-read
   failure or disagreement refuses every candidate of that chain with its code (`WETH_PRICE_ZERO` included); a
-  candidate's own refuses only it (`FLASHLOAN_DISABLED`, `FLASHLOAN_NO_CAPACITY`, `MUST_NOT_LEAVE_DUST`, ...).
+  candidate's own refuses only it (`FLASHLOAN_DISABLED`, `FLASHLOAN_NO_CAPACITY`, `FLASHLOAN_CAPACITY_SHORT`,
+  `MUST_NOT_LEAVE_DUST`, `ORACLE_NET_NOT_POSITIVE`, `SIZING_SEARCH_BUDGET`, ...).
 - **Execution plan (W69 PR 3, `aave_v3_liquidation_exec.mjs`, no new env var):** each SIZED candidate becomes one
   sealed `ApexAtomicFlashExecutorV3.executeFlashSteps` call with `FLASH_AAVE`: the Pool's `flashLoanSimple` of the
-  debt asset, step 0 `Pool.liquidationCall` (fixed debtToCover, seized collateral measured), step 1 SwapRouter02
+  debt asset for the sized ACTUAL repayment (`plan.borrowAmount`, never the request), step 0 `Pool.liquidationCall`
+  (fixed debtToCover request, approved as an allowance; seized collateral measured), step 1 SwapRouter02
   `exactInputSingle` back to the debt asset at the live amount; profit token = the debt asset. Aave v3.8 allows the
   nesting (`flashLoanSimple` is `onlyNotReentrant`, `liquidationCall` `nonReentrant`). On the same quorum and pin:
   ONE round quotes the seized collateral on Uniswap V3 QuoterV2 (fee tiers 100 / 500 / 3000 / 10000; the router and

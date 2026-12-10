@@ -115,15 +115,21 @@ export function prefilterAffected({ rows, borrowers, oldAnswer, newAnswer }) {
   return { affected: hits.slice(0, MAX_PREFILTERED), truncated: Math.max(0, hits.length - MAX_PREFILTERED), unreadable: rows.filter((r) => !r.ok).length };
 }
 
-/** One executeFlashSteps for several borrowers sharing `debtAsset`: flash the sum; per borrower liquidate, then swap. */
+/**
+ * One executeFlashSteps for several borrowers sharing `debtAsset`: flash the sum of the sized ACTUAL repayments
+ * (`flashAmount` = plan.borrowAmount, #832 round 3); per borrower liquidationCall(debtToCover request), then swap.
+ */
 export function buildAaveV3BatchCall({ executor, pool, router, debtAsset, items }) {
+  for (const it of items) {
+    if (typeof it.flashAmount !== "bigint" || it.flashAmount <= 0n || it.flashAmount > it.debtToCover) throw refuse("FLASH_AMOUNT_INVALID", "each item's flashAmount must be its actual repayment, 0 < flashAmount <= debtToCover");
+  }
   const steps = items.flatMap((it) => {
     const same = it.collateralAsset === debtAsset;
     const liq = STEP_BUILDERS.raw({ target: pool, tokenIn: debtAsset, tokenOut: same ? undefined : it.collateralAsset, mode: MODE_CALL, amountIn: it.debtToCover,
       callData: encodeFunctionCall(LIQUIDATION_CALL_SIG, [it.collateralAsset, debtAsset, it.borrower, it.debtToCover, false]) });
     return same ? [liq] : [liq, STEP_BUILDERS.uniV3ExactInputSingle({ router, tokenIn: it.collateralAsset, tokenOut: debtAsset, fee: it.feeTier, recipient: executor })];
   });
-  return bindV3Call("FLASH_STEPS", { flashKind: FLASH_KIND.AAVE, provider: pool, loanToken: debtAsset, amount: items.reduce((s, it) => s + it.debtToCover, 0n), steps, profitToken: debtAsset, minProfit: 1n });
+  return bindV3Call("FLASH_STEPS", { flashKind: FLASH_KIND.AAVE, provider: pool, loanToken: debtAsset, amount: items.reduce((s, it) => s + it.flashAmount, 0n), steps, profitToken: debtAsset, minProfit: 1n });
 }
 
 async function storageWord(quorum, address, slot) {
@@ -240,9 +246,9 @@ export function createOevOpportunityEvaluator({ executors = new Map(), settings,
         Object.assign(out.borrowers[c.idx], { execution: r.status, ...(r.error ? { executionError: r.error } : {}) });
         if (typeof r.netProfitWei !== "bigint") return;
         const z = c.sizing;
-        const item = { borrower: c.borrower, collateralAsset: z.collateralAsset, debtToCover: z.plan.debtToCover, feeTier: r.quote.feeTier ?? undefined };
+        const item = { borrower: c.borrower, collateralAsset: z.collateralAsset, debtToCover: z.plan.debtToCover, flashAmount: z.plan.borrowAmount, feeTier: r.quote.feeTier ?? undefined };
         const data = buildAaveV3LiquidationCall({ executor, pool: deployment.pool, router, debtAsset: z.debtAsset, ...item, debtUnitsPerEth: z.debtUnitsPerEth, minNetProfitWei: settings.minNetProfitWei }).data;
-        singles.push({ kind: "SINGLE", borrowers: [c.borrower], debtAsset: z.debtAsset, collateralAssets: [z.collateralAsset], debtToCover: item.debtToCover, expectedNetBeforeBidWei: r.netProfitWei,
+        singles.push({ kind: "SINGLE", borrowers: [c.borrower], debtAsset: z.debtAsset, collateralAssets: [z.collateralAsset], debtToCover: item.debtToCover, flashAmount: item.flashAmount, expectedNetBeforeBidWei: r.netProfitWei,
           profitWei: r.profitWei, simulatedProfitDebt: r.simulatedProfit, gasUnits: r.gasUnits, gasCostWei: r.gasCostWei, calldataHash: hashHex(data), item, debtUnitsPerEth: z.debtUnitsPerEth });
       });
       const t3 = clock();
@@ -257,7 +263,7 @@ export function createOevOpportunityEvaluator({ executors = new Map(), settings,
           const r = await simulate(qx, { executor, operator, binding });
           const gasUnits = (r.gasEstimate * GAS_HEADROOM_BPS) / BPS;
           const profitWei = debtUnitsToWei(r.actual, top[0].debtUnitsPerEth);
-          const opt = { kind: "BATCH", borrowers: rec.borrowers, debtAsset, collateralAssets: top.map((s) => s.item.collateralAsset), debtToCover: top.reduce((a, s) => a + s.debtToCover, 0n),
+          const opt = { kind: "BATCH", borrowers: rec.borrowers, debtAsset, collateralAssets: top.map((s) => s.item.collateralAsset), debtToCover: top.reduce((a, s) => a + s.debtToCover, 0n), flashAmount: top.reduce((a, s) => a + s.flashAmount, 0n),
             expectedNetBeforeBidWei: profitWei - gasUnits * head.baseFeePerGas, profitWei, simulatedProfitDebt: r.actual, gasUnits, gasCostWei: gasUnits * head.baseFeePerGas, calldataHash: hashHex(binding.data) };
           const better = opt.expectedNetBeforeBidWei > top[0].expectedNetBeforeBidWei;
           out.batches.push({ ...rec, status: better ? "KEPT" : "NOT_BETTER_THAN_SINGLE", expectedNetBeforeBidWei: opt.expectedNetBeforeBidWei });
