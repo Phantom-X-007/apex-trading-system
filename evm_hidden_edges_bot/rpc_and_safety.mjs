@@ -650,40 +650,79 @@ export function retryAfterMs(v, nowMs) {
 }
 
 /**
- * #876 round 3: the wall-clock backoff budget of one read on one provider. A budget `{ ms }` becomes ONE deadline,
- * fixed when the provider's first request starts (startDeadline) and never reset: every retry, every wait and every
- * later URL of that provider reads the same deadline, so none can START after it (a fallback URL never gets a fresh
- * budget). Time is the clock of the client that started it, never earlier than the nominal end of the last wait.
- * A pinned read gets PINNED_READ_BACKOFF_MAX_MS per provider (the documented "under 20 s per read" of the backoff).
+ * #876 round 4: the deadline scope of one read on ONE provider. Rounds 2 and 3 checked a shared budget object at the
+ * call sites that were handed it; a request issued without it (a fallback URL's chain-id check and its retry) was
+ * unbounded, and one issued with another provider's object (the merged client's explicit budget) was cut short by that
+ * provider's clock. Now:
+ * - a scope belongs to exactly one provider (rpcProviderKey of its URLs) and one read; the gate refuses a scope of
+ *   another provider (RPC_SCOPE_PROVIDER_MISMATCH), so no budget can be shared across independent providers;
+ * - `ms` (a caller's rateLimitBudget.ms, PINNED_READ_BACKOFF_MAX_MS for a pinned read, or null: no deadline) becomes a
+ *   deadline when the provider's first request of the read starts, and is never reset: every URL, chain-id check,
+ *   retry, wait and log page of that provider in that read uses the same deadline;
+ * - every HTTP request of makeRpc starts in requestGate (its only fetch), which refuses to start one past the deadline:
+ *   RPC_RATE_LIMITED, budget-exhausted, no answer (never a disagreement).
+ * A caller's `{ ms }` is a spec only: it is read, never written, so each provider of each read gets the full budget.
+ * Time is the clock of the client that started the scope, never earlier than the nominal end of the last wait.
  */
 export const PINNED_READ_BACKOFF_MAX_MS = 20_000;
-function startDeadline(b, now) {
-  if (b.deadlineAt === undefined) {
-    b.clock = now;
-    b.at = now();
-    b.deadlineAt = b.at + b.ms;
+let scopeSeq = 0;
+class DeadlineScope {
+  constructor(ms, provider) {
+    this.id = ++scopeSeq;
+    this.ms = ms;
+    this.provider = provider;
+    this.deadlineAt = undefined; // fixed by the first request (scopeStart)
   }
-  return b;
 }
-function deadlineNow(b) {
-  b.at = Math.max(b.at, b.clock());
-  return b.at;
+/** A new deadline scope for one read on `provider`: `ms` (finite, >= 0) or null for no deadline. */
+export function deadlineScope(ms, provider) {
+  if (ms !== null && !(Number.isFinite(ms) && ms >= 0)) throw new SafetyError("INVALID_INPUT", "a deadline must be a finite ms >= 0 or null");
+  if (typeof provider !== "string" || !provider) throw new SafetyError("INVALID_INPUT", "a deadline scope names its provider");
+  return new DeadlineScope(ms, provider);
 }
-/** True once a started deadline has passed: no request and no wait may start. */
-function deadlinePassed(b) {
-  return Boolean(b) && b.deadlineAt !== undefined && deadlineNow(b) > b.deadlineAt;
+function budgetMs(rateLimitBudget) {
+  if (rateLimitBudget == null) return null;
+  if (!(typeof rateLimitBudget === "object" && Number.isFinite(rateLimitBudget.ms) && rateLimitBudget.ms >= 0)) throw new SafetyError("INVALID_INPUT", "rateLimitBudget must be { ms }");
+  return rateLimitBudget.ms;
 }
-async function deadlineSleep(b, sleepImpl, ms) {
-  const from = b === null ? 0 : deadlineNow(b);
+function scopeStart(s, clock) {
+  if (s.deadlineAt === undefined) {
+    s.clock = clock;
+    s.at = clock();
+    s.deadlineAt = s.ms === null ? Infinity : s.at + s.ms;
+  }
+}
+function scopeNow(s) {
+  s.at = Math.max(s.at, s.clock());
+  return s.at;
+}
+/** True when `ms` more (a wait) still ends by the scope's deadline. */
+const scopeFits = (s, ms) => scopeNow(s) + ms <= s.deadlineAt;
+async function scopeSleep(s, sleepImpl, ms) {
+  const from = scopeNow(s);
   await sleepImpl(ms);
-  if (b !== null) b.at = Math.max(b.clock(), from + ms); // a wait counts at least its nominal length
+  s.at = Math.max(s.clock(), from + ms); // a wait counts at least its nominal length
 }
-/** The provider's read gave no answer because its backoff deadline was spent (no request was sent). */
-function budgetExhausted(redacted, b, why = "") {
+/** The provider's read gave no answer because its deadline was spent (no request was started). */
+function budgetExhausted(redacted, s, why = "") {
   return Object.assign(
-    new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED: the provider's ${b.ms} ms backoff deadline is spent${why}; no answer)`, { network: true }),
+    new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED: the provider's ${s.ms} ms backoff deadline is spent${why}; no answer)`, { network: true }),
     { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true, budgetExhausted: true },
   );
+}
+/**
+ * #876 round 4: THE gate of every outgoing HTTP request of a makeRpc client (data reads, chain-id checks, transport
+ * retries, 429 retries, log pages). It starts the scope's deadline on its first request, refuses a scope of another
+ * provider, refuses to start a request past the deadline (budget-exhausted no-answer), and reports each start to
+ * `onRequestStart({ provider, url, method, t, deadlineAt, scope })` (deadlineAt null: no deadline).
+ */
+function requestGate(scope, { provider, redacted, clock, method, onRequestStart, why }) {
+  if (!(scope instanceof DeadlineScope)) throw new SafetyError("INVALID_INPUT", "every request needs a deadline scope");
+  if (scope.provider !== provider) throw new SafetyError("RPC_SCOPE_PROVIDER_MISMATCH", `${redacted}: a deadline scope of ${scope.provider} is never used for ${provider}`);
+  scopeStart(scope, clock);
+  const t = scopeNow(scope);
+  if (t > scope.deadlineAt) throw budgetExhausted(redacted, scope, why());
+  onRequestStart?.({ provider, url: redacted, method, t, deadlineAt: scope.deadlineAt === Infinity ? null : scope.deadlineAt, scope: scope.id });
 }
 
 /**
@@ -694,10 +733,11 @@ function budgetExhausted(redacted, b, why = "") {
  * 7 of 8 rounds SCAN_QUORUM_UNMET). When Retry-After asks for longer than the cap, or the budget is spent, the read
  * fails with RPC_RATE_LIMITED: that endpoint gives no answer this round. Any other 429 is retried as before.
  * Head-read backoff (#876 follow-up): call(method, params, { rateLimitBudget }) gives any read, pinned or not, the
- * same backoff under a wall-clock budget `{ ms }` (round 3: one deadline, fixed when the first request starts and kept
- * by every retry and every later URL of the provider that is handed the same object; see startDeadline). A request
- * never starts past it, and a wait (or a Retry-After) that would end past it gives up at once: RPC_RATE_LIMITED.
+ * same backoff under a wall-clock budget `{ ms }` (round 4: one deadline scope per provider per read, see
+ * DeadlineScope; makeFailoverRpc hands its URLs the provider's scope as { deadlineScope }). No request starts past the
+ * deadline (requestGate), and a wait (or a Retry-After) that would end past it gives up at once: RPC_RATE_LIMITED.
  * openScanQuorum uses it for the unpinned head read. A pinned read without one gets PINNED_READ_BACKOFF_MAX_MS.
+ * `onRequestStart` (tests, telemetry) is called at every request start; see requestGate.
  * On any other 4xx, the JSON-RPC error body is read under a 64 KiB cap and kept as `rpcError`. That reply is final and
  * never re-sent. publicnode's 403 "Archive requests require a personal token" is tagged ARCHIVE_UNAVAILABLE: this URL
  * cannot serve that range, which is no answer, not an outage.
@@ -705,9 +745,11 @@ function budgetExhausted(redacted, b, why = "") {
 export function makeRpc(url, {
   fetchImpl = globalThis.fetch, timeoutMs = 8000, retries = 1, retryDelayMs = 150, maxResponseBytes = null, maxLogRange,
   rateLimitRetries = 6, rateLimitBaseMs = 500, rateLimitMaxDelayMs = 8_000, sleepImpl = sleep, random = Math.random, now = Date.now,
+  onRequestStart = null,
 } = {}) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) throw new SafetyError("RPC_URL_INVALID", "RPC URL must be http(s)");
   if (typeof fetchImpl !== "function") throw new SafetyError("RPC_NO_FETCH", "no fetch implementation");
+  if (onRequestStart !== null && typeof onRequestStart !== "function") throw new SafetyError("INVALID_INPUT", "onRequestStart must be a function");
   if (maxResponseBytes !== null && !(Number.isSafeInteger(maxResponseBytes) && maxResponseBytes > 0)) {
     throw new SafetyError("INVALID_INPUT", "maxResponseBytes must be null or a positive safe integer");
   }
@@ -716,6 +758,7 @@ export function makeRpc(url, {
   reqInt("rateLimitRetries", rateLimitRetries, { min: 0, max: 10 });
   const target = url.split("#")[0]; // the "#maxLogRange" fragment is configuration, never sent
   const redacted = redactUrl(url);
+  const providerKey = rpcProviderKey(url) ?? redacted; // the same key makeFailoverRpc groups this URL under
   let nextId = 1;
   let learned = null; // a smaller log page this endpoint proved it needs (kept only after such a page was answered)
   async function httpError(res) {
@@ -734,31 +777,34 @@ export function makeRpc(url, {
     const e = Object.assign(new RpcTransportError(`RPC HTTP ${status} from ${redacted}${why}`, { network: !res || status >= 500 || status === 429 }), { httpStatus: status });
     return rpcError ? Object.assign(e, { rpcError, final: true }, archive ? { code: "ARCHIVE_UNAVAILABLE" } : {}) : e;
   }
-  async function post(body, backoff) {
+  /** The ONLY place this client calls fetch: every request starts in requestGate under its provider's scope. */
+  function send(scope, body, why) {
+    requestGate(scope, { provider: providerKey, redacted, clock: now, method: body.method, onRequestStart, why });
+    return fetchImpl(target, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+  /** One JSON-RPC request under `scope` (DeadlineScope); `backoff`: HTTP 429 is waited out and asked again. */
+  async function post(body, scope, backoff) {
     let last;
     let limited = 0;
-    // round 3: a budget `{ ms }` is ONE wall-clock deadline for this provider's read, fixed when its first request
-    // starts and shared by every retry, every wait and every URL of the provider (makeFailoverRpc passes the same object
-    // on). Nothing starts past it: not a request, not a wait (a wait must also END by it)
-    const budget = backoff && typeof backoff === "object" ? startDeadline(backoff, now) : null;
+    const why = () => (limited ? ` after ${limited} backoff retries` : last ? ` (${errText(last, 80)})` : "");
     for (let attempt = 0; attempt <= retries; attempt++) {
-      if (budget !== null && deadlinePassed(budget)) throw budgetExhausted(redacted, budget, limited ? ` after ${limited} backoff retries` : last ? ` (${errText(last, 80)})` : "");
       try {
-        const res = await fetchImpl(target, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(timeoutMs),
-        });
+        const res = await send(scope, body, why);
         if (res?.status === 429 && backoff) {
           res.body?.cancel?.()?.catch?.(() => {});
           const expo = rateLimitBaseMs * 2 ** limited;
           const wait = Math.max(retryAfterMs(res.headers?.get?.("retry-after"), now()) ?? 0, Math.min(rateLimitMaxDelayMs, expo / 2 + random() * (expo / 2)));
-          if (limited < rateLimitRetries && wait <= rateLimitMaxDelayMs && (budget === null || deadlineNow(budget) + wait <= budget.deadlineAt)) {
+          // a wait must also END by the deadline
+          if (limited < rateLimitRetries && wait <= rateLimitMaxDelayMs && scopeFits(scope, wait)) {
             limited++;
             attempt--; // a rate limit spends the backoff budget, not the transport retries
-            await deadlineSleep(budget, sleepImpl, wait);
-            continue; // (the deadline is read again before the next request)
+            await scopeSleep(scope, sleepImpl, wait);
+            continue; // (the gate reads the deadline again before the next request)
           }
           throw Object.assign(new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED after ${limited} backoff retries)`, { network: true }), { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true });
         }
@@ -771,19 +817,20 @@ export function makeRpc(url, {
           throw new RpcTransportError(`RPC non-JSON response from ${redacted}`, { network: true });
         }
       } catch (e) {
-        if ((e instanceof SafetyError && e.code === "RPC_RESPONSE_TOO_LARGE") || e?.final) throw e; // an answer: never re-read
+        // an answer (never re-read), a spent deadline, or a gate refusal: thrown as is
+        if ((e instanceof SafetyError && (e.code === "RPC_RESPONSE_TOO_LARGE" || e.code === "RPC_SCOPE_PROVIDER_MISMATCH" || e.code === "INVALID_INPUT")) || e?.final) throw e;
         last = e instanceof RpcTransportError ? e : new RpcTransportError(`RPC request to ${redacted} failed: ${errText(e, 120)}`, { network: true });
         if (attempt < retries) {
-          if (budget !== null && deadlineNow(budget) + retryDelayMs > budget.deadlineAt) throw budgetExhausted(redacted, budget, ` (${errText(last, 80)})`);
-          await deadlineSleep(budget, sleepImpl, retryDelayMs);
+          if (!scopeFits(scope, retryDelayMs)) throw budgetExhausted(redacted, scope, ` (${errText(last, 80)})`);
+          await scopeSleep(scope, sleepImpl, retryDelayMs);
         }
       }
     }
     throw last;
   }
-  async function rpcCall(method, params, backoff) {
+  async function rpcCall(method, params, scope, backoff) {
     const id = nextId++;
-    const { out, bytes } = await post({ jsonrpc: "2.0", id, method, params }, backoff);
+    const { out, bytes } = await post({ jsonrpc: "2.0", id, method, params }, scope, backoff);
     if (!out || typeof out !== "object" || Array.isArray(out)) throw new RpcTransportError(`RPC malformed response from ${redacted}`);
     if (out.id !== id) throw new RpcTransportError(`RPC response id mismatch from ${redacted}`);
     if (out.error) throw new RpcAnswerError(out.error.message || "rpc error", out.error.code, out.error.data);
@@ -796,7 +843,7 @@ export function makeRpc(url, {
   // down to MIN_LOG_PAGE_BLOCKS; a refusal at that size is LOG_RANGE_REFUSED (no answer from this URL; the
   // failover client then asks the next URL, round 2). Bounds: at most MAX_LOG_PAGES pages (more is RPC_LOG_PAGES_EXCEEDED, a range limit, so the caller halves its span); with maxResponseBytes, all
   // pages together must fit that one-reply cap (RPC_RESPONSE_TOO_LARGE).
-  async function getLogsPaged(f, params) {
+  async function getLogsPaged(f, params, scope) {
     const from = BigInt(f.fromBlock);
     const to = BigInt(f.toBlock);
     const size = learned ?? logRange;
@@ -810,7 +857,7 @@ export function makeRpc(url, {
       const b = to - a + 1n > page ? a + page - 1n : to;
       let r;
       try {
-        r = await rpcCall("eth_getLogs", [{ ...f, fromBlock: toQuantity(a), toBlock: toQuantity(b) }, ...params.slice(1)], true);
+        r = await rpcCall("eth_getLogs", [{ ...f, fromBlock: toQuantity(a), toBlock: toQuantity(b) }, ...params.slice(1)], scope, true);
       } catch (e) {
         if (!isLogRangeLimitError(e) || e.code === "RPC_RESPONSE_TOO_LARGE") throw e;
         if (b - a + 1n <= BigInt(MIN_LOG_PAGE_BLOCKS)) throw new SafetyError("LOG_RANGE_REFUSED", `${redacted} refuses eth_getLogs over ${b - a + 1n} blocks (${errText(e, 80)})`);
@@ -829,15 +876,22 @@ export function makeRpc(url, {
     }
     return logs;
   }
-  async function call(method, params = [], { rateLimitBudget = null } = {}) {
+  /**
+   * One read. Its deadline scope: `deadlineScope` (makeFailoverRpc: the scope of this URL's provider for this read,
+   * shared by that provider's URLs only), else a new scope of this provider from `rateLimitBudget` (`{ ms }`, read,
+   * never written), else PINNED_READ_BACKOFF_MAX_MS for a pinned read, else no deadline. With a deadline, 429 is backed
+   * off under it; eth_getLogs pages are always backed off.
+   */
+  async function call(method, params = [], { rateLimitBudget = null, deadlineScope: given = null } = {}) {
     assertReadOnlyMethod(method); // BEFORE any network I/O: a send method can never reach the wire
-    if (rateLimitBudget !== null && !(rateLimitBudget && typeof rateLimitBudget === "object" && Number.isFinite(rateLimitBudget.ms))) throw new SafetyError("INVALID_INPUT", "rateLimitBudget must be { ms }");
+    const ms = budgetMs(rateLimitBudget);
+    if (given !== null && !(given instanceof DeadlineScope && given.provider === providerKey)) throw new SafetyError("RPC_SCOPE_PROVIDER_MISMATCH", `${redacted}: deadlineScope must be a scope of ${providerKey}`);
+    const scope = given ?? deadlineScope(ms ?? (isPinnedRead(method, params) ? PINNED_READ_BACKOFF_MAX_MS : null), providerKey);
     const f = method === "eth_getLogs" && Array.isArray(params) ? params[0] : null;
-    if (f && typeof f === "object" && BLOCK_NUMBER_RE.test(f.fromBlock) && BLOCK_NUMBER_RE.test(f.toBlock) && BigInt(f.fromBlock) <= BigInt(f.toBlock)) return getLogsPaged(f, params);
-    // round 3: a pinned read without a caller's budget gets its own deadline of PINNED_READ_BACKOFF_MAX_MS
-    return (await rpcCall(method, params, rateLimitBudget ?? (isPinnedRead(method, params) ? { ms: PINNED_READ_BACKOFF_MAX_MS } : false))).result;
+    if (f && typeof f === "object" && BLOCK_NUMBER_RE.test(f.fromBlock) && BLOCK_NUMBER_RE.test(f.toBlock) && BigInt(f.fromBlock) <= BigInt(f.toBlock)) return getLogsPaged(f, params, scope);
+    return (await rpcCall(method, params, scope, scope.ms !== null)).result;
   }
-  return { call, url: undefined, redacted };
+  return { call, url: undefined, redacted, provider: providerKey };
 }
 
 const HEX_ANY_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
@@ -893,9 +947,10 @@ export function isPinnedRead(method, params) {
  * a mispointed RPC); one that has not answered yet (down) is asked again on its next use.
  * W69: `providers` = one such failover client per DISTINCT provider (rpcProviderKey: one per registrable domain) over
  * that provider's own URLs, for the armed scan quorum (openScanQuorum). Each keeps its own rotation; none notifies.
- * #876 round 3: a read's 429 backoff deadline (a caller's rateLimitBudget, or PINNED_READ_BACKOFF_MAX_MS for a pinned
- * read) is ONE per provider, handed to each of its URLs in turn; once it has passed, a later URL is not asked at all
- * (RPC_RATE_LIMITED, budget-exhausted: no answer, never a disagreement).
+ * #876 rounds 3-4: a read's 429 backoff deadline (a caller's rateLimitBudget, or PINNED_READ_BACKOFF_MAX_MS for a
+ * pinned read) is ONE DeadlineScope per provider, handed to each of its URLs in turn (chain-id checks included), and a
+ * fresh one for every other provider; once it has passed, the gate starts no request of that provider (RPC_RATE_LIMITED,
+ * budget-exhausted: no answer, never a disagreement), and an independent provider still gets its own full budget.
  */
 export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now = () => Date.now(), primaryRetryMs = 60_000, clientFactory = makeRpc, ...opts } = {}) {
   const list = [...new Set((urls || []).map((u) => String(u || "").trim()).filter(Boolean))];
@@ -906,9 +961,10 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
   const failures = new Array(list.length).fill(0);
   const providerOf = list.map((u, i) => rpcProviderKey(u) ?? clients[i].redacted);
 
-  async function verifyChain(i) {
+  /** The chain-id check of URL i, under the read's scope of i's provider (round 4: it and its retries are gated too). */
+  async function verifyChain(i, scope) {
     if (verified[i] || banned[i]) return !banned[i];
-    const got = quantityToBig(await clients[i].call("eth_chainId", []), "chainId");
+    const got = quantityToBig(await (scope === null ? clients[i].call("eth_chainId", []) : clients[i].call("eth_chainId", [], { deadlineScope: scope })), "chainId");
     if (got !== BigInt(expectChainId)) {
       banned[i] = true;
       throw new SafetyError("RPC_WRONG_CHAIN", `${clients[i].redacted} answers chain ${got}, expected ${expectChainId}`);
@@ -924,30 +980,26 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     const pinned = isPinnedRead(method, params);
     let providerAnswer = null; // a pinned read's first provider error in an HTTP 200 (rethrown as is if no endpoint answers)
     let rateLimited = 0; // endpoints that gave RPC_RATE_LIMITED (429 past the backoff budget)
-    // round 3: ONE deadline per provider for this read, shared by all of that provider's URLs: the caller's budget, or
-    // for a pinned read PINNED_READ_BACKOFF_MAX_MS per provider (started by the provider's first request)
-    const deadlines = new Map();
-    const optsFor = (i) => {
-      if (callOpts?.rateLimitBudget) return callOpts;
-      if (!pinned) return callOpts;
+    // round 4: ONE deadline scope per PROVIDER for this read, shared by that provider's URLs only (chain-id checks,
+    // retries and pages included): the caller's budget `{ ms }` is applied to each provider afresh (never shared across
+    // providers, never written), else PINNED_READ_BACKOFF_MAX_MS for a pinned read, else no deadline (no scope passed)
+    const ms = budgetMs(callOpts?.rateLimitBudget) ?? (pinned ? PINNED_READ_BACKOFF_MAX_MS : null);
+    const scopes = new Map();
+    const scopeFor = (i) => {
+      if (ms === null) return null;
       const key = providerOf[i];
-      if (!deadlines.has(key)) deadlines.set(key, { ms: PINNED_READ_BACKOFF_MAX_MS });
-      return { ...callOpts, rateLimitBudget: deadlines.get(key) };
+      if (!scopes.has(key)) scopes.set(key, deadlineScope(ms, key));
+      return scopes.get(key);
     };
     for (let step = 0; step < idxs.length; step++) {
       const k = (st.pos + step) % idxs.length;
       const i = idxs[k];
       if (banned[i]) continue;
-      const opts1 = optsFor(i);
-      if (deadlinePassed(opts1?.rateLimitBudget)) {
-        // a later URL of a provider whose deadline is spent: not asked at all (no chain-id check, no read)
-        lastErr = budgetExhausted(clients[i].redacted, opts1.rateLimitBudget, " before this URL was asked");
-        rateLimited++;
-        continue;
-      }
+      const scope = scopeFor(i);
       try {
-        await verifyChain(i);
-        const out = opts1 === undefined ? await clients[i].call(method, params) : await clients[i].call(method, params, opts1);
+        // a URL of a provider whose deadline is spent is refused by the gate before its chain-id check or read starts
+        await verifyChain(i, scope);
+        const out = scope === null ? (callOpts === undefined ? await clients[i].call(method, params) : await clients[i].call(method, params, callOpts)) : await clients[i].call(method, params, { deadlineScope: scope });
         if (k !== st.pos) {
           if (notify) onSwitch(clients[idxs[st.pos]].redacted, clients[i].redacted);
           st.pos = k;

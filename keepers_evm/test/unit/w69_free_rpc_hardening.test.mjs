@@ -642,3 +642,202 @@ describe("W69 free RPC round 3 (Codex REQUEST_CHANGES at 155cca1d): one deadline
     assert.ok(opened > 10 && unmet > 10, `both outcomes exercised: opened ${opened}, unmet ${unmet}`);
   });
 });
+
+describe("W69 free RPC round 4 (Codex REQUEST_CHANGES at 8df632b1): every request through one per-provider deadline gate", () => {
+  const isHead = (req) => req.method === "eth_getBlockByNumber" && req.params[0] === "latest";
+  const PIN = toQuantity(HEAD);
+  const urlOf = (i, j, frag = "") => `https://u${j + 1}.p${i}prov.io/k${frag}`; // provider i (its own domain), URL j
+  /**
+   * `provs[i]` URLs for provider i, each its own registrable domain, on one virtual clock. `reply(req, i, j, t)` gives
+   * null (answer) or { ms, status = 429, retryAfter }: a failure that takes `ms` to arrive. Every request that reaches
+   * fetch is recorded (`starts`), and so is every request start the client's gate reports (`gated`).
+   */
+  function rig({ provs, retries = 0, reply, frag = () => "" }) {
+    let t = 0;
+    const clock = () => t;
+    const fixtures = provs.flatMap((n, i) => Array.from({ length: n }, (_, j) => Object.assign(provider("alpha", { url: urlOf(i, j, frag(i, j)) }), { pi: i, uj: j })));
+    const inner = fetchOver(fixtures);
+    const starts = [];
+    const gated = [];
+    const waits = [];
+    const fetchImpl = async (u, init) => {
+      const req = JSON.parse(init.body);
+      const f = fixtures.find((x) => new URL(x.url).host === new URL(u).host);
+      starts.push({ p: f.pi, u: f.uj, method: req.method, head: isHead(req), t });
+      const r = reply(req, f.pi, f.uj, t);
+      if (r) {
+        t += r.ms;
+        const body = JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32011, message: "request limit reached" } });
+        return new Response(body, { status: r.status ?? 429, headers: r.retryAfter === undefined ? {} : { "retry-after": String(r.retryAfter) } });
+      }
+      if (req.method === "eth_getBalance") return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x0" }), { status: 200 });
+      return inner(u, init);
+    };
+    const sleepImpl = async (ms) => void (waits.push(ms), (t += ms));
+    const opts = { fetchImpl, retries, random: () => 0.5, sleepImpl, onRequestStart: (s) => gated.push(s), clientFactory: (u, o) => makeRpc(u, { ...o, now: clock }) };
+    return { rpc: A.aaveV3Rpc(fixtures.map((f) => f.url), CHAIN, opts), clock, starts, gated, waits };
+  }
+  const settle = (p) => p.then((v) => ({ v }), (e) => ({ e }));
+
+  it("Codex fixture (a): a fallback URL's chain-id retry never starts past the provider's deadline (head 10 s, pinned 20 s); controls answer", async () => {
+    // provider 0: URL 1 answers its read with two slow 429s (the second asks Retry-After 1 s, past the deadline), so URL 2
+    // becomes eligible just inside the deadline; its first chain-id check takes `chainMs` and answers HTTP 503
+    const run = async ({ slowMs, chainMs, pinned }) => {
+      const r = rig({
+        provs: [2, 1], retries: 1, reply: (req, i, j) => {
+          if (i !== 0) return null;
+          if (j === 0 && (pinned ? req.method === "eth_getBalance" : isHead(req))) return { ms: slowMs, retryAfter: r.starts.filter((s) => s.p === 0 && s.u === 0 && s.method === req.method).length === 2 ? 1 : undefined };
+          if (j === 1 && req.method === "eth_chainId" && r.starts.filter((s) => s.p === 0 && s.u === 1 && s.method === "eth_chainId").length === 1) return { ms: chainMs, status: 503 };
+          return null;
+        },
+      });
+      const out = pinned ? await settle(r.rpc.providers[0].call("eth_getBalance", [addr(1), PIN])) : await settle(openScanQuorum(r.rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS: 30, clock: r.clock }));
+      return { ...out, r, deadline: pinned ? S.PINNED_READ_BACKOFF_MAX_MS : S.SCAN_HEAD_BACKOFF_MAX_MS };
+    };
+    for (const pinned of [false, true]) {
+      // head: 4.5 s + 375 ms + 4.5 s = 9.375 s; pinned: 9.375 s + 375 ms + 9.375 s = 19.125 s. The 503 arrives 1 s later
+      const slow = await run({ slowMs: pinned ? 9_375 : 4_500, chainMs: 1_000, pinned });
+      const p0 = slow.r.starts.filter((s) => s.p === 0);
+      const secondary = p0.filter((s) => s.u === 1).map((s) => `${s.method}@${s.t}`);
+      assert.deepEqual(secondary, [`eth_chainId@${pinned ? 19_125 : 9_375}`], `${pinned ? "pinned" : "head"}: one chain-id check inside the deadline, no retry past it (${secondary})`);
+      assert.ok(p0.every((s) => s.t <= slow.deadline), `${pinned ? "pinned" : "head"}: provider 0 starts ${p0.map((s) => s.t)}`);
+      if (pinned) {
+        assert.equal(slow.e?.code, "RPC_ALL_ENDPOINTS_FAILED");
+        assert.equal(slow.e.rateLimited, true, "named: RPC_RATE_LIMITED on every URL of the provider (no answer)");
+      } else {
+        assert.equal(slow.e?.code, "SCAN_QUORUM_UNMET");
+        assert.match(slow.e.message, /1 RPC_RATE_LIMITED \(no answer\)/);
+        assert.doesNotMatch(slow.e.message, /MISMATCH|NOT_CANONICAL|disagree/);
+      }
+      // control: the 503 arrives at once, the chain-id retry and the read fit inside the deadline: answered
+      const ok = await run({ slowMs: pinned ? 9_375 : 4_500, chainMs: 100, pinned });
+      assert.ok(ok.v !== undefined, `${pinned ? "pinned" : "head"} control: ${ok.e?.code} ${ok.e?.message}`);
+      assert.deepEqual(ok.r.starts.filter((s) => s.p === 0 && s.u === 1).map((s) => s.method), ["eth_chainId", "eth_chainId", pinned ? "eth_getBalance" : "eth_getBlockByNumber"]);
+    }
+  });
+
+  it("Codex fixture (b): an explicit budget on the merged client is applied per provider; an independent provider is still asked", async () => {
+    // provider 0: two 6 s 429s and a 375 ms wait spend ITS 10 s budget at 12.375 s; provider 1 then gets its own 10 s
+    const r = rig({ provs: [1, 1], reply: (req, i) => (i === 0 && isHead(req) ? { ms: 6_000 } : null) });
+    const out = await settle(S.getHead(r.rpc, { rateLimitBudget: { ms: 10_000 } }));
+    assert.equal(out.e, undefined, `${out.e?.code} ${out.e?.message}`);
+    assert.equal(out.v.number, HEAD);
+    assert.deepEqual(r.waits, [375]);
+    assert.deepEqual(r.starts.filter((s) => s.p === 1).map((s) => `${s.method}@${s.t}`), ["eth_chainId@12375", "eth_getBlockByNumber@12375"], "provider 1 asked after provider 0 spent its own budget");
+    // the caller's budget object is a spec, never consumed: the same object gives the next read a full budget again
+    const budget = { ms: 10_000 };
+    const r2 = rig({ provs: [1, 1], reply: (req, i) => (i === 0 && isHead(req) ? { ms: 6_000 } : null) });
+    await S.getHead(r2.rpc, { rateLimitBudget: budget });
+    assert.deepEqual(Object.keys(budget), ["ms"], "the caller's budget is never written to");
+  });
+
+  it("structure: makeRpc calls fetch in exactly one place, right after requestGate; a scope of another provider is refused before any I/O", async () => {
+    const src = fs.readFileSync(new URL("../../../evm_hidden_edges_bot/rpc_and_safety.mjs", import.meta.url), "utf8");
+    const body = src.slice(src.indexOf("export function makeRpc("), src.indexOf("const HEX_ANY_RE"));
+    assert.equal(body.match(/fetchImpl\(/g)?.length, 1, "one fetch call site in makeRpc");
+    assert.match(body, /function send\(scope, body, why\) \{\n\s+requestGate\(scope, [^\n]+\n\s+return fetchImpl\(target, \{/);
+    assert.equal(body.match(/\bsend\(/g).length, 2, "send is defined once and called once (by post)");
+    let fetched = 0;
+    const rpc = makeRpc("https://u1.p0prov.io/k", { fetchImpl: async () => void fetched++ });
+    const e = await settle(rpc.call("eth_getBalance", [addr(1), PIN], { deadlineScope: S.deadlineScope(1_000, "p1prov.io") }));
+    assert.equal(e.e?.code, "RPC_SCOPE_PROVIDER_MISMATCH");
+    assert.equal(fetched, 0);
+    assert.equal(rpc.provider, "p0prov.io");
+  });
+
+  it("property: 2-3 providers, 1-3 URLs each, random durations, 429s, 503s and Retry-After, with and without an explicit budget: no request starts after its provider's deadline, an independent provider is always asked unless its own budget is spent, outcomes are answers or named no-answers", async () => {
+    let seed = 0x876d4;
+    const rnd = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+      return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+    const RETRY_AFTER = [undefined, undefined, 0, 1, 3, 7, 9, 11, 10_000_000];
+    const MODES = ["quorum", "head+budget", "head", "pinned", "pinned+budget", "logs+budget"];
+    const seen = { answered: 0, noAnswer: 0, laterProviderAfterSpent: 0, gatedRefusals: 0 };
+    const perMode = Object.fromEntries(MODES.map((m) => [m, 0]));
+    for (let trial = 0; trial < 360; trial++) {
+      const mode = MODES[trial % MODES.length];
+      perMode[mode]++;
+      const provs = Array.from({ length: 2 + (rnd() < 0.5 ? 1 : 0) }, () => 1 + Math.floor(rnd() * 3));
+      const p429 = provs.map(() => pick([0, 0.4, 0.8, 1]));
+      const p503 = provs.map(() => pick([0, 0, 0.3]));
+      const budget = pick([3_000, 10_000, 20_000]);
+      const touches = (req) => (mode === "quorum" ? req.method === "eth_chainId" || isHead(req) : true);
+      const r = rig({
+        provs, retries: pick([0, 1, 2]), frag: () => (mode === "logs+budget" ? "#maxLogRange=100" : ""),
+        reply: (req, i) => {
+          if (!touches(req)) return null;
+          const u = rnd();
+          if (u < p429[i]) return { ms: Math.floor(rnd() * 6_000), retryAfter: pick(RETRY_AFTER) };
+          if (u < p429[i] + p503[i] * (1 - p429[i])) return { ms: Math.floor(rnd() * 3_000), status: 503 };
+          return null;
+        },
+      });
+      const read = {
+        quorum: () => openScanQuorum(r.rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS: 30, clock: r.clock }),
+        "head+budget": () => S.getHead(r.rpc, { rateLimitBudget: { ms: budget } }),
+        head: () => S.getHead(r.rpc),
+        pinned: () => r.rpc.call("eth_getBalance", [addr(1), PIN]),
+        "pinned+budget": () => r.rpc.call("eth_getBalance", [addr(1), PIN], { rateLimitBudget: { ms: budget } }),
+        "logs+budget": () => r.rpc.call("eth_getLogs", [{ address: D.pool, topics: [A.AAVE_V3_BORROW_TOPIC0], fromBlock: toQuantity(START), toBlock: toQuantity(START + 299n) }], { rateLimitBudget: { ms: budget } }),
+      }[mode];
+      const out = await settle(read());
+      const tag = `trial ${trial} ${mode} provs ${provs} budget ${budget}`;
+      const key = (i) => `p${i}prov.io`;
+      // 1. every request that reached fetch started in the gate, in order, at the same time
+      assert.equal(r.gated.length, r.starts.length, `${tag}: gate records vs fetches`);
+      r.starts.forEach((s, k) => {
+        assert.equal(r.gated[k].provider, key(s.p), `${tag}: request ${k} provider`);
+        assert.equal(r.gated[k].method, s.method, `${tag}: request ${k} method`);
+        assert.equal(r.gated[k].t, s.t, `${tag}: request ${k} start time`);
+      });
+      // 2. no request of any kind starts after its scope's deadline; a scope is one provider's, its deadline fixed by
+      // its first request at the expected budget
+      const msOf = { quorum: [S.SCAN_HEAD_BACKOFF_MAX_MS, S.PINNED_READ_BACKOFF_MAX_MS], "head+budget": [budget], head: [null], pinned: [S.PINNED_READ_BACKOFF_MAX_MS], "pinned+budget": [budget], "logs+budget": [budget] }[mode];
+      const scopes = new Map();
+      for (const g of r.gated) {
+        assert.ok(g.deadlineAt === null || g.t <= g.deadlineAt, `${tag}: ${g.method} to ${g.url} started at ${g.t}, after its deadline ${g.deadlineAt}`);
+        const s = scopes.get(g.scope) ?? scopes.set(g.scope, { provider: g.provider, first: g.t, deadlineAt: g.deadlineAt }).get(g.scope);
+        assert.equal(g.provider, s.provider, `${tag}: scope ${g.scope} shared across providers`);
+        assert.equal(g.deadlineAt, s.deadlineAt, `${tag}: scope ${g.scope} deadline moved`);
+      }
+      for (const s of scopes.values()) assert.ok(msOf.includes(s.deadlineAt === null ? null : s.deadlineAt - s.first), `${tag}: scope budget ${s.deadlineAt - s.first} not in ${msOf}`);
+      // 3. the same at the fetch level (one read per trial outside the quorum): per provider, first start + budget
+      if (mode !== "quorum" && msOf[0] !== null) {
+        provs.forEach((_, i) => {
+          const ts = r.starts.filter((s) => s.p === i).map((s) => s.t);
+          assert.ok(ts.every((t) => t <= ts[0] + msOf[0]), `${tag}: provider ${i} starts ${ts} past ${ts[0]} + ${msOf[0]}`);
+        });
+      }
+      // 4. an independent provider is always asked unless its own budget is spent: in the quorum every provider is
+      // asked; on the merged client a read that found no answer asked every provider (each gave its own no-answer)
+      const asked = provs.map((_, i) => r.starts.some((s) => s.p === i));
+      if (mode === "quorum" || out.e) assert.ok(asked.every(Boolean), `${tag}: providers asked ${asked} (${out.e?.code ?? "answered"})`);
+      for (let i = 1; i < provs.length; i++) {
+        const first0 = r.starts.find((s) => s.p === 0)?.t;
+        const firstI = r.starts.find((s) => s.p === i)?.t;
+        if (msOf[0] !== null && mode !== "quorum" && first0 !== undefined && firstI !== undefined && firstI > first0 + msOf[0]) seen.laterProviderAfterSpent++;
+      }
+      // 5. outcomes: an answer, or a named no-answer; never a disagreement
+      if (out.e) {
+        seen.noAnswer++;
+        assert.doesNotMatch(`${out.e.code} ${out.e.message}`, /MISMATCH|NOT_CANONICAL|disagree|WRONG_CHAIN|UNATTESTED|SCOPE/, tag);
+        assert.equal(out.e.code, mode === "quorum" ? "SCAN_QUORUM_UNMET" : "RPC_ALL_ENDPOINTS_FAILED", `${tag}: ${out.e.code} ${out.e.message}`);
+        if (mode !== "quorum" && msOf[0] !== null && p503.every((x) => x === 0)) assert.equal(out.e.rateLimited, true, `${tag}: only 429s: RPC_RATE_LIMITED on every URL`);
+        if (/budget-exhausted|backoff deadline is spent/.test(out.e.message)) seen.gatedRefusals++;
+      } else {
+        seen.answered++;
+        if (mode === "quorum") assert.ok(out.v.providers >= 2, tag);
+        else if (mode.startsWith("head")) assert.equal(out.v.number, HEAD, tag);
+        else if (mode.startsWith("pinned")) assert.equal(out.v, "0x0", tag);
+        else assert.equal(out.v.length, BORROWERS.filter((b) => b.block <= START + 299n).length, `${tag}: every page joined`);
+      }
+    }
+    assert.ok(seen.answered > 40 && seen.noAnswer > 40, `both outcomes: ${JSON.stringify(seen)}`);
+    assert.ok(seen.laterProviderAfterSpent > 5, `an independent provider asked after another spent its budget: ${JSON.stringify(seen)}`);
+    assert.ok(seen.gatedRefusals > 5, `the gate refused requests: ${JSON.stringify(seen)}`);
+  });
+});

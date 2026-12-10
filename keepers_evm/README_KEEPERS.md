@@ -268,7 +268,9 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   - It reads the JSON-RPC body of 4xx replies. drpc's HTTP 400 range message counts as a range limit. publicnode's
     HTTP 403 "Archive requests require a personal token" is `ARCHIVE_UNAVAILABLE`: no answer for that range.
   - HTTP 429 on pinned reads gets exponential backoff with jitter, never sooner than `Retry-After`, up to 3 retries.
-    After that the provider gives no answer this round (`RPC_RATE_LIMITED`), never a disagreement.
+    After that the provider gives no answer this round (`RPC_RATE_LIMITED`), never a disagreement. Each provider has
+    its own deadline per read (20 s pinned, 10 s scan head), covering all its URLs, chain-id checks, retries and pages:
+    no request starts after it, and an independent provider always gets its own full budget.
   - Health rounds keep at most 3 pinned batches in flight per provider (`SCAN_QUORUM_CONCURRENCY`).
 
   Recommended free pairs, measured 2026-12-09, with no keys in URLs:
