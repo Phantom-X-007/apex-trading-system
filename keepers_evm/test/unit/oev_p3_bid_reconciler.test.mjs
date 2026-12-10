@@ -13,6 +13,7 @@ import * as R from "../../oev_result_reconciler.mjs";
 import * as C from "../../oev_shade_calibration.mjs";
 import * as O from "../../oev_opportunity_eval.mjs";
 import { keeperCascadeSettings } from "../../keeper_runner.mjs";
+import { RpcAnswerError, RpcNoAnswerError } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { D1, E6, E8, EXEC, USDC, WAD, WETH, addr, forwardOf, oevChain, oevNode, quorumOf, trigger } from "./oev_eval_fixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -215,7 +216,8 @@ function node(c, { name = "n", failOn = null } = {}) {
     provider: name, calls,
     call: async (m, params) => {
       calls.push(m);
-      if (failOn === m || failOn === "*") throw new Error(`${name} down`);
+      // "provider down" as the real transport reports it: a typed network no-answer (an untyped error is an ANSWER)
+      if (failOn === m || failOn === "*") throw new RpcNoAnswerError(`${name} down`, "NETWORK");
       if (m === "eth_blockNumber") return q(c.head);
       if (m === "eth_getTransactionReceipt") return params[0] === OWN ? c.own : (c.receipts[params[0]] ?? null);
       if (m === "eth_getLogs") {
@@ -273,12 +275,51 @@ describe("OEV P3 result reconciler: >= 2 providers, WON / LOST / NOT_LANDED / UN
     const r3 = await recon([c, c, fee]);
     assert.equal(r3.reason, "PROVIDER_DISAGREEMENT", "any dissent among the answering providers");
     assert.deepEqual([(await recon([c])).reason, (await recon([c])).providersAnswered], ["RECON_QUORUM_UNMET", 1]);
-    assert.equal((await recon([node(c), node(c, { failOn: "eth_getLogs" })])).reason, "RECON_QUORUM_UNMET");
-    assert.equal((await recon([node(c), node(c, { failOn: "eth_getLogs" }), node(c)])).status, "LOST", "2 of 3 agreeing suffice");
+    assert.equal((await recon([node(c, { name: "a" }), node(c, { name: "b", failOn: "eth_getLogs" })])).reason, "RECON_QUORUM_UNMET");
+    assert.equal((await recon([node(c, { name: "a" }), node(c, { name: "b", failOn: "eth_getLogs" }), node(c, { name: "c" })])).status, "LOST", "2 of 3 agreeing suffice when the third gives no answer");
     assert.equal((await recon([c, { ...c, head: 104n }])).reason, "WINDOW_OPEN", "maxBlock 102 + 3 confirmations");
     assert.equal((await recon([{ ...c, head: 105n }, { ...c, head: 105n }])).status, "LOST");
     assert.equal((await recon([{ ...c, head: 105n }, { ...c, head: 105n }], { confirmations: 4n })).reason, "WINDOW_OPEN");
-    assert.equal((await recon([chain({ head: "zz" }), chain()])).reason, "RECON_QUORUM_UNMET", "malformed answer");
+    assert.equal((await recon([chain({ head: "zz" }), chain()])).reason, "PROVIDER_DISAGREEMENT", "a malformed answer is an answer");
+  });
+  it("one answer rule: an error ANSWER from any provider is a disagreement; only a transport no-answer is absent; one identity counts once", async () => {
+    const c = chain({ logs: [log(RIVAL, 101, 7)] });
+    const answering = (name, error, on = "eth_getLogs") => ({ ...node(c, { name }), call: async (m, p) => { if (m === on) throw error; return node(c, { name }).call(m, p); } });
+    // two providers agree (LOST); a third returns a well-formed JSON-RPC error on one of the reads: before, it was dropped
+    for (const httpStatus of [200, 400, 429, 503]) {
+      const err = new RpcAnswerError("internal error", -32603, undefined, { rpcError: { code: -32603, message: "internal error" }, httpStatus });
+      for (const on of ["eth_blockNumber", "eth_getLogs", "eth_getTransactionReceipt"]) {
+        const r = await recon([node(c, { name: "a" }), node(c, { name: "b" }), answering("c", err, on)]);
+        assert.deepEqual([r.status, r.reason, r.errorAnswers], ["UNKNOWN", "PROVIDER_DISAGREEMENT", 1], `HTTP ${httpStatus} on ${on}`);
+      }
+    }
+    // the same third provider giving NO answer (network / timeout / rate limited) is simply absent
+    for (const reason of ["NETWORK", "TIMEOUT", "RATE_LIMITED", "HTTP_503"]) {
+      const r = await recon([node(c, { name: "a" }), node(c, { name: "b" }), answering("c", new RpcNoAnswerError("x", reason))]);
+      assert.equal(r.status, "LOST", reason);
+    }
+    // an untyped error is an answer too (nothing is assumed to be a transport fault)
+    assert.equal((await recon([node(c, { name: "a" }), node(c, { name: "b" }), answering("c", new Error("boom"))])).reason, "PROVIDER_DISAGREEMENT");
+    // identity: two clients of ONE provider are one view; a blank identity never counts
+    const same = await recon([node(c, { name: "rpc.alpha-provider.com" }), node(c, { name: "https://eu.alpha-provider.com/v2/key" })]);
+    assert.deepEqual([same.reason, same.providersAnswered], ["RECON_QUORUM_UNMET", 1]);
+    const blank = await recon([node(c, { name: "a" }), node(c, { name: "  " })]);
+    assert.deepEqual([blank.reason, blank.providersAnswered, blank.unidentified], ["RECON_QUORUM_UNMET", 1, 1]);
+    assert.equal((await recon([node(c, { name: "rpc.alpha-provider.com" }), node(c, { name: "rpc.beta-provider.net" })])).status, "LOST");
+    // model: random outcomes for 2-3 providers against an independent statement of the rule
+    let seed = 0x851;
+    const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return seed % n; };
+    const other = { ...c, logs: [] };
+    for (let i = 0; i < 300; i++) {
+      const kinds = Array.from({ length: 2 + rnd(2) }, () => ["A", "A", "B", "ERR", "NONE"][rnd(5)]);
+      const nodes = kinds.map((k, j) => (k === "A" ? node(c, { name: `p${j}` }) : k === "B" ? node(other, { name: `p${j}` })
+        : answering(`p${j}`, k === "ERR" ? new RpcAnswerError("e", -32000, undefined, { rpcError: { code: -32000, message: "e" }, httpStatus: 500 }) : new RpcNoAnswerError("x", "NETWORK"))));
+      const r = await recon(nodes);
+      const views = kinds.filter((k) => k === "A" || k === "B");
+      const want = kinds.includes("ERR") ? "PROVIDER_DISAGREEMENT" : views.length < 2 ? "RECON_QUORUM_UNMET" : new Set(views).size > 1 ? "PROVIDER_DISAGREEMENT" : null;
+      assert.equal(r.reason ?? null, want, `case ${i}: ${kinds.join(",")}`);
+      if (want === null) assert.equal(r.status, views[0] === "A" ? "LOST" : "NOT_LANDED", `case ${i}`);
+    }
   });
   it("UNKNOWN: our tx reverted, outside the window, or landed without liquidating; record invalid", async () => {
     assert.equal((await recon([chain({ own: ownRc(101, "0x0") }), chain({ own: ownRc(101, "0x0") })])).reason, "OWN_TX_REVERTED");
@@ -296,21 +337,21 @@ describe("OEV P3 result reconciler: >= 2 providers, WON / LOST / NOT_LANDED / UN
     assert.doesNotMatch(src, /evm_live_signer|keeper_runner|process\.env|eth_send/);
   });
   it("restack R8: provider values are type-checked before any pattern (an array that String()s into the pool / a hash is malformed)", async () => {
-    // a log whose address is [pool]: String([pool]) === pool, but it is not an address -> that provider gives no view
+    // a log whose address is [pool]: String([pool]) === pool, but it is not an address -> a malformed ANSWER, never a view
     const arr = chain({ logs: [log(RIVAL, 101, 7, BR2, { address: [D1.pool] })] });
     const r1 = await recon([arr, arr]);
-    assert.deepEqual([r1.status, r1.reason, r1.providersAnswered], ["UNKNOWN", "RECON_QUORUM_UNMET", 0]);
+    assert.deepEqual([r1.status, r1.reason, r1.errorAnswers], ["UNKNOWN", "PROVIDER_DISAGREEMENT", 2]);
     const txArr = chain({ logs: [log([RIVAL], 101, 7, BR2)] });
-    assert.equal((await recon([txArr, txArr])).reason, "RECON_QUORUM_UNMET");
+    assert.equal((await recon([txArr, txArr])).reason, "PROVIDER_DISAGREEMENT");
     const qty = chain({ head: 110, logs: [] }); // eth_blockNumber as a JSON number, not a hex quantity
     const numHead = { ...node(qty), call: async (m, p) => (m === "eth_blockNumber" ? 110 : node(qty).call(m, p)) };
-    assert.equal((await recon([numHead, numHead])).reason, "RECON_QUORUM_UNMET");
+    assert.equal((await recon([numHead, numHead])).reason, "PROVIDER_DISAGREEMENT");
     // a winner whose `from` is an object, or a block whose miner is not an address: malformed, never String()-ed
     const badFrom = chain({ logs: [log(RIVAL, 101, 7, BR2)] });
     badFrom.receipts[RIVAL] = { ...badFrom.receipts[RIVAL], from: { toString: () => addr(0xbad) } };
-    assert.equal((await recon([badFrom, badFrom])).reason, "RECON_QUORUM_UNMET");
+    assert.equal((await recon([badFrom, badFrom])).reason, "PROVIDER_DISAGREEMENT");
     const badMiner = chain({ logs: [log(RIVAL, 101, 7, BR2)], blocks: { 101: { number: q(101), miner: 5, baseFeePerGas: q(10n * GWEI) } } });
-    assert.equal((await recon([badMiner, badMiner])).reason, "RECON_QUORUM_UNMET");
+    assert.equal((await recon([badMiner, badMiner])).reason, "PROVIDER_DISAGREEMENT");
   });
   it("restack R4: the result holds validated hashes / addresses and closed codes only; nothing throws out", async () => {
     const r = await recon([chain({ logs: [log(RIVAL, 101, 7, BR2)] }), chain({ logs: [log(RIVAL, 101, 7, BR2)] })]);

@@ -7,16 +7,19 @@
  *   LOST        a rival tx liquidated a record borrower first; its bid = priority fee x gasUsed + coinbase transfer
  *               (the transfer needs a callTracer trace; without one, or if traces disagree, winningBidWei is null)
  *   NOT_LANDED  the window closed with neither our tx nor any liquidation of the record's borrowers
- *   UNKNOWN     window still open, < 2 providers answered, providers disagree, or our tx is out of window / reverted /
- *               did not liquidate (a named reason each: nothing is ever guessed)
+ *   UNKNOWN     window still open, < 2 distinct providers answered, providers disagree (an error answer or a malformed
+ *               reply from any provider is a disagreement; only a transport no-answer makes a provider absent), or our
+ *               tx is out of window / reverted / did not liquidate (a named reason each: nothing is ever guessed)
  * Observations feed a bounded rolling table of winning-bid shares per size bucket (pure). It is input to an owner-reviewed
  * shade proposal (oev_shade_calibration.mjs) only: no cap and no shade table is ever changed automatically.
  * Restack hardening (#846 OEV_EVAL_RULES): R8 every provider value has its JSON type checked before any pattern and is
- * never String()-ed (a non-string address / hash / quantity is RPC_MALFORMED: that provider gives no view); R4 the
+ * never String()-ed (a non-string address / hash / quantity is RPC_MALFORMED: a malformed ANSWER, so the result is
+ * UNKNOWN / PROVIDER_DISAGREEMENT); R2 the shared answer rule decides which providers are absent and which answered; R4 the
  * result holds closed-list codes, bigints and validated lower-case hashes / addresses only (a winner's `to` is null for a
  * contract creation); nothing throws out of reconcileOevResult (RECON_ERROR).
  */
-import { eventTopic } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { classifyProviderOutcome, eventTopic } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { providerIdentity } from "./aave_v3_liquidation_exec.mjs";
 import { shadeBucketOf, validateShadeTable } from "./oev_bid_optimizer.mjs";
 
 export const LIVE_BROADCAST_CAPABLE = false;
@@ -114,8 +117,27 @@ async function reconcileChecked({ record, providers = [], confirmations = 3n }) 
   const rec = record && typeof record === "object" && { ...record, pool: lcIf(record.pool, ADDR), ownTxHash: lcIf(record.ownTxHash, H32), borrowers: Array.isArray(record.borrowers) ? record.borrowers.map((b) => lcIf(b, ADDR)) : null };
   const out = (r) => ({ schema: OEV_RECON_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, record: rec?.ownTxHash ?? null, ...r }); // (R4: validated only)
   if (!validRecord(rec) || typeof confirmations !== "bigint" || confirmations < 0n || !Array.isArray(providers)) return out({ status: "UNKNOWN", reason: "RECORD_INVALID" });
-  const got = (await Promise.allSettled(providers.map((p) => readView(p, rec, confirmations)))).filter((s) => s.status === "fulfilled").map((s) => s.value);
-  if (got.length < 2) return out({ status: "UNKNOWN", reason: "RECON_QUORUM_UNMET", providersAnswered: got.length });
+  // ONE answer rule (the shared classifyProviderOutcome, as in the plan builders): a transport no-answer makes that provider
+  // ABSENT; everything else a provider returns is an ANSWER — a view, a JSON-RPC error at any HTTP status, a malformed
+  // reply — and all answers must agree, so an error answer or a malformed one never lets the others decide alone
+  // (PROVIDER_DISAGREEMENT). A provider counts once per identity (providerIdentity: the repo's rpcProviderKey rule on its
+  // `provider` tag); a blank identity never counts. At least two distinct providers must give agreeing views.
+  const settled = await Promise.allSettled(providers.map((p) => readView(p, rec, confirmations)));
+  const byId = new Map();
+  let errorAnswers = 0;
+  let unidentified = 0;
+  settled.forEach((s, i) => {
+    if (s.status === "rejected") {
+      if (classifyProviderOutcome({ ok: false, error: s.reason }).kind === "ANSWER") errorAnswers += 1;
+      return;
+    }
+    const id = providerIdentity(providers[i]);
+    if (id === null) unidentified += 1;
+    else byId.set(id, [...(byId.get(id) ?? []), s.value]);
+  });
+  const got = [...byId.values()].flat();
+  if (errorAnswers > 0) return out({ status: "UNKNOWN", reason: "PROVIDER_DISAGREEMENT", errorAnswers });
+  if (byId.size < 2) return out({ status: "UNKNOWN", reason: "RECON_QUORUM_UNMET", providersAnswered: byId.size, unidentified });
   if (got.some((g) => !g.view)) return out({ status: "UNKNOWN", reason: "WINDOW_OPEN" });
   if (got.some((g) => bigStr(g.view) !== bigStr(got[0].view))) return out({ status: "UNKNOWN", reason: "PROVIDER_DISAGREEMENT" });
   const traced = got.map((g) => g.coinbase).filter((c) => c !== null);
