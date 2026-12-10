@@ -37,6 +37,9 @@
 //      R9: "passes the validator" means FULLY DECODED: hints.rawReport and hints.forwardData decode exactly (the Ethereum
 //      SVR listener's decoder, shared via svr_report_abi.mjs, strict mode) and agree with each other and the other hints
 //      (decodeSvrHints); an ack is only a well-formed JSON-RPC 2.0 response to OUR subscribe id (responseOf).
+//      R10: every frame's JSON-RPC envelope is classified ONCE, before any other parsing (classifyEnvelope): a plain
+//      notification (no id / result / error) or a plain response (no method / params); a server request, a mixed envelope,
+//      a batch or an unknown top-level member is a named refusal (never a row, never liveness, never held for de-dup).
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -82,6 +85,9 @@ export const REFUSAL = Object.freeze(Object.fromEntries([
   // R9 (strict structure): hints.rawReport / hints.forwardData that do not decode EXACTLY (shared decoder, svr_report_abi.mjs).
   "REPORT_ABI_INVALID", "REPORT_OBSERVATIONS_UNSORTED", "NOT_SVR_FORWARD", "FORWARD_ABI_INVALID", "NOT_TRANSMIT_SECONDARY",
   "TRANSMIT_ABI_INVALID",
+  // R10 (classifyEnvelope, JSON-RPC 2.0 sections 4 / 4.1 / 5): a server REQUEST (method AND id) and a MIXED envelope (method
+  // with result / error, or a response carrying params). Neither is a notification nor a response: never a row, never liveness.
+  "SERVER_REQUEST", "MIXED_ENVELOPE",
 ].map((k) => [k, k])));
 /** Rule B: this many consecutive bad monotonic readings force a reconnect (CLOCK_FAULT). */
 export const CLOCK_FAULT_AFTER = 3;
@@ -276,34 +282,77 @@ function frameCore(raw, opts) {
   const { subscriptionId = null, headBlock = null, maxFrameBytes = 262_144 } = o;
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) return refuse(REFUSAL.BAD_FIELD, "maxFrameBytes");
   if (subscriptionId !== null && typeof subscriptionId !== "string") return refuse(REFUSAL.BAD_FIELD, "subscriptionId");
-  const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) || raw instanceof ArrayBuffer ? Buffer.from(raw).toString("utf8") : null;
+  let text = null;
+  try { // a detached ArrayBuffer (or a Buffer over one) throws inside Buffer.from: a named refusal, never a throw (R10)
+    text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) || raw instanceof ArrayBuffer ? Buffer.from(raw).toString("utf8") : null;
+  } catch (e) { return refuse(REFUSAL.MALFORMED_ENVELOPE, `frame bytes unreadable (${errName(e)})`); }
   if (text === null) return refuse(REFUSAL.MALFORMED_ENVELOPE, typeof raw);
   if (Buffer.byteLength(text, "utf8") > maxFrameBytes) return refuse(REFUSAL.FRAME_TOO_LARGE, Buffer.byteLength(text, "utf8"));
   let m;
   try { m = JSON.parse(text); } catch { return refuse(REFUSAL.MALFORMED_JSON); }
-  if (!isObj(m) || m.jsonrpc !== "2.0") return refuse(REFUSAL.MALFORMED_ENVELOPE, "jsonrpc");
-  if (Object.hasOwn(m, "method")) {
-    if (m.method !== "solver_subscription") return refuse(REFUSAL.UNKNOWN_METHOD, m.method);
-    if (!isObj(m.params) || typeof m.params.subscription !== "string") return refuse(REFUSAL.MALFORMED_ENVELOPE, "params");
-    if (subscriptionId === null) return refuse(REFUSAL.NOT_SUBSCRIBED);
-    if (m.params.subscription !== subscriptionId) return refuse(REFUSAL.SUBSCRIPTION_MISMATCH, m.params.subscription);
-    return auctionOf(m.params.result, headBlock); // {r, other}
-  }
-  if (Object.hasOwn(m, "id")) return responseOf(m);
-  return refuse(REFUSAL.UNKNOWN_TYPE);
+  const env = classifyEnvelope(m); // R10: the envelope is classified ONCE, before any other parsing
+  if (env.kind === "invalid") return env.refusal;
+  if (env.kind === "response") return responseOf(m);
+  // A notification: only the documented auction method reaches the auction validator.
+  if (m.method !== AUCTION_METHOD) return refuse(REFUSAL.UNKNOWN_METHOD, m.method);
+  const p = m.params;
+  if (!isObj(p) || typeof p.subscription !== "string" || !Object.hasOwn(p, "result")) return refuse(REFUSAL.MALFORMED_ENVELOPE, "params");
+  for (const k of Object.keys(p)) if (k !== "subscription" && k !== "result") return refuse(REFUSAL.MALFORMED_ENVELOPE, `params member ${k}`);
+  if (subscriptionId === null) return refuse(REFUSAL.NOT_SUBSCRIBED);
+  if (p.subscription !== subscriptionId) return refuse(REFUSAL.SUBSCRIPTION_MISMATCH, p.subscription);
+  return auctionOf(p.result, headBlock); // {r, other}
 }
 
-const RESPONSE_KEYS = Object.freeze(["jsonrpc", "id", "result", "error"]);
+/** The one documented server-to-client method (docs.chain.link searcher-onboarding-atlas; every live capture). */
+export const AUCTION_METHOD = "solver_subscription";
+const ENVELOPE_KEYS = Object.freeze(["jsonrpc", "id", "method", "params", "result", "error"]);
+const ENV_INVALID = (code, detail) => Object.freeze({ kind: "invalid", refusal: refuse(code, detail) });
+const ENV_RESPONSE = Object.freeze({ kind: "response" });
+const ENV_NOTIFICATION = Object.freeze({ kind: "notification" });
+/** R10, pure: a parsed JSON value -> exactly one of {kind: "response"}, {kind: "notification"} or {kind: "invalid",
+ * refusal}, per JSON-RPC 2.0 (jsonrpc.org/specification, sections 4, 4.1, 5, 6). Runs before ANY other parsing.
+ *  - notification: jsonrpc === "2.0", a string `method`, and NO `id`, `result` or `error` member (section 4.1: a
+ *    notification is a request object without "id"; an `id: null` member is still an id). `params` MAY be omitted by the
+ *    spec (section 4), so it is not an envelope rule; the one routed method (AUCTION_METHOD) requires params
+ *    {subscription, result} with no other member, else MALFORMED_ENVELOPE, and any other method is UNKNOWN_METHOD.
+ *  - response: jsonrpc === "2.0", an `id` member, exactly one of `result` / `error`, and NO `method` / `params`.
+ *  - invalid (everything else, by name): a batch (array) or any non-object (MALFORMED_ENVELOPE); jsonrpc missing or not
+ *    "2.0" (MALFORMED_ENVELOPE); any top-level member outside the six above (MALFORMED_ENVELOPE: unknown members are
+ *    REFUSED, not tolerated, because every live frame captured on 2026-12-09 carries only {jsonrpc, method, params} or
+ *    {jsonrpc, result, id}); `method` together with `result` / `error` (MIXED_ENVELOPE); `method` together with `id`, a
+ *    server REQUEST, which this read-only client never answers (SERVER_REQUEST); a non-string method (UNKNOWN_METHOD); a
+ *    response with params (MIXED_ENVELOPE) or with both / neither of
+ *    result and error (MALFORMED_ENVELOPE); no `method` and no `id` (UNKNOWN_TYPE).
+ * classifyFrame turns an invalid envelope into a counted refusal that is never a row, never liveness and never touches the
+ * de-dup memory, so a later valid notification for the same auction is still its first sighting. Never throws. */
+export function classifyEnvelope(m) {
+  if (Array.isArray(m)) return ENV_INVALID(REFUSAL.MALFORMED_ENVELOPE, "batch (array) envelope: not supported");
+  if (!isObj(m)) return ENV_INVALID(REFUSAL.MALFORMED_ENVELOPE, `envelope is ${m === null ? "null" : typeof m}`);
+  if (m.jsonrpc !== "2.0") return ENV_INVALID(REFUSAL.MALFORMED_ENVELOPE, "jsonrpc");
+  for (const k of Object.keys(m)) if (!ENVELOPE_KEYS.includes(k)) return ENV_INVALID(REFUSAL.MALFORMED_ENVELOPE, `envelope member ${k}`);
+  const has = (k) => Object.hasOwn(m, k);
+  if (has("method")) {
+    if (has("result") || has("error")) return ENV_INVALID(REFUSAL.MIXED_ENVELOPE, "method with result / error");
+    if (has("id")) return ENV_INVALID(REFUSAL.SERVER_REQUEST, `method with id ${safeDetail(m.id)}`);
+    if (typeof m.method !== "string") return ENV_INVALID(REFUSAL.UNKNOWN_METHOD, m.method);
+    return ENV_NOTIFICATION; // params MAY be omitted (section 4); the auction route requires them (frameCore)
+  }
+  if (has("id")) {
+    if (has("params")) return ENV_INVALID(REFUSAL.MIXED_ENVELOPE, "response with params");
+    if (has("result") === has("error")) return ENV_INVALID(REFUSAL.MALFORMED_ENVELOPE, `response with ${has("result") ? "both" : "neither"} result and error`);
+    return ENV_RESPONSE;
+  }
+  return ENV_INVALID(REFUSAL.UNKNOWN_TYPE);
+}
+
 const ERROR_KEYS = Object.freeze(["code", "message", "data"]);
-/** R9: a JSON-RPC 2.0 response (spec section 5) -> the subscription ack, RPC_ERROR, or a refusal. An ack is ONLY a
- * well-formed response with exactly one of result / error, id === SUBSCRIBE_ID (our one request on this connection) and a
- * UUID string result (solver_subscribe). Extra members, both or neither of result / error, an error that is not
- * {code: integer, message: string, data?}, a result of another type and any other id are refused MALFORMED_ENVELOPE /
- * UNKNOWN_RESPONSE: never an ack, so they cannot take the connection's one ack (a later valid ack still counts). */
+/** R9: a JSON-RPC 2.0 response (spec section 5, already classified by classifyEnvelope) -> the subscription ack,
+ * RPC_ERROR, or a refusal. An ack is ONLY id === SUBSCRIBE_ID (our one request on this connection) and a UUID string
+ * result (solver_subscribe). An error that is not {code: integer, message: string, data?}, a result of another type and
+ * any other id are refused MALFORMED_ENVELOPE / UNKNOWN_RESPONSE: never an ack, so they cannot take the connection's one
+ * ack (a later valid ack still counts). */
 function responseOf(m) {
-  for (const k of Object.keys(m)) if (!RESPONSE_KEYS.includes(k)) return refuse(REFUSAL.MALFORMED_ENVELOPE, `response member ${k}`);
   const hasResult = Object.hasOwn(m, "result");
-  if (hasResult === Object.hasOwn(m, "error")) return refuse(REFUSAL.MALFORMED_ENVELOPE, `response with ${hasResult ? "both" : "neither"} result and error`);
   if (m.id !== SUBSCRIBE_ID) return refuse(REFUSAL.UNKNOWN_RESPONSE, `id ${safeDetail(m.id)}`);
   if (!hasResult) {
     const e = m.error;
@@ -464,6 +513,8 @@ export async function queryAtlasResult(params, opts) {
       try { json = (await adopt(res.json())).value; } catch (e) { return refuse(REFUSAL.MALFORMED_JSON, errName(e)); }
       const r = parseResultResponse(json);
       if (!r.ok) return r;
+      // R10: the JSON-RPC envelope id must be OUR request id (buildResultQuery uses the auction id), not just the payload.
+      if (json.id !== q.auctionId) return refuse(REFUSAL.RESULT_MISMATCH, `response id ${safeDetail(json.id)}`);
       if (r.auctionId.toLowerCase() !== q.auctionId.toLowerCase() || r.solverOperationFrom.toLowerCase() !== q.solverOperationFrom.toLowerCase()) {
         return refuse(REFUSAL.RESULT_MISMATCH, `${r.auctionId} / ${r.solverOperationFrom}`);
       }
@@ -832,8 +883,14 @@ export function startAtlasShadow(options) {
     } catch (e) { droppedRecords++; ioFail(e); }
   };
   const processFaults = { unhandledRejection: 0, uncaughtException: 0 }; // counted only by runStandaloneShadow (rule C)
-  const client = createAtlasSvrClient({ ...clientOpts, checkIntervalMs: statusEveryMs, onAuction: (a) => append({ ev: "auction", ...a }),
-    onRefusal: (r) => { if (r.code !== REFUSAL.CHAIN_NOT_PINNED) append({ ev: "refusal", t: Date.now(), code: r.code, detail: r.detail }); } });
+  let client;
+  try {
+    client = createAtlasSvrClient({ ...clientOpts, checkIntervalMs: statusEveryMs, onAuction: (a) => append({ ev: "auction", ...a }),
+      onRefusal: (r) => { if (r.code !== REFUSAL.CHAIN_NOT_PINNED) append({ ev: "refusal", t: Date.now(), code: r.code, detail: r.detail }); } });
+  } catch (e) { // R10: the client re-reads the clocks; a failure there must not leave `starting: true` with zero sockets
+    try { writeAtomic({ mode: "SHADOW_READ_ONLY", bidCapable: false, updatedMs: Date.now(), starting: false, startError: safeDetail(e instanceof Error ? e.message : e) }); } catch { /* the throw below still refuses the start */ }
+    throw e;
+  }
   const writeStatus = () => {
     try { client.checkStale(); } catch { /* guarded inside the client */ }
     try { writeAtomic({ mode: "SHADOW_READ_ONLY", bidCapable: false, updatedMs: Date.now(), writeErrors, droppedRecords, lastWriteError, processFaults: { ...processFaults }, ...client.stats() }); } catch (e) { ioFail(e); }
@@ -847,6 +904,8 @@ export function startAtlasShadow(options) {
     close() { if (stopped) return; stopped = true; clearInterval(iv); client.close(); writeStatus(); } });
 }
 
+const WRAPPED = Symbol("strict-mode wrapper");
+const isStrictWrapper = (e) => { try { return e instanceof Error && e.code === "ERR_UNHANDLED_REJECTION"; } catch { return false; } };
 const PROCESS_FAULT_LOG_LINES = 20; // at most this many stderr lines per process; the status file keeps counting
 
 /** Rule C, process main ONLY (the `node atlas_svr_client.mjs` entry below; importing this module installs nothing, so library
@@ -872,11 +931,13 @@ export function runStandaloneShadow(options) {
     } catch { /* never throw from a process handler */ }
   };
   const onRejection = (reason) => {
-    if (hasEcho && reason === strictEcho) { hasEcho = false; strictEcho = null; return; } // already counted (strict mode)
+    if (hasEcho && (reason === strictEcho || strictEcho === WRAPPED)) { hasEcho = false; strictEcho = null; return; } // already counted (strict mode)
     report("unhandledRejection", reason);
   };
   const onException = (err, origin) => {
-    if (origin === "unhandledRejection") { hasEcho = true; strictEcho = err; report("unhandledRejection", err); return; }
+    // Strict mode wraps a non-Error reason in an ERR_UNHANDLED_REJECTION error, then re-emits the ORIGINAL reason (R10:
+    // a primitive was counted twice): the echo is then matched as "the next rejection", not by identity.
+    if (origin === "unhandledRejection") { hasEcho = true; strictEcho = isStrictWrapper(err) ? WRAPPED : err; report("unhandledRejection", err); return; }
     report("uncaughtException", err);
   };
   process.on("unhandledRejection", onRejection);

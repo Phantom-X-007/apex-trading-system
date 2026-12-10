@@ -24,6 +24,9 @@ export const CASES = {
     Object.defineProperty(p, "constructor", { get() { throw new Error("species"); } });
     return p;
   },
+  // R10 (Codex R9 follow-up 3): a PRIMITIVE rejection the adapter drops. Strict mode reports it once as a wrapping
+  // ERR_UNHANDLED_REJECTION uncaughtException, then re-emits the raw string: it must be counted once, not twice.
+  "adapter-drops-primitive": () => { Promise.reject("primitive reason"); return null; },
   // The adapter schedules a throw on a timer of its own: an uncaught exception outside any client frame.
   "adapter-timer-throws": () => { setTimeout(() => { throw new Error("adapter threw later"); }, 1); return null; },
 };

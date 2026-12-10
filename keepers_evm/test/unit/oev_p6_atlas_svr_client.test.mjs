@@ -143,7 +143,7 @@ test("malformed and partial frames are refused by name", () => {
 
 test("unknown message types and RPC errors are refused", () => {
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", method: "solver_other", params: {} })).code, REFUSAL.UNKNOWN_METHOD);
-  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", hello: 1 })).code, REFUSAL.UNKNOWN_TYPE);
+  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", hello: 1 })).code, REFUSAL.MALFORMED_ENVELOPE); // R10: unknown member
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 7, result: SUB })).code, REFUSAL.UNKNOWN_RESPONSE);
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "null" })).code, REFUSAL.MALFORMED_ENVELOPE, "R9: a non-UUID result is malformed");
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "nope" } })).code, REFUSAL.RPC_ERROR);

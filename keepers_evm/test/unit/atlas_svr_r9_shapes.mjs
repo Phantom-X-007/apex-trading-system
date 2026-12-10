@@ -119,7 +119,7 @@ export const RESPONSES = Object.freeze([
   ["UUID result AND error object", (sub) => ({ jsonrpc: "2.0", id: 1, result: sub, error: { code: -32000, message: "x" } }), REFUSAL.MALFORMED_ENVELOPE],
   ["neither result nor error", () => ({ jsonrpc: "2.0", id: 1 }), REFUSAL.MALFORMED_ENVELOPE],
   ["extra member", (sub) => ({ jsonrpc: "2.0", id: 1, result: sub, extra: 1 }), REFUSAL.MALFORMED_ENVELOPE],
-  ["params member", (sub) => ({ jsonrpc: "2.0", id: 1, result: sub, params: [] }), REFUSAL.MALFORMED_ENVELOPE],
+  ["params member", (sub) => ({ jsonrpc: "2.0", id: 1, result: sub, params: [] }), REFUSAL.MIXED_ENVELOPE], // R10
   ["id 2", (sub) => ({ jsonrpc: "2.0", id: 2, result: sub }), REFUSAL.UNKNOWN_RESPONSE],
   ["id \"1\" (string)", (sub) => ({ jsonrpc: "2.0", id: "1", result: sub }), REFUSAL.UNKNOWN_RESPONSE],
   ["id null", (sub) => ({ jsonrpc: "2.0", id: null, result: sub }), REFUSAL.UNKNOWN_RESPONSE],
@@ -138,5 +138,5 @@ export const RESPONSES = Object.freeze([
   ["error for another id", () => ({ jsonrpc: "2.0", id: 9, error: { code: -1, message: "x" } }), REFUSAL.UNKNOWN_RESPONSE],
   ["jsonrpc 1.0", (sub) => ({ jsonrpc: "1.0", id: 1, result: sub }), REFUSAL.MALFORMED_ENVELOPE],
   ["no jsonrpc member", (sub) => ({ id: 1, result: sub }), REFUSAL.MALFORMED_ENVELOPE],
-  ["request echo (method + id)", (sub) => ({ jsonrpc: "2.0", id: 1, method: "solver_subscribe", result: sub }), REFUSAL.UNKNOWN_METHOD],
+  ["request echo (method + id)", (sub) => ({ jsonrpc: "2.0", id: 1, method: "solver_subscribe", result: sub }), REFUSAL.MIXED_ENVELOPE], // R10
 ].map(([name, frame, code]) => Object.freeze({ name, code, text: (sub) => JSON.stringify(frame(sub)) })));

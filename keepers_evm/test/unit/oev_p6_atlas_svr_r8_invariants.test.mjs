@@ -8,7 +8,11 @@
 //       staleAfterMs + one check interval, whatever else the peer sends.
 // The first two tests are Codex's round 7 blockers (both fail on 4a2c615a). R9: the generator also emits every malformed
 // report / forwardData shape and every malformed JSON-RPC response of atlas_svr_r9_shapes.mjs, and the reference model's
-// "valid" means FULLY DECODED (each shape's named refusal, before any chain, window or ack rule). Run:
+// "valid" means FULLY DECODED (each shape's named refusal, before any chain, window or ack rule). R10: the generator also
+// emits every JSON-RPC envelope combination (id / method / params / result / error present or absent, jsonrpc value, extra
+// members, batches) around a real auction, usually followed by the plain notification of the SAME auction; the model's
+// envelope rules are written from JSON-RPC 2.0 sections 4.1 / 5 (envSpec), and the plain notification must still be the
+// first sighting (Codex R9: a server request or a mixed envelope was a row, liveness and held the key). Run:
 //   node --test keepers_evm/test/unit/oev_p6_atlas_svr_r8_invariants.test.mjs
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,6 +20,7 @@ import assert from "node:assert/strict";
 import { REFUSAL, classifyFrame, createAtlasSvrClient, createFrameClassifier } from "../../atlas_svr_client.mjs";
 import { ACK, ARB, BASE, FIX_NOW, FOREIGN, SUB, fakeWs, uuid, withReport } from "./atlas_svr_sweep_cases.mjs";
 import { RESPONSES, SHAPES } from "./atlas_svr_r9_shapes.mjs";
+import { ENV_DIMS, envSpec, envText } from "./atlas_svr_r10_envelopes.mjs";
 
 const SUBS = [SUB, "11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666", "33333333-4444-4555-8666-777777777777"];
 const ack = (id) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: id });
@@ -29,6 +34,11 @@ function rng(seed) {
 }
 const int = (r, lo, hi) => lo + Math.floor(r() * (hi - lo + 1));
 const pick = (r, arr) => arr[Math.floor(r() * arr.length)];
+
+// Weighted so that every class is reached often (uniform picks are ~70% batch / bad jsonrpc / extra member); every value
+// of every dimension still occurs, and oev_p6_atlas_svr_r10_envelope.test.mjs enumerates the full cartesian product.
+const ENV_FIRST_P = Object.freeze({ jsonrpc: 0.9, id: 0.45, method: 0.35, params: 0.3, result: 0.55, error: 0.7, extra: 0.92, batch: 0.92 });
+const randomEnv = (r) => Object.fromEntries(Object.entries(ENV_DIMS).map(([k, vs]) => [k, r() < ENV_FIRST_P[k] ? vs[0] : pick(r, vs.slice(1))]));
 
 /** A captured frame as a fast text template: subscription, auction id, deadline, gas and report word 0 spliced in (R9: in
  * both places the report travels, hints.rawReport and the transmitted report inside hints.forwardData). */
@@ -50,6 +60,7 @@ assert.equal(new Set(SRCS.map((s) => s.chain)).size, 4, "Base, Arbitrum and two 
 /** A frame description -> raw text. kind: ack | resp {resp: RESPONSES index} | garbage | method | auction {src, id,
  * reportSec (null: no rawReport), dl, badGas, sub, shape: null | {k: SHAPES index, seed}}. Deterministic in p. */
 function build(p) {
+  if (p.kind === "env") return envText(JSON.parse(build(p.inner)), p.env, p.inner.sub);
   if (p.kind === "ack") return ack(p.sub);
   if (p.kind === "resp") return RESPONSES[p.resp].text(p.sub);
   if (p.kind === "garbage") return "{not json";
@@ -81,6 +92,12 @@ function genFrames(r, g, { age, skew, cap }) {
   const sub = r() < 0.92 ? (g.lastAck ?? SUBS[0]) : pick(r, SUBS);
   const src = r() < 0.7 ? int(r, 0, 1) : int(r, 2, 3);
   const id = () => (r() < 0.6 ? uuid(1 + int(r, 0, 7)) : uuid(0x1000 + g.nextId++));
+  if (u < 0.19) { // R10: an envelope combination around a fresh auction, then (usually) the plain notification of it
+    const inner = { kind: "auction", src, id: r() < 0.7 ? uuid(0x1000 + g.nextId++) : id(), reportSec: now - int(r, 0, 20), dl: 0, sub, badGas: false, shape: null };
+    const out = [{ kind: "env", env: randomEnv(r), inner }];
+    if (r() < 0.7) { const plain = { ...inner, afterEnv: true }; g.sent.push(plain); out.push(plain); }
+    return out;
+  }
   const v = r();
   let out;
   if (r() < 0.2) out = [{ src, id: id(), reportSec: now - int(r, 0, 20), dl: 0, shape: { k: int(r, 0, SHAPES.length - 1), seed: int(r, 1, 2 ** 30) } }];
@@ -116,6 +133,11 @@ function model({ wallHigh, age, skew, window, cap }) {
     if (p.kind === "garbage") return quiet(REFUSAL.MALFORMED_JSON);
     if (p.kind === "method") return quiet(REFUSAL.UNKNOWN_METHOD);
     if (p.kind === "resp") return quiet(RESPONSES[p.resp].code); // R9: never an ack, never takes the allowance
+    if (p.kind === "env") { // R10: an invalid envelope is a named refusal before ANY auction rule: no row, no liveness, no key
+      const s = envSpec(p.env, p.inner.sub);
+      if (s.cls === "refused") return quiet(s.code);
+      return m.frame(s.cls === "ack" ? { kind: "ack", sub: s.sub } : p.inner, w);
+    }
     if (p.kind === "ack") {
       if (w === null) return quiet(undefined);
       if (m.sub !== null) return quiet(REFUSAL.UNKNOWN_RESPONSE); // R9: a repeated ack is refused by name
@@ -227,7 +249,7 @@ test("Codex R7 #2: an 11-minute-old other-chain frame replayed every 5 s no long
 
 test("R8 model: classifyFrame matches the reference model frame by frame; I1 and I2 hold over 2,500 random sequences", () => {
   const cfg = { age: 60_000, skew: 10_000, cap: 3 }; cfg.window = 2 * cfg.age + cfg.skew;
-  const seen = { rows: 0, live: 0, declined: 0, reAccepted: 0, kinds: {} };
+  const seen = { rows: 0, live: 0, declined: 0, reAccepted: 0, kinds: {}, envKinds: {}, afterEnvLive: 0 };
   const started = Date.now();
   for (let seed = 1; seed <= 2_500; seed++) {
     const r = rng(0x5eed0000 + seed);
@@ -250,6 +272,8 @@ test("R8 model: classifyFrame matches the reference model frame by frame; I1 and
         if (d.row) rows.push({ key: e.row, ts: d.row.reportTimestamp * 1_000, H: st.wallHigh });
         for (const pool of st.pools.values()) assert.ok(pool.held.size <= cfg.cap, `memory bound: ${tag}`);
         seen.live += d.liveness ? 1 : 0;
+        if (p.kind === "env") { const s = envSpec(p.env, p.inner.sub); seen.envKinds[s.code ?? s.cls] = (seen.envKinds[s.code ?? s.cls] ?? 0) + 1; }
+        if (p.afterEnv && e.live) seen.afterEnvLive++;
         if (e.code === REFUSAL.AUCTION_RATE_EXCEEDED) seen.declined++;
         seen.kinds[e.code ?? (e.live ? "LIVE" : "NONE")] = (seen.kinds[e.code ?? (e.live ? "LIVE" : "NONE")] ?? 0) + 1;
       }
@@ -265,9 +289,14 @@ test("R8 model: classifyFrame matches the reference model frame by frame; I1 and
     "REPORT_TIMESTAMP_MISSING", "CHAIN_NOT_PINNED", "NOT_SUBSCRIBED", "SUBSCRIPTION_MISMATCH", "BAD_FIELD", "MALFORMED_JSON", "UNKNOWN_METHOD", "LIVE",
     // R9: every decoder refusal and every response refusal is reached
     "REPORT_ABI_INVALID", "REPORT_OBSERVATIONS_UNSORTED", "NOT_SVR_FORWARD", "FORWARD_ABI_INVALID", "NOT_TRANSMIT_SECONDARY", "TRANSMIT_ABI_INVALID",
-    "BAD_HINT", "MALFORMED_ENVELOPE", "UNKNOWN_RESPONSE", "RPC_ERROR"]) {
+    "BAD_HINT", "MALFORMED_ENVELOPE", "UNKNOWN_RESPONSE", "RPC_ERROR",
+    "SERVER_REQUEST", "MIXED_ENVELOPE", "UNKNOWN_TYPE"]) { // R10: every envelope refusal is reached
     assert.ok((seen.kinds[k] ?? 0) > 50, `branch ${k} exercised ${seen.kinds[k] ?? 0} times`);
   }
+  for (const k of ["notification", "ack", "SERVER_REQUEST", "MIXED_ENVELOPE", "MALFORMED_ENVELOPE", "UNKNOWN_METHOD", "UNKNOWN_RESPONSE", "RPC_ERROR", "UNKNOWN_TYPE"]) {
+    assert.ok((seen.envKinds[k] ?? 0) > 10, `envelope class ${k} generated ${seen.envKinds[k] ?? 0} times`);
+  }
+  assert.ok(seen.afterEnvLive > 200, `plain notifications accepted right after an envelope of the same auction: ${seen.afterEnvLive}`);
   assert.ok(seen.reAccepted > 50, `legitimate re-acceptances after the window: ${seen.reAccepted}`);
 });
 
