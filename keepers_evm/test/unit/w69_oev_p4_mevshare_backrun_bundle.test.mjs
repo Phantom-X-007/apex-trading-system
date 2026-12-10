@@ -504,3 +504,105 @@ test("round 2 / finding 6: a 307 from the pinned relay is a failed send; the sig
   await S.postJson("https://x.invalid", "{}", { fetchImpl: async (_u, init) => { seen = init; return { status: 200, ok: true, text: async () => "{}" }; } });
   assert.equal(Object.hasOwn(seen, "redirect"), false, "other callers keep their fetch defaults");
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 3 (Codex REQUEST_CHANGES at 49ed30e8): a provably unsent (NOT_SENT) record blocks nothing; unknown sends still do
+// ---------------------------------------------------------------------------------------------------------------
+test("round 3: a NOT_SENT record (refused before the POST) blocks no other bundle after a restart; its own id stays claimed", async () => {
+  const dir = tempDir("apex-oev-p4-notsent-");
+  try {
+    const file = path.join(dir, "live_pending_tx_1.json");
+    const env = { ...ARMED };
+    const first = ourTx();
+    // Codex case: the five-method adapter (no settle) writes the journal, then the bundle flag flips before dispatch
+    const real = S.createPendingJournal(file);
+    const journal = {
+      file, load: () => real.load(), record: () => real.record(), blockReason: () => real.blockReason(), update: (p) => real.update(p),
+      write(rec) {
+        const ok = real.write(rec);
+        env.KEEPER_BACKRUN_BUNDLE_ARMED = "0";
+        return ok;
+      },
+    };
+    const a = setup({ dir, env, journal });
+    await assert.rejects(a.sub.submitBackrunBundle(args(first)), refusal("BACKRUN_BUNDLE_DISARMED"));
+    assert.equal(a.fetch.calls.length, 0, "zero POSTs");
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).status, "NOT_SENT", "the unsent record is kept on disk as evidence");
+    // "restart" with the flag restored: a fresh standard journal + submitter on the same path
+    env.KEEPER_BACKRUN_BUNDLE_ARMED = "1";
+    const fresh = S.createPendingJournal(file);
+    fresh.load();
+    assert.equal(fresh.blockReason(), null, "a provably unsent record never blocks the signer's next nonce");
+    assert.equal(fresh.record(), null);
+    const b = setup({ dir, env });
+    const second = ourTx({ nonce: 8n });
+    const r = await b.sub.submitBackrunBundle(args(second));
+    assert.equal(r.ok, true, "a different nonce and bundle id proceeds");
+    assert.equal(b.fetch.calls.length, 1, "exactly one POST: the second bundle");
+    const rec = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.deepEqual([rec.status, rec.hash, rec.bundleId], ["SENT", second.txHash, r.bundleId]);
+    // the refused bundle id keeps its claim: never POSTed by a later process either
+    const c = setup({ dir, env });
+    await assert.rejects(c.sub.submitBackrunBundle(args(first)), (err) => err instanceof S.LiveSignerError
+      && ["BACKRUN_ALREADY_CLAIMED", "BACKRUN_JOURNAL_BLOCKED"].includes(err.code));
+    assert.equal(c.fetch.calls.length, 0);
+    assert.ok(fs.existsSync(path.join(dir, `.backrun_claim_1_${S.backrunBundleId(TARGET, first.txHash, 21_000_001n).slice(2)}.json`)));
+  } finally {
+    cleanup(dir);
+  }
+  // with the journal settled, the refused id alone hits its claim (BACKRUN_ALREADY_CLAIMED), zero POSTs
+  const dir2 = tempDir("apex-oev-p4-notsent-claim-");
+  try {
+    const file = path.join(dir2, "live_pending_tx_1.json");
+    const env = { ...ARMED };
+    const real = S.createPendingJournal(file);
+    const journal = {
+      file, load: () => real.load(), record: () => real.record(), blockReason: () => real.blockReason(), update: (p) => real.update(p),
+      write(rec) { const ok = real.write(rec); env.KEEPER_BACKRUN_BUNDLE_ARMED = "0"; return ok; },
+    };
+    const signed = ourTx();
+    await assert.rejects(setup({ dir: dir2, env, journal }).sub.submitBackrunBundle(args(signed)), refusal("BACKRUN_BUNDLE_DISARMED"));
+    env.KEEPER_BACKRUN_BUNDLE_ARMED = "1";
+    const b = setup({ dir: dir2, env });
+    await assert.rejects(b.sub.submitBackrunBundle(args(signed)), refusal("BACKRUN_ALREADY_CLAIMED"), "the same bundle id is never POSTed");
+    assert.equal(b.fetch.calls.length, 0);
+  } finally {
+    cleanup(dir2);
+  }
+});
+
+test("round 3: an UNKNOWN send (crash mid-POST, status SENDING) still blocks every other bundle after a restart", async () => {
+  const dir = tempDir("apex-oev-p4-unknown-");
+  try {
+    const file = path.join(dir, "live_pending_tx_1.json");
+    const signed = ourTx();
+    // the POST left the process and never answered: the process "dies" with the record at SENDING
+    const hung = { calls: [], fetchImpl: (url, init) => { hung.calls.push({ url, body: init.body }); return new Promise(() => {}); } };
+    const a = setup({ dir, fetch: hung });
+    void a.sub.submitBackrunBundle(args(signed));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(hung.calls.length, 1);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).status, "SENDING");
+    const fresh = S.createPendingJournal(file);
+    fresh.load();
+    assert.match(fresh.blockReason(), /^PENDING_TX_UNRECONCILED: /, "the signer's next nonce is blocked until reconciled");
+    const b = setup({ dir });
+    await assert.rejects(b.sub.submitBackrunBundle(args(signed)), refusal("BACKRUN_ALREADY_SENT"));
+    await assert.rejects(b.sub.submitBackrunBundle(args(ourTx({ nonce: 8n }))), refusal("BACKRUN_JOURNAL_BLOCKED"));
+    assert.equal(b.fetch.calls.length, 0);
+  } finally {
+    cleanup(dir);
+  }
+  // NOT_SENT is honoured only on a backrun record: any other record carrying that word still blocks
+  const dir2 = tempDir("apex-oev-p4-notsent-other-");
+  try {
+    const file = path.join(dir2, "live_pending_tx_1.json");
+    const j = S.createPendingJournal(file);
+    assert.equal(j.write({ hash: ourTx().txHash, nonce: 7, from: FUNDS.address, chainId: 1, status: "NOT_SENT", state: "BROADCAST" }), true);
+    const fresh = S.createPendingJournal(file);
+    fresh.load();
+    assert.match(fresh.blockReason(), /^PENDING_TX_UNRECONCILED: /);
+  } finally {
+    cleanup(dir2);
+  }
+});

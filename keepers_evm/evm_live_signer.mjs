@@ -1783,8 +1783,9 @@ export function bundleOnlyMaxBidWei(env, prefix, chainId) {
  * Then lookup first: the same bundle id after a restart is BACKRUN_ALREADY_SENT, any other unresolved record blocks;
  * an O_EXCL claim file per bundle id lets exactly one process past; the journal record is durable BEFORE the one
  * signed POST; flags and HALT are re-read after the journal write, immediately before the POST (a late refusal settles
- * the never-sent record). The POST never follows a redirect (a 3xx is a failed send). A failed or unanswered send
- * counts as spent: the record and the claim stay until reconciled, never resent.
+ * the never-sent record, or marks it NOT_SENT when the journal cannot settle; a NOT_SENT record blocks nothing, and its
+ * claim keeps that bundle id refused). The POST never follows a redirect (a 3xx is a failed send). A failed or
+ * unanswered send counts as spent: the record and the claim stay until reconciled, never resent.
  */
 export function createBackrunBundleSubmitter({
   env, prefix, armedKey, chainId, authSigner, signerAddresses, journal, maxTxCostWei, haltFiles, fetchImpl = globalThis.fetch,
@@ -1943,9 +1944,19 @@ function fsyncWrite(fsImpl, file, text) {
 }
 
 /**
+ * Round 3 (Codex REQUEST_CHANGES at 49ed30e8): a backrun record whose status is NOT_SENT was refused by the late gate
+ * BEFORE its POST (the only place that status is written), so it provably never left the process. The journal treats
+ * it as no record: it blocks no other send of this signer and needs no reconcile; the file stays as evidence until the
+ * next write replaces it, and the bundle id's O_EXCL claim keeps that id from ever being POSTed. Every other record
+ * (SENDING = unknown, SENT, SEND_FAILED, any EOA record) still blocks until reconciled.
+ */
+const isProvablyUnsentRecord = (r) => r?.kind === BACKRUN_BUNDLE_KIND && r?.status === "NOT_SENT";
+
+/**
  * The durable pending-transaction journal of one (chain, signer). write() persists (fsync + atomic rename + read-back)
  * BEFORE a signed transaction is handed to any endpoint; settle() removes it only once its outcome is known on chain
- * (or it provably never left the process). While a record or a corrupt file exists, blockReason() refuses every send.
+ * (or it provably never left the process). While a record or a corrupt file exists, blockReason() refuses every send;
+ * a provably unsent backrun record (isProvablyUnsentRecord) counts as no record.
  */
 export function createPendingJournal(file, { fsImpl = fs } = {}) {
   let record = null;
@@ -1970,7 +1981,7 @@ export function createPendingJournal(file, { fsImpl = fs } = {}) {
     file,
     load() {
       const r = readFile();
-      record = r.record ?? null;
+      record = r.record && !isProvablyUnsentRecord(r.record) ? r.record : null;
       corrupt = r.corrupt ?? null;
       return r;
     },
@@ -1991,7 +2002,7 @@ export function createPendingJournal(file, { fsImpl = fs } = {}) {
       }
       const back = readFile();
       if (back.record?.hash !== full.hash) return false;
-      record = back.record;
+      record = isProvablyUnsentRecord(back.record) ? null : back.record;
       corrupt = null;
       return true;
     },
