@@ -1,0 +1,17 @@
+# Fixed-point reference for test/fixtures/klend_fixed_point_golden.v1.json (test-only, never built by CI):
+#   node sol_jito_bot/test/golden/klend_fixed_point_ref/gen_fixture.mjs
+# A line-by-line restatement of Kamino-Finance/klend c3258aaa (release 1.28.1) liquidation arithmetic on the exact crates klend's
+# Cargo.lock pins: fixed 1.23.1 (Fraction = U68F60), fixed-macro 1.2.0, uint 0.9.5. Cargo.lock is committed.
+[package]
+name = "klend_fixed_point_ref"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fixed = "=1.23.1"
+fixed-macro = "=1.2.0"
+uint = "=0.9.5"
+serde_json = "1"
+
+[workspace]
