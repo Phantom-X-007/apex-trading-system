@@ -56,17 +56,42 @@ function safeDetail(d) {
   try { return (typeof d === "string" ? d : isObj(d) || Array.isArray(d) ? JSON.stringify(d) : String(d)).slice(0, 160); } catch { return "<unprintable>"; }
 }
 const refuse = (code, detail = "") => Object.freeze({ ok: false, code, detail: safeDetail(detail) });
-/** A callback's return value: if it is a thenable, a no-op rejection handler is attached (so a rejecting promise is never left
- * unhandled) and true is returned. A thenable whose `then` throws counts as one. */
-function swallowRejection(v) {
+const NATIVE_THEN = Promise.prototype.then;
+const MAX_THEN_DEPTH = 8;
+const noop = () => {};
+/** R6: the ONE way this module touches a value returned by an adapter (head provider, clocks, onAuction / onRefusal, fetchImpl,
+ * json()). Returns true if `v` is a native promise or a thenable, and settles it so that nothing it carries or produces is
+ * ever left as an unhandled rejection: onOk(value) or onErr(error) is called at most once, possibly later or never (a
+ * never-settling value). R5's helper attached a handler through `v.then` and ignored what that call returned; an async
+ * `then` (or any `then` returning a promise) that rejects then ended the process (Codex R5 P2).
+ *  - A native promise (any subclass, any own or overridden `then`) is settled with the intrinsic Promise.prototype.then; its
+ *    own `then` is never called. (Known limit, as for a promise the adapter creates and drops itself: a native promise whose
+ *    `constructor` / species lookup throws cannot be given a handler by any JS code.)
+ *  - A foreign thenable's `then` getter is read once; a throw from it or from `then` is onErr. Its RETURN value is settled
+ *    the same way (a rejection there is onErr), and a fulfilled value that is itself a thenable is settled recursively, up
+ *    to MAX_THEN_DEPTH (deeper is onErr). onOk never receives a thenable. */
+function settle(v, onOk, onErr, depth = 0) {
   if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
+  try { NATIVE_THEN.call(v, onOk, onErr); return true; } catch { /* not a native promise */ }
+  let then;
+  try { then = v.then; } catch (e) { onErr(e); return true; }
+  if (typeof then !== "function") return false;
+  if (depth >= MAX_THEN_DEPTH) { onErr(new RangeError("thenable chain too deep")); return true; }
+  let done = false;
+  const ok = (x) => { if (done) return; done = true; if (!settle(x, onOk, onErr, depth + 1)) onOk(x); };
+  const err = (e) => { if (done) return; done = true; onErr(e); };
   try {
-    const then = v.then;
-    if (typeof then !== "function") return false;
-    then.call(v, undefined, () => {});
-  } catch { /* hostile thenable */ }
+    const r = then.call(v, ok, err);
+    if (r !== v) settle(r, noop, err, depth + 1);
+  } catch (e) { err(e); }
   return true;
 }
+/** A possibly-async adapter result -> a native promise of a box {value} (a box, so the value's own `then` is never read
+ * again by promise adoption). Rejects on the adapter's error; never leaves a rejection unhandled. */
+const adopt = (v) => new Promise((resolve, reject) => {
+  const box = (value) => resolve({ __proto__: null, value });
+  try { if (!settle(v, box, reject)) box(v); } catch (e) { reject(e); }
+});
 const optsOf = (o) => (o === null || o === undefined ? {} : isObj(o) ? o : null);
 
 /** A head reading -> {ok, head: bigint | null} or BAD_HEAD. null / undefined: no head known. Otherwise a non-negative safe
@@ -76,7 +101,7 @@ function toHead(v) {
   if (v === null || v === undefined) return { ok: true, head: null };
   if (typeof v === "bigint") return v >= 0n && v < MAX_HEAD ? { ok: true, head: v } : refuse(REFUSAL.BAD_HEAD, v);
   if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? { ok: true, head: BigInt(v) } : refuse(REFUSAL.BAD_HEAD, v);
-  if (swallowRejection(v)) return refuse(REFUSAL.BAD_HEAD, "async head (must be synchronous)");
+  if (settle(v, noop, noop)) return refuse(REFUSAL.BAD_HEAD, "async head (must be synchronous)");
   return refuse(REFUSAL.BAD_HEAD, typeof v);
 }
 /** headBlock is a value or a function of the chain id; a throwing provider is BAD_HEAD like a bad reading. */
@@ -214,8 +239,9 @@ export async function queryAtlasResult(params, opts) {
     if (!q.ok) return q;
     const work = (async () => {
       let res; let json;
-      try { res = await fetchImpl(ATLAS_RESULT_QUERY_URL, { method: "POST", headers: { "content-type": "application/json" }, body: q.body, signal: AbortSignal.timeout(timeoutMs) }); } catch (e) { return refuse(REFUSAL.QUERY_FAILED, errName(e)); }
-      try { json = await res.json(); } catch (e) { return refuse(REFUSAL.MALFORMED_JSON, errName(e)); }
+      // adopt(), never a bare await: awaiting a foreign thenable calls its `then` and drops what that returns (R6).
+      try { res = (await adopt(fetchImpl(ATLAS_RESULT_QUERY_URL, { method: "POST", headers: { "content-type": "application/json" }, body: q.body, signal: AbortSignal.timeout(timeoutMs) }))).value; } catch (e) { return refuse(REFUSAL.QUERY_FAILED, errName(e)); }
+      try { json = (await adopt(res.json())).value; } catch (e) { return refuse(REFUSAL.MALFORMED_JSON, errName(e)); }
       const r = parseResultResponse(json);
       if (!r.ok) return r;
       if (r.auctionId.toLowerCase() !== q.auctionId.toLowerCase() || r.solverOperationFrom.toLowerCase() !== q.solverOperationFrom.toLowerCase()) {
@@ -256,7 +282,16 @@ function nativeTransportInit(onSocket) {
 const pct = (arr, p) => { if (arr.length === 0) return null; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))]; };
 const validMs = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
-const CLIENT_OPTS = Object.freeze(["url", "WebSocketImpl", "onAuction", "onRefusal", "headBlock", "now", "reconnectDelayMs", "maxReconnectDelayMs",
+/** A clock reading: finite, non-negative ms, read synchronously; null otherwise (a throw, or an async value, which is settled). */
+function readClock(fn) {
+  let v;
+  try { v = fn(); } catch { return null; }
+  if (settle(v, noop, noop)) return null;
+  return validMs(v) ? v : null;
+}
+const defaultMonotonicNow = () => performance.now();
+
+const CLIENT_OPTS = Object.freeze(["url", "WebSocketImpl", "onAuction", "onRefusal", "headBlock", "now", "monotonicNow", "reconnectDelayMs", "maxReconnectDelayMs",
   "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs"]);
 const CLIENT_INT_MAX = Object.freeze({ reconnectDelayMs: MAX_TIMER_MS, maxReconnectDelayMs: MAX_TIMER_MS, closeGraceMs: MAX_TIMER_MS,
   staleAfterMs: Number.MAX_SAFE_INTEGER, maxFrameBytes: 16 * 1024 * 1024, seenCap: 1_000_000, latencyCap: 1_000_000 });
@@ -272,22 +307,22 @@ function checkOptions(options, allowed, where) {
  * naming it (refuse to start), never a socket storm, a hot timer or a crash at the first frame. */
 function clientConfig(options, where = "createAtlasSvrClient") {
   const { url = ATLAS_SVR_WS_URL, WebSocketImpl = globalThis.WebSocket, onAuction = () => {}, onRefusal = () => {}, headBlock = null, now = Date.now,
-    reconnectDelayMs = 1_000, maxReconnectDelayMs = 30_000, staleAfterMs = 120_000, maxFrameBytes = 262_144, seenCap = 4_096, latencyCap = 2_048,
+    monotonicNow = defaultMonotonicNow, reconnectDelayMs = 1_000, maxReconnectDelayMs = 30_000, staleAfterMs = 120_000, maxFrameBytes = 262_144, seenCap = 4_096, latencyCap = 2_048,
     closeGraceMs = 5_000 } = checkOptions(options, CLIENT_OPTS, where);
   if (typeof url !== "string" || !/^wss?:\/\/\S+$/i.test(url)) throw new TypeError(`${where}: url must be a ws:// or wss:// URL`);
   if (typeof WebSocketImpl !== "function") throw new TypeError("WebSocketImpl required");
-  for (const [k, f] of Object.entries({ onAuction, onRefusal, now })) if (typeof f !== "function") throw new TypeError(`${where}: ${k} must be a function`);
+  for (const [k, f] of Object.entries({ onAuction, onRefusal, now, monotonicNow })) if (typeof f !== "function") throw new TypeError(`${where}: ${k} must be a function`);
   if (typeof headBlock !== "function" && !toHead(headBlock).ok) throw new RangeError(`${where}: headBlock must be null, an integer in [0, 2^64) or a function`);
   const ints = { reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap, closeGraceMs };
   for (const [k, v] of Object.entries(ints)) {
     if (!Number.isSafeInteger(v) || v < 1 || v > CLIENT_INT_MAX[k]) throw new RangeError(`${k} must be a positive integer <= ${CLIENT_INT_MAX[k]}`);
   }
   if (maxReconnectDelayMs < reconnectDelayMs) throw new RangeError("maxReconnectDelayMs must be >= reconnectDelayMs");
-  let t0;
-  try { t0 = now(); } catch (e) { throw new TypeError(`${where}: now() threw (${errName(e)})`); }
-  swallowRejection(t0);
-  if (!validMs(t0)) throw new RangeError(`${where}: now() must return finite, non-negative ms`);
-  return { url, WebSocketImpl, onAuction, onRefusal, headBlock, now, t0, ...ints };
+  const t0 = readClock(now);
+  if (t0 === null) throw new RangeError(`${where}: now() must synchronously return finite, non-negative ms`);
+  const m0 = readClock(monotonicNow);
+  if (m0 === null) throw new RangeError(`${where}: monotonicNow() must synchronously return finite, non-negative ms`);
+  return { url, WebSocketImpl, onAuction, onRefusal, headBlock, now, monotonicNow, t0, m0, ...ints };
 }
 
 /** WS client: reconnect with capped backoff, data-silence staleness, bounded dedup + latency rings. Sends SUBSCRIBE_FRAME only.
@@ -309,7 +344,9 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  *
  * External inputs never end the process (R5 sweep): every socket event handler and timer callback is guarded; callbacks
  * (onAuction, onRefusal) that throw or return a rejecting promise are counted in `callbackErrors`; a head provider or clock
- * that throws or returns a non-integer / non-finite / async value is a named refusal (BAD_HEAD, BAD_CLOCK); a socket whose
+ * that throws or returns a non-integer / non-finite / async value is a named refusal (BAD_HEAD, BAD_CLOCK); every value an
+ * adapter returns goes through settle() (R6: including what a thenable's own `then` returns, and rejections that arrive
+ * later or after close()); stall detection uses monotonic elapsed time (R6: a clock rollback cannot delay it); a socket whose
  * constructor, handler setup or subscribe send throws counts in `errors` and is retired (backoff reconnect). Anything else
  * caught by a guard counts `internalErrors` (expected 0).
  *
@@ -318,10 +355,16 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * chain's floor can no longer be proven unseen, so it is refused BELOW_DEDUP_FLOOR (a live auction's deadline is near
  * head, far above the floor of the seenCap-th older deadline). */
 export function createAtlasSvrClient(options) {
-  const { url, WebSocketImpl, onAuction, onRefusal, headBlock, now, t0, reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes,
-    seenCap, latencyCap, closeGraceMs } = clientConfig(options);
+  const { url, WebSocketImpl, onAuction, onRefusal, headBlock, now, monotonicNow, t0, m0, reconnectDelayMs, maxReconnectDelayMs, staleAfterMs,
+    maxFrameBytes, seenCap, latencyCap, closeGraceMs } = clientConfig(options);
   let ws = null; let subscriptionId = null; let closed = false; let retries = 0; let timer = null;
-  let lastFrameMs = null; let aliveMs = t0; let stale = false; // aliveMs: last frame proving a live subscription
+  let lastFrameMs = null; let stale = false;
+  // Time (R6). Elapsed time for the stall timer comes ONLY from monotonicNow (default performance.now), accumulated from
+  // non-negative steps: `elapsed` never decreases, a backward step adds 0 and re-baselines (BAD_CLOCK), an unreadable reading
+  // adds nothing (BAD_CLOCK) and the next good one adds the whole gap. The wall clock `now` only stamps frames (recvMs, report
+  // lag); a backward wall step is BAD_CLOCK and changes no timer. So a wall rollback cannot delay stall detection at all, and
+  // a rollback of an injected monotonicNow delays it by at most the gap between two of its readings (one check interval).
+  let monoLast = m0; let elapsed = 0; let aliveAt = 0; let wallLast = t0; // aliveAt: `elapsed` at the last live-subscription frame
   const seen = new Map(); const seenPerChain = new Map(); const dedupFloor = new Map(); const parseUs = []; const lagMs = [];
   const st = { frames: 0, auctions: 0, duplicates: 0, connects: 0, closes: 0, errors: 0, hardClosed: 0, unreleased: 0, internalErrors: 0,
     callbackErrors: { onAuction: 0, onRefusal: 0 }, refusals: {} };
@@ -330,18 +373,31 @@ export function createAtlasSvrClient(options) {
   const OK = Object.freeze({ ok: true });
   /** Wraps a socket handler / timer callback / public method: nothing thrown inside can reach the event loop. */
   const guard = (fn, fallback) => (...a) => { try { return fn(...a); } catch { st.internalErrors++; return fallback; } };
-  const clock = () => { let v; try { v = now(); } catch { return null; } swallowRejection(v); return validMs(v) ? v : null; };
-  /** A user callback: a throw, or a returned promise / thenable that rejects, is counted, never propagated or left unhandled. */
-  function callUser(name, fn, arg) {
-    try {
-      const r = fn(arg);
-      if (r !== null && (typeof r === "object" || typeof r === "function")) {
-        const then = r.then;
-        if (typeof then === "function") then.call(r, undefined, () => { st.callbackErrors[name]++; });
-      }
-    } catch { st.callbackErrors[name]++; }
+  /** Wall clock reading (ms) or null. Unreadable, or below the previous reading: BAD_CLOCK (the latter still returns it). */
+  function wallNow(where) {
+    const w = readClock(now);
+    if (w === null) { countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: now() unreadable`)); return null; }
+    if (w < wallLast) countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: wall clock stepped back ${wallLast - w} ms`));
+    wallLast = w;
+    return w;
   }
-  const markAlive = (ms) => { aliveMs = ms; stale = false; };
+  /** Monotonic elapsed ms since the client started, or null (BAD_CLOCK) if monotonicNow() is unreadable. Never decreases. */
+  function elapsedNow(where) {
+    const m = readClock(monotonicNow);
+    if (m === null) { countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: monotonicNow() unreadable`)); return null; }
+    if (m < monoLast) countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: monotonic clock stepped back ${monoLast - m} ms (counted as 0 elapsed)`));
+    else elapsed += m - monoLast;
+    monoLast = m;
+    return elapsed;
+  }
+  /** A user callback: a throw, or a returned promise / thenable that rejects (now or later, through `then`'s own return
+   * value too), is counted once, never propagated or left unhandled. */
+  function callUser(name, fn, arg) {
+    let counted = false;
+    const fail = () => { if (!counted) { counted = true; st.callbackErrors[name]++; } };
+    try { settle(fn(arg), noop, fail); } catch { fail(); }
+  }
+  const markAlive = (e) => { aliveAt = e; stale = false; };
   const countRefusal = (r) => { st.refusals[r.code] = (st.refusals[r.code] ?? 0) + 1; callUser("onRefusal", onRefusal, r); };
   const ring = (arr, v, cap) => { arr.push(v); if (arr.length > cap) arr.shift(); };
   function schedule() {
@@ -375,8 +431,8 @@ export function createAtlasSvrClient(options) {
   function connect() {
     if (closed || ws !== null) return;
     subscriptionId = null; stale = false;
-    const t = clock();
-    if (t === null) countRefusal(refuse(REFUSAL.BAD_CLOCK, "connect")); else aliveMs = t;
+    const e = elapsedNow("connect"); // a fresh stall window per connection (an unreadable clock keeps the old one)
+    if (e !== null) aliveAt = e;
     let sock;
     const c = { transport: null, closeSeen: false, grace: null, subscribeSent: false };
     try {
@@ -415,43 +471,49 @@ export function createAtlasSvrClient(options) {
     st.frames++;
     let raw;
     try { raw = ev !== null && typeof ev === "object" && "data" in ev ? ev.data : ev; } catch { countRefusal(refuse(REFUSAL.MALFORMED_ENVELOPE, "event")); return; }
-    const recvMs = clock();
-    if (recvMs === null) { countRefusal(refuse(REFUSAL.BAD_CLOCK, "frame")); return; }
+    const recvMs = wallNow("frame");
+    if (recvMs === null) return; // BAD_CLOCK counted: the frame cannot be stamped
+    const recvElapsed = elapsedNow("frame");
+    if (recvElapsed === null) return; // BAD_CLOCK counted: the frame cannot prove liveness
     lastFrameMs = recvMs;
     const t0 = process.hrtime.bigint();
     const r = parseAtlasFrame(raw, { subscriptionId, headBlock, maxFrameBytes });
     ring(parseUs, Number(process.hrtime.bigint() - t0) / 1_000, latencyCap);
     if (closed || sock !== ws) return; // the head provider closed the client or replaced the socket mid-frame
-    if (!r.ok) { if (r.code === REFUSAL.CHAIN_NOT_PINNED) markAlive(recvMs); countRefusal(r); return; }
-    if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; markAlive(recvMs); } return; }
+    if (!r.ok) { if (r.code === REFUSAL.CHAIN_NOT_PINNED) markAlive(recvElapsed); countRefusal(r); return; }
+    if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; markAlive(recvElapsed); } return; }
     if (seen.has(r.auctionId)) { st.duplicates++; countRefusal(refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId)); return; }
     const floor = dedupFloor.get(r.chainId);
     if (floor !== undefined && r.deadline <= floor) {
       st.duplicates++; countRefusal(refuse(REFUSAL.BELOW_DEDUP_FLOOR, `${r.auctionId} deadline ${r.deadline} <= ${floor}`)); return;
     }
     remember(r);
-    markAlive(recvMs);
+    markAlive(recvElapsed);
     st.auctions++;
     if (r.reportTimestamp !== null) ring(lagMs, recvMs - r.reportTimestamp * 1_000, latencyCap);
     callUser("onAuction", onAuction, Object.freeze({ ...r, recvMs }));
   }
   /** No live-subscription frame for staleAfterMs (silence, garbage or no ack): STREAM_STALE once per stall, and the socket
-   * is retired and replaced at once (not on its close event). Each new connection gets a fresh window. An unreadable clock
-   * is BAD_CLOCK and changes nothing. */
+   * is retired and replaced at once (not on its close event). Each new connection gets a fresh window. Elapsed time is
+   * monotonic (see Time above): a bad or rolled-back wall clock is BAD_CLOCK but cannot mask or delay a stall; an unreadable
+   * monotonicNow() is BAD_CLOCK and changes nothing (the next good reading adds the whole gap). */
   const checkStale = guard(() => {
     if (closed) return OK;
-    const t = clock();
-    if (t === null) { countRefusal(refuse(REFUSAL.BAD_CLOCK, "checkStale")); return refuse(REFUSAL.BAD_CLOCK); }
-    if (t - aliveMs <= staleAfterMs) return OK;
-    if (!stale) { stale = true; countRefusal(refuse(REFUSAL.STREAM_STALE, `${t - aliveMs} ms`)); retire(ws); }
-    return refuse(REFUSAL.STREAM_STALE);
+    const before = st.refusals[REFUSAL.BAD_CLOCK] ?? 0;
+    wallNow("checkStale"); // only to report a bad / stepped-back wall clock; it feeds no timer
+    const e = elapsedNow("checkStale");
+    if (e !== null && e - aliveAt > staleAfterMs) {
+      if (!stale) { stale = true; countRefusal(refuse(REFUSAL.STREAM_STALE, `${e - aliveAt} ms`)); retire(ws); }
+      return refuse(REFUSAL.STREAM_STALE);
+    }
+    return (st.refusals[REFUSAL.BAD_CLOCK] ?? 0) > before ? refuse(REFUSAL.BAD_CLOCK) : OK;
   }, refuse(REFUSAL.INTERNAL_ERROR));
   connect();
   return Object.freeze({
     checkStale,
     close: guard(() => { closed = true; if (timer) clearTimeout(timer); timer = null; retire(ws, { reconnect: false }); }),
     stats: () => ({ ...st, callbackErrors: { ...st.callbackErrors }, refusals: { ...st.refusals }, subscribed: subscriptionId !== null, stale, lastFrameMs,
-      seen: seen.size, retiring: retiring.size, dedupFloor: Object.fromEntries([...dedupFloor].map(([c, d]) => [c, d.toString()])),
+      elapsedMs: elapsed, sinceAliveMs: elapsed - aliveAt, seen: seen.size, retiring: retiring.size, dedupFloor: Object.fromEntries([...dedupFloor].map(([c, d]) => [c, d.toString()])),
       parseUsP50: pct(parseUs, 50), parseUsP99: pct(parseUs, 99), reportLagMsP50: pct(lagMs, 50), reportLagMsP99: pct(lagMs, 99) }),
   });
 }

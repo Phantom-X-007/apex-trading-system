@@ -218,7 +218,7 @@ test("stall => STREAM_STALE refusal, socket dropped and replaced; silence alone,
   FakeWs.all = [];
   let t = 1_000_000;
   const refused = [];
-  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, onRefusal: (r) => refused.push(r.code) });
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, onRefusal: (r) => refused.push(r.code) });
   const s1 = FakeWs.all[0];
   s1.open(); s1.msg(ACK.raw);
   t += 50_000; s1.msg(FOREIGN[0].raw); // a foreign-chain frame still proves the subscription is alive
@@ -354,7 +354,7 @@ test("R2 stale socket: a stall replaces a half-open socket without waiting for i
   FakeWs.all = [];
   let t = 1_000_000;
   const got = []; const refused = [];
-  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2,
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2,
     onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
   const s1 = FakeWs.all[0];
   s1.open(); s1.msg(ACK.raw);
@@ -382,7 +382,7 @@ test("R2 stale socket: a stall replaces a half-open socket without waiting for i
 test("R2 stale socket: a stall that outlives one reconnect is detected again (not latched after the first)", async () => {
   FakeWs.all = [];
   let t = 1_000_000;
-  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2 });
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2 });
   FakeWs.all[0].open();
   for (let i = 1; i <= 3; i++) {
     t += 61_000;
@@ -469,7 +469,7 @@ test("R2 stale socket: once declared stale, the old socket's in-flight frames ar
   FakeWs.all = [];
   let t = 1_000_000;
   const got = []; const refused = [];
-  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1_000,
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1_000,
     onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
   const s1 = FakeWs.all[0];
   s1.open(); s1.msg(ACK.raw);
@@ -501,7 +501,7 @@ test("R2 file cap: a non-finite JSONL cap or status period is refused (NaN would
 function subscribedClient(opts = {}) {
   FakeWs.all = [];
   let t = 1_000_000;
-  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, reconnectDelayMs: 1_000, ...opts });
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, monotonicNow: () => t, reconnectDelayMs: 1_000, ...opts });
   const s = FakeWs.all[0];
   s.open(); s.msg(ACK.raw);
   return { c, s, adv: (ms) => { t += ms; } };
@@ -650,7 +650,7 @@ class StubbornWs extends HalfOpenWs {
 test("R3 retirement: a retired socket whose peer withholds the close reply is hard-closed after closeGraceMs", async () => {
   FakeWs.all = [];
   let t = 1_000_000;
-  const c = createAtlasSvrClient({ WebSocketImpl: StubbornWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 10 });
+  const c = createAtlasSvrClient({ WebSocketImpl: StubbornWs, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 10 });
   for (let i = 1; i <= 25; i++) {
     FakeWs.all.at(-1).open();
     t += 61_000;
@@ -670,7 +670,7 @@ test("R3 retirement: a retired socket whose peer withholds the close reply is ha
 test("R3 retirement: a peer that answers close in time is never hard-closed; no hard-close path => listeners dropped and counted", async () => {
   FakeWs.all = [];
   let t = 1_000_000;
-  const polite = createAtlasSvrClient({ WebSocketImpl: FakeWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, closeGraceMs: 10 });
+  const polite = createAtlasSvrClient({ WebSocketImpl: FakeWs, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, closeGraceMs: 10 });
   t += 61_000; polite.checkStale();
   await tick(25);
   assert.equal(polite.stats().hardClosed, 0);
@@ -678,7 +678,7 @@ test("R3 retirement: a peer that answers close in time is never hard-closed; no 
   polite.close();
 
   FakeWs.all = [];
-  const bare = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, closeGraceMs: 10 });
+  const bare = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, closeGraceMs: 10 });
   const s1 = FakeWs.all[0];
   t += 61_000; bare.checkStale();
   await tick(25);
@@ -722,7 +722,7 @@ const waitFor = async (fn, ms = 3_000) => { const end = Date.now() + ms; while (
 test("R3 retirement (native WebSocket, loopback): 25 stalls against a peer withholding close replies leave <= 1 open socket", { skip: typeof globalThis.WebSocket !== "function" && "no native WebSocket" }, async () => {
   const peer = await withholdingPeer();
   let t = 1_000_000;
-  const c = createAtlasSvrClient({ url: peer.url, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 50 });
+  const c = createAtlasSvrClient({ url: peer.url, now: () => t, monotonicNow: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 50 });
   try {
     let maxOpen = 0;
     for (let i = 1; i <= 25; i++) {
