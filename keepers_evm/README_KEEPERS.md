@@ -261,9 +261,8 @@ no solver-operation builder and no submit call (a test scans the source for them
   (an open map) must carry `aggregator` + `medianPrice`. Other chains on the shared stream refuse `CHAIN_NOT_PINNED`.
 - **Client:** capped exponential reconnect, `STREAM_STALE` after 120 s without a live-subscription frame (socket retired
   and replaced at once, without waiting for a close event a half-open peer may never send), dedup by `auction_id`
-  that survives reconnects (at most once per client, one per shadow process; `seenCap` ids per chain, the lowest deadline evicted and kept as
-  a per-chain floor, so a replay at or below it is refused `BELOW_DEDUP_FLOOR`), frames, opens and closes from a
-  retired socket or an old subscription id never deliver or reconnect.
+  that survives reconnects (round 7, below), frames, opens and closes from a retired socket or an old subscription id
+  never deliver or reconnect.
 - **Input contract (round 5 sweep, `oev_p6_atlas_svr_input_sweep.test.mjs`):** invalid static config refuses to start
   with a named `TypeError` / `RangeError` / `Error` before any file or socket: unknown option keys, a non-`ws(s)://` url,
   non-function callbacks, a `now()` that does not return finite ms, a static `headBlock` outside `[0, 2^64)`, timing and
@@ -280,7 +279,25 @@ no solver-operation builder and no submit call (a test scans the source for them
   `then` returns and rejections that arrive later or after `close()`. Stall detection uses monotonic elapsed time only
   (`monotonicNow`, default `performance.now`; a backward step counts 0 and is `BAD_CLOCK`); the wall clock `now` only
   stamps frames, and a backward wall step is `BAD_CLOCK` without touching any timer. A test that simulates time must
-  drive `monotonicNow`. Known limit: a rejection the adapter creates and drops itself (for example
-  `Promise.resolve(thenable)` inside it) can still end a strict process; no consumer can attach a handler to it.
+  drive `monotonicNow`.
+- **Round 7 (trust boundary, three structural rules; `oev_p6_atlas_svr_r7_rules.test.mjs`):** untrusted inputs are the
+  remote WebSocket peer (every frame), environment / config and the file system; the injected adapters are in-process
+  code whose ordinary failures (throw, reject, bad value) are contained, and objects crafted to defeat promise handling
+  are out of scope except as rule C contains them (full text at the top of the module).
+  - *B, fail toward stall:* a bad monotonic reading (throw, NaN, non-number, async, backwards) counts as one full
+    `checkIntervalMs` (default 5 s; the shadow uses `statusEveryMs`), never zero; 3 in a row (`CLOCK_FAULT_AFTER`) retire
+    the socket and count `CLOCK_FAULT`; and every `checkStale()` counts as at least one check interval, so no sequence of
+    clock readings delays stall detection past `staleAfterMs` + one check interval (property test over 400 generated
+    fault sequences).
+  - *C, process containment:* every value a thenable hands to its callbacks, on any call, gets a rejection handler. The
+    standalone process (`runStandaloneShadow`, used only when the file is run as main; importing it installs nothing)
+    counts any unhandled rejection or uncaught exception in the status file (`processFaults`), logs one bounded line (at
+    most 20) and keeps running: it holds no funds and sends nothing but the subscribe frame.
+  - *D, one row per auction identity:* the first accepted frame binds its `auction_id` to the chain, user-operation hash
+    and every parsed field; a later frame with that id is `DUPLICATE_AUCTION` (identical) or `AUCTION_REPLAY_CHANGED`
+    (anything changed, e.g. the deadline), never written. Ids are never evicted (rounds 2-6 evicted the lowest deadline,
+    and a replay of an evicted id with a raised deadline was indistinguishable from a new auction): a chain at `seenCap`
+    ids (default 65,536, ~250 bytes each, so <= ~16 MB per chain) refuses new auctions `DEDUP_FULL` (counted, `dedupFull` in the status) until the
+    process restarts. The guarantee is per process; a restart starts a new dedup scope.
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.

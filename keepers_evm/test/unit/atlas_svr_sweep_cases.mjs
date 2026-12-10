@@ -111,12 +111,13 @@ const staticRow = (group, input, value, mk, expectName) => row(group, input, val
   if (expectName) assert.match(o.err.message, expectName);
   assert.equal(o.sockets, 0, "a socket was opened on a bad config");
 });
-for (const k of ["reconnectDelayMs", "maxReconnectDelayMs", "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs"]) {
+for (const k of ["reconnectDelayMs", "maxReconnectDelayMs", "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs", "checkIntervalMs"]) {
   for (const [label, v] of BAD_INT) staticRow("client option", k, label, (W) => createAtlasSvrClient({ WebSocketImpl: W, [k]: v }), new RegExp(k));
 }
 // Timer overflow (Codex R2): any delay that reaches setTimeout / setInterval must fit 2^31-1 ms, or Node fires it in 1 ms.
 staticRow("timer", "reconnectDelayMs", "2^31", (W) => createAtlasSvrClient({ WebSocketImpl: W, reconnectDelayMs: 2 ** 31, maxReconnectDelayMs: 2 ** 31 }), /reconnectDelayMs/);
 staticRow("timer", "maxReconnectDelayMs", "2^31", (W) => createAtlasSvrClient({ WebSocketImpl: W, maxReconnectDelayMs: 2 ** 31 }), /maxReconnectDelayMs/);
+staticRow("timer", "checkIntervalMs", "2^31", (W) => createAtlasSvrClient({ WebSocketImpl: W, checkIntervalMs: 2 ** 31 }), /checkIntervalMs/);
 staticRow("timer", "closeGraceMs", "2^31", (W) => createAtlasSvrClient({ WebSocketImpl: W, closeGraceMs: 2 ** 31 }), /closeGraceMs/);
 staticRow("timer", "maxReconnectDelayMs", "< reconnectDelayMs", (W) => createAtlasSvrClient({ WebSocketImpl: W, reconnectDelayMs: 10, maxReconnectDelayMs: 5 }), /maxReconnectDelayMs/);
 staticRow("client option", "maxFrameBytes", "huge (16 MiB + 1)", (W) => createAtlasSvrClient({ WebSocketImpl: W, maxFrameBytes: 16 * 1024 * 1024 + 1 }), /maxFrameBytes/);
@@ -539,6 +540,17 @@ export const ADAPTER_SHAPES = Object.freeze([
   ["thenable: then() returns a promise rejecting after stop()", "late", (ok, ctl) => () => ({ then() { return rejectAfterStop(ctl); } })],
   ["thenable: then() returns itself, never settles", "pending", () => () => { const t = { then() { return t; } }; return t; }],
   ["thenable resolves to a thenable whose async then() throws", "err", () => () => ({ then(res) { res({ async then() { throw new Error("nested"); } }); } })],
+  // R7 rule C: a then() that calls its callbacks AGAIN (sync or later) with a rejected promise. Only the first call counts;
+  // every value handed over on any call gets a rejection handler.
+  ["thenable: resolves, then 15 ms later resolves again with a rejected promise (Codex R6 P2)", "async-ok",
+    (ok) => () => ({ async then(res) { res(ok); await tick(15); res(Promise.reject(new Error("late"))); } })],
+  ["thenable: resolves, then synchronously rejects with a rejected promise", "async-ok",
+    (ok) => () => ({ then(res, rej) { res(ok); rej(Promise.reject(new Error("second"))); } })],
+  ["thenable: rejects, then 15 ms later resolves with a rejected promise", "err",
+    () => () => ({ async then(_res, rej) { rej(new Error("first")); await tick(15); _res(Promise.reject(new Error("late"))); } })],
+  ["thenable: rejects with a rejected promise as the reason", "err", () => () => ({ then(_res, rej) { rej(Promise.reject(new Error("reason"))); } })],
+  ["thenable: resolves with a rejected promise three times", "err",
+    () => () => ({ then(res) { for (let i = 0; i < 3; i++) res(Promise.reject(new Error(`r${i}`))); } })],
 ].map(([label, cls, make]) => Object.freeze({ label, cls, make })));
 
 const adapterRows = [];
@@ -693,7 +705,10 @@ export const ADAPTER_ROWS = Object.freeze(adapterRows);
 // 9. Clock SEQUENCES. A silent, subscribed socket; checkStale() every CHECK ms of simulated time (the shadow status timer);
 // one clock follows the sequence from X = 30 s on, the other reads the true simulated time. Required:
 //   wall `now`: the sequence cannot change detection at all: STREAM_STALE at exactly BASELINE (the first check > 120 s);
-//   monotonicNow: never later than BASELINE + one CHECK interval; never earlier unless the clock jumped forward (fail closed).
+//   monotonicNow (R7 rule B): the silent socket is retired by BASELINE = threshold + one check interval, whatever the
+//   readings; never earlier unless the clock jumped forward, stepped back transiently or faulted CLOCK_FAULT_AFTER times in
+//   a row (all fail closed). (R6 allowed BASELINE + CHECK and Codex R6 showed 140 s; R7 measures the retire, not just
+//   STREAM_STALE, because a CLOCK_FAULT retires the socket too.)
 // BAD_CLOCK is counted iff the sequence has an unreadable or backward reading. Then the replacement socket delivers.
 const B = 1_000_000_000_000; const X = 30_000; const CHECK = 5_000; const THRESHOLD = 120_000;
 const BASELINE = (Math.floor(THRESHOLD / CHECK) + 1) * CHECK; // 125 s
@@ -714,28 +729,43 @@ export const TIME_SEQUENCES = Object.freeze([
   ["throws mid-sequence", (s) => { if (inStep(s)) throw new Error("clock"); return B + s; }, true, false],
   ["async then() throws mid-sequence", (s) => (inStep(s) ? { async then() { throw new Error("async clock"); } } : B + s), true, false],
   ["promise rejecting after 15 ms mid-sequence", (s) => (inStep(s) ? rejectIn(15) : B + s), true, false],
+  // R7 (Codex R6 P2 #2): repeated faults. Each must count as a full check interval, never zero.
+  ["three persistent 10 s back steps at 30 / 60 / 90 s (Codex R6 P2)", (s) => B + s - 10_000 * [30_000, 60_000, 90_000].filter((x) => s >= x).length, true, false],
+  ["NaN at 125 / 130 / 135 s (Codex R6 P2)", (s) => ([125_000, 130_000, 135_000].includes(s) ? NaN : B + s), true, false],
+  ["NaN at 30 / 35 / 40 s: CLOCK_FAULT retires at 40 s", (s) => ([30_000, 35_000, 40_000].includes(s) ? NaN : B + s), true, "fault"],
+  ["back 1 s at 30 / 35 / 40 s, then on time (shifted)", (s) => B + (s < X ? s : s <= X + 2 * CHECK ? X - CHECK - 1_000 * ((s - X) / CHECK + 1) : s - 23_000), true, "fault"],
+  ["throws at 30 / 35 / 40 s: CLOCK_FAULT retires at 40 s", (s) => { if ([30_000, 35_000, 40_000].includes(s)) throw new Error("clock"); return B + s; }, true, "fault"],
+  ["string, async then() and rejected promise at 30 / 35 / 40 s: CLOCK_FAULT", (s) => (s === 30_000 ? "30000" : s === 35_000 ? { async then() { throw new Error("c"); } } : s === 40_000 ? rejectIn(5) : B + s), true, "fault"],
+  ["frozen from 30 s (valid but never advances)", (s) => B + Math.min(s, X), false, false],
+  ["crawls 1 ms per check from 30 s", (s) => B + (s < X ? s : X + (s - X) / CHECK), false, false],
 ].map(([label, read, bad, early]) => Object.freeze({ label, read, bad, early })));
 export const CLOCKS = Object.freeze(["now", "monotonicNow"]);
 for (const clock of CLOCKS) {
   for (const q of TIME_SEQUENCES) {
     const wall = clock === "now";
-    row("time sequence", `${clock}()`, q.label, wall ? `STREAM_STALE at exactly ${BASELINE} ms` : `STREAM_STALE by ${BASELINE + CHECK} ms`, async () => {
+    row("time sequence", `${clock}()`, q.label, wall ? `STREAM_STALE at exactly ${BASELINE} ms` : `silent socket retired by ${BASELINE} ms`, async () => {
       let s = 0;
-      const h = harness({ staleAfterMs: THRESHOLD, now: () => (wall ? q.read(s) : B + s), monotonicNow: () => (wall ? B + s : q.read(s)) });
-      await h.subscribe();
-      let firstStale = null;
-      for (s = CHECK; s <= 400_000 && firstStale === null; s += CHECK) if (h.c.checkStale().code === REFUSAL.STREAM_STALE) firstStale = s;
+      const h = harness({ staleAfterMs: THRESHOLD, checkIntervalMs: CHECK, now: () => (wall ? q.read(s) : B + s), monotonicNow: () => (wall ? B + s : q.read(s)) });
+      const first = await h.subscribe();
+      let firstStale = null; let firstRetire = null;
+      for (s = CHECK; s <= 400_000 && firstRetire === null; s += CHECK) {
+        if (h.c.checkStale().code === REFUSAL.STREAM_STALE && firstStale === null) firstStale = s;
+        if (first.closeCalls > 0) firstRetire = s;
+      }
+      s += 4 * CHECK; // recovery happens after any fault window of the sequence
       await tick(30);
-      await waitFor(() => h.W.all.length === 2);
+      await waitFor(() => h.W.all.length >= 2);
       const recovered = await stillDelivers(h, 4);
       const badClock = h.c.stats().refusals.BAD_CLOCK ?? 0; // after recovery: a "then back" step can land on the new ack
-      return { firstStale, badClock, recovered, wall, q, st: h.c.stats(), stop: h.stop };
+      return { firstStale, firstRetire, badClock, recovered, wall, q, st: h.c.stats(), stop: h.stop };
     }, (o) => {
-      assert.ok(o.firstStale !== null, "stall never detected");
+      assert.ok(o.firstRetire !== null, "the silent socket was never retired");
       if (o.wall) assert.equal(o.firstStale, BASELINE, "the wall clock changed stall detection");
       else {
-        assert.ok(o.firstStale <= BASELINE + CHECK, `detected at ${o.firstStale} ms > ${BASELINE + CHECK}`);
-        if (!o.q.early) assert.ok(o.firstStale >= BASELINE, `detected early at ${o.firstStale} ms`);
+        assert.ok(o.firstRetire <= BASELINE, `retired at ${o.firstRetire} ms > ${BASELINE} (threshold + one check interval)`);
+        if (!o.q.early) assert.ok(o.firstRetire >= BASELINE, `retired early at ${o.firstRetire} ms`);
+        if (o.q.early === "fault") assert.ok((o.st.refusals.CLOCK_FAULT ?? 0) >= 1, "consecutive bad readings did not raise CLOCK_FAULT");
+        else assert.equal(o.st.refusals.CLOCK_FAULT, undefined, "CLOCK_FAULT without consecutive bad readings");
       }
       if (o.q.bad) assert.ok(o.badClock > 0, "a bad / backward reading was not BAD_CLOCK"); else assert.equal(o.badClock, 0);
       assert.equal(o.recovered, true);
