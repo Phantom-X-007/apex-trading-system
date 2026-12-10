@@ -40,7 +40,7 @@ describe("W69 Morpho Blue: USD ranking by pinned oracle prices", () => {
     st.totals.set(MKTS[1].id, 1n);
     assert.equal(S.usdReferences(st, CID).size, 0);
     st.totals.set(MKTS[0].id, S.REF_MIN_BORROW_USD_MICRO);
-    assert.equal(S.usdReferences(st, CID).get(WETH), MKTS[0].id);
+    assert.deepEqual(S.usdReferences(st, CID).get(WETH), [MKTS[0].id]); // qualifying only: trust is resolveUsdPrices'
     st.decimals.set(USDC, 18); // a "stable" that is not 6 decimals is not a micro-USD numeraire
     assert.equal(S.usdReferences(st, CID).size, 0);
     assert.equal(S.usdReferences(st, CID).has(COLA), false);
