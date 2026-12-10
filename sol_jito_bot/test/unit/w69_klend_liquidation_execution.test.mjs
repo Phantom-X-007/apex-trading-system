@@ -402,3 +402,174 @@ test("R2 sweep: the disarmed shadow re-read carries the cycle head; the codec is
   assert.equal(resolve({ cfg: { klendLiquidationCodec: null } }).reason, "EXECUTION_UNRESOLVED: KLEND_LIQ_CODEC_NOT_CONFIGURED");
   assert.doesNotMatch(fs.readFileSync(path.join(HERE, "../../sol_live_executor.mjs"), "utf8"), /from "\.\/(kamino_liquidation_feed|klend_liquidation_encoder)\.mjs"/);
 });
+
+// ------------------------------------------------------------------------------------------ #845 round 3 (Codex at 24395920)
+
+/** Obligation bytes that differ per slot (debt scale 130 + slot % 7 over 100: every one liquidatable), or `healthyAt` slots at 100 / 100. */
+const oblAt = (slot, healthyAt = null) => (healthyAt?.has(slot) ? obligationBytes(100n, 100n) : obligationBytes(130n + (slot % 7n), 100n));
+/** Every account as it stands at `at` (the Clock encodes `at`, ~1 s per slot past the fixture slot); `lie` flips an obligation byte. */
+function accountsAt(keys, at, { healthyAt = null, lie = false } = {}) {
+  return keys.map((k) => {
+    let a = k === OBL ? oblAt(at, healthyAt) : raw.get(k);
+    let data = a.data;
+    if (k === CLOCK) {
+      data = Buffer.from(data);
+      const base = data.readBigUInt64LE(0);
+      data.writeBigUInt64LE(at, 0);
+      data.writeBigInt64LE(data.readBigInt64LE(32) + (at > base ? at - base : 0n), 32);
+    }
+    if (lie && k === OBL) (data = Buffer.from(data))[200] ^= 1;
+    return { owner: a.owner, data: [data.toString("base64"), "base64"] };
+  });
+}
+/** Seeded mulberry32: rnd(n) is a uniform integer in [0, n). */
+function prng(seed) {
+  let a = seed >>> 0;
+  return (n) => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (((t ^ (t >>> 14)) >>> 0) % n);
+  };
+}
+/** A provider whose answer slot is `slotOf(callIndex, pin)` (a number = its slot; an Error = it fails). */
+function scripted(name, slotOf, opts = {}) {
+  const log = [];
+  return {
+    log,
+    provider: name,
+    async call(method, params) {
+      assert.equal(method, "getMultipleAccounts");
+      const pin = params[1]?.minContextSlot === undefined ? null : BigInt(params[1].minContextSlot);
+      const at = slotOf(log.length, pin);
+      log.push({ pin, at: at instanceof Error ? null : at, keys: params[0].length });
+      if (at instanceof Error) throw Object.assign(at, { code: "RPC_FAILED" });
+      return { context: { slot: Number(at) }, value: accountsAt(params[0], at, opts) };
+    },
+  };
+}
+
+test("R3 (Codex fixture): a re-read pinned to the higher slot answered below it by every provider -> REPLY_BELOW_MIN_SLOT, never a plan (fails on 24395920)", async () => {
+  const healthyAt = new Set([SLOT + 1n]); // the newer state is healthy; the older one liquidatable
+  // A: obligation read at SLOT, plan read at SLOT + 1, then (ignoring the pin) the older SLOT again; B: SLOT, ignoring every pin
+  const a = scripted("a", (i) => (i <= 0 ? SLOT : i === 1 ? SLOT + 1n : SLOT), { healthyAt });
+  const b = scripted("b", () => SLOT, { healthyAt });
+  const feed = feedOf(a, b);
+  assert.equal(await buildCode({ reader: (x, o) => feed.readObligation(x, o), cfg: { currentSlot: SLOT } }), "REPLY_BELOW_MIN_SLOT");
+  // the plan read was retried pinned to SLOT + 1, and every answer below that pin was discarded (no fallback to SLOT)
+  assert.deepEqual(a.log.map((l) => l.pin), [SLOT - 10n, SLOT, SLOT + 1n, SLOT + 1n, SLOT + 1n]);
+  await assert.rejects(feedOf(scripted("a", (i) => (i === 1 ? SLOT + 1n : SLOT)), scripted("b", () => SLOT)).readObligation(OBL, { headSlot: SLOT }), (err) => {
+    assert.equal(err.code, "REPLY_BELOW_MIN_SLOT");
+    assert.match(err.message, /below the requested minContextSlot/);
+    return true;
+  });
+  // matched control: both providers honour the pin -> both read at SLOT + 1 -> the healthy state refuses at build
+  const honour = (name) => scripted(name, (i, pin) => (i === 1 && name === "a" ? SLOT + 1n : pin !== null && pin > SLOT ? pin : SLOT), { healthyAt });
+  const ctl = feedOf(honour("a"), honour("b"));
+  assert.equal(await buildCode({ reader: (x, o) => ctl.readObligation(x, o), cfg: { currentSlot: SLOT } }), "OBLIGATION_HEALTHY_AT_BUILD");
+  // three providers, two honour the pin: the re-read meets at SLOT + 1 on those two; B's older answer is discarded, never used
+  const up = (pin) => (pin !== null && pin > SLOT ? pin : SLOT);
+  const three = feedOf(scripted("a", (i, pin) => (i === 1 ? SLOT + 1n : up(pin))), scripted("b", () => SLOT), scripted("c", (_i, pin) => up(pin)));
+  const st = await three.readObligation(OBL, { headSlot: SLOT });
+  assert.equal(st.slot, SLOT + 1n);
+  assert.deepEqual(st.obligation, K.decodeKlendObligation(oblAt(SLOT + 1n)));
+  // only two providers, one of them below the pin on every re-read: no quorum at one slot -> PROVIDER_SLOT_MISMATCH
+  await assert.rejects(feedOf(scripted("a", (i, pin) => (i === 1 ? SLOT + 1n : up(pin))), scripted("b", () => SLOT)).readObligation(OBL, { headSlot: SLOT }), { code: "PROVIDER_SLOT_MISMATCH" });
+});
+
+test("R3 validator: a reply is used only at >= minContextSlot and >= the head bound, by >= quorum providers at ONE slot, byte-equal (property, 3000 cases)", () => {
+  const rnd = prng(0x845_0003);
+  const acct = (tag) => ({ owner: "o", data: Buffer.from([tag]) });
+  const seen = new Set();
+  for (let t = 0; t < 3000; t++) {
+    const n = 1 + rnd(4);
+    const quorum = 1 + rnd(2);
+    const floor = rnd(3) === 0 ? null : 99n + BigInt(rnd(3));
+    const min = rnd(3) === 0 ? null : 99n + BigInt(rnd(5));
+    const replies = Array.from({ length: n }, () => {
+      const k = rnd(6);
+      if (k === 0) return { err: Object.assign(new Error("down"), { code: rnd(2) ? "RPC_FAILED" : "RPC_MALFORMED" }) };
+      return { slot: 98n + BigInt(rnd(6)), accounts: [acct(k === 1 ? 9 : 1), null] }; // k === 1: a liar's bytes
+    });
+    const v = K.validateKlendAccountReplies(replies, { minContextSlot: min, headFloor: floor, quorum });
+    const usable = replies.filter((r) => r.slot !== undefined && (floor === null || r.slot >= floor) && (min === null || r.slot >= min));
+    const oneSlot = usable.length > 0 && usable.every((r) => r.slot === usable[0].slot);
+    const sameBytes = usable.every((r) => r.accounts[0].data.equals(usable[0].accounts[0].data));
+    const expectOk = usable.length >= quorum && oneSlot && sameBytes;
+    assert.equal(v.ok, expectOk, JSON.stringify({ t, floor: String(floor), min: String(min), quorum, v: v.code, slots: replies.map((r) => String(r.slot ?? r.err.code)) }));
+    if (v.ok) {
+      for (const i of v.used) {
+        const r = replies[i];
+        assert.ok(r.slot === v.slot && (floor === null || r.slot >= floor) && (min === null || r.slot >= min));
+        assert.ok(r.accounts[0].data.equals(v.accounts[0].data));
+      }
+      assert.ok(v.used.length >= quorum);
+      assert.ok(v.discarded.every((d) => !v.used.includes(d.i)));
+    } else {
+      assert.match(v.code, /^(STALE_SLOT|REPLY_BELOW_MIN_SLOT|PROVIDER_SLOT_MISMATCH|PROVIDER_DISAGREEMENT|RPC_QUORUM_UNMET|RPC_MALFORMED)$/);
+      if (v.retrySlot !== null) assert.ok(usable.some((r) => r.slot === v.retrySlot), "a re-read is pinned only to a slot a usable reply reached");
+    }
+    seen.add(v.ok ? "OK" : v.code);
+  }
+  for (const c of ["OK", "STALE_SLOT", "REPLY_BELOW_MIN_SLOT", "PROVIDER_SLOT_MISMATCH", "PROVIDER_DISAGREEMENT", "RPC_QUORUM_UNMET", "RPC_MALFORMED"]) assert.ok(seen.has(c), `case ${c} reached`);
+});
+
+test("R3 property: random providers (honour / ignore / lag / lead / lie / regress / stuck / error) -> a plan only from >= 2 replies at one slot >= every pin and the head bound, else a named refusal (800 trials)", async () => {
+  const rnd = prng(0x24395920);
+  const HEAD = SLOT + 50n;
+  const LAG = 10n;
+  const FLOOR = HEAD - LAG;
+  // regress: a load-balanced provider whose plan read lands one slot ahead and every later read back on the older node,
+  // ignoring the pin; stuck: never moves, ignores the pin. regress + stuck is Codex's round-2 fixture.
+  const KINDS = ["honour", "ignore", "lag", "lead", "lie", "regress", "stuck", "error"];
+  const outcomes = {};
+  const kindsSeen = new Set();
+  for (let t = 0; t < 800; t++) {
+    const n = 2 + rnd(2);
+    const provs = Array.from({ length: n }, (_, p) => {
+      const kind = KINDS[rnd(KINDS.length)];
+      kindsSeen.add(kind);
+      let s = kind === "lag" ? HEAD - LAG - 1n - BigInt(rnd(20)) : kind === "lead" ? HEAD + 1n + BigInt(rnd(3)) : kind === "regress" || kind === "stuck" ? HEAD - 2n : HEAD - BigInt(rnd(5));
+      const honours = kind === "honour" || kind === "lead";
+      const pr = scripted(`p${p}`, (i, pin) => {
+        if (kind === "error") return new Error("down");
+        if (kind === "regress") return i === 1 ? s + 1n : s;
+        if (kind === "stuck") return s;
+        s += BigInt(rnd(2)); // the chain moves on between reads
+        if (honours && pin !== null && pin > s) {
+          if (rnd(2)) s = pin; // caught up
+          else return new Error("min context slot not reached");
+        }
+        return s;
+      }, { lie: kind === "lie" });
+      return pr;
+    });
+    const feed = K.createKlendLiquidationFeed({ rpc: { call: async () => null, providers: provs }, sameSlotRetryMs: 0 });
+    let st = null;
+    let code = null;
+    try {
+      st = await feed.readObligation(OBL, { headSlot: HEAD, maxSlotLag: LAG });
+    } catch (err) {
+      code = err.code;
+    }
+    if (st) {
+      // the final read of every provider is the plan read; >= 2 of them answered at st.slot, at or above every pin it sent
+      const last = provs.map((p) => p.log.at(-1));
+      const at = last.filter((l) => l.at === st.slot);
+      assert.ok(at.length >= 2, `trial ${t}: quorum at ${st.slot}`);
+      for (const l of last) assert.ok(l.pin === null || st.slot >= l.pin, `trial ${t}: plan slot ${st.slot} below the pin ${l.pin}`);
+      assert.ok(st.slot >= FLOOR, `trial ${t}: plan slot ${st.slot} below the head bound ${FLOOR}`);
+      assert.equal(st.obligationSlot, st.slot);
+      assert.equal(st.clock.slot, st.slot);
+      // the plan's bytes are the honest bytes AT that slot (never a liar's, never another slot's)
+      assert.deepEqual(st.obligation, K.decodeKlendObligation(oblAt(st.slot)));
+      outcomes.OK = (outcomes.OK ?? 0) + 1;
+    } else {
+      assert.match(code, /^(STALE_SLOT|REPLY_BELOW_MIN_SLOT|PROVIDER_SLOT_MISMATCH|PROVIDER_DISAGREEMENT|RPC_QUORUM_UNMET)$/, `trial ${t}: ${code}`);
+      outcomes[code] = (outcomes[code] ?? 0) + 1;
+    }
+  }
+  assert.deepEqual([...kindsSeen].sort(), [...KINDS].sort());
+  for (const c of ["OK", "STALE_SLOT", "REPLY_BELOW_MIN_SLOT", "PROVIDER_SLOT_MISMATCH", "PROVIDER_DISAGREEMENT", "RPC_QUORUM_UNMET"]) assert.ok(outcomes[c] > 0, `outcome ${c} reached: ${JSON.stringify(outcomes)}`);
+});
