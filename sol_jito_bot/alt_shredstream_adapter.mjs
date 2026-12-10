@@ -1068,6 +1068,38 @@ export function decodeAddressLookupTableAccount(data, { owner = null } = {}) {
 }
 
 /**
+ * THE slot rule for lookup-table entries (#850 round 4; the one rule `toAltTables` and the live executor share): which
+ * addresses of a decoded table (`decodeAddressLookupTableAccount`) a transaction may use when the table was read at `slot`.
+ * Agave resolves an entry only if it was added in a slot strictly before the slot the transaction is processed in: while
+ * `lastExtendedSlot == slot`, entries at index >= `lastExtendedSlotStartIndex` are still warming up. A table that is not
+ * active (deactivated or deactivating) is never served, and a table claiming an extension after `slot` (state newer than
+ * the read) serves nothing. The usable addresses are always a PREFIX of the table, so an index into them is the same index
+ * into the on-chain table. Entries usable at `slot` stay usable at every later slot (extensions only append).
+ *   -> { usable: true, reason: "OK", addresses, warmingUp } | { usable: false, reason, addresses: [], warmingUp }
+ * Pure: no I/O, no clock.
+ */
+export function altTableAddressesAtSlot(table, slot) {
+  const total = Array.isArray(table?.addresses) ? table.addresses.length : 0;
+  const none = (reason) => ({ usable: false, reason, addresses: [], warmingUp: total });
+  let at;
+  try {
+    at = strictBigInt(slot, "slot", { min: 0n });
+  } catch {
+    return none("ALT_SLOT_INVALID");
+  }
+  if (!table?.ok) return none(table?.reason ?? "ALT_DATA_INVALID");
+  if (!table.active) return none("ALT_DEACTIVATED");
+  if (typeof table.lastExtendedSlot !== "bigint" || !Number.isInteger(table.lastExtendedSlotStartIndex)) return none("ALT_DATA_INVALID");
+  if (table.lastExtendedSlot > at) return none("ALT_EXTENDED_AFTER_SLOT");
+  // In the slot of the extension Agave serves addresses[0 .. start index] with a bounds check: a start index past the end
+  // of the table is InvalidAccountData and nothing resolves. Same here: such a table is refused, never clamped to the
+  // addresses it does have. (Once the extension slot has passed, Agave no longer reads the start index; neither does this.)
+  if (table.lastExtendedSlot === at && (table.lastExtendedSlotStartIndex < 0 || table.lastExtendedSlotStartIndex > total)) return none("ALT_DATA_INVALID");
+  const addresses = table.lastExtendedSlot === at ? table.addresses.slice(0, table.lastExtendedSlotStartIndex) : [...table.addresses];
+  return { usable: true, reason: "OK", addresses, warmingUp: total - addresses.length };
+}
+
+/**
  * Read-only ALT resolver cached by ALT pubkey. Uncached (or stale: older than `refreshAfterSlots` vs `headSlot`) tables are
  * fetched with `getMultipleAccounts` (on the sol_rpc_safety read-only allowlist) in batches of 100; deactivated, missing,
  * foreign-owned or Drift-tainted tables are reported and never served. `toAltTables()` is a synchronous zero-RTT read in
@@ -1165,11 +1197,13 @@ export function createAltLookupResolver({ rpc, maxTables = 1_024, refreshAfterSl
         const entry = cache.get(key);
         if (!entry?.table.ok || !entry.table.active || entry.fetchedSlot === null) continue;
         if (freshnessHead !== null && freshnessHead - entry.fetchedSlot > refreshSlots) continue;
-        if (target !== null && (entry.fetchedSlot > target || entry.table.lastExtendedSlot > target)) continue;
-        const addresses = target === entry.table.lastExtendedSlot
-          ? entry.table.addresses.slice(0, entry.table.lastExtendedSlotStartIndex)
-          : [...entry.table.addresses];
-        out[key] = addresses;
+        if (target === null) {
+          out[key] = [...entry.table.addresses];
+          continue;
+        }
+        if (entry.fetchedSlot > target) continue;
+        const at = altTableAddressesAtSlot(entry.table, target);
+        if (at.usable) out[key] = at.addresses;
       }
       return out;
     },
