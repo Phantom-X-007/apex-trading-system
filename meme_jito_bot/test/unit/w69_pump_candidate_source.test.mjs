@@ -291,7 +291,9 @@ test('dedup: a replayed signature is refused; the dedup window and market table 
   const ring = source({ maxEventsPerMarket: 1 });
   ring.ingestLogs(note(TX.create_v2_dev_buy));
   const f = ring.ingestLogs(note(TX.dev_sell_same_slot, 900)).frames[0];
-  assert.deepEqual(f.events.map((e) => e.kind), ['sell', 'liquidity'], 'per-market event ring is bounded');
+  // PR #821 round 4: never a ring (a dropped trade could hide a shield input): the cap is kept and the frame says overflow
+  assert.deepEqual(f.events.map((e) => e.kind), ['buy', 'liquidity'], 'per-market trade list is bounded, oldest kept');
+  assert.equal(f.candidateSource.historyOverflow, true);
 });
 
 test('staleness: receipt age past the limit, slot lag behind the head, and a chain clock ahead of receipt are refused', () => {

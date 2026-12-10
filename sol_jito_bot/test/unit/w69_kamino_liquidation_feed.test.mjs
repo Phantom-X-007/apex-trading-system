@@ -30,7 +30,13 @@ const DEBT = "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"; // borrow reserve (
 const OBL = FIX.obligation.address;
 const SLOT = BigInt(FIX.slot);
 const LIQUIDATOR = base58Encode(crypto.createHash("sha256").update("w69-klend-liquidator").digest());
-const acc = (a) => ({ owner: a.owner, data: Buffer.from(a.data, "base64") });
+// The captured collateral reserve carries klend's `stale` flag (LastUpdate byte 24, set by mark_stale after its last user op);
+// the evaluator refuses that (RESERVE_STALE, own test). These fixtures model the same bytes right after a refresh_reserve.
+const refreshed = (a) => {
+  if (a.data.length === 8624) a.data[24] = 0;
+  return a;
+};
+const acc = (a) => refreshed({ owner: a.owner, data: Buffer.from(a.data, "base64") });
 const raw = new Map(FIX.accounts.map((a) => [a.address, acc(a)]));
 const obligationAcc = () => acc(FIX.obligation);
 const u128At = (b, o) => b.readBigUInt64LE(o) | (b.readBigUInt64LE(o + 8) << 64n);
@@ -158,7 +164,8 @@ test("an unhealthy obligation becomes a scanner row that lending_liq_scanner acc
   assert.equal(row.liqBonusBp, 945n);
   assert.equal(row.protocolLiqFeeBp, 5_000n);
   assert.equal(row.dataSlot, SLOT);
-  assert.deepEqual(row.kaminoLiquidation, { obligation: OBL, repayReserve: DEBT, withdrawReserve: COLL });
+  const { liquidityAmount: _a, expectedWithdrawLiquidity: _w, expectedWithdrawCollateral: _wc, protocolFeeCollateral: _pf, debtMintDecimals: _dd, collateralMintDecimals: _cd, ...ids } = row.kaminoLiquidation;
+  assert.deepEqual(ids, { obligation: OBL, repayReserve: DEBT, withdrawReserve: COLL });
   assert.ok(row.debtValueUsdMicros * 10_000n >= row.collateralValueUsdMicros * row.liqThresholdBp);
   // close factor 10% of the debt market value caps the repay
   assert.ok(row.maxRepayUsdMicros <= (row.debtValueUsdMicros * 10n) / 100n + 1n);
