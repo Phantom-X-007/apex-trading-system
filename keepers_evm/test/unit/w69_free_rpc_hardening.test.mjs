@@ -438,7 +438,8 @@ describe("W69 free RPC round 2 (Codex REQUEST_CHANGES at fe623c36)", () => {
       for (const l of logs) (m.get(BigInt(l.blockNumber)) ?? m.set(BigInt(l.blockNumber), new Set()).get(BigInt(l.blockNumber))).add(l.topics[2].toLowerCase());
       return m;
     };
-    const got = await quorumBorrowLogs(rpc.providers, logsFilter(from, to)[0], parse);
+    // (#847 r3 pre-review: every log quorum reader carries its pin witnesses; this fixture has no pin, so they hold)
+    const got = await quorumBorrowLogs(rpc.providers.map((p) => ({ ...p, pinned: async () => true, reconfirm: async () => true })), logsFilter(from, to)[0], parse);
     assert.equal([...got.values()].reduce((n, s) => n + s.size, 0), 2, "the 2 Borrow logs of [START, START+499], agreed by 2 providers");
     assert.equal(primary.logSpans.at(-1), 10, "the primary refused even 10 blocks");
     assert.deepEqual(secondary.logSpans, [500], "the same-provider fallback served the whole range");
