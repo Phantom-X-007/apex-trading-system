@@ -32,7 +32,7 @@ import {
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { borrowersForMarket, isRangeLimitError, quorumBorrowLogs, reorgLookbackBlocksFor, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
+import { borrowersForMarket, isRangeLimitError, pinWitnessedLogReaders, quorumBorrowLogs, reorgLookbackBlocksFor, runBorrowerIndexer, DEFAULT_MAX_BORROWERS_PER_MARKET, DEFAULT_MAX_CHUNKS_PER_MARKET } from "./morpho_borrower_indexer.mjs";
 import {
   loanRawToWei, morphoBlueLiquidationIncentiveFactorWad, normalizeFlashSources, planFlashloanLiquidationGlobal, profitSharePriorityFee,
 } from "./flashloan_optimal_sizer.mjs";
@@ -1016,7 +1016,7 @@ export function selectMorphoTargets({ targets, staticKeys, tierMemory = null, cy
 async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock, strictBlocks = false, quorum = false }) {
   if (toBlock < fromBlock || toBlock - fromBlock + 1n > BigInt(MORPHO_DISCOVERY_MAX_BLOCKS)) throw new SafetyError("INVALID_INPUT", "log window must be 1..10000 blocks");
   const filter = { address: morpho, fromBlock: toQuantity(fromBlock), toBlock: toQuantity(toBlock), topics: [BORROW_TOPIC0, marketId] };
-  if (quorum) return quorumSightings({ rpc, filter, fromBlock, toBlock, strictBlocks });
+  if (quorum) return quorumSightings({ readers: quorum, filter, fromBlock, toBlock, strictBlocks }); // (quorum: the pinned log readers)
   return parseSightings(await rpc.call("eth_getLogs", [filter]), { fromBlock, toBlock, strictBlocks });
 }
 /**
@@ -1024,10 +1024,14 @@ async function borrowSightings({ rpc, morpho, marketId, fromBlock, toBlock, stri
  * answers, or two answers that differ in any (block, borrower), is DISCOVERY_BEHIND: an incomplete window that is
  * read again, never "no borrower" (a provider that drops or invents a Borrow log can only stall the window).
  * A provider's -32005 range-limit answer is passed on as is (the caller halves the span).
+ * #847 r3 pre-review (Claude, same vendor): `readers` are the pinned scan quorum's log readers (pinWitnessedLogReaders
+ * over openScanQuorum's scanProviders + confirmPin, built once per cycle by collectMorpho), never the RPC's raw
+ * providers: a provider below the pin or off its branch was asked and its error answer / own logs vetoed the window.
  */
-function quorumSightings({ rpc, filter, fromBlock, toBlock, strictBlocks }) {
+function quorumSightings({ readers, filter, fromBlock, toBlock, strictBlocks }) {
+  if (!Array.isArray(readers)) throw new SafetyError("INVALID_INPUT", "armed discovery needs the scan quorum's pin-witnessed log readers");
   const parse = (logs) => parseSightings(logs, { fromBlock, toBlock, strictBlocks, morpho: filter.address });
-  return quorumBorrowLogs(rpc?.providers, filter, parse, { isRangeLimit: isLogRangeLimitError, what: `Borrow logs [${fromBlock}, ${toBlock}]` });
+  return quorumBorrowLogs(readers, filter, parse, { isRangeLimit: isLogRangeLimitError, what: `Borrow logs [${fromBlock}, ${toBlock}]` });
 }
 function parseSightings(logs, { fromBlock, toBlock, strictBlocks, morpho = null }) {
   if (!Array.isArray(logs)) throw new SafetyError("RPC_MALFORMED", "eth_getLogs did not return an array");
@@ -1170,6 +1174,8 @@ export const MORPHO_DISCOVERY_HOT_WINDOWS = 4;
  * window blocks still unread and its coverage. Every cycle reports `waves` (sequential eth_getLogs round trips),
  * `requests` and `coverage` ({ tip: [from, to] read this cycle, reread: [from, to] re-read this cycle, fin, cursor,
  * lo, hi, complete }). With no `seen` the same code is one stateless scan. Never throws.
+ * `quorum` (armed): false, or the pinned scan quorum's log readers (pinWitnessedLogReaders; #847 r3 pre-review: `true`,
+ * which read the RPC's raw providers without pin witnesses, is no longer accepted: every window is INVALID_INPUT).
  */
 export async function discoverMarketBorrowersBounded({ rpc, morpho, marketId, headNumber: head, maxBlocks, seen = null, overlapBlocks = MORPHO_DISCOVERY_OVERLAP_BLOCKS, quorum = false }) {
   const win = BigInt(maxBlocks);
@@ -1518,10 +1524,13 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
     // Markets are read together (at most 8 in flight); with a runner state each market after its first window only asks
     // for the blocks since its last scan plus the reorg overlap, and keeps its known borrowers when a read fails.
     const memo = morphoState ? (morphoState.discovery ??= new Map()) : null;
+    // #847 r3 pre-review: armed, every window is read only on the pin's scan providers, each counted once its pin
+    // confirmation (one per cycle, plus a fresh one after each read) holds — the shared builder, as the borrower index
+    const logReaders = q ? pinWitnessedLogReaders(q.scanProviders, q.confirmPin) : null;
     const found = await mapLimit([...templates], 8, async ([marketId, tmpl]) => {
       const seen = memo ? memo.get(marketId) ?? memo.set(marketId, {}).get(marketId) : null;
       const d = await discoverMarketBorrowersBounded({
-        rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen, overlapBlocks: morphoDiscoveryOverlapBlocks(cfg.blockTimeMs ?? 12_000n), quorum,
+        rpc, morpho: cfg.morpho, marketId, headNumber: head.number, maxBlocks: cfg.discoveryBlocks, seen, overlapBlocks: morphoDiscoveryOverlapBlocks(cfg.blockTimeMs ?? 12_000n), quorum: logReaders ?? false,
       });
       if (d.error) discoveryErrors.push({ marketId, ...d.error });
       discoveryBacklogBlocks += d.backlog;

@@ -145,7 +145,8 @@ describe("#847 r3 finding 3: ONE function decides a provider's log-read outcome 
         const o = outcomeOf(p);
         p.rangeCode = o.ok ? null : (o.error.code === "RPC_ALL_ENDPOINTS_FAILED" ? o.error.causes : [o.error]).find((e) => S.isLogRangeLimitError(e))?.code ?? null;
         if (p.rangeCode === null && !o.ok) p.rangeCode = "?";
-        const witness = p.pin === undefined ? {} : { pinned: async () => { if (p.pin === false) throw new Error("pin refused"); } };
+        // (#847 r3 pre-review: quorumBorrowLogs has no witness-less mode; "not asked" (pin undefined) is a confirmation that holds)
+        const witness = { pinned: async () => { if (p.pin === false) throw new Error("pin refused"); }, reconfirm: async () => true };
         return { provider: `p${i}.invalid`, call: async () => { if (o.ok) return o.result; throw o.error; }, ...witness };
       });
       const want = refQuorum(ps);

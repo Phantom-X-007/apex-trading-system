@@ -68,7 +68,7 @@ import {
   BROADCAST_CAPABLE, SafetyError, WAD, abiDecode, abiEncode, defineFn, errText, eventTopic, keccak256, mulDivCeil, openScanQuorum,
   quantityToBig, toQuantity,
 } from "./rpc_and_safety.mjs";
-import { borrowersForMarket, isRangeLimitError, quorumBorrowLogs, readOnlyRpc, reorgLookbackBlocksFor, runBorrowerIndexer, writeFileAtomic0600 } from "./morpho_borrower_indexer.mjs";
+import { borrowersForMarket, isRangeLimitError, pinWitnessedLogReaders, quorumBorrowLogs, readOnlyRpc, reorgLookbackBlocksFor, runBorrowerIndexer, writeFileAtomic0600 } from "./morpho_borrower_indexer.mjs";
 import { morphoBlueLiquidationIncentiveFactorWad } from "./flashloan_optimal_sizer.mjs";
 import { ABI, ORACLE_PRICE_SCALE, morphoSizingConfigFromEnv, toAssetsDown, toAssetsUp, toSharesUp } from "./morpho_preliq_watcher.mjs";
 import { WRAPPED_NATIVE_BY_CHAIN } from "../keepers_evm/executor_v3_encoder.mjs";
@@ -510,10 +510,7 @@ export function selectMarkets(st, maxMarkets) {
 /** Advance the CreateMarket cursor through the pinned quorum. Returns this cycle's discovery report. */
 async function discoverMarkets(st, ro, q, { morpho, deployBlock, lookback, maxChunks }) {
   const head = q.head.number;
-  const providers = q.scanProviders.map((p) => {
-    let w = null;
-    return { provider: p.provider, call: ro.guard(p), pinned: () => (w ??= Promise.resolve().then(() => q.confirmPin(p))), reconfirm: () => Promise.resolve().then(() => q.confirmPin(p)) };
-  });
+  const providers = pinWitnessedLogReaders(q.scanProviders, q.confirmPin, (p) => ro.guard(p)); // (#847 r3 pre-review: the shared builder)
   const rep = { status: "OK", error: null, chunks: 0, newMarkets: 0 };
   // r2 (Codex at f38ba4ea): a pin behind the saved cursor (a lagging quorum or a restart onto slower providers) never
   // moves the cursor backwards: markets created after the pin would sit past the cursor and the next load would be

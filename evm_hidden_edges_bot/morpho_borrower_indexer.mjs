@@ -196,11 +196,16 @@ export function sightingsKey(m) {
  * wrapper classified on its own (a provider whose every endpoint gave a closed-list no-answer, e.g. LOG_RANGE_REFUSED at
  * the minimum page, is absent). A range limit never vetoes two confirmed, agreeing log lists: the range is thrown back
  * to the caller to halve only when the providers left cannot form the quorum.
+ * #847 r3 pre-review (Claude, same vendor): BOTH witnesses are required, for every caller. Until now a provider without
+ * `pinned` / `reconfirm` counted as confirmed, and the Morpho pre-liquidation watcher's armed discovery passed the RPC's
+ * raw providers (every configured one, a provider below the pin included) with neither: a provider that does not have
+ * the pinned block (one block behind, or on another branch) vetoed the window with its error answer or its own logs.
+ * A provider that cannot confirm the pin is absent; pinWitnessedLogReaders builds the readers for every caller.
  */
 export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit = isRangeLimitError, what = "Borrow logs" } = {}) {
   const keys = new Set();
   const distinct = (Array.isArray(providers) ? providers : []).filter((p, i) => !keys.has(p?.provider ?? i) && keys.add(p?.provider ?? i));
-  const witness = (fn) => (typeof fn === "function" ? Promise.resolve().then(fn).then(() => true, () => false) : Promise.resolve(true));
+  const witness = (fn) => (typeof fn === "function" ? Promise.resolve().then(fn).then(() => true, () => false) : Promise.resolve(false));
   const got = await Promise.all(distinct.map(async (p) => {
     const [outcome, before] = await Promise.all([
       Promise.resolve().then(() => p.call("eth_getLogs", [filter])).then((result) => ({ ok: true, result }), (error) => ({ ok: false, error })),
@@ -226,6 +231,25 @@ export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit 
   const unconfirmed = got.find((g) => g.unconfirmed !== null)?.unconfirmed;
   const why = unconfirmed ? `; SCAN_PIN_UNCONFIRMED: ${unconfirmed}, a scan provider does not confirm the pin` : "";
   throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required (${absent} gave no answer${why})`);
+}
+
+/**
+ * #847 r3 pre-review: THE log readers of a pinned scan quorum, for every quorumBorrowLogs caller (this index, the Morpho
+ * Blue scanner's CreateMarket discovery, the Morpho pre-liquidation watcher's Borrow-log discovery). `providers`: the
+ * quorum's scanProviders (the providers at or past the pin, never one below it); `confirmPin`: the quorum's. Each reader
+ * is { provider, call: guard(p), pinned (one confirmation per reader set, asked with its first read), reconfirm (a
+ * fresh confirmation asked after each read landed) }. Build one set per run / cycle.
+ */
+export function pinWitnessedLogReaders(providers, confirmPin, guard = (p) => (method, params) => p.call(method, params)) {
+  if (!Array.isArray(providers) || typeof confirmPin !== "function") throw new SafetyError("INVALID_INPUT", "a log quorum needs the scan quorum's scanProviders and confirmPin");
+  return providers.map((p) => {
+    let w = null;
+    return {
+      provider: p.provider, call: guard(p),
+      pinned: () => (w ??= Promise.resolve().then(() => confirmPin(p))),
+      reconfirm: () => Promise.resolve().then(() => confirmPin(p)),
+    };
+  });
 }
 
 /**
@@ -849,14 +873,7 @@ export async function runBorrowerIndexer(opts = {}) {
   // r3: and, for every range, only once a fresh confirmPin asked after its logs landed resolves (before that range's
   // cursor is saved): an earlier confirmation never vouches for a later read (a mid-run branch switch is no answer).
   const q = cfg.quorum && {
-    providers: cfg.quorum.providers.map((p) => {
-      let w = null;
-      return {
-        provider: p.provider, call: ro.guard(p),
-        pinned: () => (w ??= Promise.resolve().then(() => cfg.quorum.confirmPin(p))),
-        reconfirm: () => Promise.resolve().then(() => cfg.quorum.confirmPin(p)),
-      };
-    }),
+    providers: pinWitnessedLogReaders(cfg.quorum.providers, cfg.quorum.confirmPin, (p) => ro.guard(p)),
     callMany: cfg.quorum.callMany,
   };
   const markets = {};
