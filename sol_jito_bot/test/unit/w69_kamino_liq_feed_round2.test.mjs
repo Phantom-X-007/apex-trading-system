@@ -30,7 +30,13 @@ const DEBT = "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"; // USDG (6 decimals
 const OBL = FIX.obligation.address;
 const SLOT = BigInt(FIX.slot);
 const ONE = 1n << 60n;
-const acc = (a) => ({ owner: a.owner, data: Buffer.from(a.data, "base64") });
+// The captured collateral reserve carries klend's `stale` flag (LastUpdate byte 24, set by mark_stale after its last user op);
+// the evaluator refuses that (RESERVE_STALE, own test). These fixtures model the same bytes right after a refresh_reserve.
+const refreshed = (a) => {
+  if (a.data.length === 8624) a.data[24] = 0;
+  return a;
+};
+const acc = (a) => refreshed({ owner: a.owner, data: Buffer.from(a.data, "base64") });
 const raw = new Map(FIX.accounts.map((a) => [a.address, acc(a)]));
 const pk = (seed) => base58Encode(crypto.createHash("sha256").update(seed).digest());
 const u128At = (b, o) => b.readBigUInt64LE(o) | (b.readBigUInt64LE(o + 8) << 64n);
