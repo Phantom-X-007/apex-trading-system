@@ -48,8 +48,10 @@ const UOP_OPTIONAL = Object.freeze(["hints", "value", "data", "from"]); // SDK: 
 const refuse = (code, detail = "") => Object.freeze({ ok: false, code, detail: String(detail).slice(0, 160) });
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
-/** Pure: a `result` object of a solver_subscription notification -> typed auction, or a named refusal. */
-export function parseAuctionResult(result, { headBlock = null } = {}) {
+/** Pure, chain-independent: every field, hint and deadline check an SVR auction must pass on ANY Atlas chain. The ONE
+ * validator for both pinned and foreign chains (so they cannot drift): parseAuctionResult only adds the per-chain pins on
+ * top, and a frame is refused CHAIN_NOT_PINNED (which counts as stream liveness) only after this returned ok. */
+function validateAuctionResult(result, headBlock) {
   if (!isObj(result)) return refuse(REFUSAL.MALFORMED_ENVELOPE, "result");
   for (const k of Object.keys(result)) if (k !== "auction_id" && k !== "partial_user_operation") return refuse(REFUSAL.UNKNOWN_FIELD, k);
   if (typeof result.auction_id !== "string" || !UUID_RE.test(result.auction_id)) return refuse(REFUSAL.BAD_AUCTION_ID);
@@ -68,11 +70,6 @@ export function parseAuctionResult(result, { headBlock = null } = {}) {
   if (typeof u.userOpHash !== "string" || !B32_RE.test(u.userOpHash)) return refuse(REFUSAL.BAD_FIELD, "userOpHash");
   if ("data" in u && (typeof u.data !== "string" || !BYTES_RE.test(u.data))) return refuse(REFUSAL.BAD_FIELD, "data");
   if (qty.maxFeePerGas === 0n || qty.gas === 0n) return refuse(REFUSAL.BAD_FIELD, "zero gas or maxFeePerGas");
-  const pin = ATLAS_PINS[String(qty.chainId)];
-  if (!pin) return refuse(REFUSAL.CHAIN_NOT_PINNED, String(qty.chainId));
-  if (u.to.toLowerCase() !== pin.atlas) return refuse(REFUSAL.ATLAS_MISMATCH, u.to);
-  if (u.control.toLowerCase() !== pin.dAppControl) return refuse(REFUSAL.CONTROL_MISMATCH, u.control);
-  if (u.dapp.toLowerCase() !== pin.dAppControl) return refuse(REFUSAL.DAPP_MISMATCH, u.dapp);
   const h = u.hints; // an open map in the SDK: unknown hint keys are tolerated, the two SVR keys are required
   if (!isObj(h)) return refuse(REFUSAL.HINTS_MISSING);
   if (typeof h.aggregator !== "string" || !ADDR_RE.test(h.aggregator)) return refuse(REFUSAL.BAD_HINT, "aggregator");
@@ -80,6 +77,19 @@ export function parseAuctionResult(result, { headBlock = null } = {}) {
   for (const k of ["rawReport", "forwardData"]) if (k in h && (typeof h[k] !== "string" || !BYTES_RE.test(h[k]))) return refuse(REFUSAL.BAD_HINT, k);
   const head = headBlock == null ? null : BigInt(headBlock);
   if (head !== null && qty.deadline <= head) return refuse(REFUSAL.STALE_DEADLINE, `${qty.deadline} <= head ${head}`);
+  return { ok: true, u, qty, h };
+}
+
+/** Pure: a `result` object of a solver_subscription notification -> typed auction, or a named refusal. */
+export function parseAuctionResult(result, { headBlock = null } = {}) {
+  const v = validateAuctionResult(result, headBlock);
+  if (!v.ok) return v;
+  const { u, qty, h } = v;
+  const pin = ATLAS_PINS[String(qty.chainId)];
+  if (!pin) return refuse(REFUSAL.CHAIN_NOT_PINNED, String(qty.chainId));
+  if (u.to.toLowerCase() !== pin.atlas) return refuse(REFUSAL.ATLAS_MISMATCH, u.to);
+  if (u.control.toLowerCase() !== pin.dAppControl) return refuse(REFUSAL.CONTROL_MISMATCH, u.control);
+  if (u.dapp.toLowerCase() !== pin.dAppControl) return refuse(REFUSAL.DAPP_MISMATCH, u.dapp);
   // Report struct word 0 = uint32 observationsTimestamp (docs "transmitSecondary"); anything wider is not a timestamp.
   const w0 = typeof h.rawReport === "string" && h.rawReport.length >= 66 ? BigInt(h.rawReport.slice(0, 66)) : null;
   return Object.freeze({
@@ -187,8 +197,8 @@ const pct = (arr, p) => { if (arr.length === 0) return null; const s = [...arr].
  *
  * Liveness (the stall timer): only a frame proving the subscription delivers is live — the ack that opens it, an auction
  * that is accepted (new, pinned, above the dedup floor), or a fully validated auction for another Atlas chain on the same
- * subscription (CHAIN_NOT_PINNED is returned only after every structural check passed; the shared stream is mostly other
- * chains). Every other refused frame (garbage, oversize, unknown, RPC error, wrong subscription, bad field, address
+ * subscription (CHAIN_NOT_PINNED is returned only after validateAuctionResult, the same validator a pinned auction passes:
+ * every field, the SVR hints and the deadline; only the pin comparisons differ. The shared stream is mostly other chains). Every other refused frame (garbage, oversize, unknown, RPC error, wrong subscription, bad field, address
  * mismatch, repeated ack, duplicate or below-floor replay) leaves the stall timer and all other state untouched.
  *
  * Dedup (at most once per auction_id per client, across reconnects, bounded memory): ids are kept per pinned chain up to
