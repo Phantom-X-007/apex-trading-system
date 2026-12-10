@@ -10,6 +10,7 @@ import * as I from "../../aave_v3_liquidation_inputs.mjs";
 import * as X from "../../aave_v3_liquidation_exec.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import * as O from "../../oev_opportunity_eval.mjs";
+import { encodeForward } from "./atlas_svr_r9_shapes.mjs";
 
 export const E6 = 10n ** 6n;
 export const E8 = 10n ** 8n;
@@ -18,7 +19,7 @@ export const MAXU = (1n << 256n) - 1n;
 const M32 = (1n << 32n) - 1n;
 export const addr = (n) => `0x${BigInt(n).toString(16).padStart(40, "0")}`;
 const hex32 = (v) => `0x${v.toString(16).padStart(64, "0")}`;
-export const HOSTS = ["https://rpc.alpha.invalid/k", "https://rpc.beta.invalid/k"];
+export const HOSTS = ["https://rpc.alpha.invalid/k", "https://rpc.beta.invalid/k", "https://rpc.gamma.invalid/k"];
 export const NOW_MS = 1_800_000_000_000;
 export const NOW_S = BigInt(NOW_MS / 1000);
 export const D1 = S.AAVE_V3_DEPLOYMENTS[1];
@@ -60,6 +61,7 @@ export function oevChain({ users = {}, answer = 3_000n * E8, extra = {} } = {}) 
     users, operator: OPERATOR, baseFee: BASE_FEE,
     rates: { [WETH]: { 500: 2_990n, 3000: 2_970n }, [WSTETH]: { 500: 3_580n } }, // QuoterV2: USDC per token, by fee tier
     profit: {}, batchHaircutBps: 0n, gas: { base: 400_000n, perLiq: 500_000n },
+    pulled: {}, // borrower -> what the Pool pulls for its liquidation (recorded by the single probe that passes step 0)
     ...extra,
   };
 }
@@ -103,7 +105,7 @@ function answer(st, v, target, name, args) {
     case "reservesList": return [st.reserves.map((r) => r.asset)];
     case "premium": return [5n];
     case "baseUnit": return [E8];
-    case "prices": case "o_prices": return [args[0].map((a) => v.prices[a])];
+    case "prices": case "o_prices": return [args[0].map((a) => v.prices[a] ?? E8)]; // (an added reserve: 1 USD)
     case "reserveData": { const r = reserveOf(st, args[0]); return [cfgWord(r.cfg), 0n, 0n, 0n, 0n, 0n, 0n, r.id, r.aToken, addr(0), r.vDebt, addr(0), 0n, 0n, 0n]; }
     case "grace": return [0n];
     case "virtualBalance": return [reserveOf(st, args[0]).virtual];
@@ -113,7 +115,8 @@ function answer(st, v, target, name, args) {
     case "eModeBitmap": return [0n];
     case "userConfig": return [configOf(st, u)];
     case "userEMode": return [0n];
-    case "account": return st.accountLie ? st.accountLie(accountOf(st, u, v.prices), args[0], v) : accountOf(st, u, v.prices);
+    case "account": if (st.accountRevert?.has(args[0]) && (st.accountRevertWhen ?? (() => true))(v)) return REVERT;
+      return st.accountLie ? st.accountLie(accountOf(st, u, v.prices), args[0], v) : accountOf(st, u, v.prices);
     case "balanceOf": {
       const under = st.reserves.find((r) => r.asset === target && r.aToken === args[0]); // #832 round 4: the reserve's cash
       if (under) return [under.cash ?? under.virtual];
@@ -154,7 +157,9 @@ export function oevNode(st, over = {}, { delayMs = null } = {}) {
       if (method === "eth_blockNumber") return toQuantity(HEAD);
       if (method === "eth_getBlockByNumber") return { number: toQuantity(HEAD), hash: HASH, timestamp: toQuantity(NOW_S), baseFeePerGas: toQuantity(s.baseFee) };
       if (method === "eth_getStorageAt") {
-        if (params[2]?.blockHash !== HASH || params[0] !== ETH_AGG) throw new Error("unexpected storage read");
+        if (params[2]?.blockHash !== HASH || params[2]?.requireCanonical !== true || params[0] !== ETH_AGG) throw new Error("unexpected storage read");
+        n.storageServed = true;
+        if (s.storageAnswer) return s.storageAnswer();
         return hex32((storage.get(BigInt(params[1])) ?? 0n) ^ (s.storageXor ?? 0n));
       }
       const liqs = params[0]?.to === EXEC ? liquidatedBorrowers(params[0].data) : [];
@@ -165,6 +170,11 @@ export function oevNode(st, over = {}, { delayMs = null } = {}) {
       }
       if (method !== "eth_call") throw new Error(`unexpected method ${method}`);
       if (params[1]?.blockHash !== HASH) throw new Error("header not found");
+      // a provider that loses the pin once it served the storage word: its header-only (confirmPin) batch is refused
+      if (s.pinLostAfterStorage && n.storageServed && params[0].to !== EXEC && abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`)[0].length === 4) {
+        throw new RpcAnswerError("header not found", -32000, null);
+      }
+      if (s.batchError && params[0].to !== EXEC && s.batchError(Boolean(ov))) throw new RpcAnswerError("SECRET-PROVIDER-TEXT internal oops", -32000, null);
       if (params[0].to === EXEC) {
         n.sims++;
         // without the oracle update the borrower is healthy: liquidationCall reverts inside step 0
@@ -172,6 +182,16 @@ export function oevNode(st, over = {}, { delayMs = null } = {}) {
         // #833 R5: the Pool pulls the flash amount of a single liquidation; a step 0 approval below it (the pull probe) fails
         const [, , , flashAmount, steps] = E.abiDecode(FLASH_STEPS_ARGS, `0x${params[0].data.slice(10)}`);
         if (liqs.length === 1 && steps[0][4] < flashAmount + (s.pullDelta ?? 0n)) throw new RpcAnswerError("execution reverted", 3, E.encodeV3Error("StepFailed(uint256)", [0n]));
+        if (liqs.length === 1) st.pulled[liqs[0]] = flashAmount + (s.pullDelta ?? 0n);
+        // a batch: each liquidation step pulls that borrower's own repayment (+ batchPullDelta); an approval below it fails there
+        if (liqs.length > 1) {
+          for (const [j, stp] of steps.entries()) {
+            if (stp[6].slice(0, 10) !== LIQ_SELECTOR) continue;
+            const b = E.abiDecode(["address", "address", "address", "uint256", "bool"], `0x${stp[6].slice(10)}`)[2];
+            if (st.pulled[b] === undefined) throw new Error("batch before its single");
+            if (stp[4] < st.pulled[b] + (s.batchPullDelta?.[b] ?? 0n)) throw new RpcAnswerError("execution reverted", 3, E.encodeV3Error("StepFailed(uint256)", [BigInt(j)]));
+          }
+        }
         const gross = liqs.reduce((a, b) => a + (s.profit[b] ?? 0n), 0n);
         const actual = liqs.length > 1 ? (gross * (10_000n - s.batchHaircutBps)) / 10_000n : gross;
         const minProfit = E.abiDecode(FLASH_STEPS_ARGS, `0x${params[0].data.slice(10)}`)[6];
@@ -193,10 +213,23 @@ export function oevNode(st, over = {}, { delayMs = null } = {}) {
   };
   return n;
 }
-export const rpcOver = (nodes) => makeFailoverRpc(HOSTS, { expectChainId: 1, retries: 0, clientFactory: (u) => nodes[HOSTS.indexOf(u)] });
+export const rpcOver = (nodes) => makeFailoverRpc(HOSTS.slice(0, nodes.length), { expectChainId: 1, retries: 0, clientFactory: (u) => nodes[HOSTS.indexOf(u)] });
 export const quorumOf = (nodes) => openScanQuorum(rpcOver(nodes), { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30, concurrency: 64 });
 /** A decodeSvrHint-shaped trigger (svr_mevshare_listener.mjs OEV P1) for the pinned ETH/USD SVR aggregator. */
 export const trigger = (answer, over = {}) => ({
   kind: "svr_oracle_update", chainId: 1, hintHash: `0x${"11".repeat(32)}`, txHash: null, feed: "eth-usd-svr", aggregator: ETH_AGG, decimals: 8,
   answer: String(answer), observationsTimestamp: Number(OBS0 + 50n), observationCount: 9, stateBlock: Number(HEAD), blockTarget: { block: Number(HEAD) + 1, maxBlock: Number(HEAD) + 4 }, ...over,
 });
+
+const word = (v) => BigInt.asUintN(256, BigInt(v)).toString(16).padStart(64, "0");
+/**
+ * The exact forward(aggregator, transmitSecondary(ctx, report, rs, ss, vs)) calldata of an SVR update whose median is
+ * `answer` and whose report is observed at `obs` (3 sorted observations, 1 signature), canonical as the aggregator
+ * requires (encoded by atlas_svr_r9_shapes.mjs from the ABI spec, not by the module's decoder).
+ */
+export function forwardFor(answer, obs, { aggregator = ETH_AGG, observations = [answer - 1n, answer, answer + 1n], ...opt } = {}) {
+  const report = word(obs) + `000102${"0".repeat(58)}` + word(0x80) + word(1n) + word(observations.length) + observations.map(word).join("");
+  return encodeForward({ agg: aggregator.slice(2), ctx: [word(1), word(2), word(3)], report, rs: [word(7)], ss: [word(8)], vs: word(0) }, opt);
+}
+/** forwardFor of a fixture trigger (its answer and observationsTimestamp). */
+export const forwardOf = (t, opt) => forwardFor(BigInt(t.answer), BigInt(t.observationsTimestamp), opt);
