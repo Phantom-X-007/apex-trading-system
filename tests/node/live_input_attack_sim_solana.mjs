@@ -6,7 +6,8 @@
  *     wrong slot shows; `world.fork(label, { edit })` is a consistent lie at the same slots;
  *   - one JSON-RPC node of it (`createSolanaNode`) answering only what the readers call (getSlot, getBlockHeight,
  *     getLatestBlockhash, isBlockhashValid, getRecentPrioritizationFees, getEpochInfo, getMultipleAccounts / getAccountInfo with
- *     context.slot and minContextSlot, getTokenLargestAccounts capped at 20 rows as on mainnet);
+ *     context.slot and minContextSlot, getTokenLargestAccounts capped at 20 rows as on mainnet, getBlocks / getBlock over
+ *     `world.ledger` as Agave answers them: `solanaBlockAnswer`);
  *   - personas (`solPersona`), one per attack class that applies on Solana, and the transports: `solanaFetch` (HTTP
  *     JSON-RPC, what ReadOnlyRpc / createSnapshotRpcClient / createSolanaReadOnlyRpcClient POST), `solanaProbe` (a bare
  *     `{ call }` client) and `jitoTipFloorFetch` (Jito's public tip-floor endpoint).
@@ -146,21 +147,30 @@ export function createSolanaWorld({ headSlot, accounts = new Map(), feeAt = () =
  *   result(method, result, params)   -> rewrite any answer (null fields, lies about slots / fees / blockhashes);
  *                                       return undefined for "unchanged" (null is a real answer)
  *   largest(rows, mint)              -> rewrite getTokenLargestAccounts rows before the 20-row cap
+ *   confirmedLag                     slots this node's confirmed fork trails the highest slot it has served
+ *   blockReady(slot)                 false: that slot's transaction statuses are not written yet (getBlock -32014)
+ *   ledger(slot)                     this node's own blocks instead of `world.ledger` (a node serving another chain)
  * State reads honour `minContextSlot` (error -32016, as mainnet) unless `readAt` says where they run.
  */
 export function createSolanaNode({ view, name = "node", hooks = {} } = {}) {
   const log = [];
   let reads = 0;
+  let served = 0; // the highest context slot this node has answered at: it holds a bank there
   const tip = () => (hooks.head ? hooks.head(view) : view.head);
   const ctx = (slot) => ({ apiVersion: "2.2.7", slot });
   function stateSlot(method, params, opts) {
     reads += 1;
     if (hooks.readAt) {
       const at = hooks.readAt({ method, params, n: reads });
-      if (at !== undefined && at !== null) return typeof at === "number" ? { slot: at, view, contextSlot: at } : { view, ...at, contextSlot: at.contextSlot ?? at.slot };
+      if (at !== undefined && at !== null) {
+        const out = typeof at === "number" ? { slot: at, view, contextSlot: at } : { view, ...at, contextSlot: at.contextSlot ?? at.slot };
+        served = Math.max(served, out.contextSlot);
+        return out;
+      }
     }
     const slot = tip();
     if (opts?.minContextSlot !== undefined && opts.minContextSlot > slot) throw new SolRpcError(-32016, "Minimum context slot has not been reached");
+    served = Math.max(served, slot);
     return { slot, view, contextSlot: slot };
   }
   function answer(method, params) {
@@ -238,6 +248,11 @@ export function createSolanaNode({ view, name = "node", hooks = {} } = {}) {
         if (hooks.programAccounts) rows = hooks.programAccounts(rows, programId) ?? rows;
         return opts?.withContext ? { context: ctx(at.contextSlot), value: rows } : rows;
       }
+      case "getBlocks":
+      case "getBlock":
+        return solanaBlockAnswer(method, params, {
+          ledger: hooks.ledger ?? view.world.ledger, confirmed: Math.max(tip(), served) - (hooks.confirmedLag ?? 0), ready: hooks.blockReady, view,
+        });
       default:
         throw new SolRpcError(-32601, `Method not found: ${method}`);
     }
@@ -257,6 +272,43 @@ export function createSolanaNode({ view, name = "node", hooks = {} } = {}) {
     return lied === undefined ? out : lied; // a hook may answer null (a null field), so only undefined means "unchanged"
   }
   return { name, view, rpc, log, count: (m) => log.filter((r) => r.method === m).length };
+}
+
+/**
+ * getBlocks / getBlock (commitment confirmed, transactionDetails "accounts") over `ledger(slot)` -> txs, or null for a
+ * skipped slot (txs: [{ signature, err = null, accounts: [{ pubkey, writable, signer }] }]; no ledger: every slot produced,
+ * empty), as Agave's rpc.rs answers them: getBlocks lists the produced slots of [start, min(end, confirmed)] (range cap
+ * 500,000); getBlock of a slot above `confirmed`, or of an unrooted slot not on the confirmed fork, is -32004
+ * BlockNotAvailable; of a skipped slot at or below the root (`confirmed` - 32) -32007 SlotSkipped; of a confirmed slot
+ * whose statuses TransactionStatusService has not yet written (`ready(slot)` false) -32014 BlockStatusNotAvailableYet.
+ */
+export function solanaBlockAnswer(method, params, { ledger = () => [], confirmed, ready = () => true, view = null }) {
+  const at = (slot) => ledger(slot) ?? null;
+  if (method === "getBlocks") {
+    const [start, end] = params;
+    if (end - start > 500_000) throw new SolRpcError(-32602, "Invalid param: slot range too large; max 500000");
+    const out = [];
+    for (let s = start; s <= Math.min(end, confirmed); s++) if (at(s) !== null) out.push(s);
+    return out;
+  }
+  const [slot] = params;
+  const txs = slot <= confirmed ? at(slot) : null;
+  if (txs === null) {
+    if (slot <= confirmed - 32) throw new SolRpcError(-32007, `Slot ${slot} was skipped, or missing due to ledger jump to recent snapshot`);
+    throw new SolRpcError(-32004, `Block not available for slot ${slot}`);
+  }
+  if (ready && !ready(slot)) throw new SolRpcError(-32014, `Block status not yet available for slot ${slot}`);
+  const hash = (s) => b58(createHash("sha256").update(`apex-attack-sim-sol|block|${view?.label ?? "canon"}|${s}`).digest());
+  let parent = slot - 1;
+  while (parent > slot - 64 && at(parent) === null) parent--; // the previous produced slot
+  return {
+    blockHeight: view ? view.blockHeight(slot) : null, blockTime: null, blockhash: hash(slot), parentSlot: parent, previousBlockhash: hash(parent),
+    transactions: txs.map((t) => ({
+      transaction: { signatures: [t.signature], accountKeys: t.accounts.map((k) => ({ pubkey: k.pubkey, signer: k.signer === true, source: "transaction", writable: k.writable === true })) },
+      meta: { err: t.err ?? null, status: t.err ? { Err: t.err } : { Ok: null }, fee: 5_000, preBalances: t.accounts.map(() => 0), postBalances: t.accounts.map(() => 0), preTokenBalances: [], postTokenBalances: [] },
+      version: 0,
+    })),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

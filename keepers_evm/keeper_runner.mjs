@@ -137,6 +137,7 @@ import {
   validateBuilderEndpoint,
 } from "./backrun_multihop_auction_engine.mjs";
 import { keeperLiveOverdriveSources } from "./multihop_live_source.mjs";
+import { AAVE_V3_SCAN_SCHEMA, aaveV3DiscoveryConfig, createAaveV3DiscoverySource } from "./aave_v3_borrower_scan.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
 import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
@@ -999,6 +1000,7 @@ export async function runKeeperCycle({
   soakMetrics = KEEPER_SOAK_METRICS,
   cascade = null,
   backrunMultihop = null,
+  aaveV3Discovery = null, // W69: read-only Aave v3 borrower health feed (aave_v3_borrower_scan.mjs); status only
 } = {}) {
   const startedMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -1034,6 +1036,7 @@ export async function runKeeperCycle({
   let cascadeRevertBudgetWei = null;
   let backrunOverdrive = null;
   let overdriveRanking = null;
+  let aaveV3P = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -1127,6 +1130,10 @@ export async function runKeeperCycle({
       ? Promise.resolve().then(() => backrunMultihop({ nowMs: startedMs, scans: new Map([[Number(ETH_L1_CHAIN_ID), ethScanP], [Number(BASE_CHAIN_ID), baseScanP]]) }))
       : null;
     backrunSrcP?.catch(() => {});
+    // W69: Aave v3 discovery runs alongside the scans (its own 2-provider pin + one multicall round per provider); its
+    // candidates are a disarmed target list recorded in the status file, never a signer plan
+    aaveV3P = typeof aaveV3Discovery === "function" ? Promise.resolve().then(() => aaveV3Discovery({ nowMs: startedMs })) : null;
+    aaveV3P?.catch(() => {});
     const settledScan = async (p) => {
       if (!p) return null;
       try {
@@ -1552,6 +1559,7 @@ export async function runKeeperCycle({
   // deploy/fleet_supervisor's deadman reads first) stays at the moment the block began. Past the supervisor's
   // heartbeatStaleMs the deadman stops and restarts the keeper; the anchor is process memory, so the restart clears
   // it. A short block (under heartbeatStaleMs) restarts nothing.
+  const aaveV3Status = aaveV3P ? await aaveV3P.catch((e) => ({ schema: AAVE_V3_SCAN_SCHEMA, error: errText(e, 200), chains: [] })) : null;
   const anchorBlockedChains = Object.keys(anchorBlocked);
   const anchorBlockedSinceMs = anchorBlockedChains.length ? Math.min(...anchorBlockedChains.map((c) => anchorBlocked[c].sinceMs)) : null;
   const statusDoc = jsonSafe({
@@ -1586,6 +1594,7 @@ export async function runKeeperCycle({
     nativeFleetKernels: nativeKeeperKernelsStatus(),
     ...(cascadeOverdrive ? { cascadeOverdrive: summarizeCascadeOverdrive(cascadeOverdrive) } : {}),
     ...(backrunOverdrive ? { backrunMultihop: summarizeBackrunMultihop(backrunOverdrive) } : {}),
+    ...(aaveV3Status ? { aaveV3Discovery: aaveV3Status } : {}),
     ...(overdriveRanking ? { overdriveRanking: { forwardedIds: overdriveRanking.ids, dropped: overdriveRanking.dropped, ...(overdriveRanking.unranked ? { unranked: overdriveRanking.unranked } : {}) } } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -4394,6 +4403,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     config.backrunMultihop = keeperBackrunMultihopSettings(env);
     // W69: real planner inputs (null unless KEEPER_BACKRUN_MULTIHOP_LIVE_PLANS=1 and its pool registry file is set)
     liveSources = keeperLiveOverdriveSources(env, config);
+    // W69: null unless KEEPER_AAVE_V3_DISCOVERY=1 (a chain without >= 2 distinct providers is refused alone, r2)
+    const aaveCfg = aaveV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.aaveV3RpcFactory ? { rpcFactory: deps.aaveV3RpcFactory } : {}) });
+    liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg) : null;
   } catch (err) {
     stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
     return 2;
@@ -4431,8 +4443,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         live,
         cascade: deps.cascade ?? liveSources.cascade,
         backrunMultihop: deps.backrunMultihop ?? liveSources.backrunMultihop,
+        aaveV3Discovery: liveSources.aaveV3Discovery,
       });
       stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
+      await liveSources.aaveV3Discovery?.indexing(); // --once: the background log index run finishes before exit
       return out.breaker?.ok === false ? 3 : 0;
     } finally {
       live?.close();
@@ -4479,6 +4493,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
           live,
           cascade: deps.cascade ?? liveSources.cascade,
           backrunMultihop: deps.backrunMultihop ?? liveSources.backrunMultihop,
+          aaveV3Discovery: liveSources.aaveV3Discovery,
         });
         stdout.write(
           `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,
