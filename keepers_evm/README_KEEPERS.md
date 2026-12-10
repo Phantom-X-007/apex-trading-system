@@ -248,6 +248,10 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   a reconciling index run, which first saves `reconciling: true`; while it is set the chain reports
   `RECONCILING_INDEX` with no candidates, across restarts. Only a re-read agreed by >= 2 providers on the pin's hash
   clears it; a failed one (`DISCOVERY_BEHIND`, `RANGE_LIMIT_AT_FLOOR`) leaves it set.
+- **Evidence written at once (r4):** the refusing scan itself saves `reconciling: true` (one synchronous atomic
+  write) before it returns, even while an ordinary index run is in flight, so a restart in that window still reports
+  `RECONCILING_INDEX`. A run that started before the evidence never writes the flag back off when it commits; only a
+  reconciling re-read started after it clears it. Ordinary index runs start only once the pin's ancestry holds the anchor.
 - **Memory (r2):** every RPC reply is stream-read under a 2 MiB cap (`AAVE_V3_MAX_RPC_RESPONSE_BYTES`); a larger reply
   is `RPC_RESPONSE_TOO_LARGE`, and a Borrow-log range is halved down to the 500-block floor (`RANGE_LIMIT_AT_FLOOR`).
 - **Free providers (W69 hardening):** the shared client (`evm_hidden_edges_bot/rpc_and_safety.mjs` `makeRpc`) handles
