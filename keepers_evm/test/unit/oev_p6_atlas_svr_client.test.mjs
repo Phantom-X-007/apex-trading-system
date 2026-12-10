@@ -482,3 +482,178 @@ test("R2 file cap: a non-finite JSONL cap or status period is refused (NaN would
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// ---- Round 3: reproductions for Codex REQUEST_CHANGES at 7c42bc89 (each failed on that head before the fix) ----
+// Round 2 assumed (a) "any frame on a subscribed socket proves liveness" and (b) "close() on a retired socket releases it".
+// Both were tested and are false: a refused frame reset the stall timer, and a native WebSocket whose peer withholds the
+// close reply stays CLOSING with its TCP connection open indefinitely.
+
+/** Fresh subscribed client on a fake clock; returns {c, s, adv(ms)}. Default staleAfterMs (120 s), as in production. */
+function subscribedClient(opts = {}) {
+  FakeWs.all = [];
+  let t = 1_000_000;
+  const c = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, reconnectDelayMs: 1_000, ...opts });
+  const s = FakeWs.all[0];
+  s.open(); s.msg(ACK.raw);
+  return { c, s, adv: (ms) => { t += ms; } };
+}
+
+test("R3 liveness: malformed JSON after the ack does not mask a stall (Codex case: ack t=0, garbage t=119 s, check t=121 s)", () => {
+  const { c, s, adv } = subscribedClient();
+  adv(119_000); s.msg("{not json");
+  adv(2_000);
+  assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE, "a rejected frame reset the stall timer");
+  assert.equal(s.closeCalls, 1, "the stalled socket was retired");
+  assert.equal(c.stats().refusals.MALFORMED_JSON, 1);
+  c.close();
+});
+
+test("R3 liveness: no rejected frame of any kind resets the stall timer or any gating state", () => {
+  const bigFrame = JSON.stringify({ jsonrpc: "2.0", method: "solver_subscription", params: { subscription: SUB, result: { pad: "x".repeat(300_000) } } });
+  const cases = {
+    MALFORMED_JSON: "garbage",
+    FRAME_TOO_LARGE: bigFrame,
+    MALFORMED_ENVELOPE: JSON.stringify({ jsonrpc: "2.0", method: "solver_subscription", params: {} }),
+    UNKNOWN_METHOD: JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { subscription: SUB, result: {} } }),
+    UNKNOWN_RESPONSE: JSON.stringify({ jsonrpc: "2.0", id: 7, result: "ok" }),
+    UNKNOWN_TYPE: JSON.stringify({ jsonrpc: "2.0" }),
+    RPC_ERROR: JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "x" } }),
+    SUBSCRIPTION_MISMATCH: auctionFrame(uuid(1), SUB2),
+    BAD_FIELD: edit(BASE[0], (_r, u) => { u.userOpHash = "0x01"; }),
+    UNKNOWN_FIELD: edit(BASE[0], (r) => { r.extra = 1; }),
+    ATLAS_MISMATCH: edit(BASE[0], (_r, u) => { u.to = "0x0000000000000000000000000000000000000001"; }),
+    BAD_FIELD_FOREIGN: edit(FOREIGN[0], (_r, u) => { u.gas = "0x00"; }), // a broken frame claiming a foreign chain
+    REPEATED_ACK: ACK.raw, // the ack only counts once, when it opens the subscription
+  };
+  for (const [name, raw] of Object.entries(cases)) {
+    const { c, s, adv } = subscribedClient();
+    adv(119_000); s.msg(raw);
+    assert.equal(c.stats().subscribed, true, name);
+    adv(2_000);
+    assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE, `${name} masked a stall`);
+    assert.equal(c.stats().stale, true, name);
+    c.close();
+  }
+  // A replay of an auction already emitted is refused as a duplicate and proves nothing new either.
+  const { c, s, adv } = subscribedClient();
+  s.msg(auctionFrame(uuid(1)));
+  adv(119_000); s.msg(auctionFrame(uuid(1)));
+  adv(2_000);
+  assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE, "DUPLICATE_AUCTION masked a stall");
+  assert.equal(c.stats().refusals.DUPLICATE_AUCTION, 1);
+  c.close();
+});
+
+test("R3 liveness: the frames that do prove a live subscription still keep it (accepted auction, well-formed foreign-chain auction)", () => {
+  for (const [name, raw] of [["accepted pinned auction", auctionFrame(uuid(2))], ["well-formed foreign-chain auction", FOREIGN[0].raw]]) {
+    const { c, s, adv } = subscribedClient();
+    adv(119_000); s.msg(raw);
+    adv(2_000);
+    assert.equal(c.checkStale().ok, true, name);
+    assert.equal(s.closeCalls, undefined, `${name}: socket kept`);
+    c.close();
+  }
+});
+
+/** Never answers the close handshake; terminate() is the hard-close path (as on the `ws` package). */
+class StubbornWs extends HalfOpenWs {
+  terminate() { this.terminated = (this.terminated ?? 0) + 1; this.late(); }
+}
+
+test("R3 retirement: a retired socket whose peer withholds the close reply is hard-closed after closeGraceMs", async () => {
+  FakeWs.all = [];
+  let t = 1_000_000;
+  const c = createAtlasSvrClient({ WebSocketImpl: StubbornWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 10 });
+  for (let i = 1; i <= 25; i++) {
+    FakeWs.all.at(-1).open();
+    t += 61_000;
+    assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE);
+    await tick(25);
+    const open = FakeWs.all.filter((w) => !w.terminated);
+    assert.equal(open.length, 1, `stall ${i}: ${open.length} sockets still open`);
+  }
+  assert.equal(c.stats().hardClosed, 25);
+  assert.equal(c.stats().retiring, 0);
+  assert.deepEqual(FakeWs.all.map((w) => w.closeCalls), Array(25).fill(1).concat([undefined]), "close() first, always");
+  c.close();
+  await tick(25);
+  assert.equal(FakeWs.all.at(-1).terminated, 1, "close() of the client hard-closes the last socket too");
+});
+
+test("R3 retirement: a peer that answers close in time is never hard-closed; no hard-close path => listeners dropped and counted", async () => {
+  FakeWs.all = [];
+  let t = 1_000_000;
+  const polite = createAtlasSvrClient({ WebSocketImpl: FakeWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, closeGraceMs: 10 });
+  t += 61_000; polite.checkStale();
+  await tick(25);
+  assert.equal(polite.stats().hardClosed, 0);
+  assert.equal(polite.stats().unreleased, 0);
+  polite.close();
+
+  FakeWs.all = [];
+  const bare = createAtlasSvrClient({ WebSocketImpl: HalfOpenWs, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, closeGraceMs: 10 });
+  const s1 = FakeWs.all[0];
+  t += 61_000; bare.checkStale();
+  await tick(25);
+  assert.equal(bare.stats().unreleased, 1, "a socket that cannot be hard-closed is counted, never silently kept");
+  assert.equal(bare.stats().retiring, 0);
+  for (const k of ["onopen", "onmessage", "onerror", "onclose"]) assert.equal(s1[k], null, `${k} dropped`);
+  bare.close();
+  for (const bad of [{ closeGraceMs: 0 }, { closeGraceMs: NaN }, { closeGraceMs: 2 ** 31 }]) {
+    assert.throws(() => createAtlasSvrClient({ WebSocketImpl: FakeWs, ...bad }), RangeError, JSON.stringify(bad));
+  }
+});
+
+/** A raw-TCP WebSocket peer on loopback: completes the handshake, sends the subscribe ack, then never answers a close frame. */
+async function withholdingPeer() {
+  const net = await import("node:net");
+  const crypto = await import("node:crypto");
+  const conns = new Set();
+  const ackPayload = Buffer.from(ACK.raw);
+  const server = net.createServer((sock) => {
+    conns.add(sock);
+    sock.on("close", () => conns.delete(sock));
+    sock.on("error", () => {});
+    let head = "";
+    sock.on("data", (d) => {
+      if (sock.upgraded) return; // swallow the subscribe frame and every close frame
+      head += d.toString("latin1");
+      if (!head.includes("\r\n\r\n")) return;
+      const key = /sec-websocket-key: *(\S+)/i.exec(head)[1];
+      const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      sock.write(Buffer.concat([Buffer.from([0x81, ackPayload.length]), ackPayload]));
+      sock.upgraded = true;
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `ws://127.0.0.1:${server.address().port}/`, conns,
+    stop: () => { for (const s of conns) s.destroy(); server.close(); } };
+}
+const waitFor = async (fn, ms = 3_000) => { const end = Date.now() + ms; while (!fn() && Date.now() < end) await tick(5); return fn(); };
+
+test("R3 retirement (native WebSocket, loopback): 25 stalls against a peer withholding close replies leave <= 1 open socket", { skip: typeof globalThis.WebSocket !== "function" && "no native WebSocket" }, async () => {
+  const peer = await withholdingPeer();
+  let t = 1_000_000;
+  const c = createAtlasSvrClient({ url: peer.url, now: () => t, staleAfterMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 50 });
+  try {
+    let maxOpen = 0;
+    for (let i = 1; i <= 25; i++) {
+      assert.ok(await waitFor(() => c.stats().subscribed), `connection ${i} subscribed`);
+      maxOpen = Math.max(maxOpen, peer.conns.size);
+      t += 61_000;
+      assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE);
+      // bounded grace: the retired transport is gone within closeGraceMs (+ scheduling slack), the replacement is up
+      assert.ok(await waitFor(() => c.stats().retiring === 0 && c.stats().subscribed && peer.conns.size === 1), `stall ${i}: ${peer.conns.size} TCP connections open`);
+    }
+    assert.ok(maxOpen <= 2, `at most the current socket plus one in its grace window (saw ${maxOpen})`);
+    assert.equal(c.stats().hardClosed, 25);
+    assert.equal(c.stats().unreleased, 0, "the native socket has a hard-close path");
+    assert.equal(c.stats().connects, 26);
+    c.close();
+    assert.ok(await waitFor(() => peer.conns.size === 0), `client close() leaves ${peer.conns.size} TCP connections open`);
+  } finally {
+    c.close();
+    peer.stop();
+  }
+});
