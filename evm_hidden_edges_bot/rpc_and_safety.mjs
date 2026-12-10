@@ -507,11 +507,41 @@ export class RpcTransportError extends Error {
   }
 }
 export class RpcAnswerError extends Error {
-  constructor(message, code, data) {
+  /**
+   * A JSON-RPC error that answers THIS request. #842 r5: makeRpc builds it from the reply's error object whatever the
+   * HTTP status was, with `rpcError` the whole object as parsed (code, message, data: never truncated or replaced) and
+   * `httpStatus` the status it came with (metadata only).
+   */
+  constructor(message, code, data, { rpcError, httpStatus } = {}) {
     super(redactUrl(message));
     this.name = "RpcAnswerError";
     this.code = code;
     this.data = data;
+    if (rpcError !== undefined) this.rpcError = rpcError;
+    if (httpStatus !== undefined) this.httpStatus = httpStatus;
+  }
+}
+/**
+ * #842 r5: makeRpc's typed NO answer: there was no JSON-RPC response for this request (a network failure, a timeout, an
+ * HTTP status whose body holds no JSON-RPC response for our id, a batch reply without our entry), or the response is
+ * one of the closed-list provider refusals (NO_ANSWER_RPC_SHAPES). `reason` is one of NO_ANSWER_REASON_RE; a closed-list
+ * refusal keeps its whole JSON-RPC error object as `rpcError`. classifyProviderOutcome reads the type, never the text.
+ */
+const NO_ANSWER_REASON_RE = /^(?:NETWORK|TIMEOUT|RATE_LIMITED|ARCHIVE_UNAVAILABLE|LOG_RANGE_LIMIT|BATCH_NO_ENTRY|HTTP_[1-5]\d\d)$/;
+export class RpcNoAnswerError extends RpcTransportError {
+  constructor(message, reason, { network = true, ...extra } = {}) {
+    if (typeof reason !== "string" || !NO_ANSWER_REASON_RE.test(reason)) throw new SafetyError("INVALID_INPUT", `no-answer reason ${String(reason).slice(0, 32)} is not on the closed list`);
+    super(message, { network });
+    this.name = "RpcNoAnswerError";
+    this.noAnswer = reason;
+    Object.assign(this, extra);
+  }
+}
+/** #842 r5: a reply that is not a usable JSON-RPC response (an id mismatch, a missing result, null): a REPLY, so an answer. */
+export class RpcMalformedReplyError extends RpcTransportError {
+  constructor(message) {
+    super(message, { network: false });
+    this.name = "RpcMalformedReplyError";
   }
 }
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -705,10 +735,9 @@ async function scopeSleep(s, sleepImpl, ms) {
 }
 /** The provider's read gave no answer because its deadline was spent (no request was started). */
 function budgetExhausted(redacted, s, why = "") {
-  return Object.assign(
-    new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED: the provider's ${s.ms} ms backoff deadline is spent${why}; no answer)`, { network: true }),
-    { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true, budgetExhausted: true },
-  );
+  return new RpcNoAnswerError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED: the provider's ${s.ms} ms backoff deadline is spent${why}; no answer)`, "RATE_LIMITED", {
+    code: "RPC_RATE_LIMITED", httpStatus: 429, final: true, budgetExhausted: true,
+  });
 }
 /**
  * #876 round 4: THE gate of every outgoing HTTP request of a makeRpc client (data reads, chain-id checks, transport
@@ -726,6 +755,62 @@ function requestGate(scope, { provider, redacted, clock, method, onRequestStart,
 }
 
 /**
+ * #842 r5: THE closed list of JSON-RPC error bodies that are NOT an answer although they parse as the response to our
+ * request: a provider refusing to serve, only on the statuses / methods listed, and only when the error is "clean"
+ * (a numeric code other than 3, nothing at any revert-data position, no revert / execution / gas / nonce wording), so an
+ * execution error can never spell its way onto the list.
+ *   RATE_LIMIT  HTTP 429 or 5xx, any method. code -32011 "request limit reached" (base.org; the #876 fixtures),
+ *               code -32005 + limit wording (EIP-1474 "limit exceeded"; Infura "daily request count exceeded"),
+ *               code 429 + too-many / rate-limit / capacity wording (Alchemy). On 429 the read is backed off as before
+ *               (past the budget: RATE_LIMITED); on 5xx it is HTTP_<status>, retried as a transport failure as before.
+ *               The same body in an HTTP 200, or on any other status, is an answer.
+ *   ARCHIVE     eth_getLogs, HTTP 4xx (not 429). ARCHIVE_RE wording (publicnode 403 -32602 "Archive requests require a
+ *               personal token", measured in #876): ARCHIVE_UNAVAILABLE, final; the next URL is asked.
+ *   LOG_RANGE   eth_getLogs, HTTP 4xx (not 429). A range-limit error (isLogRangeLimitError: drpc 400 code 35 "ranges over
+ *               100 blocks are not supported on free plan", blastapi 400 -32600 "eth_getLogs is limited to up to a 10
+ *               block range", measured in #876): LOG_RANGE_LIMIT, final; the paged reader halves its page, then the next
+ *               URL is asked.
+ * (The pin-hash refusal, "header not found" & co. without data, is not a transport matter: classifyProviderOutcome.)
+ */
+export const RATE_LIMIT_RPC_SHAPES = Object.freeze([
+  Object.freeze({ code: -32011, re: /request limit reached/i }),
+  Object.freeze({ code: -32005, re: /rate.?limit|limit exceeded|request count exceeded|too many requests/i }),
+  Object.freeze({ code: 429, re: /too many requests|rate.?limit|capacity/i }),
+]);
+export const NO_ANSWER_RPC_SHAPES = Object.freeze(["RATE_LIMIT", "ARCHIVE", "LOG_RANGE"]);
+const EXECUTION_WORDING_RE = /revert|execution|invalid opcode|out of gas|gas required|insufficient funds|nonce/i;
+function cleanProviderError(er) {
+  if (!er || typeof er !== "object" || typeof er.code !== "number" || er.code === 3) return false;
+  for (const x of [er, er.data, er.data?.originalError, er.error]) {
+    if (x && typeof x === "object" && (x.code === 3 || EXECUTION_WORDING_RE.test(String(x.message ?? "")))) return false;
+  }
+  return [er.data, er.data?.data, er.data?.originalError?.data, er.error?.data].every((d) => d === undefined || d === null);
+}
+/** The closed-list shape (NO_ANSWER_RPC_SHAPES) of JSON-RPC error `er` in a reply with HTTP `status` to `method`, else null. */
+export function noAnswerRpcShape(status, method, er) {
+  if (!Number.isInteger(status) || (status >= 200 && status <= 299) || !cleanProviderError(er)) return null;
+  const msg = String(er.message ?? "");
+  if ((status === 429 || (status >= 500 && status <= 599)) && RATE_LIMIT_RPC_SHAPES.some((s) => s.code === er.code && s.re.test(msg))) return "RATE_LIMIT";
+  if (method !== "eth_getLogs" || status < 400 || status > 499 || status === 429) return null;
+  if (ARCHIVE_RE.test(msg)) return "ARCHIVE";
+  return isLogRangeLimitError(new RpcAnswerError(msg, er.code)) ? "LOG_RANGE" : null;
+}
+/**
+ * #842 r5: the JSON-RPC response for request `id` in a parsed body. { obj }: a response object for our id (an `error`
+ * with our id, or with id null / absent: one request per HTTP call, JSON-RPC 2.0 section 5; a `result` with our id),
+ * also as an entry of a batch reply; { missing: true }: a batch reply without our entry; null: no JSON-RPC response.
+ */
+export function jsonRpcResponseFor(parsed, id) {
+  if (Array.isArray(parsed)) {
+    const hit = parsed.find((x) => x && typeof x === "object" && !Array.isArray(x) && x.id === id && (x.error != null || "result" in x));
+    return hit ? { obj: hit } : { missing: true };
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  if (parsed.error != null && (parsed.id === id || parsed.id == null)) return { obj: parsed };
+  return "result" in parsed && parsed.id === id ? { obj: parsed } : null;
+}
+
+/**
  * W69 hardening. On HTTP 429, a read whose answer is fixed (isPinnedRead, or eth_getLogs over a hex range) is asked
  * again up to rateLimitRetries times. Each wait is exponential with jitter, capped at rateLimitMaxDelayMs, and never
  * shorter than Retry-After. The defaults (6 retries, 500 ms base, 8 s cap: under 20 s per read) are the budget that kept
@@ -738,9 +823,15 @@ function requestGate(scope, { provider, redacted, clock, method, onRequestStart,
  * deadline (requestGate), and a wait (or a Retry-After) that would end past it gives up at once: RPC_RATE_LIMITED.
  * openScanQuorum uses it for the unpinned head read. A pinned read without one gets PINNED_READ_BACKOFF_MAX_MS.
  * `onRequestStart` (tests, telemetry) is called at every request start; see requestGate.
- * On any other 4xx, the JSON-RPC error body is read under a 64 KiB cap and kept as `rpcError`. That reply is final and
- * never re-sent. publicnode's 403 "Archive requests require a personal token" is tagged ARCHIVE_UNAVAILABLE: this URL
- * cannot serve that range, which is no answer, not an outage.
+ * #842 r5 (Codex REQUEST_CHANGES at ac61aecf): ONE reply path for every HTTP status. The body is always read (2xx under
+ * maxResponseBytes; any other status under max(64 KiB, maxResponseBytes)); when it holds a JSON-RPC response for our
+ * id (jsonRpcResponseFor) that is not on the closed list NO_ANSWER_RPC_SHAPES, that response is the provider's answer
+ * on ANY status (2xx, 4xx, 429, 5xx): a result, or an RpcAnswerError carrying the whole error object (`rpcError`: code,
+ * message, data as parsed) and the status (`httpStatus`), final, never re-sent. Only a reply with NO JSON-RPC response
+ * for our id (no body, HTML, `{}`, another id on a non-2xx status, a batch without our entry) or a closed-list refusal
+ * is a no-answer, and it is typed: RpcNoAnswerError (`noAnswer`: HTTP_<status>, NETWORK, TIMEOUT, RATE_LIMITED,
+ * ARCHIVE_UNAVAILABLE, LOG_RANGE_LIMIT, BATCH_NO_ENTRY). A 2xx reply that is not a usable response (an id mismatch, a
+ * missing result, null) is RpcMalformedReplyError: a reply, so an answer.
  */
 export function makeRpc(url, {
   fetchImpl = globalThis.fetch, timeoutMs = 8000, retries = 1, retryDelayMs = 150, maxResponseBytes = null, maxLogRange,
@@ -761,21 +852,25 @@ export function makeRpc(url, {
   const providerKey = rpcProviderKey(url) ?? redacted; // the same key makeFailoverRpc groups this URL under
   let nextId = 1;
   let learned = null; // a smaller log page this endpoint proved it needs (kept only after such a page was answered)
-  async function httpError(res) {
-    const status = res?.status ?? "?";
-    let rpcError = null;
-    if (res && status >= 400 && status < 500 && status !== 429) {
-      try {
-        const er = JSON.parse(await readBodyCapped(res, ERROR_BODY_BYTES))?.error;
-        if (er && typeof er === "object") rpcError = { code: er.code, message: String(er.message ?? "").slice(0, 200) };
-      } catch {
-        /* no JSON-RPC error body: a bare HTTP failure, as before */
-      }
+  const errorCap = Math.max(ERROR_BODY_BYTES, maxResponseBytes ?? 0);
+  /** A non-2xx body, read under errorCap and parsed; undefined when there is none, it is too large, or it is not JSON. */
+  async function errorBodyJson(res) {
+    try {
+      return JSON.parse(await readBodyCapped(res, errorCap));
+    } catch {
+      return undefined;
     }
-    const archive = rpcError !== null && ARCHIVE_RE.test(rpcError.message);
-    const why = rpcError ? ` (${archive ? "ARCHIVE_UNAVAILABLE " : ""}${rpcError.code} ${rpcError.message})` : "";
-    const e = Object.assign(new RpcTransportError(`RPC HTTP ${status} from ${redacted}${why}`, { network: !res || status >= 500 || status === 429 }), { httpStatus: status });
-    return rpcError ? Object.assign(e, { rpcError, final: true }, archive ? { code: "ARCHIVE_UNAVAILABLE" } : {}) : e;
+  }
+  /** The typed no-answer of a non-2xx reply that carries no JSON-RPC answer for us (`er`: a closed-list error, kept whole). */
+  function noAnswerOf(status, shape, er) {
+    const w = er != null ? ` (${shape === "ARCHIVE" ? "ARCHIVE_UNAVAILABLE " : ""}${er?.code} ${String(er?.message ?? "").slice(0, 200)})` : "";
+    const msg = `RPC HTTP ${status ?? "?"} from ${redacted}${w}`;
+    if (shape === "ARCHIVE") return new RpcNoAnswerError(msg, "ARCHIVE_UNAVAILABLE", { network: false, code: "ARCHIVE_UNAVAILABLE", httpStatus: status, rpcError: er, final: true });
+    if (shape === "LOG_RANGE") return new RpcNoAnswerError(msg, "LOG_RANGE_LIMIT", { network: false, httpStatus: status, rpcError: er, final: true });
+    const known = status !== null && status >= 100 && status <= 599;
+    return new RpcNoAnswerError(msg, known ? `HTTP_${status}` : "NETWORK", {
+      network: !known || status >= 500 || status === 429, ...(known ? { httpStatus: status } : {}), ...(shape === "RATE_LIMIT" ? { rpcError: er } : {}),
+    });
   }
   /** The ONLY place this client calls fetch: every request starts in requestGate under its provider's scope. */
   function send(scope, body, why) {
@@ -787,7 +882,13 @@ export function makeRpc(url, {
       signal: AbortSignal.timeout(timeoutMs),
     });
   }
-  /** One JSON-RPC request under `scope` (DeadlineScope); `backoff`: HTTP 429 is waited out and asked again. */
+  /**
+   * One JSON-RPC request under `scope` (DeadlineScope); `backoff`: an HTTP 429 that is not an answer is waited out and
+   * asked again. #842 r5: the body of EVERY reply is read (2xx under maxResponseBytes, any other status under errorCap)
+   * before its status decides anything. Returns { parsed, bytes, httpStatus } for a 2xx JSON body, or for a non-2xx
+   * body that holds a JSON-RPC response for our id that is not on the closed list (NO_ANSWER_RPC_SHAPES); throws a
+   * typed RpcNoAnswerError for everything else.
+   */
   async function post(body, scope, backoff) {
     let last;
     let limited = 0;
@@ -795,8 +896,22 @@ export function makeRpc(url, {
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         const res = await send(scope, body, why);
-        if (res?.status === 429 && backoff) {
-          res.body?.cancel?.()?.catch?.(() => {});
+        if (!res) throw new RpcNoAnswerError(`RPC request to ${redacted} failed: no response`, "NETWORK");
+        const status = Number.isInteger(res.status) ? res.status : null;
+        if (res.ok) {
+          // round 2: the reply's UTF-8 bytes (as streamed), which the cumulative eth_getLogs page cap adds up
+          const { text, bytes } = maxResponseBytes === null ? await res.text().then((t) => ({ text: t, bytes: Buffer.byteLength(t, "utf8") })) : await readBodyCappedCounted(res, maxResponseBytes);
+          try {
+            return { parsed: JSON.parse(text), bytes, httpStatus: status };
+          } catch {
+            throw new RpcNoAnswerError(`RPC non-JSON response from ${redacted}`, "NETWORK");
+          }
+        }
+        const reply = jsonRpcResponseFor(await errorBodyJson(res), body.id);
+        const er = reply?.obj?.error ?? null;
+        const shape = reply?.obj && er !== null ? noAnswerRpcShape(status, body.method, er) : null;
+        if (reply?.obj && shape === null) return { parsed: reply.obj, bytes: 0, httpStatus: status }; // the provider's answer, on any status
+        if (status === 429 && backoff) {
           const expo = rateLimitBaseMs * 2 ** limited;
           const wait = Math.max(retryAfterMs(res.headers?.get?.("retry-after"), now()) ?? 0, Math.min(rateLimitMaxDelayMs, expo / 2 + random() * (expo / 2)));
           // a wait must also END by the deadline
@@ -806,20 +921,15 @@ export function makeRpc(url, {
             await scopeSleep(scope, sleepImpl, wait);
             continue; // (the gate reads the deadline again before the next request)
           }
-          throw Object.assign(new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED after ${limited} backoff retries)`, { network: true }), { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true });
+          throw new RpcNoAnswerError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED after ${limited} backoff retries)`, "RATE_LIMITED", {
+            code: "RPC_RATE_LIMITED", httpStatus: 429, final: true, ...(er !== null ? { rpcError: er } : {}),
+          });
         }
-        if (!res || !res.ok) throw await httpError(res);
-        // round 2: the reply's UTF-8 bytes (as streamed), which the cumulative eth_getLogs page cap adds up
-        const { text, bytes } = maxResponseBytes === null ? await res.text().then((t) => ({ text: t, bytes: Buffer.byteLength(t, "utf8") })) : await readBodyCappedCounted(res, maxResponseBytes);
-        try {
-          return { out: JSON.parse(text), bytes };
-        } catch {
-          throw new RpcTransportError(`RPC non-JSON response from ${redacted}`, { network: true });
-        }
+        throw noAnswerOf(status, shape, er);
       } catch (e) {
         // an answer (never re-read), a spent deadline, or a gate refusal: thrown as is
         if ((e instanceof SafetyError && (e.code === "RPC_RESPONSE_TOO_LARGE" || e.code === "RPC_SCOPE_PROVIDER_MISMATCH" || e.code === "INVALID_INPUT")) || e?.final) throw e;
-        last = e instanceof RpcTransportError ? e : new RpcTransportError(`RPC request to ${redacted} failed: ${errText(e, 120)}`, { network: true });
+        last = e instanceof RpcNoAnswerError ? e : new RpcNoAnswerError(`RPC request to ${redacted} failed: ${errText(e, 120)}`, TRANSPORT_NAMES.has(e?.name) ? "TIMEOUT" : "NETWORK");
         if (attempt < retries) {
           if (!scopeFits(scope, retryDelayMs)) throw budgetExhausted(redacted, scope, ` (${errText(last, 80)})`);
           await scopeSleep(scope, sleepImpl, retryDelayMs);
@@ -828,13 +938,26 @@ export function makeRpc(url, {
     }
     throw last;
   }
+  /**
+   * One request -> its result, or a typed outcome (#842 r5): RpcAnswerError (the JSON-RPC error for our id, whole, with
+   * httpStatus), RpcMalformedReplyError (a 2xx reply that is not a usable response: an answer), RpcNoAnswerError.
+   */
   async function rpcCall(method, params, scope, backoff) {
     const id = nextId++;
-    const { out, bytes } = await post({ jsonrpc: "2.0", id, method, params }, scope, backoff);
-    if (!out || typeof out !== "object" || Array.isArray(out)) throw new RpcTransportError(`RPC malformed response from ${redacted}`);
-    if (out.id !== id) throw new RpcTransportError(`RPC response id mismatch from ${redacted}`);
-    if (out.error) throw new RpcAnswerError(out.error.message || "rpc error", out.error.code, out.error.data);
-    if (!("result" in out) || out.result === undefined) throw new RpcTransportError(`RPC missing result from ${redacted}`);
+    const { parsed, bytes, httpStatus } = await post({ jsonrpc: "2.0", id, method, params }, scope, backoff);
+    const reply = jsonRpcResponseFor(parsed, id);
+    if (reply?.missing) throw new RpcNoAnswerError(`RPC batch reply from ${redacted} has no entry for request ${id}`, "BATCH_NO_ENTRY", { network: false, httpStatus });
+    const out = reply?.obj;
+    if (!out) {
+      if (!parsed || typeof parsed !== "object") throw new RpcMalformedReplyError(`RPC malformed response from ${redacted}`);
+      if (parsed.id !== id) throw new RpcMalformedReplyError(`RPC response id mismatch from ${redacted}`);
+      throw new RpcMalformedReplyError(`RPC missing result from ${redacted}`);
+    }
+    if (out.error != null) {
+      const er = out.error;
+      const obj = typeof er === "object" ? er : null;
+      throw new RpcAnswerError(String((obj ? obj.message : er) || "rpc error"), obj?.code, obj?.data, { rpcError: er, httpStatus });
+    }
     return { result: out.result, bytes };
   }
   // eth_getLogs over a fixed range is split into pages no wider than this endpoint's range (the measured default, the
@@ -938,6 +1061,13 @@ export function isProviderAnswerError(error) {
  *   EVERYTHING ELSE is an ANSWER: any result of any shape ({ kind: ANSWER, value }), and any error of any code / message
  *   / data, a bare Error, a SafetyError, a malformed envelope ({ kind: ANSWER, error: { code, message, data } }). An
  *   error-as-answer never agrees with a result-as-answer. Pure: no I/O, never throws.
+ * #842 r5 (Codex REQUEST_CHANGES at ac61aecf): r4 was right only if the transport handed it the whole truth, and
+ * makeRpc's parser discarded a JSON-RPC error that came with HTTP 5xx / 429 (or kept only its code and message on 4xx).
+ * makeRpc now types its outcomes and this function keys on the type first: RpcNoAnswerError -> NO_ANSWER with its
+ * closed-list reason (HTTP_<status> / NETWORK / TIMEOUT / RATE_LIMITED / ARCHIVE_UNAVAILABLE / LOG_RANGE_LIMIT /
+ * BATCH_NO_ENTRY: no JSON-RPC response for our id, or a NO_ANSWER_RPC_SHAPES refusal); RpcMalformedReplyError -> ANSWER;
+ * RpcAnswerError -> ANSWER (whatever its httpStatus) unless PIN_REFUSED, read over its whole error object. Untyped
+ * errors (other clients, test doubles) keep the r4 rules above.
  */
 export function classifyProviderOutcome(outcome) {
   if (outcome?.pinConfirmed === false) return { kind: "NO_ANSWER", reason: "PIN_UNCONFIRMED" };
@@ -949,6 +1079,12 @@ export function classifyProviderOutcome(outcome) {
 const TRANSPORT_NAMES = new Set(["TimeoutError", "AbortError"]);
 function noAnswerReason(e, depth) {
   if (!e || typeof e !== "object") return null;
+  // #842 r5: makeRpc's outcomes are typed; the type decides, never the text. A no-answer names its closed-list reason;
+  // a malformed reply is a reply; a JSON-RPC error (on ANY HTTP status) is an answer unless it is a pin-hash refusal
+  if (e instanceof RpcNoAnswerError) return e.noAnswer;
+  if (e instanceof RpcMalformedReplyError) return null;
+  if (e instanceof RpcAnswerError) return isPinHashRefusal(e) ? "PIN_REFUSED" : null;
+  // (untyped errors: other clients and test doubles, by the round-4 rules below)
   // (a DOMException carries a legacy numeric code: TimeoutError 23, AbortError 20)
   const dom = typeof DOMException === "function" && e instanceof DOMException;
   if (TRANSPORT_NAMES.has(e.name) && (dom || e.code === undefined) && e.rpcError == null && e.data == null) return "TIMEOUT";
@@ -969,7 +1105,9 @@ function isPinHashRefusal(e) {
   const body = e.transport === true && e.rpcError && typeof e.rpcError === "object";
   const rpc = body ? e.rpcError : typeof e.code === "number" ? e : null;
   if (!rpc || typeof rpc.code !== "number") return false;
-  for (const x of body ? [rpc, e] : [rpc]) {
+  // (r5: an RpcAnswerError's whole error object, `rpcError`, is read too: nested data anywhere in it is an answer)
+  const whole = !body && e instanceof RpcAnswerError && e.rpcError && typeof e.rpcError === "object" ? [e.rpcError] : [];
+  for (const x of body ? [rpc, e] : [rpc, ...whole]) {
     for (const d of [x.data, x.data?.data, x.data?.originalError?.data, x.error?.data]) if (d !== undefined && d !== null) return false;
     if (x.code === 3 || /revert/i.test(String(x.message ?? ""))) return false;
   }
@@ -980,7 +1118,8 @@ function answerErrorOf(e) {
   if (!e || typeof e !== "object") return { code: null, message: String(e).slice(0, 120), data: null };
   const src = e.code === "RPC_ALL_ENDPOINTS_FAILED" ? (e.causes ?? []).find((c) => noAnswerReason(c, 1) === null) ?? e : e;
   const rpc = src.transport === true && src.rpcError && typeof src.rpcError === "object" ? src.rpcError : src;
-  const data = [rpc.data, rpc.data?.data, rpc.data?.originalError?.data, rpc.error?.data].find((d) => typeof d === "string") ?? null;
+  const whole = src instanceof RpcAnswerError && src.rpcError && typeof src.rpcError === "object" ? src.rpcError : {}; // (r5: the whole error object)
+  const data = [rpc.data, rpc.data?.data, rpc.data?.originalError?.data, rpc.error?.data, whole.error?.data].find((d) => typeof d === "string") ?? null;
   return { code: rpc.code ?? null, message: String(rpc.message ?? "").slice(0, 120), data }; // (data whole: the simulation compares it byte for byte)
 }
 
@@ -1080,10 +1219,12 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
         if (e instanceof RpcAnswerError) {
           // an answer, not an outage: thrown as is (every eth_getLogs, every unpinned read, any revert). Only a pinned
           // read's provider error (-32005 rate limit, -32603 internal, -32002 unavailable) asks the next endpoint for
-          // the same block
-          if (!pinned || !isProviderAnswerError(e)) throw e;
+          // the same block. #842 r5: an unpinned read's JSON-RPC error that came with a non-2xx status (until r5 a
+          // transport failure) still asks the next endpoint, as before; it stays in `causes`, so it is never dropped
+          const non2xx = Number.isInteger(e.httpStatus) && (e.httpStatus < 200 || e.httpStatus > 299);
+          if (pinned ? !isProviderAnswerError(e) : !non2xx) throw e;
           failures[i]++;
-          providerAnswer ??= e;
+          if (pinned) providerAnswer ??= e;
           lastErr = e;
           causes.push(e);
           continue;

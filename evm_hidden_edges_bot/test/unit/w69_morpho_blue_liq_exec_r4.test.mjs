@@ -211,11 +211,16 @@ describe("#842 r4 B: classifyProviderOutcome over real client shapes (makeRpc pa
       }
     }
   });
-  it("malformed envelopes (missing result, id mismatch, array, null) are ANSWERs", async () => {
-    const bodies = [(id) => ({ jsonrpc: "2.0", id }), () => ({ jsonrpc: "2.0", id: 999_999, result: "0x" }), () => [], () => null];
+  it("malformed envelopes (missing result, id mismatch, null) are ANSWERs", async () => {
+    const bodies = [(id) => ({ jsonrpc: "2.0", id }), () => ({ jsonrpc: "2.0", id: 999_999, result: "0x" }), () => null];
     for (const b of bodies) {
       for (const o of await outcomesThrough((id) => new Response(JSON.stringify(b(id)), { status: 200 }))) assert.equal(classifyProviderOutcome(o).kind, "ANSWER", JSON.stringify(b(1)));
     }
+    // r5 (brief item 2): an array is a batch reply. Without an entry for our id it holds no response for this request
+    // (BATCH_NO_ENTRY, no answer); an entry with an error is an ANSWER (w69_morpho_blue_liq_exec_r5 covers both)
+    const [direct, viaFailover] = await outcomesThrough(() => new Response("[]", { status: 200 }));
+    assert.equal(classifyProviderOutcome(direct).reason, "BATCH_NO_ENTRY");
+    assert.equal(classifyProviderOutcome(viaFailover).reason, "ALL_ENDPOINTS");
   });
   it(`${NO_ANSWER_REPLIES.length} transport outcomes (5xx, 429 past backoff, HTTP without a JSON-RPC body, network, timeout) are NO_ANSWER`, async () => {
     for (const [what, reply] of NO_ANSWER_REPLIES) {
