@@ -48,7 +48,7 @@ Canonical map of the Control Center UI (`apex/app/static/v2/`). Keep updated in 
 ## 3. Roles, Investor Preview & Zero-Trust Traps
 
 - **`OWNER_ONLY` routes (HTTP `403` to viewers and licensed seats):**
-  `/api/log`, `/api/logs`, `/api/audit`, `/api/account/raw`, `/api/latency`, `/api/docs`, `/api/doc`, `/api/services`, `/api/admin/control-plane`.
+  `/api/log`, `/api/logs`, `/api/audit`, `/api/account/raw`, `/api/latency`, `/api/docs`, `/api/doc`, `/api/services`, `/api/admin/control-plane`, `/api/live/liquidation_shadow`.
 - **Auth & Cookies:** Every API call requires the `X-APEX-Token` header from `<meta name="apex-token">` (plus strict same-site cookie). `?t=` tokens are stripped from the URL on load; manifest `start_url` never contains `?t=`.
 - **Owner Investor Preview (`?preview=investor`):** Renders the owner page with `<meta name="apex-preview">`, preview banner + Exit button, and sends reads with `X-APEX-View-As: viewer`. Risk-reduction POSTs (`HALT`/`FLATTEN` `value: true`, `mainnet.disarm`) remain allowed; every other POST returns `403`.
 - **Common traps that mislead agents:**
