@@ -36,16 +36,34 @@
  *   (confirmPin, r2) after those logs landed (r3: once per range, before its cursor is saved), so every committed range
  *   rests on >= 2 providers on that branch; a reorg between providers is a disagreement, so a
  *   range is retried, never lost, and the reorg lookback above still re-reads the tail. Prune reads the pinned quorum.
+ *   W69 r3 (#830) reorg anchor: with quorum.headHash (the pin's hash) every committed chunk also stores
+ *   anchorBlock / anchorHash = the pin, in the same atomic save as the cursor (the committed range is an ancestor of
+ *   that block). `reconcile: true` (the caller saw reorg evidence) first saves `reconciling: true` on the stored market,
+ *   before any read; only a chunk committed on the pin's hash clears it, so a failed or interrupted re-read leaves it set
+ *   across restarts. Without headHash no anchor is written, and a file without these fields keeps its exact bytes.
+ *   r4 (#830, Codex r3): markReorgEvidence(file, ...) makes evidence durable SYNCHRONOUSLY (load, set, atomic save in
+ *   one event-loop turn, so no other write of this process interleaves), whatever run is in flight or queued. Every save
+ *   of a run re-applies evidence recorded after that run started (it never writes the flag back off), and only a
+ *   `reconcile` run that started after the latest evidence, committing on its pin's hash, may clear it (an ordinary
+ *   pass never clears it).
  *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
  *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
  *   entry, which replaces the stored market only once its first chunk completes.
+ *
+ *   Event profile (`event`, default MORPHO_BORROW_EVENT): the Borrow topic0, whether topic1 names the market
+ *   (`byMarket`; false = one index entry for every log of that topic0, whatever topic1 says) and the prune read
+ *   (`positionFn`, `positionArgs(marketId, borrower)`, `debtOf(row)` -> BigInt, 0n = no debt). The borrower is always
+ *   topic2 (Morpho `onBehalf`, Aave v3 `onBehalfOf`), and `morpho` is the emitting contract (an Aave v3 Pool for
+ *   keepers_evm/aave_v3_borrower_scan.mjs, whose stored "borrowShares" is the last pinned totalDebtBase).
  *
  * Invariants: only READ_ONLY_METHODS reach the RPC (assertReadOnlyMethod runs before every call, whatever client is
  * passed in); every log is checked (emitting contract, Borrow topic, market topic, clean onBehalf word, block inside the
  * requested range); a loaded file must match the configured chainId and Morpho address, and a corrupt, mismatched or
  * symlinked file is refused and left untouched.
  * Failure modes: crash mid-run -> the file holds the last completed chunk; RPC down -> status RPC_ERROR, cursor kept;
- * RPC head behind the index -> HEAD_BEHIND_INDEX, nothing read; a reorg deeper than the lookback -> an orphaned
+ * RPC head behind the index -> HEAD_BEHIND_INDEX, nothing read (W69 r2: with rewindBelowCursor and a quorum, a drop of at
+ * most reorgLookbackBlocks re-reads [head + 1 - lookback, head] and moves the cursor back to the head, dropping the
+ * sightings in the orphaned blocks); a reorg deeper than the lookback -> an orphaned
  * borrower can survive until a prune reads its zero borrow shares.
  */
 import fs from "node:fs";
@@ -54,7 +72,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
-  BROADCAST_CAPABLE, RpcAnswerError, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic,
+  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic, isLogRangeLimitError,
   quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
 } from "./rpc_and_safety.mjs";
 
@@ -64,6 +82,15 @@ export const LIVE_BROADCAST_CAPABLE = BROADCAST_CAPABLE; // strictly false: noth
 export const BORROW_EVENT_SIG = "Borrow(bytes32,address,address,address,uint256,uint256)";
 export const BORROW_TOPIC0 = eventTopic(BORROW_EVENT_SIG);
 export const POSITION_FN = defineFn("position(bytes32,address)", ["bytes32", "address"], ["uint256", "uint128", "uint128"]);
+/** The default event profile: Morpho Blue Borrow, topic1 = market id, prune on position().borrowShares. */
+export const MORPHO_BORROW_EVENT = Object.freeze({ topic0: BORROW_TOPIC0, byMarket: true, positionFn: POSITION_FN, positionArgs: (id, a) => [id, a], debtOf: (v) => v[1] });
+function normalizeEvent(e) {
+  if (e === undefined || e === null) return MORPHO_BORROW_EVENT;
+  const ok = e && typeof e === "object" && typeof e.byMarket === "boolean" && typeof e.positionFn?.data === "function"
+    && typeof e.positionFn?.decode === "function" && typeof e.positionArgs === "function" && typeof e.debtOf === "function";
+  if (!ok) throw new SafetyError("INVALID_INPUT", "event needs { topic0, byMarket, positionFn, positionArgs, debtOf }");
+  return { ...e, topic0: reqBytes32("event.topic0", e.topic0) };
+}
 
 export const MAX_CHUNK_BLOCKS = 10_000n;
 export const MIN_CHUNK_BLOCKS = 500n;
@@ -90,16 +117,8 @@ export const INDEX_FILE_MAX_BYTES = 64 * 1024 * 1024;
 const DEC_RE = /^(0|[1-9][0-9]{0,77})$/;
 const ADDR_LC_RE = /^0x[0-9a-f]{40}$/;
 const ID_LC_RE = /^0x[0-9a-f]{64}$/;
+const HASH_LC_RE = ID_LC_RE;
 const ONBEHALF_WORD_RE = /^0x0{24}[0-9a-fA-F]{40}$/;
-const RANGE_LIMIT_RE = new RegExp(
-  [
-    "block range", "range (?:is )?too (?:large|wide|big)", "too (?:large|wide) (?:a )?(?:block )?range",
-    "too many (?:blocks|results|logs)", "more than \\d[\\d,]* (?:results|logs|blocks)", "response size",
-    "(?:limit|limited) (?:to|exceeded)", "exceed(?:s|ed)? (?:the )?(?:max|maximum|limit)", "max(?:imum)? (?:block )?range",
-    "query timeout", "logs? limit",
-  ].join("|"),
-  "i",
-);
 
 const max = (a, b) => (a > b ? a : b);
 const min = (a, b) => (a < b ? a : b);
@@ -167,18 +186,11 @@ export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit 
 }
 
 /**
- * True when an RPC answer says the eth_getLogs range (or its result) is too large. A JSON-RPC answer with
- * EIP-1474 code -32005 ("limit exceeded") or a known range-limit message counts; so does an HTTP 413 reply.
- * Any other transport failure is an outage, not a range limit.
+ * True when an eth_getLogs answer says the range (or its result) is too large: the indexer then halves its span. W69
+ * hardening: one shared classifier (rpc_and_safety isLogRangeLimitError), which also reads the measured 4xx JSON-RPC
+ * bodies and Tenderly's eth_getLogs-only -32602; makeRpc already pages each provider under its own range.
  */
-export function isRangeLimitError(err) {
-  if (!err || typeof err !== "object") return false;
-  const msg = String(err.message || "");
-  const answered = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport);
-  if (answered) return err.code === -32005 || RANGE_LIMIT_RE.test(msg);
-  if (err.transport || err.code === "RPC_ALL_ENDPOINTS_FAILED") return /\bHTTP 413\b/.test(msg);
-  return false;
-}
+export const isRangeLimitError = isLogRangeLimitError;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Index document: in memory BigInt + Map, on disk decimal strings
@@ -227,7 +239,16 @@ export function parseIndexDoc(j, { chainId, morpho }) {
       const borrowShares = b.borrowShares === null || b.borrowShares === undefined ? null : decField("borrowShares", b.borrowShares);
       borrowers.set(b.address, { firstSeenBlock, lastSeenBlock, borrowShares });
     }
-    markets.set(id, { startBlock, lastIndexedBlock, borrowers });
+    // W69 r3 (#830): optional reorg anchor (the agreed pin the committed range was confirmed on) and reconciling flag
+    let anchor = null;
+    if (m.anchorBlock !== undefined || m.anchorHash !== undefined) {
+      const block = decField("anchorBlock", m.anchorBlock);
+      if (typeof m.anchorHash !== "string" || !HASH_LC_RE.test(m.anchorHash)) throw new SafetyError("INDEX_CORRUPT", "anchorHash must be lower-case 0x + 64 hex");
+      if (lastIndexedBlock === null || block < lastIndexedBlock) throw new SafetyError("INDEX_CORRUPT", "anchorBlock is below lastIndexedBlock");
+      anchor = { block, hash: m.anchorHash };
+    }
+    if (m.reconciling !== undefined && (m.reconciling !== true || lastIndexedBlock === null)) throw new SafetyError("INDEX_CORRUPT", "reconciling must be true on an indexed market, or absent");
+    markets.set(id, { startBlock, lastIndexedBlock, borrowers, anchor, reconciling: m.reconciling === true });
   }
   return { schema: INDEX_SCHEMA, chainId: cid, morpho: mo, markets };
 }
@@ -249,6 +270,9 @@ export function serializeIndex(index) {
           borrowShares: r.borrowShares === null ? null : r.borrowShares.toString(),
         };
       }),
+      // W69 r3: written only when set, so an index without them (every Morpho watcher file) keeps its exact bytes
+      ...(m.anchor ? { anchorBlock: m.anchor.block.toString(), anchorHash: m.anchor.hash } : {}),
+      ...(m.reconciling ? { reconciling: true } : {}),
     };
   }
   return `${JSON.stringify({ schema: INDEX_SCHEMA, chainId: index.chainId, morpho: index.morpho, markets })}\n`;
@@ -358,6 +382,33 @@ export function saveBorrowerIndex(file, index) {
   writeFileAtomic0600(file, serializeIndex(index));
 }
 
+// W69 r4 (#830): reorg evidence recorded in this process, (resolved file, marketId) -> sequence number. A run takes the
+// sequence when it starts (synchronously, before its first await); evidence with a later number is newer than its pin.
+let reorgEvidenceSeq = 0;
+const reorgEvidenceAt = new Map();
+const evidenceKey = (file, marketId) => `${path.resolve(file)}|${marketId}`;
+const evidenceAfter = (file, marketId, seq0) => (reorgEvidenceAt.get(evidenceKey(file, marketId)) ?? 0) > seq0;
+
+/**
+ * W69 r4 (#830): the caller saw reorg evidence for `marketId` (or unknown ancestry): record it and persist
+ * `reconciling: true` on that market NOW, synchronously, before the caller returns. Independent of any run in flight
+ * or queued: that run's later saves keep the flag, and it can clear only by a reconcile run started after this call.
+ * Returns { flagged } (false when the market has no indexed range yet: nothing on disk to distrust). Throws the
+ * loader's code on an unusable file (the caller still refuses: no candidates).
+ */
+export function markReorgEvidence(file, { chainId, morpho, marketId }) {
+  const id = reqBytes32("marketId", marketId);
+  reorgEvidenceAt.set(evidenceKey(file, id), ++reorgEvidenceSeq);
+  const index = loadBorrowerIndex(file, { chainId, morpho });
+  const m = index.markets.get(id);
+  if (!m || m.lastIndexedBlock === null) return { flagged: false };
+  if (!m.reconciling) {
+    m.reconciling = true;
+    saveBorrowerIndex(file, index);
+  }
+  return { flagged: true };
+}
+
 /** Borrower addresses of one market, sorted (the watcher's target list input). */
 export function borrowersForMarket(index, marketId) {
   const m = index.markets.get(reqBytes32("marketId", marketId));
@@ -368,14 +419,14 @@ export function borrowersForMarket(index, marketId) {
 // Pure state transitions (exported for tests)
 // ---------------------------------------------------------------------------------------------------------------
 /** Validate one Borrow log against the request it answers. Returns null for a removed log. */
-export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock }) {
+export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock, event = MORPHO_BORROW_EVENT }) {
   if (!log || typeof log !== "object" || Array.isArray(log)) throw malformed("log is not an object");
   if (log.removed === true) return null;
   if (typeof log.address !== "string" || log.address.toLowerCase() !== morpho) throw malformed("log was emitted by another contract");
   const t = log.topics;
   if (!Array.isArray(t) || t.length !== 4) throw malformed("Borrow log needs 4 topics");
-  if (String(t[0]).toLowerCase() !== BORROW_TOPIC0) throw malformed("topic0 is not Borrow");
-  if (String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
+  if (String(t[0]).toLowerCase() !== event.topic0) throw malformed("topic0 is not Borrow");
+  if (event.byMarket && String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
   if (typeof t[2] !== "string" || !ONBEHALF_WORD_RE.test(t[2])) throw malformed("onBehalf topic is not a clean address word");
   const blockNumber = quantityToBig(log.blockNumber, "log.blockNumber");
   if (blockNumber < fromBlock || blockNumber > toBlock) throw malformed("log block is outside the requested range");
@@ -474,8 +525,16 @@ function normalizeRunConfig(o) {
     throw new SafetyError("INVALID_INPUT", "quorum needs openScanQuorum's { providers, callMany, confirmPin, head }");
   }
   if (qo !== null && o.headBlock != null && blockBig("headBlock", o.headBlock) > qo.head) throw new SafetyError("INVALID_INPUT", "headBlock is past the quorum's pin");
+  // W69 r3 (#830): the pin's hash (quorum.headHash) is stored with every committed range as its anchor; `reconcile`
+  // (reorg evidence seen by the caller) needs it, since only an agreed re-read confirmed on that pin may clear the flag
+  const headHash = qo?.headHash == null ? null : String(qo.headHash);
+  if (headHash !== null && (!HASH_LC_RE.test(headHash) || o.headBlock != null)) throw new SafetyError("INVALID_INPUT", "quorum.headHash must be the pin's lower-case 0x + 64 hex hash (and no headBlock override)");
+  if (o.reconcile === true && headHash === null) throw new SafetyError("INVALID_INPUT", "reconcile needs a quorum with the pin's headHash");
   if (o.retainMarkets != null && !Array.isArray(o.retainMarkets)) throw new SafetyError("INVALID_INPUT", "retainMarkets must be an array of market ids");
   return {
+    headHash,
+    reconcile: o.reconcile === true,
+    event: normalizeEvent(o.event),
     quorum: qo,
     retainMarkets: (o.retainMarkets ?? []).map((id, i) => reqBytes32(`retainMarkets[${i}]`, id)),
     file: o.file,
@@ -488,6 +547,8 @@ function normalizeRunConfig(o) {
     maxChunksPerMarket: reqInt("maxChunksPerMarket", o.maxChunksPerMarket ?? DEFAULT_MAX_CHUNKS_PER_MARKET, { min: 1, max: 100_000 }),
     maxBorrowersPerMarket: reqInt("maxBorrowersPerMarket", o.maxBorrowersPerMarket ?? DEFAULT_MAX_BORROWERS_PER_MARKET, { min: 1, max: MAX_BORROWERS_PER_MARKET_LIMIT }),
     pruneZeroBorrowShares: o.pruneZeroBorrowShares === true,
+    // W69 r2 (#830): only behind a quorum (>= 2 providers agree on the pin); one RPC's lagging head never rewinds
+    rewindBelowCursor: o.rewindBelowCursor === true && qo !== null,
     positionBatchSize: reqInt("positionBatchSize", o.positionBatchSize ?? 150, { min: 1, max: 500 }),
     multicallAddress: o.multicallAddress == null ? null : reqAddress("multicallAddress", o.multicallAddress),
     verifyChainId: o.verifyChainId !== false,
@@ -499,26 +560,27 @@ function normalizeRunConfig(o) {
  * Read every borrower's position at the head block, then apply the result all at once: zero borrow shares -> dropped,
  * changed borrow shares -> stored. Any failed batch throws before anything is applied (no half-pruned market).
  */
-async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress, quorumMany = null }) {
+async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, batch, multicallAddress, quorumMany = null, event = MORPHO_BORROW_EVENT }) {
   const addrs = [...market.borrowers.keys()].sort();
   const toDelete = [];
   const shareUpdates = [];
   let unreadable = 0;
   for (let i = 0; i < addrs.length; i += batch) {
     const slice = addrs.slice(i, i + batch);
-    const items = slice.map((a) => ({ target: morpho, fn: POSITION_FN, args: [marketId, a] }));
+    const items = slice.map((a) => ({ target: morpho, fn: event.positionFn, args: event.positionArgs(marketId, a) }));
     // (armed: the scan quorum's pinned batch, every row agreed by >= 2 providers, so one provider's zero drops nobody)
     const rows = quorumMany
       ? await quorumMany(items)
       : await callMany(ro, items, { blockTag: toQuantity(head), chunkSize: batch, ...(multicallAddress ? { address: multicallAddress } : {}) });
     if (rows.length !== slice.length) throw malformed("position batch length mismatch");
     rows.forEach((r, j) => {
-      if (!r.ok || !Array.isArray(r.value) || typeof r.value[1] !== "bigint") {
+      const debt = r.ok && Array.isArray(r.value) ? event.debtOf(r.value) : null;
+      if (typeof debt !== "bigint" || debt < 0n) {
         unreadable++;
         return;
       }
-      if (r.value[1] === 0n) toDelete.push(slice[j]);
-      else shareUpdates.push([slice[j], r.value[1]]);
+      if (debt === 0n) toDelete.push(slice[j]);
+      else shareUpdates.push([slice[j], debt]);
     });
   }
   for (const a of toDelete) market.borrowers.delete(a);
@@ -533,7 +595,14 @@ async function pruneZeroShareBorrowers(ro, market, { morpho, marketId, head, bat
   return { pruned: toDelete.length, updated, unreadable };
 }
 
-async function indexMarket(ro, index, cfg, m, head, q = null) {
+async function indexMarket(ro, index, cfg, m, head, q = null, seq0 = Infinity) {
+  // r4: every save of this run first re-applies evidence recorded after the run started, on every indexed market of
+  // the in-memory index (that evidence is already on disk: this save must not write it back off)
+  const newerEvidence = (id) => evidenceAfter(cfg.file, id, seq0);
+  const save = () => {
+    for (const [id, mk] of index.markets) if (mk.lastIndexedBlock !== null && newerEvidence(id)) mk.reconciling = true;
+    saveBorrowerIndex(cfg.file, index);
+  };
   const stored = index.markets.get(m.marketId);
   const startBlockChanged = stored !== undefined && stored.startBlock !== m.startBlock;
   // A new market, or one whose deployment block changed, is rebuilt in a staged entry that replaces the stored one only
@@ -549,15 +618,28 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     sharesUpdated: 0, pruneUnreadable: 0, pruneError: null, borrowers: persisted.borrowers.size,
   };
   const prevLast = st.lastIndexedBlock;
+  // W69 r3 (#830): reorg evidence is made durable BEFORE any read: the flag is saved now and only a chunk committed on
+  // the pin's hash below clears it (a failed, short or never-finished re-read leaves it set, across restarts too).
+  // (A staged rebuild flags the stored entry, which it replaces only on its first committed chunk.)
+  if (cfg.reconcile && stored !== undefined && stored.lastIndexedBlock !== null && !stored.reconciling) {
+    stored.reconciling = true;
+    save();
+  }
   if (head < st.startBlock) {
     res.status = "HEAD_BEFORE_START";
     return res;
   }
-  if (prevLast !== null && head < prevLast) {
+  // W69 r2 (#830): a quorum-agreed head below the cursor means the blocks (head, prevLast] left the canonical chain. With
+  // rewindBelowCursor and a drop of at most reorgLookbackBlocks, the reorg window is re-read from the head's side:
+  // [head + 1 - lookback, head] is read, every sighting in (head, prevLast] counts as orphaned (reconcileReorgWindow)
+  // and the cursor moves back to the head. A deeper drop (or no rewind) stays HEAD_BEHIND_INDEX, nothing read.
+  const rewind = prevLast !== null && head < prevLast && cfg.rewindBelowCursor && prevLast - head <= cfg.reorgLookbackBlocks;
+  if (prevLast !== null && head < prevLast && !rewind) {
     res.status = "HEAD_BEHIND_INDEX";
     return res;
   }
-  let from = prevLast === null ? st.startBlock : max(st.startBlock, prevLast + 1n - cfg.reorgLookbackBlocks);
+  if (rewind) res.rewoundFrom = prevLast;
+  let from = prevLast === null ? st.startBlock : max(st.startBlock, min(prevLast, head) + 1n - cfg.reorgLookbackBlocks);
   const winFrom = from;
   const winTo = prevLast === null ? from - 1n : prevLast; // empty window on a first run
   let windowDone = winTo < winFrom;
@@ -567,12 +649,12 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
 
   while (from <= head && res.chunks < cfg.maxChunksPerMarket) {
     const to = min(head, from + chunk - 1n);
-    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: [BORROW_TOPIC0, m.marketId] };
+    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: cfg.event.byMarket ? [cfg.event.topic0, m.marketId] : [cfg.event.topic0] };
     const parseAll = (logs, skipForeign) => {
       if (!Array.isArray(logs)) throw malformed("eth_getLogs did not return an array");
       // (quorum, #823: a log another contract emitted names no Morpho borrower on any provider; it is not a sighting)
       const own = skipForeign ? logs.filter((l) => typeof l?.address !== "string" || l.address.toLowerCase() === cfg.morpho) : logs;
-      return own.map((l) => parseBorrowLog(l, { morpho: cfg.morpho, marketId: m.marketId, fromBlock: from, toBlock: to })).filter(Boolean);
+      return own.map((l) => parseBorrowLog(l, { morpho: cfg.morpho, marketId: m.marketId, fromBlock: from, toBlock: to, event: cfg.event })).filter(Boolean);
     };
     let logs;
     try {
@@ -610,7 +692,8 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     }
     parsed.sort((a, b) => (a.blockNumber !== b.blockNumber ? (a.blockNumber < b.blockNumber ? -1 : 1) : a.borrower < b.borrower ? -1 : a.borrower > b.borrower ? 1 : 0));
     if (!windowDone) {
-      // reorgLookbackBlocks <= minChunkBlocks <= chunk, so this first chunk always reaches winTo.
+      // reorgLookbackBlocks <= minChunkBlocks <= chunk, so this first chunk always reaches winTo (on a rewind it reaches
+      // the head, and nothing past the head is canonical).
       const winObs = new Map();
       for (const p of parsed) {
         if (p.blockNumber > winTo) continue;
@@ -626,7 +709,13 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     for (const p of parsed) {
       if (p.blockNumber > winTo && mergeSighting(st, p.borrower, p.blockNumber)) res.newBorrowers += 1;
     }
-    st.lastIndexedBlock = max(to, prevLast ?? to);
+    st.lastIndexedBlock = rewind ? to : max(to, prevLast ?? to);
+    // W69 r3: this chunk rests on >= 2 providers that confirmed the pin's hash after its logs landed, and a run's first
+    // chunk always holds the reorg re-read window, so the committed range is reconciled to the pin: anchor it there.
+    // Without the pin's hash the range is unanchored and an existing reconciling flag stays. r4: only a reconcile run
+    // that started after the latest evidence clears it (an ordinary pass, or one pinned before newer evidence, never).
+    st.anchor = cfg.headHash === null ? null : { block: head, hash: cfg.headHash };
+    if (cfg.headHash !== null && cfg.reconcile && !newerEvidence(m.marketId)) st.reconciling = false;
     res.evicted += applyBorrowerCap(st, cfg.maxBorrowersPerMarket);
     res.chunks += 1;
     res.logs += parsed.length;
@@ -635,7 +724,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
       index.markets.set(m.marketId, st); // the staged rebuild replaces the stored market only now
       committed = true;
     }
-    saveBorrowerIndex(cfg.file, index); // durable after every completed chunk
+    save(); // durable after every completed chunk
     dirty = false;
     from = to + 1n;
   }
@@ -643,7 +732,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
   if (committed && cfg.pruneZeroBorrowShares && st.borrowers.size > 0) {
     try {
       const p = await pruneZeroShareBorrowers(ro, st, {
-        morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress, quorumMany: q?.callMany ?? null,
+        morpho: cfg.morpho, marketId: m.marketId, head, batch: cfg.positionBatchSize, multicallAddress: cfg.multicallAddress, quorumMany: q?.callMany ?? null, event: cfg.event,
       });
       res.pruned = p.pruned;
       res.sharesUpdated = p.updated;
@@ -653,11 +742,12 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
       res.pruneError = errText(e, 160); // pruning is an optimization: a failed read prunes and updates nothing
     }
   }
-  if (dirty) saveBorrowerIndex(cfg.file, index);
+  if (dirty) save();
   const live = committed ? st : persisted;
   res.lastIndexedBlock = live.lastIndexedBlock;
   res.complete = committed && st.lastIndexedBlock !== null && st.lastIndexedBlock >= head;
   res.borrowers = live.borrowers.size;
+  if (cfg.headHash !== null) res.reconciling = live.reconciling === true || (live.lastIndexedBlock !== null && newerEvidence(m.marketId)); // (quorum-anchored runs only)
   return res;
 }
 
@@ -689,6 +779,7 @@ export function boundStoredMarkets(index, configuredIds, retainMarkets = []) {
  * unusable index file; per-market RPC trouble is reported in that market's status and never corrupts the file.
  */
 export async function runBorrowerIndexer(opts = {}) {
+  const seq0 = reorgEvidenceSeq; // r4: evidence recorded after this (synchronous) point is newer than this run's pin
   const cfg = normalizeRunConfig(opts);
   const ro = readOnlyRpc(opts.rpc);
   if (cfg.verifyChainId) {
@@ -714,7 +805,7 @@ export async function runBorrowerIndexer(opts = {}) {
     callMany: cfg.quorum.callMany,
   };
   const markets = {};
-  for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head, q || null);
+  for (const m of cfg.markets) markets[m.marketId] = await indexMarket(ro, index, cfg, m, head, q || null, seq0);
   return {
     schema: RUN_SCHEMA,
     chainId: cfg.chainId,

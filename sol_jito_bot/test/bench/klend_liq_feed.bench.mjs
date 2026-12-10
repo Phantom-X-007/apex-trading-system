@@ -12,7 +12,13 @@ import * as K from "../../kamino_liquidation_feed.mjs";
 import { base58Encode, decodeClock } from "../../live_pool_snapshot_writer.mjs";
 
 const FIX = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../fixtures/klend_mainnet_obligation_snapshot.json"), "utf8"));
-const acc = (a) => ({ owner: a.owner, data: Buffer.from(a.data, "base64") });
+// The captured collateral reserve carries klend's `stale` flag (LastUpdate byte 24, set by mark_stale after its last user op);
+// the evaluator refuses that (RESERVE_STALE, own test). These fixtures model the same bytes right after a refresh_reserve.
+const refreshed = (a) => {
+  if (a.data.length === 8624) a.data[24] = 0;
+  return a;
+};
+const acc = (a) => refreshed({ owner: a.owner, data: Buffer.from(a.data, "base64") });
 const accounts = new Map(FIX.accounts.map((a) => [a.address, acc(a)]));
 const ob = acc(FIX.obligation);
 const o = 1208 + 88;

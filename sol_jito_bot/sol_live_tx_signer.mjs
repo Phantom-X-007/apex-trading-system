@@ -672,6 +672,10 @@ export function anchorDiscriminator(name) {
 export const ANCHOR_DISCRIMINATORS = Object.freeze({
   klendFlashBorrowReserveLiquidity: anchorDiscriminator("flash_borrow_reserve_liquidity"),
   klendFlashRepayReserveLiquidity: anchorDiscriminator("flash_repay_reserve_liquidity"),
+  // W69: the verified Kamino liquidation encoder's instructions (klend_liquidation_encoder.mjs)
+  klendRefreshReserve: anchorDiscriminator("refresh_reserve"),
+  klendRefreshObligation: anchorDiscriminator("refresh_obligation"),
+  klendLiquidateV2: anchorDiscriminator("liquidate_obligation_and_redeem_reserve_collateral_v2"),
   marginfiLendingAccountStartFlashloan: anchorDiscriminator("lending_account_start_flashloan"),
   marginfiLendingAccountEndFlashloan: anchorDiscriminator("lending_account_end_flashloan"),
   marginfiLendingAccountBorrow: anchorDiscriminator("lending_account_borrow"),
@@ -958,6 +962,12 @@ function classify(ix, index) {
     if (disc.equals(ANCHOR_DISCRIMINATORS.klendFlashRepayReserveLiquidity) && d.length === 17) {
       return { ...base, kind: "klend_repay", amount: readU64(d, 8), borrowInstructionIndex: d[16] };
     }
+    // W69: refreshes move no tokens; liquidate v2 = [liquidity_amount, min_received_liquidity_amount, ltv_override] (u64 x3),
+    // accounts 0 liquidator (signer), 13 user_source_liquidity, 15 user_destination_liquidity (klend-interface liquidate.rs).
+    if ((disc.equals(ANCHOR_DISCRIMINATORS.klendRefreshReserve) || disc.equals(ANCHOR_DISCRIMINATORS.klendRefreshObligation)) && d.length === 8) return { ...base, kind: "klend_refresh" };
+    if (disc.equals(ANCHOR_DISCRIMINATORS.klendLiquidateV2) && d.length === 32 && ix.keys.length >= 25) {
+      return { ...base, kind: "klend_liquidate", amount: readU64(d, 8), minReceived: readU64(d, 16), ltvOverride: readU64(d, 24) };
+    }
     return { ...base, kind: "lending_other" };
   }
   if (ix.programId === MARGINFI_PROGRAM_ID) {
@@ -987,6 +997,7 @@ function classify(ix, index) {
 }
 
 const FLASH_KINDS = new Set(["klend_borrow", "klend_repay", "mfi_start", "mfi_end", "mfi_borrow", "mfi_repay"]);
+const LENDING_KINDS = new Set(["lending_other", "klend_refresh", "klend_liquidate"]);
 
 /**
  * Validates the atomic envelope of a normalized instruction list. `kind` is "flash_arb" (KLend / MarginFi flash loan
@@ -1111,7 +1122,7 @@ export function validateAtomicLayout(instructions, {
   };
 
   if (kind === "swap") {
-    if (body.some((c) => FLASH_KINDS.has(c.kind) || c.kind === "lending_other")) fail("LENDING_IN_SWAP", "a swap transaction may not touch lending programs");
+    if (body.some((c) => FLASH_KINDS.has(c.kind) || LENDING_KINDS.has(c.kind))) fail("LENDING_IN_SWAP", "a swap transaction may not touch lending programs");
     if (!analysis.swapIndexes.length) fail("NO_SWAP_INSTRUCTIONS", "at least one allow-listed swap instruction is required");
     return analysis;
   }
@@ -1170,7 +1181,7 @@ export function validateAtomicLayout(instructions, {
     fail("FLASH_SEQUENCE_INVALID", "only account setup may precede the flash borrow");
   }
   const middle = body.filter((c) => c.index > borrowPos && c.index < (isKlend ? closePos : closePos - 1));
-  if (!middle.some((c) => c.kind === "swap" || c.kind === "lending_other")) {
+  if (!middle.some((c) => c.kind === "swap" || c.kind === "lending_other" || c.kind === "klend_liquidate")) {
     fail("NO_MIDDLE_INSTRUCTIONS", "a flash arb needs a swap or liquidation between borrow and repay");
   }
   if (middle.some((c) => FLASH_KINDS.has(c.kind))) fail("NESTED_FLASH_FORBIDDEN", "flash instructions may not nest");
@@ -1326,13 +1337,28 @@ export function assertFlashArbProfitFloor(
       );
     }
   }
-  const legs = items.slice(borrow + 1, repay).filter((c) => c.kind === "swap" || c.kind === "lending_other");
+  // W69: klend refreshes move no tokens and are not legs; a klend liquidation is (see below).
+  const legs = items.slice(borrow + 1, repay).filter((c) => c.kind === "swap" || c.kind === "lending_other" || c.kind === "klend_liquidate");
   const last = legs.at(-1);
   if (last?.kind !== "swap") unverifiable("the flash window does not end with a swap");
   const wsolAta = getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT });
   const available = new Map([[wsolAta, items[borrow].amount]]);
   let wsolIn = 0n;
   for (const c of legs) {
+    if (c.kind === "klend_liquidate") {
+      // W69: repays <= liquidity_amount from user_source_liquidity (debited in full) and klend reverts unless the payer's
+      // user_destination_liquidity receives >= min_received_liquidity_amount (LiquidationRewardTooSmall): only that is credited.
+      const k = c.ix.keys.map((x) => x.pubkey);
+      if (k[0] !== payer || c.ltvOverride !== 0n || c.amount === null || c.amount < 1n || c.minReceived === null) {
+        unverifiable(`klend liquidation #${c.index} must be the payer's, with an amount and no LTV override`);
+      }
+      const have = available.get(k[13]) ?? 0n;
+      if (c.amount > have) unverifiable(`liquidation #${c.index} repays ${c.amount} from ${k[13]} > ${have} guaranteed available in this flash window`);
+      available.set(k[13], have - c.amount);
+      if (k[13] === wsolAta) wsolIn += c.amount;
+      available.set(k[15], (available.get(k[15]) ?? 0n) + c.minReceived);
+      continue;
+    }
     if (c.kind !== "swap") unverifiable(`instruction #${c.index} in the flash window is not a decodable exact-in swap`);
     const s = decodeExactInSwap(c.ix, payer);
     if (s.inAmount <= 0n) unverifiable(`swap #${c.index} has zero input`);
