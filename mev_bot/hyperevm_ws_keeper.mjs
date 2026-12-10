@@ -31,7 +31,7 @@ import { assertLaunchLockIntact } from "./verify_launch_lock.mjs";
 import {
   CHAIN_ID, makeRpc, makeFailoverRpc, rpcUrlsFromEnv, loadArtifact, fetchHlMids, sleep, redactUrl, createCoalescedRunner,
 } from "./hyperevm_common.mjs";
-import { createKeeper, loadConfig, makeIndexRpc } from "./keeper_engine.mjs";
+import { createKeeper, loadConfig, makeIndexRpc, gasCapLine } from "./keeper_engine.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 try {
@@ -96,6 +96,7 @@ async function main() {
   const pollMs = pollIdx >= 0 ? Math.max(250, parseInt(args[pollIdx + 1] || "1000", 10)) : 1000;
 
   const config = loadConfig(process.env);
+  say(`[keeper v2.6] ${gasCapLine(config)}`);   // the cap that runs, logged before anything else (audit R-073)
   const artifact = loadArtifact();
   if (!artifact) throw new Error("missing mev_bot/artifacts/ApexAtomicFlashExecutor.json (npm run compile)");
   if (config.liveArmed) assertLaunchLockIntact({ requireArtifact: true });

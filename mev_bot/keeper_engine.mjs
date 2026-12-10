@@ -57,6 +57,8 @@
  *   - fresh head: the latest block is at most APEX_MAX_BLOCK_AGE_S old and at most APEX_MAX_BLOCK_LAG blocks past the
  *     block the candidate was priced at; the candidate is re-simulated at "latest" immediately before signing and is
  *     dropped if its profit no longer clears the on-chain floor and APEX_MIN_PROFIT_USD after worst-case gas
+ *   - APEX_MAX_GAS_GWEI has no armed default (Wave 67 D4): unset, arming refuses (gasCapProblem) and a dry run prices at
+ *     DRY_RUN_PRICING_GAS_GWEI, saying so in the startup log (gasCapLine)
  *   - base fee plus bid must fit APEX_MAX_GAS_GWEI; base fee headroom uses the remaining space under that cap. A bid
  *     priced at an earlier base fee is lowered to the fresh headroom (never below APEX_PRIORITY_GWEI: then no send)
  *   - priority fee (burned; HyperEVM orders blocks by it) = the bid rule in priorityBid(): up to APEX_PRIORITY_BID_SHARE
@@ -136,6 +138,22 @@ const AAVE = {
 // -------------------------------------------------------------------------------------------------------------
 // Config
 // -------------------------------------------------------------------------------------------------------------
+/** The gas cap a DRY RUN prices at when APEX_MAX_GAS_GWEI is unset. Never used armed: arming needs an explicit cap. */
+export const DRY_RUN_PRICING_GAS_GWEI = 500;
+
+/** Why this config may not arm on gas (null = it may): APEX_MAX_GAS_GWEI must be set explicitly (no silent default). */
+export function gasCapProblem(config) {
+  return config?.maxGasGweiSet === true ? null
+    : "GAS_CAP_UNSET: APEX_MAX_GAS_GWEI is unset; set your own all-in cap (base fee + bid, gwei) before arming. There is no default";
+}
+
+/** One line for the startup log: the cap that runs and where it came from. */
+export function gasCapLine(config) {
+  return config?.maxGasGweiSet === true
+    ? `gas cap APEX_MAX_GAS_GWEI=${config.maxGasGwei} gwei (set by the owner)`
+    : `gas cap APEX_MAX_GAS_GWEI UNSET: dry-run pricing at ${DRY_RUN_PRICING_GAS_GWEI} gwei; arming is refused until it is set`;
+}
+
 export function loadConfig(env = process.env) {
   const num = (k, d, { min = -Infinity, max = Infinity } = {}) => {
     const raw = env[k];
@@ -169,7 +187,10 @@ export function loadConfig(env = process.env) {
     treasury: addr("APEX_TREASURY_ADDRESS"),                              // when set, the executor's treasury() must equal it
     morpho: addr("APEX_MORPHO_ADDRESS", ethers.getAddress(MORPHO_BLUE)),   // verified default; "none" disables
     minEdgeBp: num("APEX_MIN_EDGE_BP", 3, { min: 0, max: 1000 }),
-    maxGasGwei: num("APEX_MAX_GAS_GWEI", 500, { min: 0.000001, max: 1000 }),
+    // Wave 67 D4 (audit R-073 / REPORT 4.6): the cap has no armed default. Unset, a dry run prices at
+    // DRY_RUN_PRICING_GAS_GWEI and says so; arming refuses (gasCapProblem) until the owner sets their own number.
+    maxGasGwei: num("APEX_MAX_GAS_GWEI", DRY_RUN_PRICING_GAS_GWEI, { min: 0.000001, max: 1000 }),
+    maxGasGweiSet: String(env.APEX_MAX_GAS_GWEI ?? "").trim() !== "",
     priorityGwei,                                                         // the bid floor, per gas
     // Priority-fee bid (owner decision 2026-11-26): see priorityBid()
     priorityBidShare: num("APEX_PRIORITY_BID_SHARE", 0.3, { min: 0, max: 0.85 }),
@@ -1390,6 +1411,8 @@ export function createKeeper({
         throw new Error(`executor treasury ${treasury} is not APEX_TREASURY_ADDRESS ${config.treasury}: refusing to use it`);
       }
       if (config.liveArmed) {
+        const gasCap = gasCapProblem(config);
+        if (gasCap) throw new Error(`refusing to arm: ${gasCap}`);
         if (!signer) throw new Error("LIVE_ARMED=1 requires an operator key");
         const me = await signer.getAddress();
         if (me.toLowerCase() !== operator.toLowerCase()) throw new Error(`key ${me} is not the executor's operator ${operator}`);
@@ -1424,7 +1447,7 @@ export function createKeeper({
     }
     return {
       pools: state.pools.length, rejected: state.rejectedPools, executor: state.exec.address, virtual: state.exec.virtual, armed: state.armed,
-      morpho: config.morpho || null, morphoScanner: state.morphoInit, hyperlend: state.hyperlend, bigBlocks: state.bigBlocks,
+      gasCap: { gwei: config.maxGasGwei, set: config.maxGasGweiSet === true, line: gasCapLine(config) }, morpho: config.morpho || null, morphoScanner: state.morphoInit, hyperlend: state.hyperlend, bigBlocks: state.bigBlocks,
       treasuryChecked: Boolean(config.executor && config.treasury),
       woofi: state.woofi, warnings: state.warnings, borrowerIndex: { start: state.hlIndexStart, lastBlock: state.lastBlockIndexed, note: state.hlCacheNote },
     };
