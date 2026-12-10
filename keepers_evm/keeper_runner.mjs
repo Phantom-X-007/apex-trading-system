@@ -140,7 +140,7 @@ import { keeperLiveOverdriveSources } from "./multihop_live_source.mjs";
 import { AAVE_V3_SCAN_SCHEMA, aaveV3DiscoveryConfig, createAaveV3DiscoverySource } from "./aave_v3_borrower_scan.mjs";
 import { aaveV3ExecutorsFromEnv, aaveV3LivePlans, createAaveV3ExecPlanner } from "./aave_v3_liquidation_exec.mjs";
 import { aaveHandoffStatus, openAaveV3HandoffJournal } from "./aave_v3_handoff_journal.mjs";
-import { COMPOUND_V3_SCAN_SCHEMA, compoundV3DiscoveryConfig, createCompoundV3DiscoverySource } from "./compound_v3_borrower_scan.mjs";
+import { compoundV3DiscoveryConfig, compoundV3StatusDoc, createCompoundV3DiscoverySource } from "./compound_v3_borrower_scan.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
 import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
@@ -1172,8 +1172,12 @@ export async function runKeeperCycle({
     // candidates are a disarmed target list recorded in the status file, never a signer plan
     aaveV3P = typeof aaveV3Discovery === "function" ? Promise.resolve().then(() => aaveV3Discovery({ nowMs: startedMs })) : null;
     aaveV3P?.catch(() => {});
-    // W69: Compound v3 discovery alongside (its own 2-provider pin, one health round, one collateral round when needed)
-    compoundV3P = typeof compoundV3Discovery === "function" ? Promise.resolve().then(() => compoundV3Discovery({ nowMs: startedMs })) : null;
+    // W69: Compound v3 discovery (its own 2-provider pin, health and verify rounds). #847 r2 (Codex blocker 4): with a
+    // live session it starts only once the existing live.execute call has STARTED (releaseCompound, below), so none of
+    // its work runs ahead of that call; without one, it starts now
+    let releaseCompound = () => {};
+    const compoundGate = live ? new Promise((r) => { releaseCompound = r; }) : Promise.resolve();
+    compoundV3P = typeof compoundV3Discovery === "function" ? compoundGate.then(() => compoundV3Discovery({ nowMs: startedMs })) : null;
     compoundV3P?.catch(() => {});
     const settledScan = async (p) => {
       if (!p) return null;
@@ -1556,12 +1560,15 @@ export async function runKeeperCycle({
         // ETH/USD on 8453's signer URLs; the armed session picks the feed of a chain it probes (chain 1 first)
         const basePriceAt = staticPrice ? "STATIC" : baseOracle.ok ? { number: baseOracle.blockNumber, hash: baseOracle.blockHash } : null;
         aaveLiveArgs = { ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads };
-        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
+        const execP = live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
+        releaseCompound(); // (#847 r2: the existing call has started; the Compound scan may run while it is awaited)
+        liveExecution = await execP;
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
       }
     }
+    releaseCompound(); // (a cycle whose execution call was never made, or threw before starting)
 
     // W69 PR 3 round 2 (Codex F5 + F4): the Aave v3 scan is never on the existing execution / reconciliation path. The
     // call above happens exactly when it does without Aave (it never awaits the scan); Aave plans (simulated on >= 2
@@ -1614,7 +1621,7 @@ export async function runKeeperCycle({
   // it. A short block (under heartbeatStaleMs) restarts nothing.
   const aaveV3Status = aaveV3P ? await aaveV3P.catch((e) => ({ schema: AAVE_V3_SCAN_SCHEMA, error: errText(e, 200), chains: [] })) : null;
   // R7 / R8 (#847 hardening): a rejected Compound scan is a closed code in the status file (never its message), the cycle goes on
-  const compoundV3Status = compoundV3P ? await compoundV3P.catch(() => ({ schema: COMPOUND_V3_SCAN_SCHEMA, error: "COMPOUND_V3_SCAN_ERROR", chains: [] })) : null;
+  const compoundV3Status = compoundV3P ? await compoundV3P.catch(() => compoundV3StatusDoc({ status: "SCAN_ERROR" })) : null;
   const anchorBlockedChains = Object.keys(anchorBlocked);
   const anchorBlockedSinceMs = anchorBlockedChains.length ? Math.min(...anchorBlockedChains.map((c) => anchorBlocked[c].sinceMs)) : null;
   const statusDoc = jsonSafe({

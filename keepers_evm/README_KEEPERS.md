@@ -405,13 +405,13 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   :866-901); such an account is found when it next withdraws, repays or is absorbed.
 - **Health scan, per cycle:** `openScanQuorum`, then ONE pinned multicall round per provider: per Comet
   `baseToken()`, `baseTokenPriceFeed()`, `numAssets()`, `getAssetInfo(0..23)`; per indexed account `isLiquidatable` +
-  `borrowBalanceOf`. Only when some account is liquidatable, ONE more round reads `userCollateral(account, asset)` for
-  its Comet's assets.
+  `borrowBalanceOf` + `userBasic`. When any account borrows, ONE verify round reads `getPrice` and
+  `userCollateral(account, asset)` of the assets each borrower is in (round 2: every borrower is recomputed).
   Candidates: each Comet's largest debt first, round-robin over Comets (base units of two Comets are never compared),
   at most 64 per chain.
 - **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement (`isLiquidatable`,
   balances, collateral) or an unattested batch give that chain a code and no candidates. A reverted row is
-  `unreadable`; `isLiquidatable` true with zero debt is `inconsistent`; neither is ever a candidate.
+  `unreadable`; `isLiquidatable` true with zero debt is refused; neither is ever a candidate.
 - **Round 2 (same fixes as the Aave scan's round 2, shared code):** a chain with fewer than 2 distinct providers is
   refused alone (`RPC_PROVIDERS_INSUFFICIENT` every cycle, no I/O, no candidates); the other chains and the keeper keep
   running. The agreed pin must contain every Comet's index cursor: a pin below one is `INDEX_AHEAD_OF_HEAD`, a cursor
@@ -448,6 +448,16 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   (closed codes), JSON type-checked before any pattern, nothing throws out of the cycle. R9 `isLiquidatable` is
   cross-checked by recomputing Comet's own accounting at the same pin (`userBasic`, `totalsBasic`, `baseScale`,
   `getPrice`, `userCollateral`, exact BigInt with Comet's scales); a refused price is never replaced.
+- **Round 2 (#847, Codex REQUEST_CHANGES at 4aba3f42):** (1) the accounting check runs in BOTH directions
+  (`accountingBucket`): a bucket stands only when `isLiquidatable` and the recomputation agree, else the account is
+  `ACCOUNTING_MISMATCH` and the chain `DEGRADED`. (2) Coverage (`cometCoverage`) is complete only when a Comet's index
+  covers [configured start, pin]: a later stored start, a last run that stopped below its own pin (chunk budget) or a
+  cursor past polling lag is `BACKFILL_IN_PROGRESS`. (3) ONE answer rule (shared `classifyProviderOutcome`) at the log,
+  head, anchor and pinned-state reads: a JSON-RPC error at any HTTP status is an answer that never agrees (log window
+  held, head `SCAN_HEADER_MISMATCH`); a refused or unconfirmed pin is no answer (that provider is absent). (4) The
+  runner starts the scan only after the existing `live.execute` call has started; index files load in a worker (or one
+  small turn), cached by file identity; rows go out in slices that yield. (5) One builder writes every status record:
+  closed codes and numeric `context` only (`RPC_PROVIDERS_INSUFFICIENT { required: 2, distinct: 1 }`), no prose.
 - **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list; nothing is planned or signed.
 
 ## Wave 58 PR-B8 — live signer (Lane B)

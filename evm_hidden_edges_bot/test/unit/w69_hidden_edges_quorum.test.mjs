@@ -39,7 +39,7 @@ const HOST_A = "https://rpc-a.provider-a.invalid/k";
 const HOST_B = "https://rpc-b.provider-b.invalid/k";
 const upper = (h) => `0x${String(h).slice(2).toUpperCase()}`;
 const reply = (id, payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
-const transportDown = () => Object.assign(new Error("connect ECONNREFUSED"), { transport: true });
+const transportDown = () => Object.assign(new Error("connect ECONNREFUSED"), { transport: true, network: true }); // (#847 r2: a typed network no-answer, as makeRpc throws)
 
 // =====================================================================================================================
 // Scan-plane nodes: one in-memory chain per provider (block n: hash headHashOf(n), 12 s apart, base fee 5 gwei)

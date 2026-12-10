@@ -1383,6 +1383,7 @@ const QUORUM_REFUSALS = new Set(["RPC_MALFORMED", "RPC_WRONG_CHAIN", "SCAN_BLOCK
  * #842 r4: with `answerRefusal` (a code), a rejection that classifyProviderOutcome calls an ANSWER (a JSON-RPC error of
  * any code, a malformed reply) refuses the read under that code too: only a NO_ANSWER rejection is left out.
  */
+const PIN_REFUSAL_REASON = "PIN_REFUSED"; // (classifyProviderOutcome's no-answer reason for a refused pin hash)
 function quorumAnswers(settled, what, answerRefusal = null) {
   const hard = settled.find((r) => r.status === "rejected" && QUORUM_REFUSALS.has(r.reason?.code));
   if (hard) throw hard.reason;
@@ -1395,6 +1396,11 @@ function quorumAnswers(settled, what, answerRefusal = null) {
   }
   const ok = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
   if (ok.length >= 2) return ok;
+  // #847 r2 (ONE answer rule): a provider that refused the pin's hash (classifyProviderOutcome PIN_REFUSED) is absent,
+  // never a veto; only when too few providers are left does the read fail, under the code it always had
+  if (settled.some((r) => r.status === "rejected" && classifyProviderOutcome({ ok: false, error: r.reason }).reason === PIN_REFUSAL_REASON)) {
+    throw new SafetyError("SCAN_BLOCK_NOT_CANONICAL", `${what}: ${ok.length} distinct provider(s) answered at the pinned block, 2 required; the others refused its hash`);
+  }
   const why = settled.find((r) => r.status === "rejected" && r.reason instanceof SafetyError)?.reason ?? settled.find((r) => r.status === "rejected")?.reason;
   if (why instanceof SafetyError && why.code !== "RPC_ALL_ENDPOINTS_FAILED") throw why;
   const limited = settled.filter((r) => r.status === "rejected" && r.reason?.rateLimited === true).length;
@@ -1442,7 +1448,12 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
   const nowSAt = () => BigInt(Math.floor((nowMs + Math.max(0, clock() - t0)) / 1000)); // the PC clock, as nowMs
   const headBudgetMs = Math.min(SCAN_HEAD_BACKOFF_MAX_MS, Math.floor((maxHeadLagS * 1000) / 3));
   const answered = quorumAnswers(await Promise.allSettled(providers.map(async (p) => {
-    const h = await getHead(p, { rateLimitBudget: { ms: headBudgetMs } });
+    // #847 r2 (ONE answer rule, the shared classifier decides): the head read's JSON-RPC error at any HTTP status is an
+    // ANSWER that never agrees with a head, so it refuses the quorum; only a classified NO_ANSWER provider is absent
+    const h = await getHead(p, { rateLimitBudget: { ms: headBudgetMs } }).catch((e) => {
+      if ((e instanceof SafetyError && e.code !== "RPC_ALL_ENDPOINTS_FAILED") || classifyProviderOutcome({ ok: false, error: e }).kind !== "ANSWER") throw e;
+      throw new SafetyError("SCAN_HEADER_MISMATCH", "a scan provider answered the latest-header read with an error, which never agrees with a head");
+    });
     if (h.hash === null) throw new SafetyError("RPC_MALFORMED", "latest block has no hash");
     if (h.baseFeePerGas === null) throw new SafetyError("BASE_FEE_UNATTESTED", `block ${h.number} has no base fee`);
     const lag = nowSAt() - h.timestampS;
@@ -1480,6 +1491,9 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
       try {
         raw = await p.call("eth_call", [tx, tag]);
       } catch (e) {
+        // #847 r2: the shared classifier decides. A refused pin hash (PIN_REFUSED) is NO ANSWER: rethrown as is, so this
+        // provider is simply absent (quorumAnswers); a not-canonical reply the classifier calls an ANSWER contradicts
+        if (classifyProviderOutcome({ ok: false, error: e }).kind === "NO_ANSWER") throw e;
         if (NOT_CANONICAL_RE.test(String(e?.message ?? ""))) throw new SafetyError("SCAN_BLOCK_NOT_CANONICAL", `a scan provider does not have block ${head.number} ${head.hash.slice(0, 18)}`);
         throw e;
       }

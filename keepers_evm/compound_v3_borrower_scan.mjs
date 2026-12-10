@@ -43,16 +43,18 @@
  *            restart) leaves it set: candidates return only after an agreed re-read past the fork point
  *   HEALTH   ONE pinned callMany: per Comet baseToken() (must equal the verified one, else COMET_WIRING_CHANGED for that
  *            Comet), baseTokenPriceFeed(), numAssets() and getAssetInfo(0..23) (MAX_ASSETS_FOR_ASSET_LIST, CWEAL:109; i >= numAssets reverts
- *            BadAsset, AssetList.sol:175); per borrower isLiquidatable (CWEAL:418) + borrowBalanceOf. Any row that
- *            differs between providers -> SCAN_STATE_MISMATCH, no candidates. A row that reverted or does not decode is
- *            `unreadable`, never a candidate; isLiquidatable true with borrowBalanceOf 0 is `inconsistent`, never one.
- *   COLLATERAL only when there are candidates: ONE more pinned callMany of userCollateral(account, asset) (CometStorage
- *            :72) for every asset of the candidate's Comet (every row agreed by >= 2 providers, else that code)
+ *            BadAsset, AssetList.sol:175); per borrower isLiquidatable (CWEAL:418) + borrowBalanceOf + userBasic. Any
+ *            row that differs between providers -> SCAN_STATE_MISMATCH, no candidates. A row that reverted or does not
+ *            decode is `unreadable`, never a candidate; isLiquidatable true with borrowBalanceOf 0 is refused.
+ *   VERIFY   (#847 r2) when any indexed account borrows (principal < 0): ONE more pinned callMany of getPrice (base and
+ *            every asset) and userCollateral(account, asset) (CometStorage:72) of every asset in its assetsIn, so EVERY
+ *            borrowing account's bucket is recomputed (R9, both directions), flagged or not
  *   INDEX    in the background (never awaited by the cycle, at most one run in flight per chain, at most one start per
  *            INDEX_EVERY_MS; r4: an ordinary run starts only once the pin's ancestry holds every anchor): each Comet's
  *            log index advanced to the same pin, zero-debt borrowers pruned.
- * Latency: 2 parallel rounds per provider when nothing is liquidatable (head, health), 3 with candidates; the log index
- * never sits on the cycle's path. Output: candidates (a disarmed target list with no livePlan: the keeper runner records
+ * Latency: 3 parallel rounds per provider when an indexed account borrows (head, health, verify), 2 when none does; each
+ * round goes out in slices of HEALTH_SLICE_ROWS rows (the same eth_call count). The log index never sits on the
+ * cycle's path, and (#847 r2) the runner starts this scan only once the existing execution call has started. Output: candidates (a disarmed target list with no livePlan: the keeper runner records
  * them in keeper_status.json only). Failure modes: provider down / lying / lagging -> no candidates this cycle; crash
  * mid-index -> the file holds the last agreed range; index behind head (backfill) -> known borrowers only.
  *
@@ -68,8 +70,9 @@
  *               Every pinned batch (health, verify, and the index's prune reads) runs with strictAnswers: one
  *               provider's confirmed error answer refuses it as SCAN_STATE_MISMATCH, never outvoted by two agreeing rows.
  *               A chain whose configured providers are fewer than 2 distinct identities is refused alone.
- *   R7 BUCKETS  The scan is never on the existing live.execute path (keeper_runner starts it alongside and awaits it only
- *               for the status document). Per Comet, every scanned account lands in exactly ONE bucket (the `ledger`,
+ *   R7 BUCKETS  The scan is never on the existing live.execute path (#847 r2: keeper_runner starts it only after that
+ *               call has started, and awaits it only for the status document; its index files load off the main thread
+ *               or in one small turn, cached by file identity, and its rows are handled in yielding slices). Per Comet, every scanned account lands in exactly ONE bucket (the `ledger`,
  *               a property-tested invariant): healthy (isLiquidatable false), or flagged = live + dead + refused:
  *                 live     isLiquidatable true, cross-checked (R9) and holding seizable collateral: a candidate;
  *                 dead     cross-checked liquidatable with no seizable collateral (NO_COLLATERAL: absorb adds nothing);
@@ -77,17 +80,23 @@
  *                          whose wiring / asset list / accounting views fail, an unreadable price or collateral row, an
  *                          accounting mismatch, or past the per-chain candidate cap (OVER_CANDIDATE_CAP).
  *               Chain status (closed list, SCAN_STATUS_CODES): a refusal code (no candidates) or, after a scan,
- *               DEGRADED (any refused account, a Comet not OK, an index run that failed), BACKFILL_IN_PROGRESS (a Comet
- *               whose log coverage is not complete through the agreed pin: no index yet, or a durable cursor more than
- *               two index intervals behind it, e.g. a backfill cut short by its chunk budget), else OK.
+ *               BACKFILL_IN_PROGRESS (#847 r2, cometCoverage: a Comet whose durable index does not cover [configured
+ *               start, pin]: no index yet, a stored start later than the configured one, a last committed run that
+ *               stopped below its own pin (a chunk budget or an interruption), or a cursor more than two index intervals
+ *               behind the pin; coverage.complete false), else DEGRADED (any refused account, a Comet not OK, an index
+ *               run that failed), else OK.
  *   R8 INPUTS   JSON from disk (index files, loaded by the shared indexer under INDEX_FILE_MAX_BYTES: a full Comet of
  *               MAX_BORROWERS_PER_COMET accounts is tested to fit) and from providers is type-checked before any regex;
  *               provider values are never String()-ed. No provider text reaches the status file: errors become their
- *               closed-list code (anything else SCAN_ERROR / INDEX_ERROR) and `error` holds only text this module
- *               composes from its own numbers and names. Nothing throws out of the runner cycle (the source catches all).
- *   R9 PRICES   Liquidatable = Comet.isLiquidatable at the pin AND the protocol's own accounting recomputed from pinned
- *               reads of that same block (cometLiquidity: userBasic, totalsBasic().baseBorrowIndex, baseScale,
- *               getPrice of the base and every asset in assetsIn, userCollateral, getAssetInfo liquidateCollateralFactor;
+ *               closed-list code (anything else SCAN_ERROR / INDEX_ERROR). #847 r2: every record comes from ONE builder
+ *               (compoundV3ChainStatus / compoundV3StatusDoc): closed codes, numbers, market names, hex and decimal
+ *               strings only; a refusal's `context` is numeric (RPC_PROVIDERS_INSUFFICIENT { required: 2, distinct: 1 }),
+ *               never a sentence. Nothing throws out of the runner cycle (the source catches all).
+ *   R9 PRICES   (#847 r2: both directions, accountingBucket) the bucket is confirmed only when Comet.isLiquidatable at
+ *               the pin and the protocol's own accounting recomputed from pinned reads of that same block agree; a
+ *               flag either way that the recomputation contradicts is ACCOUNTING_MISMATCH (refused, chain DEGRADED)
+ *               (cometLiquidity: userBasic, totalsBasic().baseBorrowIndex, baseScale, getPrice of the base and every
+ *               asset in assetsIn, userCollateral, getAssetInfo liquidateCollateralFactor;
  *               exact BigInt with Comet's own scaling, CWEAL:418-453, CometCore.sol:79-99), and borrowBalanceOf (accrued)
  *               >= the present value at the stored index. A refused price read is PRICE_UNREADABLE: no configured or
  *               cached value ever stands in, and nothing from an earlier pin is reused.
@@ -98,11 +107,14 @@
  * before the refusing scan returns, so a fresh process applies the same refusals before its first index run lands;
  * nothing reorg-related lives only in memory.
  */
+import fs from "node:fs";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 
 import {
-  borrowersForMarket, loadBorrowerIndex, markReorgEvidence, reorgEvidenceSeqNow, reorgLookbackBlocksFor, runBorrowerIndexer,
+  loadBorrowerIndex, markReorgEvidence, reorgEvidenceSeqNow, reorgLookbackBlocksFor, runBorrowerIndexer,
 } from "../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
+import { WORKER_TAG, cometIndexEntry } from "./compound_v3_index_worker.mjs";
 import {
   SafetyError, classifyProviderOutcome, defineFn, eventTopic, openScanQuorum, quantityToBig, rpcProviderKey, toQuantity,
 } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
@@ -195,7 +207,7 @@ export const SCAN_STATUS_CODES = Object.freeze(new Set([
 /** R8: an error's closed-list code (never its message: provider text stays in the process). */
 const codeOf = (e, fallback) => (typeof e?.code === "string" && SCAN_STATUS_CODES.has(e.code) ? e.code : fallback);
 /** R8: the index run codes the status may carry (the shared indexer's own statuses; anything else INDEX_ERROR). */
-const INDEX_RUN_CODES = new Set([
+export const INDEX_RUN_CODES = new Set([
   "OK", "HEAD_BEFORE_START", "HEAD_BEHIND_INDEX", "RANGE_LIMIT_AT_FLOOR", "DISCOVERY_BEHIND", "RPC_MALFORMED", "RPC_ERROR", "INDEX_ERROR",
   "INDEX_CORRUPT", "INDEX_UNREADABLE", "INDEX_SYMLINK_REFUSED", "INDEX_CHAIN_MISMATCH", "INDEX_MORPHO_MISMATCH", "INVALID_INPUT",
 ]);
@@ -259,6 +271,21 @@ export function cometLiquidity({ principal, assetsIn, reserved, baseBorrowIndex,
   return { liquidatable: liquidity < 0n, liquidity, missingPrice: false };
 }
 
+/**
+ * R9 (#847 r2, Codex blocker 1): the ONE accounting decision, in both directions. `flag` is Comet.isLiquidatable at the
+ * pin; `liquidity` is the independent recomputation from pinned reads of the same block (cometLiquidity), null when the
+ * account has no debt (principal >= 0: never liquidatable). The bucket is confirmed only when both agree:
+ *   flag true,  liquidity < 0          -> "liquidatable"
+ *   flag false, liquidity >= 0 or null -> "healthy"
+ *   any disagreement (or a value of the wrong type) -> "ACCOUNTING_MISMATCH" (the account is refused, the chain DEGRADED)
+ */
+export function accountingBucket(flag, liquidity) {
+  if (typeof flag !== "boolean" || !(liquidity === null || typeof liquidity === "bigint")) return "ACCOUNTING_MISMATCH";
+  const underwater = liquidity !== null && liquidity < 0n;
+  if (flag !== underwater) return "ACCOUNTING_MISMATCH";
+  return underwater ? "liquidatable" : "healthy";
+}
+
 /** R7: the per-Comet bucket counts derived from its ledger (Map account -> { bucket, code }). */
 function countsOf(ledger) {
   const c = { scanned: ledger.size, healthy: 0, flagged: 0, live: 0, dead: 0, refused: 0, refusedBy: {}, deadBy: {} };
@@ -271,22 +298,62 @@ function countsOf(ledger) {
   return c;
 }
 
+/**
+ * #847 r2 (Codex blocker 4): the scan never holds the event loop for long in one turn. A pinned round goes out as
+ * slices of HEALTH_SLICE_ROWS rows (whole openScanQuorum chunks of 146, so the eth_call count is exactly that of one
+ * call), SLICES_IN_FLIGHT at a time (64 chunks per provider in flight, as one unsliced round at MAX_SCAN_CONCURRENCY):
+ * each turn encodes or decodes at most one slice. Per-account work yields every YIELD_EVERY_ACCOUNTS accounts. The
+ * first slice that fails fails the round (no further slice starts).
+ */
+export const HEALTH_SLICE_ROWS = 146 * 4;
+export const SLICES_IN_FLIGHT = 16;
+export const YIELD_EVERY_ACCOUNTS = 5_000;
+const nextTurn = () => new Promise((r) => setImmediate(r));
+async function strictCallMany(quorum, items, what) {
+  const strict = { mismatchCode: "SCAN_STATE_MISMATCH", strictAnswers: true };
+  const n = Math.ceil(items.length / HEALTH_SLICE_ROWS);
+  const parts = new Array(n);
+  let failure = null;
+  const run = async (k) => {
+    const part = items.slice(k * HEALTH_SLICE_ROWS, (k + 1) * HEALTH_SLICE_ROWS);
+    try {
+      const rows = await quorum.callMany(part, strict);
+      if (!Array.isArray(rows) || rows.length !== part.length) throw new SafetyError("MULTICALL_LENGTH_MISMATCH", `${what} rows do not match the request`);
+      parts[k] = rows;
+    } catch (e) {
+      failure ??= e;
+    }
+  };
+  // one slice STARTS per turn (its chunks are encoded in that turn), at most SLICES_IN_FLIGHT outstanding
+  const inflight = new Set();
+  for (let k = 0; k < n && failure === null; k++) {
+    while (inflight.size >= SLICES_IN_FLIGHT) await Promise.race(inflight);
+    if (k > 0) await nextTurn();
+    if (failure !== null) break;
+    const p = run(k).finally(() => inflight.delete(p));
+    inflight.add(p);
+  }
+  await Promise.all(inflight);
+  if (failure !== null) throw failure;
+  const out = [];
+  for (const rows of parts) for (const r of rows) out.push(r);
+  return out;
+}
+
 const COMET_HEADER_ROWS = 3 + MAX_COMET_ASSETS + 2; // baseToken, baseTokenPriceFeed, numAssets, getAssetInfo x 24, baseScale, totalsBasic
-const healthItems = (mk, who) => [
+const ACCOUNT_ROWS = 3; // isLiquidatable, borrowBalanceOf, userBasic
+const headerItems = (mk) => [
   { target: mk.comet, fn: FN.baseToken }, { target: mk.comet, fn: FN.baseTokenPriceFeed }, { target: mk.comet, fn: FN.numAssets },
   ...Array.from({ length: MAX_COMET_ASSETS }, (_, i) => ({ target: mk.comet, fn: FN.getAssetInfo, args: [BigInt(i)] })),
   { target: mk.comet, fn: FN.baseScale }, { target: mk.comet, fn: FN.totalsBasic },
-  ...who.flatMap((a) => [{ target: mk.comet, fn: FN.isLiquidatable, args: [a] }, { target: mk.comet, fn: FN.borrowBalanceOf, args: [a] }]),
 ];
+const inAssetOf = (assetsIn, reserved, i) => (i < 16 ? ((assetsIn >> BigInt(i)) & 1n) === 1n : i < 24 ? ((reserved >> BigInt(i - 16)) & 1n) === 1n : false);
 
-/** Health rows of one Comet -> its context and ledger (healthy / refused decided here; `pending` = to cross-check). */
-function classifyComet(mk, who, rows) {
+/** Header rows of one Comet -> its context (cometCode null when wiring, asset list and accounting views are readable). */
+function cometContext(mk, rows) {
   const [base, feed, num] = rows;
   const infos = rows.slice(3, 3 + MAX_COMET_ASSETS);
   const [scaleRow, totalsRow] = rows.slice(3 + MAX_COMET_ASSETS, COMET_HEADER_ROWS);
-  const health = rows.slice(COMET_HEADER_ROWS);
-  const ledger = new Map();
-  const pending = [];
   const n = num.ok ? Number(num.value[0]) : -1;
   const assets = n >= 0 && n <= MAX_COMET_ASSETS && infos.slice(0, n).every((r) => r.ok)
     ? infos.slice(0, n).map((r) => ({ offset: r.value[0], asset: r.value[1], priceFeed: r.value[2], scale: r.value[3], liquidateCollateralFactor: r.value[5], liquidationFactor: r.value[6] }))
@@ -295,114 +362,144 @@ function classifyComet(mk, who, rows) {
   if (!base.ok || base.value[0] !== mk.baseToken) cometCode = "COMET_WIRING_CHANGED";
   else if (!assets || !feed.ok || assets.some((a, i) => a.offset !== BigInt(i) || a.scale === 0n)) cometCode = "ASSET_LIST_UNREADABLE";
   else if (!scaleRow.ok || scaleRow.value[0] === 0n || !totalsRow.ok || totalsRow.value[1] === 0n) cometCode = "ACCOUNTING_UNREADABLE";
-  for (let i = 0; i < who.length; i++) {
-    if (ledger.has(who[i])) continue; // (the index never lists an account twice; a repeat is the same account)
-    if (cometCode) {
-      ledger.set(who[i], { bucket: "refused", code: cometCode });
-      continue;
-    }
-    const [liq, debt] = [health[2 * i], health[2 * i + 1]];
-    if (!liq.ok || !debt.ok) ledger.set(who[i], { bucket: "refused", code: "ROW_UNREADABLE" });
-    else if (liq.value[0] !== true) ledger.set(who[i], { bucket: "healthy", code: null });
-    else if (debt.value[0] === 0n) ledger.set(who[i], { bucket: "refused", code: "LIQUIDATABLE_WITHOUT_DEBT" });
-    else {
-      ledger.set(who[i], { bucket: "refused", code: "OVER_CANDIDATE_CAP" }); // until selected for the cross-check below
-      pending.push({ borrower: who[i], borrowBalance: debt.value[0] });
-    }
-  }
   return {
-    mk, cometCode, ledger, pending, assets,
+    mk, cometCode, assets, ledger: new Map(), pending: [], live: [],
     baseFeed: cometCode ? null : feed.value[0],
     baseScale: cometCode ? null : scaleRow.value[0],
     baseBorrowIndex: cometCode ? null : totalsRow.value[1],
   };
 }
 
-/** R9: one selected account's verify rows -> its bucket (and its seizable collateral when live). */
-function verifyAccount(cx, p, basePrice, assetPrices, ub, coll) {
-  if (!ub.ok || coll.some((r) => !r.ok)) return { bucket: "refused", code: !ub.ok ? "ACCOUNTING_UNREADABLE" : "COLLATERAL_UNREADABLE" };
-  const [principal, , , assetsIn, reserved] = ub.value;
-  const balances = coll.map((r) => r.value[0]);
-  const v = cometLiquidity({ principal, assetsIn, reserved, baseBorrowIndex: cx.baseBorrowIndex, basePrice, baseScale: cx.baseScale, assets: cx.assets, balances, prices: assetPrices });
-  if (v.missingPrice) return { bucket: "refused", code: "PRICE_UNREADABLE" };
-  // the chain said liquidatable: the protocol's own accounting at the same pin must say so too, and the accrued debt
-  // (borrowBalanceOf) can never be below the present value at the stored index
+/**
+ * One account's health rows -> its bucket now (healthy / refused), or null when the recomputation needs its collateral
+ * (principal < 0: the verify round). R9: borrowBalanceOf (accrued) is never below the present value at the stored index.
+ */
+function firstPass(cx, liq, debt, ub) {
+  if (cx.cometCode) return { bucket: "refused", code: cx.cometCode };
+  if (!liq.ok || !debt.ok || !ub.ok) return { bucket: "refused", code: "ROW_UNREADABLE" };
+  const flag = liq.value[0];
+  const borrowBalance = debt.value[0];
+  const principal = ub.value[0];
+  if (flag === true && borrowBalance === 0n) return { bucket: "refused", code: "LIQUIDATABLE_WITHOUT_DEBT" };
   const storedDebt = principal < 0n ? (-principal * cx.baseBorrowIndex) / BASE_INDEX_SCALE : 0n;
-  if (v.liquidatable !== true || p.borrowBalance < storedDebt) return { bucket: "refused", code: "ACCOUNTING_MISMATCH" };
-  const inAsset = (i) => (i < 16 ? ((assetsIn >> BigInt(i)) & 1n) === 1n : ((reserved >> BigInt(i - 16)) & 1n) === 1n);
-  const collateral = cx.assets.map((x, i) => ({ asset: x.asset, balance: balances[i], i })).filter((x) => inAsset(x.i) && x.balance > 0n).map(({ asset, balance }) => ({ asset, balance }));
+  // (CWEAL:1233: borrowBalanceOf is 0 whenever principal >= 0, and never below the present value at the stored index)
+  if (borrowBalance < storedDebt || (principal >= 0n && borrowBalance !== 0n)) return { bucket: "refused", code: "ACCOUNTING_MISMATCH" };
+  if (principal >= 0n) {
+    const b = accountingBucket(flag, null);
+    return b === "healthy" ? { bucket: "healthy", code: null } : { bucket: "refused", code: b };
+  }
+  return null;
+}
+
+/** R9: one borrowing account's verify rows -> its bucket (and its seizable collateral when live). */
+function verifyAccount(cx, p, prices, coll) {
+  if (coll.some((r) => !r.ok)) return { bucket: "refused", code: "COLLATERAL_UNREADABLE" };
+  const balances = cx.assets.map(() => 0n);
+  p.reads.forEach((i, k) => { balances[i] = coll[k].value[0]; });
+  const v = cometLiquidity({ principal: p.principal, assetsIn: p.assetsIn, reserved: p.reserved, baseBorrowIndex: cx.baseBorrowIndex, basePrice: prices.base, baseScale: cx.baseScale, assets: cx.assets, balances, prices: prices.assets });
+  if (v.missingPrice) return { bucket: "refused", code: "PRICE_UNREADABLE" };
+  const b = accountingBucket(p.flag, v.liquidity);
+  if (b === "healthy") return { bucket: "healthy", code: null };
+  if (b !== "liquidatable") return { bucket: "refused", code: b };
+  const collateral = p.reads.filter((i) => balances[i] > 0n).map((i) => ({ asset: cx.assets[i].asset, balance: balances[i] }));
   return collateral.length ? { bucket: "live", code: null, collateral } : { bucket: "dead", code: "NO_COLLATERAL" };
 }
 
 /**
  * Health of every indexed borrower of `markets` ([{ name, comet, baseToken }]) through `quorum` (an openScanQuorum of
- * this chain): one pinned callMany, then (only when some account is flagged liquidatable) ONE more for the R9
- * cross-check of the selected accounts (userBasic, userCollateral of every asset, getPrice of the base and every asset).
- * Both batches strictAnswers (R2). Throws the quorum's code on any disagreement or unattested batch.
- * Selection: each Comet's largest borrowBalance first (address on ties), round-robin over the Comets in deployment
- * order (base units of two Comets are never compared), at most MAX_CANDIDATES per chain; the rest are refused
- * OVER_CANDIDATE_CAP. Every account lands in exactly one bucket of its Comet's ledger (R7, non-enumerable `ledger`).
+ * this chain), every batch strictAnswers (R2):
+ *   HEALTH  per Comet its header views, per account isLiquidatable + borrowBalanceOf + userBasic;
+ *   VERIFY  (#847 r2: both directions, R9) when any account borrows (principal < 0): getPrice of the base and of every
+ *           asset of its Comet, and userCollateral of every asset in its assetsIn. Every borrowing account, flagged or
+ *           not, is recomputed (cometLiquidity) and bucketed by accountingBucket: a false "healthy" flag on an
+ *           underwater account is ACCOUNTING_MISMATCH exactly as a false "liquidatable" one is.
+ * Candidates: each Comet's live accounts, largest borrowBalance first (address on ties), round-robin over the Comets in
+ * deployment order (base units of two Comets are never compared), at most MAX_CANDIDATES per chain; the rest are
+ * refused OVER_CANDIDATE_CAP. Every account lands in exactly one bucket of its Comet's ledger (R7, non-enumerable
+ * `ledger`). Throws the quorum's code on any disagreement or unattested batch.
  */
 export async function scanCompoundV3Health({ quorum, markets, borrowers }) {
-  const strict = { mismatchCode: "SCAN_STATE_MISMATCH", strictAnswers: true };
-  const whoOf = (mk) => [...new Set(borrowers.get(mk.comet) ?? [])];
-  const groups = markets.map((mk) => ({ mk, who: whoOf(mk) }));
-  const items = groups.flatMap(({ mk, who }) => healthItems(mk, who));
-  const rows = await quorum.callMany(items, strict);
-  if (rows.length !== items.length) throw new SafetyError("MULTICALL_LENGTH_MISMATCH", "health rows do not match the request");
+  const groups = markets.map((mk) => ({ mk, who: [...new Set(borrowers.get(mk.comet) ?? [])] }));
+  const items = [];
+  let n = 0;
+  for (const { mk, who } of groups) {
+    items.push(...headerItems(mk));
+    for (const a of who) {
+      items.push({ target: mk.comet, fn: FN.isLiquidatable, args: [a] }, { target: mk.comet, fn: FN.borrowBalanceOf, args: [a] }, { target: mk.comet, fn: FN.userBasic, args: [a] });
+      if (++n % YIELD_EVERY_ACCOUNTS === 0) await nextTurn();
+    }
+  }
+  const rows = await strictCallMany(quorum, items, "health");
   let k = 0;
-  const comets = groups.map(({ mk, who }) => {
-    const span = COMET_HEADER_ROWS + 2 * who.length;
-    const cx = classifyComet(mk, who, rows.slice(k, k + span));
-    k += span;
-    return cx;
-  });
-  // selection for the cross-check (the rest stay OVER_CANDIDATE_CAP)
-  const per = comets.map((cx) => cx.pending.slice().sort((a, b) => (a.borrowBalance !== b.borrowBalance ? (a.borrowBalance > b.borrowBalance ? -1 : 1) : a.borrower < b.borrower ? -1 : 1)));
+  const comets = [];
+  for (const { mk, who } of groups) {
+    const cx = cometContext(mk, rows.slice(k, k + COMET_HEADER_ROWS));
+    k += COMET_HEADER_ROWS;
+    for (const a of who) {
+      const [liq, debt, ub] = [rows[k], rows[k + 1], rows[k + 2]];
+      k += ACCOUNT_ROWS;
+      const now = firstPass(cx, liq, debt, ub);
+      if (now) cx.ledger.set(a, now);
+      else {
+        const [principal, , , assetsIn, reserved] = ub.value;
+        const reads = cx.assets.map((_, i) => i).filter((i) => inAssetOf(assetsIn, reserved, i));
+        cx.ledger.set(a, { bucket: "refused", code: "ACCOUNTING_UNREADABLE" }); // until the verify round decides
+        cx.pending.push({ borrower: a, flag: liq.value[0], borrowBalance: debt.value[0], principal, assetsIn, reserved, reads });
+      }
+      if (++n % YIELD_EVERY_ACCOUNTS === 0) await nextTurn();
+    }
+    comets.push(cx);
+  }
+  let collateralRounds = 0;
+  const verifying = comets.filter((cx) => cx.pending.length > 0);
+  if (verifying.length) {
+    const req = [];
+    for (const cx of verifying) {
+      for (const f of [cx.baseFeed, ...cx.assets.map((x) => x.priceFeed)]) req.push({ target: cx.mk.comet, fn: FN.getPrice, args: [f] });
+    }
+    for (const cx of verifying) {
+      for (const p of cx.pending) {
+        for (const i of p.reads) req.push({ target: cx.mk.comet, fn: FN.userCollateral, args: [p.borrower, cx.assets[i].asset] });
+        if (++n % YIELD_EVERY_ACCOUNTS === 0) await nextTurn();
+      }
+    }
+    const got = await strictCallMany(quorum, req, "verify");
+    collateralRounds = 1;
+    let j = 0;
+    const prices = new Map();
+    for (const cx of verifying) {
+      const span = 1 + cx.assets.length;
+      const r = got.slice(j, j + span).map((x) => (x.ok && x.value[0] > 0n ? x.value[0] : null)); // R9: a refused price is null, never a stand-in
+      prices.set(cx, { base: r[0], assets: r.slice(1) });
+      j += span;
+    }
+    for (const cx of verifying) {
+      for (const p of cx.pending) {
+        const v = verifyAccount(cx, p, prices.get(cx), p.reads.length ? got.slice(j, j + p.reads.length) : []);
+        j += p.reads.length;
+        cx.ledger.set(p.borrower, { bucket: v.bucket, code: v.code });
+        if (v.bucket === "live") cx.live.push({ p, collateral: v.collateral });
+        if (++n % YIELD_EVERY_ACCOUNTS === 0) await nextTurn();
+      }
+    }
+  }
+  // the cap: per Comet largest first, round-robin over the Comets (the rest OVER_CANDIDATE_CAP)
+  const per = comets.map((cx) => cx.live.slice().sort((a, b) => (a.p.borrowBalance !== b.p.borrowBalance ? (a.p.borrowBalance > b.p.borrowBalance ? -1 : 1) : a.p.borrower < b.p.borrower ? -1 : 1)));
   const total = per.reduce((s, l) => s + l.length, 0);
   const selected = [];
   for (let r = 0; selected.length < Math.min(total, MAX_CANDIDATES); r++) {
     per.forEach((list, ci) => {
-      if (list[r] && selected.length < MAX_CANDIDATES) selected.push({ ci, p: list[r] });
+      if (list[r] && selected.length < MAX_CANDIDATES) selected.push({ ci, x: list[r] });
     });
   }
-  let collateralRounds = 0;
-  const candidates = [];
-  if (selected.length) {
-    const priceComets = [...new Set(selected.map((s) => s.ci))];
-    const req = [
-      ...priceComets.flatMap((ci) => [comets[ci].baseFeed, ...comets[ci].assets.map((x) => x.priceFeed)].map((f) => ({ target: comets[ci].mk.comet, fn: FN.getPrice, args: [f] }))),
-      ...selected.flatMap(({ ci, p }) => [
-        { target: comets[ci].mk.comet, fn: FN.userBasic, args: [p.borrower] },
-        ...comets[ci].assets.map((x) => ({ target: comets[ci].mk.comet, fn: FN.userCollateral, args: [p.borrower, x.asset] })),
-      ]),
-    ];
-    const got = await quorum.callMany(req, strict);
-    if (got.length !== req.length) throw new SafetyError("MULTICALL_LENGTH_MISMATCH", "verify rows do not match the request");
-    collateralRounds = 1;
-    let j = 0;
-    const prices = new Map();
-    for (const ci of priceComets) {
-      const span = 1 + comets[ci].assets.length;
-      const r = got.slice(j, j + span).map((x) => (x.ok && x.value[0] > 0n ? x.value[0] : null)); // R9: a refused price is null, never a stand-in
-      prices.set(ci, { base: r[0], assets: r.slice(1) });
-      j += span;
-    }
-    for (const { ci, p } of selected) {
-      const cx = comets[ci];
-      const ub = got[j];
-      const coll = got.slice(j + 1, j + 1 + cx.assets.length);
-      j += 1 + cx.assets.length;
-      const pr = prices.get(ci);
-      const v = verifyAccount(cx, p, pr.base, pr.assets, ub, coll);
-      cx.ledger.set(p.borrower, { bucket: v.bucket, code: v.code });
-      if (v.bucket === "live") {
-        const c = { market: cx.mk.name, comet: cx.mk.comet, baseToken: cx.mk.baseToken, borrower: p.borrower, borrowBalance: p.borrowBalance, collateralReadable: true, collateral: v.collateral };
-        // asset infos and the base price feed stay with the candidate for the execution planner, out of keeper_status.json
-        candidates.push(Object.defineProperties(c, { assets: { value: cx.assets }, baseFeed: { value: cx.baseFeed } }));
-      }
-    }
-  }
+  const chosen = new Set(selected.map(({ x }) => x));
+  per.forEach((list, ci) => list.forEach((x) => chosen.has(x) || comets[ci].ledger.set(x.p.borrower, { bucket: "refused", code: "OVER_CANDIDATE_CAP" })));
+  const candidates = selected.map(({ ci, x }) => {
+    const cx = comets[ci];
+    const c = { market: cx.mk.name, comet: cx.mk.comet, baseToken: cx.mk.baseToken, borrower: x.p.borrower, borrowBalance: x.p.borrowBalance, collateralReadable: true, collateral: x.collateral };
+    // asset infos and the base price feed stay with the candidate for the execution planner, out of keeper_status.json
+    return Object.defineProperties(c, { assets: { value: cx.assets }, baseFeed: { value: cx.baseFeed } });
+  });
   const status = comets.map((cx) => {
     const c = countsOf(cx.ledger);
     const st = { market: cx.mk.name, comet: cx.mk.comet, status: cx.cometCode ?? (c.refused > 0 ? "DEGRADED" : "OK"), ...c };
@@ -462,15 +559,13 @@ export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = com
     try {
       rpc = urls.length ? rpcFactory(urls, chainId) : null;
     } catch (e) {
-      return { ...base, rpc: null, refused: { status: codeOf(e, "RPC_PROVIDERS_INSUFFICIENT"), error: `KEEPER_COMPOUND_V3_RPC_URLS_${chainId}: the RPC client refused the configured URLs` } };
+      // R8 (#847 r2): a closed code and numbers only (the URLs and the client's text stay in the process)
+      return { ...base, rpc: null, refused: { status: codeOf(e, "RPC_PROVIDERS_INSUFFICIENT"), context: { required: 2, urls: urls.length } } };
     }
     // R2: >= 2 DISTINCT provider identities (rpcProviderKey), not merely two client objects
     if (!rpc || !Array.isArray(rpc.providers) || distinctIdentities(rpc.providers) < 2) {
       const n = Array.isArray(rpc?.providers) ? distinctIdentities(rpc.providers) : 0;
-      return {
-        ...base, rpc: null,
-        refused: { status: "RPC_PROVIDERS_INSUFFICIENT", error: `KEEPER_COMPOUND_V3_RPC_URLS_${chainId} (or KEEPER_AAVE_V3_RPC_URLS_${chainId}) must name >= 2 distinct providers (${n} configured)` },
-      };
+      return { ...base, rpc: null, refused: { status: "RPC_PROVIDERS_INSUFFICIENT", context: { required: 2, distinct: n } } };
     }
     return { ...base, rpc, refused: null };
   });
@@ -523,12 +618,168 @@ export async function anchorsOnPinnedChain(quorum, anchors) {
   return gone;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// R8 (#847 r2, Codex blocker 5): ONE builder for every status record of this scanner. A status record holds closed-list
+// codes and numbers only: its `status` is a SCAN_STATUS_CODES member (anything else SCAN_ERROR), its `context` (the old
+// prose `error`) a closed set of numeric / market-name fields; no sentence, URL, env name or provider text ever.
+// ---------------------------------------------------------------------------------------------------------------------
+/** The verified Comets' market names (a closed list: the deployment table's keys). */
+export const MARKET_NAMES = Object.freeze(new Set(Object.values(COMPOUND_V3_DEPLOYMENTS).flatMap((d) => Object.keys(d.markets))));
+const CONTEXT_NUMBERS = new Set(["required", "distinct", "urls", "cursor", "pin", "anchorBlock"]);
+const CONTEXT_NAMES = new Set(["market"]);
+const CONTEXT_NAME_LISTS = new Set(["unpersisted"]);
+function closedContext(ctx) {
+  if (ctx === null || ctx === undefined || typeof ctx !== "object") return null;
+  const out = {};
+  for (const [k, v] of Object.entries(ctx)) {
+    if (CONTEXT_NUMBERS.has(k) && ((typeof v === "number" && Number.isSafeInteger(v)) || typeof v === "bigint")) out[k] = v;
+    else if (CONTEXT_NAMES.has(k) && typeof v === "string" && MARKET_NAMES.has(v)) out[k] = v;
+    else if (CONTEXT_NAME_LISTS.has(k) && Array.isArray(v)) out[k] = v.filter((x) => typeof x === "string" && MARKET_NAMES.has(x));
+  }
+  return out;
+}
+/** One chain's record: `status` from the closed list, `context` closed fields only, the rest the scan's own numbers. */
+export function compoundV3ChainStatus({ chainId, status, context = null, candidates = [], index = null, indexRunning = false, scan = null }) {
+  return {
+    chainId, status: SCAN_STATUS_CODES.has(status) ? status : "SCAN_ERROR", context: closedContext(context),
+    candidates, index, indexRunning, ...(scan ?? {}),
+  };
+}
+/** The scanner's whole status document (the runner's `compoundV3Discovery`), `status` only when the source itself failed. */
+export function compoundV3StatusDoc({ chains = [], status = null } = {}) {
+  return {
+    schema: COMPOUND_V3_SCAN_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
+    ...(status === null ? {} : { status: SCAN_STATUS_CODES.has(status) ? status : "SCAN_ERROR" }), chains,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// R7 coverage (#847 r2, Codex blocker 2)
+// ---------------------------------------------------------------------------------------------------------------------
 /**
- * The runner's per-cycle source: ({ nowMs }) -> { schema, liveBroadcastCapable: false, chains: [...] }. Never throws
- * (R8: one chain's trouble is that chain's closed-list code and no candidates; anything unexpected is SCAN_ERROR);
- * chains run in parallel.
+ * One Comet's log coverage at the pin: "COMPLETE" only when its durable index covers [configured start, pin]:
+ *   - the index was built from a start at or before the configured one (the shared indexer persists the start block it
+ *     built from; a later stored start, e.g. a start moved earlier on restart, leaves [configured, stored) unread);
+ *   - its last committed run reached that run's own pin (cursor = anchor block: the anchor is the pin each committed
+ *     range was confirmed on, so a cursor below it is a backfill cut short by its chunk budget or interrupted);
+ *   - the cursor is within ordinary polling lag of this pin (maxLagBlocks: two index intervals of blocks).
+ * Anything else, or no index yet, is "BACKFILL" (BACKFILL_IN_PROGRESS, coverage.complete false).
  */
-export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now() } = {}) {
+export function cometCoverage({ entry, configuredStart, pin, maxLagBlocks }) {
+  if (!entry || entry.cursor === null || entry.startBlock === null) return "BACKFILL";
+  if (entry.startBlock > configuredStart) return "BACKFILL";
+  if (entry.anchor === null || entry.cursor < entry.anchor.block) return "BACKFILL";
+  if (pin - entry.cursor > maxLagBlocks) return "BACKFILL";
+  return "COMPLETE";
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// #847 r2 (Codex blocker 4): index files load OFF the main thread (or, when small, in one bounded turn), and a
+// validated copy is kept across cycles keyed by the file's identity, so a steady-state cycle never re-parses.
+// ---------------------------------------------------------------------------------------------------------------------
+/** At or below this size a file is loaded in the scan's own turn (~1 ms of parse); above it, in a worker thread. */
+export const INDEX_INLINE_MAX_BYTES = 256 * 1024;
+const DECODE_SLICE = 20_000;
+const EMPTY_ENTRY = Object.freeze({ startBlock: null, cursor: null, anchor: null, reconciling: false, borrowers: Object.freeze([]) });
+const INDEX_LOAD_CODES = new Set(["INDEX_CORRUPT", "INDEX_UNREADABLE", "INDEX_SYMLINK_REFUSED", "INDEX_CHAIN_MISMATCH", "INDEX_MORPHO_MISMATCH"]);
+const indexFail = (code) => new SafetyError(INDEX_LOAD_CODES.has(code) ? code : "INDEX_ERROR", "a Comet index file could not be loaded");
+
+/** The file's identity (device, inode, size, change and modify times) or "ENOENT"; any other stat failure refuses. */
+async function fileIdentity(file) {
+  try {
+    const st = await fs.promises.lstat(file, { bigint: true });
+    return { id: `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.isSymbolicLink() ? "l" : "f"}`, size: st.size };
+  } catch (e) {
+    if (e?.code === "ENOENT") return { id: "ENOENT", size: 0n };
+    throw indexFail("INDEX_UNREADABLE");
+  }
+}
+function loadInWorker(file, chainId, comet) {
+  return new Promise((resolve, reject) => {
+    let w;
+    try {
+      w = new Worker(new URL("./compound_v3_index_worker.mjs", import.meta.url), { workerData: { tag: WORKER_TAG, file, chainId, comet, marketId: ALL_ACCOUNTS_MARKET } });
+    } catch {
+      reject(indexFail("INDEX_ERROR"));
+      return;
+    }
+    let settled = false;
+    const finish = (fn) => {
+      if (settled) return;
+      settled = true;
+      w.terminate().catch(() => {});
+      fn();
+    };
+    w.once("message", (m) => finish(() => (m?.ok === true && m.entry && typeof m.entry === "object" ? resolve(m.entry) : reject(indexFail(m?.code)))));
+    w.once("error", () => finish(() => reject(indexFail("INDEX_ERROR"))));
+    w.once("exit", () => finish(() => reject(indexFail("INDEX_ERROR"))));
+  });
+}
+/** A worker / inline entry -> the scan's entry (BigInt blocks, borrower list), the list built in yielding slices. */
+async function decodeEntry(raw) {
+  const words = typeof raw?.words === "string" && raw.words.length % 40 === 0 ? raw.words : null;
+  if (words === null) throw indexFail("INDEX_CORRUPT");
+  const n = words.length / 40;
+  const borrowers = new Array(n);
+  for (let i = 0; i < n; i++) {
+    borrowers[i] = `0x${words.slice(i * 40, i * 40 + 40)}`;
+    if ((i + 1) % DECODE_SLICE === 0) await nextTurn();
+  }
+  const big = (v) => (v === null ? null : BigInt(v));
+  return Object.freeze({
+    startBlock: big(raw.startBlock), cursor: big(raw.cursor),
+    anchor: raw.anchorBlock === null ? null : Object.freeze({ block: BigInt(raw.anchorBlock), hash: raw.anchorHash }),
+    reconciling: raw.reconciling === true, borrowers: Object.freeze(borrowers),
+  });
+}
+/**
+ * The index loader of one source: (file, chainId, comet) -> entry. A file whose identity is unchanged since its last
+ * validated load is not read again; the identity is taken before and after a load and the copy is kept only when both
+ * match (a file replaced mid-load is read again next cycle). Errors are never cached.
+ */
+export function createCometIndexLoader({ inlineMaxBytes = INDEX_INLINE_MAX_BYTES } = {}) {
+  const cache = new Map(); // resolved file -> { id, entry }
+  const stats = { loads: 0, workerLoads: 0, hits: 0 };
+  const load = async (file, chainId, comet) => {
+    const key = path.resolve(file);
+    const before = await fileIdentity(key);
+    if (before.id === "ENOENT") {
+      cache.delete(key);
+      return EMPTY_ENTRY;
+    }
+    const hit = cache.get(key);
+    if (hit && hit.id === before.id) {
+      stats.hits += 1;
+      return hit.entry;
+    }
+    stats.loads += 1;
+    let raw;
+    if (before.size <= BigInt(inlineMaxBytes)) {
+      try {
+        raw = cometIndexEntry(loadBorrowerIndex(key, { chainId, morpho: comet }), ALL_ACCOUNTS_MARKET);
+      } catch (e) {
+        throw indexFail(e?.code);
+      }
+    } else {
+      stats.workerLoads += 1;
+      raw = await loadInWorker(key, chainId, comet);
+    }
+    const entry = await decodeEntry(raw);
+    const after = await fileIdentity(key);
+    if (after.id === before.id) cache.set(key, { id: before.id, entry });
+    else cache.delete(key);
+    return entry;
+  };
+  load.stats = stats;
+  return load;
+}
+
+/**
+ * The runner's per-cycle source: ({ nowMs }) -> compoundV3StatusDoc. Never throws (R8: one chain's trouble is that
+ * chain's closed-list code and no candidates; anything unexpected is SCAN_ERROR); chains run in parallel. Every record
+ * comes from compoundV3ChainStatus.
+ */
+export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now(), loadIndex = createCometIndexLoader() } = {}) {
   // r3 (#830 r3's fix, per Comet): no reorg state in memory (each Comet's anchor and reconciling flag live in its index
   // file); `reconcileNext` only queues a reconciling run for evidence seen while another run was in flight (r4: that
   // evidence is already on disk)
@@ -545,6 +796,9 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
     // R2: the index's pinned batches (its zero-debt prune) are strict too: one provider's error answer refuses them
     const callMany = (items, o = {}) => q.callMany(items, { mismatchCode: "SCAN_STATE_MISMATCH", ...o, strictAnswers: true });
     s.running = (async () => {
+      // #847 r2: the run's work (the shared indexer loads and saves the index file synchronously) begins on a later
+      // turn, never inside the scan's own turn; `running` is set now, so no second run starts meanwhile
+      await nextTurn();
       const last = {};
       for (const mk of c.markets) { // one Comet after another: a chain's index never holds more than one log range in flight
         try {
@@ -575,37 +829,37 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
     });
   };
   /**
-   * R7 coverage: a Comet's log coverage is complete through the pin only when its durable cursor (every agreed range
-   * from its start block on, contiguous) is within two index intervals of the pin (the background cadence): a backfill
-   * cut short by its chunk budget, or no index yet, is incomplete (BACKFILL_IN_PROGRESS); this process's last index run
-   * of that Comet having failed is a failure (DEGRADED).
+   * R7 coverage over the chain's Comets (cometCoverage per Comet) plus this process's last index run of each: a run
+   * that failed is a failure (DEGRADED), never coverage.
    */
   const coverageOf = (c, s, stored, head) => {
     const maxLagBlocks = BigInt(Math.max(1, Math.ceil((2 * cfg.indexEveryMs) / Number(c.blockTimeMs))));
     const incompleteComets = [];
     const failedComets = [];
-    for (const { mk, cursor } of stored) {
-      const run = s.last?.[mk.name] ?? null;
-      if (run && run.status !== "OK") failedComets.push(mk.name);
-      else if (cursor === null || head - cursor > maxLagBlocks) incompleteComets.push(mk.name);
+    for (const x of stored) {
+      const run = s.last?.[x.mk.name] ?? null;
+      if (run && run.status !== "OK") failedComets.push(x.mk.name);
+      if (cometCoverage({ entry: x, configuredStart: x.mk.startBlock, pin: head, maxLagBlocks }) !== "COMPLETE") incompleteComets.push(x.mk.name);
     }
     return { complete: incompleteComets.length === 0 && failedComets.length === 0, incompleteComets, failedComets, maxLagBlocks };
   };
   const scanChain = async (c, nowMs) => {
     const s = c.refused ? null : st.get(c.chainId);
-    const out = { chainId: c.chainId, status: "OK", error: null, candidates: [], index: s?.last ?? null, indexRunning: s ? s.running !== null : false };
-    if (c.refused) return { ...out, ...c.refused }; // r2: this chain alone, no I/O
+    const rec = (status, context = null, scan = null) => compoundV3ChainStatus({
+      chainId: c.chainId, status, context, candidates: scan?.candidates ?? [], index: s?.last ?? null, indexRunning: s ? s.running !== null : false, scan,
+    });
+    if (c.refused) return rec(c.refused.status, c.refused.context); // r2: this chain alone, no I/O
     const borrowers = new Map();
-    const stored = []; // [{ mk, cursor, anchor, reconciling }]: each Comet's durable cursor and r3 anchor / flag
-    try {
-      for (const mk of c.markets) {
-        const index = loadBorrowerIndex(mk.file, { chainId: c.chainId, morpho: mk.comet });
-        borrowers.set(mk.comet, borrowersForMarket(index, ALL_ACCOUNTS_MARKET));
-        const m = index.markets.get(ALL_ACCOUNTS_MARKET) ?? null;
-        stored.push({ mk, cursor: m?.lastIndexedBlock ?? null, anchor: m?.anchor ?? null, reconciling: m?.reconciling === true });
+    const stored = []; // [{ mk, startBlock, cursor, anchor, reconciling }]: each Comet's durable start, cursor and r3 anchor / flag
+    for (const mk of c.markets) {
+      let entry;
+      try {
+        entry = await loadIndex(mk.file, c.chainId, mk.comet);
+      } catch (e) {
+        return rec(codeOf(e, "INDEX_ERROR"), { market: mk.name });
       }
-    } catch (e) {
-      return { ...out, status: codeOf(e, "INDEX_ERROR"), error: "a Comet index file could not be loaded" };
+      borrowers.set(mk.comet, entry.borrowers);
+      stored.push({ mk, startBlock: entry.startBlock, cursor: entry.cursor, anchor: entry.anchor, reconciling: entry.reconciling });
     }
     try {
       const t0 = clock();
@@ -618,31 +872,31 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
       // every Comet's file, synchronously, before this scan returns (an in-flight pass would only queue the
       // reconciling one, and a restart would lose the queue); RECONCILING_INDEX passes persist = false (already on
       // disk, and re-recording it would void the pass under way)
-      const refuse = (status, error, persist = true) => {
-        const failed = [];
+      const refuse = (status, context, persist = true) => {
+        const unpersisted = [];
         if (persist) {
           for (const { mk } of stored) {
             try {
               markReorgEvidence(mk.file, { chainId: c.chainId, morpho: mk.comet, marketId: ALL_ACCOUNTS_MARKET });
             } catch {
-              failed.push(mk.name);
+              unpersisted.push(mk.name);
             }
           }
         }
         kickIndex(c, q, nowMs, true, true);
-        return { ...out, ...pinned, status, error: failed.length ? `${error}; evidence not persisted (${failed.join(", ")})` : error };
+        return rec(status, { ...context, pin: q.head.number, ...(unpersisted.length ? { unpersisted } : {}) }, pinned);
       };
       const head = q.head.number;
       const ahead = stored.find((x) => x.cursor !== null && head < x.cursor);
-      if (ahead) return refuse("INDEX_AHEAD_OF_HEAD", `the agreed pin ${head} is below the ${ahead.mk.name} Comet's index cursor ${ahead.cursor}`);
+      if (ahead) return refuse("INDEX_AHEAD_OF_HEAD", { market: ahead.mk.name, cursor: ahead.cursor });
       const pending = stored.find((x) => x.reconciling);
-      if (pending) return refuse("RECONCILING_INDEX", `reorg evidence at the ${pending.mk.name} Comet's index cursor ${pending.cursor}: no candidates until an agreed re-read lands`, false);
+      if (pending) return refuse("RECONCILING_INDEX", { market: pending.mk.name, cursor: pending.cursor }, false);
       const loose = stored.find((x) => x.cursor !== null && x.anchor === null);
-      if (loose) return refuse("CURSOR_UNANCHORED", `the ${loose.mk.name} Comet's index cursor ${loose.cursor} has no anchor hash: its ancestry is unproven`);
+      if (loose) return refuse("CURSOR_UNANCHORED", { market: loose.mk.name, cursor: loose.cursor });
       const forked = stored.find((x) => x.anchor && head === x.anchor.block && q.head.hash !== x.anchor.hash);
-      if (forked) return refuse("REORG_BELOW_CURSOR", `block ${forked.anchor.block} changed hash under the ${forked.mk.name} Comet's index anchor`);
+      if (forked) return refuse("REORG_BELOW_CURSOR", { market: forked.mk.name, anchorBlock: forked.anchor.block });
       const behind = stored.find((x) => x.anchor && head < x.anchor.block);
-      if (behind) return refuse("REORG_BELOW_CURSOR", `the agreed pin ${head} is below the ${behind.mk.name} Comet's index anchor ${behind.anchor.block}`);
+      if (behind) return refuse("REORG_BELOW_CURSOR", { market: behind.mk.name, anchorBlock: behind.anchor.block });
       // the anchors behind the pin, one ancestry read per distinct { block, hash } (Comets indexed together share one)
       const past = [...new Map(stored.filter((x) => x.anchor && head > x.anchor.block).map(({ anchor: k }) => [`${k.block}:${k.hash}`, k])).values()];
       const [hs, oc] = await Promise.allSettled([
@@ -651,27 +905,27 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
       ]);
       if (oc.status === "rejected") throw oc.reason; // CURSOR_UNCONFIRMED / CURSOR_ANSWER_MISMATCH: ancestry unproven, no run on this pin
       const gone = oc.value[0];
-      if (gone) return refuse("REORG_BELOW_CURSOR", `block ${gone.block} is not an index anchor's block on the scan providers' chain`);
+      if (gone) return refuse("REORG_BELOW_CURSOR", { anchorBlock: gone.block });
       kickIndex(c, q, nowMs); // r4: an ordinary run only on a pin whose ancestry holds every anchor (whatever the health batch did)
       if (hs.status === "rejected") throw hs.reason;
       const h = hs.value;
-      // R7: OK only for a complete, wholly readable scan with complete log coverage through the pin
+      // R7 (#847 r2): incomplete coverage first (BACKFILL_IN_PROGRESS: never presented as complete), then any refused
+      // account, Comet not OK or failed index run (DEGRADED), else OK
       const coverage = coverageOf(c, s, stored, head);
       const degraded = h.refused > 0 || h.markets.some((x) => x.status !== "OK") || coverage.failedComets.length > 0;
-      const status = degraded ? "DEGRADED" : coverage.complete ? "OK" : "BACKFILL_IN_PROGRESS";
-      return { ...out, ...h, status, coverage, providers: q.providers, timing: { headMs: t1 - t0, healthMs: clock() - t1, healthRounds: 1 + h.collateralRounds } };
+      const status = coverage.incompleteComets.length > 0 ? "BACKFILL_IN_PROGRESS" : degraded ? "DEGRADED" : "OK";
+      return rec(status, null, { ...h, coverage, providers: q.providers, timing: { headMs: t1 - t0, healthMs: clock() - t1, healthRounds: 1 + h.collateralRounds } });
     } catch (e) {
-      return { ...out, status: codeOf(e, "SCAN_ERROR"), error: null };
+      return rec(codeOf(e, "SCAN_ERROR"));
     }
   };
   const source = async ({ nowMs }) => {
     try {
-      return {
-        schema: COMPOUND_V3_SCAN_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
-        chains: await Promise.all(cfg.chains.map((c) => scanChain(c, nowMs).catch(() => ({ chainId: c.chainId, status: "SCAN_ERROR", error: null, candidates: [] })))),
-      };
+      return compoundV3StatusDoc({
+        chains: await Promise.all(cfg.chains.map((c) => scanChain(c, nowMs).catch(() => compoundV3ChainStatus({ chainId: c.chainId, status: "SCAN_ERROR" })))),
+      });
     } catch {
-      return { schema: COMPOUND_V3_SCAN_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, status: "SCAN_ERROR", chains: [] };
+      return compoundV3StatusDoc({ status: "SCAN_ERROR" });
     }
   };
   source.indexing = async () => { // tests / shutdown: wait for the index (and any reconciling run queued behind it)
