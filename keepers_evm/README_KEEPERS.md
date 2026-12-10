@@ -410,6 +410,21 @@ its own attestation (`callManyAttested`); a provider's chunked batch is judged f
 (`classifyChunkedBatch`). Threshold: minimum > 0; offered when net >= minimum (`oevOfferRefusal`, singles and batches,
 cost-cap refusals never offered). A pinned read that contradicts the cached catalog reloads it at that pin.
 
+## OEV P3: bid optimizer, result reconciler, shade proposal (Lane B, library only)
+
+`oev_bid_optimizer.mjs` (pure): bid = min(monotone bucket shade of net, per-tx cap, daily cap left, net - minNet); caps are
+owner-set and default 0 (`BID_CAP_ZERO`); an uncertain net never bids, and a bid is derived only from one of an OK
+evaluation's own options whose report digest and pin are present and whose bundle window is still open at the caller's
+head (`REPORT_UNCONFIRMED` / `REPORT_STALE`); it names `calldataKeccak`, `reportKeccak` and `pinHash`. `oev_result_reconciler.mjs` (read-only, >= 2
+providers): WON / LOST (winner, priority fee + coinbase transfer) / NOT_LANDED / UNKNOWN, and a bounded rolling table of
+winning-bid shares. `oev_shade_calibration.mjs --eth-usd <price>` prints a shade-table proposal for the owner; nothing applies it.
+Round 2 rules: each provider's step replies are all settled and decided by `classifyProviderReplies` (an error or malformed
+reply = an answer that disagrees; only no-answers = absent); only identified views make the 2-provider quorum but every
+answer vetoes; `evidenceViolation` checks logs against the request and receipts against their logs (`answerErrors` lists
+its closed codes); an unusable trace leaves `winningBidWei` null; a WON result carries `rivalAlsoLanded`; block heights are
+bigints >= 0 with pin <= head (`BLOCK_HEIGHT_INVALID`); the rolling table is bounded on every row and never throws on table
+input; USD samples are exact decimals and the proposal returns a closed-list refusal instead of throwing.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
