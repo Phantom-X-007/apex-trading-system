@@ -525,3 +525,29 @@ no solver-operation builder and no submit call (a test scans the source for them
   request's (`RESULT_MISMATCH` otherwise).
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.
+
+## OEV P7 — Atlas SolverOperation builder and signer (Lane B, disarmed)
+
+`atlas_solver_op.mjs` turns a P6 auction, an evaluated V3 plan and a bid into an Atlas v1.6.4 `SolverOperation` and its
+EIP-712 digest (domain `AtlasVerification` / `1.6.4` / chainId / pinned AtlasVerification). It does no network I/O and
+nothing calls it yet (submission is P9).
+
+- **Rules (named refusals, `SOLVER_OP_REFUSAL`):** `to` = pinned Atlas, `value` = 0, `gas` ≤ the DAppControl solver gas
+  limit (6,000,000; a lower on-chain read binds), `maxFeePerGas` equal to the user op's, `deadline` ≤ the auction's, plan
+  calldata one of the four ApexOevSolver V3 selectors, addresses one-case or valid EIP-55 (`BAD_CHECKSUM`).
+- **SolverAuth (merged ApexOevSolver, #843 round 2):** `data = abi.encode(execData, minNetProfit, maxBid, validUntil, sig)`,
+  `sig` an EIP-712 `SolverAuth(executionEnvironment, bidToken, maxBid, execData, minNetProfit, validUntil)` under
+  `("ApexOevSolver", "1", chainId, solver)`. The builder signs `maxBid` = the bid (`BID_OVER_MAX` above the caller's cap) and
+  `validUntil` = now + 30 s, fresh per build, never beyond now + 120 s (`AUTH_EXPIRED` / `AUTH_TTL_TOO_LONG`; both bounds
+  re-checked against the signing clock). The issuer records a value only when it is inside the bound, so a refused burst
+  cannot push its own window out. Building leaves the auth signature empty; signing fills it, then signs the final Atlas op.
+- **Signing:** `KEEPER_ATLAS_SIGN_ARMED=1` and `KEEPER_LIVE_ARMED=1` (both ship 0), with the dedicated
+  `KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE`, which signs both the SolverAuth and the op; the funds, reputation and shared keys
+  are refused. `signSolverOperation` signs only with the opaque handle `loadAtlasSolverSigner` returns
+  (`ATLAS_SIGNER_UNVERIFIED` otherwise, `ATLAS_KEY_REUSED` when the signer is a configured sibling key) and re-proves key
+  separation against its own env. It re-validates every rule on the bytes it signs (pins, gas, value, selector, bid token,
+  auth `maxBid` == bid, the caller's `maxBid` cap — required — and, when passed, a lower on-chain gas limit, `headBlock` and
+  the P6 auction), so a hand-made `built` with consistent digests cannot widen a bound. `buildAtlasResultQuery` is the P6
+  result query with a real EIP-55 check.
+- **Golden tests:** the op #843's Base fork test signs and real Atlas executes (digest == `getSolverPayload`), and ops from
+  #838's captured auctions (ethers 6 and live `getSolverPayload`).
