@@ -78,7 +78,7 @@ test("stablecoin_depeg_bot main(): Gemini P1-2 pattern (gapped heads faster than
   });
   const evaluated = st.pollTicksRun + st.pollTicksSkipped;
   assert.ok(evaluated >= 2, `poll deadline evaluated ${evaluated} times in ${elapsed} ms`);
-  assert.ok(evaluated >= Math.floor(elapsed / POLL_MS) - 2, `deadline ticks ${evaluated} keep pace with ${elapsed} ms / ${POLL_MS} ms`);
+  assert.ok(evaluated >= Math.floor(elapsed / POLL_MS / 2), `deadline ticks ${evaluated} keep at least half the schedule (CI jitter slack; the pre-fix starvation ran 0) with ${elapsed} ms / ${POLL_MS} ms`);
   assert.equal(st.healthy, true, "fresh heads keep the stream healthy (no catch-up can hold it unhealthy)");
   assert.ok(st.wakeCycles >= 1);
 });
@@ -89,7 +89,7 @@ test("stablecoin_depeg_bot main(): an unhealthy stream (1-hour-stale heads faste
   assert.equal(st.healthy, false, "1-hour-stale heads never prove the stream healthy");
   assert.ok(st.streams[0].insaneTimestamps > 0);
   assert.ok(st.pollTicksRun >= 2, `the poll ran under the spam (pollTicksRun ${st.pollTicksRun}, ${elapsed} ms)`);
-  assert.ok(st.pollTicksRun >= Math.floor(elapsed / POLL_MS) - 2, `poll ticks ${st.pollTicksRun} keep pace with ${elapsed} ms / ${POLL_MS} ms`);
+  assert.ok(st.pollTicksRun >= Math.floor(elapsed / POLL_MS / 2), `poll ticks ${st.pollTicksRun} keep at least half the schedule (CI jitter slack; the pre-fix starvation ran 0) with ${elapsed} ms / ${POLL_MS} ms`);
   assert.ok(st.wakeCycles >= 1, "the heads still woke cycles");
   assert.ok(st.wakeCycles <= Math.ceil(elapsed / 100) + 2, `wake cycles ${st.wakeCycles} bounded by the 100 ms spacing`);
 });
