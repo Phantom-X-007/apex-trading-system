@@ -474,8 +474,10 @@ function normalizeRunConfig(o) {
     throw new SafetyError("INVALID_INPUT", "quorum needs openScanQuorum's { providers, callMany, confirmPin, head }");
   }
   if (qo !== null && o.headBlock != null && blockBig("headBlock", o.headBlock) > qo.head) throw new SafetyError("INVALID_INPUT", "headBlock is past the quorum's pin");
+  if (o.retainMarkets != null && !Array.isArray(o.retainMarkets)) throw new SafetyError("INVALID_INPUT", "retainMarkets must be an array of market ids");
   return {
     quorum: qo,
+    retainMarkets: (o.retainMarkets ?? []).map((id, i) => reqBytes32(`retainMarkets[${i}]`, id)),
     file: o.file,
     chainId: reqInt("chainId", o.chainId, { min: 1 }),
     morpho: reqAddress("morpho", o.morpho),
@@ -660,6 +662,29 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
 }
 
 /**
+ * W69 r2: keep the stored index loadable. Configured markets are always kept (at most MAX_MARKETS of them); other stored
+ * markets fill the remaining MAX_MARKETS - configured slots in retainMarkets order (most valuable first), then by id
+ * ascending; the rest are dropped in memory before any chunk is read, so every later save holds <= MAX_MARKETS markets
+ * (parseIndexDoc's load limit). A dropped market rotating back in is rebuilt from its start block. Returns dropped ids.
+ */
+export function boundStoredMarkets(index, configuredIds, retainMarkets = []) {
+  const want = new Set(configuredIds);
+  const room = MAX_MARKETS - want.size;
+  const others = [...index.markets.keys()].filter((id) => !want.has(id));
+  if (others.length <= room) return [];
+  const rank = new Map();
+  retainMarkets.forEach((id, i) => rank.has(id) || rank.set(id, i));
+  others.sort((a, b) => {
+    const ra = rank.get(a) ?? Infinity;
+    const rb = rank.get(b) ?? Infinity;
+    return ra !== rb ? (ra < rb ? -1 : 1) : a < b ? -1 : a > b ? 1 : 0;
+  });
+  const drop = others.slice(room);
+  for (const id of drop) index.markets.delete(id);
+  return drop;
+}
+
+/**
  * One incremental pass over every configured market. Throws (writing nothing) on bad config, a wrong-chain RPC or an
  * unusable index file; per-market RPC trouble is reported in that market's status and never corrupts the file.
  */
@@ -672,6 +697,7 @@ export async function runBorrowerIndexer(opts = {}) {
   }
   const head = cfg.headBlock ?? cfg.quorum?.head ?? quantityToBig(await ro.call("eth_blockNumber", []), "blockNumber");
   const index = loadBorrowerIndex(cfg.file, { chainId: cfg.chainId, morpho: cfg.morpho });
+  const evictedMarkets = boundStoredMarkets(index, cfg.markets.map((m) => m.marketId), cfg.retainMarkets);
   // W69 armed: every log range read through the quorum's pinned providers, each behind the same read-only allowlist.
   // r2: each counts only as a witness of the pin's hash (confirmPin, once per run, in the same round as its first range)
   // r3: and, for every range, only once a fresh confirmPin asked after its logs landed resolves (before that range's
@@ -698,6 +724,7 @@ export async function runBorrowerIndexer(opts = {}) {
     liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
     rpcCalls: { ...ro.calls },
     markets,
+    evictedMarkets: evictedMarkets.length,
     index,
   };
 }
