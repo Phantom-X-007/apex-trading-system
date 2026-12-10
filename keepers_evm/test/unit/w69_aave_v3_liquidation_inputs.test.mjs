@@ -31,8 +31,8 @@ const HF = 970_000_000_000_000_000n;
 const REVERT = Symbol("revert");
 const SEND_METHODS = /send|sign|Bundle|PrivateTransaction/i;
 
-const cfgWord = ({ bonus, decimals, active = true, paused = false, lpf = 1_000n }) =>
-  8_000n | (8_250n << 16n) | (bonus << 32n) | (decimals << 48n) | ((active ? 1n : 0n) << 56n) | ((paused ? 1n : 0n) << 60n) | (lpf << 152n);
+const cfgWord = ({ bonus, decimals, active = true, paused = false, flash = true, frozen = false, lpf = 1_000n }) =>
+  8_000n | (8_250n << 16n) | (bonus << 32n) | (decimals << 48n) | ((active ? 1n : 0n) << 56n) | ((frozen ? 1n : 0n) << 57n) | ((paused ? 1n : 0n) << 60n) | ((flash ? 1n : 0n) << 63n) | (lpf << 152n);
 const ucfg = ({ coll = [], debt = [] }) => [...coll.map((id) => 1n << (2n * id + 1n)), ...debt.map((id) => 1n << (2n * id))].reduce((a, b) => a | b, 0n);
 const user = (config, eMode, coll, debt, totalDebtBase) => ({ config, eMode, coll, debt, row: [40_000n * E8, totalDebtBase, 0n, 8_250n, 8_000n, HF] });
 function chain() {
@@ -70,6 +70,7 @@ function answer(st, target, name, args) {
     case "grace": return [res(args[0]).grace];
     case "virtualBalance": return [res(args[0]).virtual];
     case "decimals": return [res(target).tokenDecimals];
+    case "totalSupply": return [st.reserves.find((r) => r.aToken === target).supply ?? 10n ** 30n];
     case "eModeConfig": return st.eModes.get(Number(args[0]))?.cfg ?? [0n, 0n, 0n];
     case "eModeBitmap": return [st.eModes.get(Number(args[0]))?.bitmap ?? 0n];
     case "userConfig": return [u?.config ?? 0n];
@@ -90,8 +91,9 @@ function node(st, { lie = null } = {}) {
     async call(method, params = []) {
       n.methods.push(method);
       if (method === "eth_chainId") return "0x1";
-      if (method === "eth_blockNumber") return toQuantity(HEAD);
-      if (method === "eth_getBlockByNumber") return { number: toQuantity(HEAD), hash: HASH, timestamp: toQuantity(NOW_S), baseFeePerGas: "0x7" };
+      const [head, hash, baseFee] = [st.head ?? HEAD, st.hash ?? HASH, st.baseFee ?? 7n];
+      if (method === "eth_blockNumber") return toQuantity(head);
+      if (method === "eth_getBlockByNumber") return { number: toQuantity(head), hash, timestamp: toQuantity(NOW_S), baseFeePerGas: toQuantity(baseFee) };
       if (method === "eth_getLogs") {
         return [...st.users.keys()].map((who, k) => ({ address: D1.pool, topics: [S.AAVE_V3_BORROW_TOPIC0, word(USDC), word(who), word(addr(0))], blockNumber: toQuantity(D1.startBlock + 10n + BigInt(k)), data: "0x" }))
           .filter((l) => BigInt(l.blockNumber) >= BigInt(params[0].fromBlock) && BigInt(l.blockNumber) <= BigInt(params[0].toBlock));
@@ -101,13 +103,13 @@ function node(st, { lie = null } = {}) {
       n.peak = Math.max(n.peak, ++n.inFlight);
       await new Promise((r) => setTimeout(r, 5));
       n.inFlight--;
-      if (params[1]?.blockHash !== HASH) throw new Error("header not found");
+      if (params[1]?.blockHash !== hash) throw new Error("header not found");
       if (n.refuseUser && params[0].data.toLowerCase().includes(n.refuseUser.slice(2))) throw new Error("header not found");
       const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
       return abiEncode(FN_AGGREGATE3.outTypes, [calls.map(([target, , cd]) => {
         const sel = cd.slice(0, 10).toLowerCase();
         const view = String(target).toLowerCase() === MULTICALL3_ADDRESS ? MC3_VIEWS.get(sel) : null;
-        if (view) return [true, abiEncode(["uint256"], [view === "getChainId()" ? 1n : view === "getBlockNumber()" ? HEAD : view === "getBasefee()" ? 7n : NOW_S])];
+        if (view) return [true, abiEncode(["uint256"], [view === "getChainId()" ? 1n : view === "getBlockNumber()" ? head : view === "getBasefee()" ? baseFee : NOW_S])];
         const [name, fn] = SEL.get(sel);
         const args = abiDecode(fn.inTypes, `0x${cd.slice(10)}`);
         let v = answer(st, String(target).toLowerCase(), name, args);
@@ -312,6 +314,109 @@ describe("W69 Aave v3 sizing: pinned 2-provider reads -> planner input -> status
     const o = aaveLiquidationOutcome(p, 14_000n * 10n ** 6n, 14_000n * 10n ** 6n); // capped by the 0.1 WBTC balance
     assert.equal(o.collateralToLiquidator + o.protocolFee, 10n ** 7n);
     assert.equal(o.debtToCover, ceilDiv(floorDiv(60_000n * E8 * 10n ** 7n * 10n ** 6n, E8 * 10n ** 8n) * 10_000n, 10_650n));
+  });
+});
+
+describe("W69 Aave v3 sizing round 2 (Codex REQUEST_CHANGES at bcf1568a): executable amounts, pinned values, flash source, rounding", () => {
+  const DUST = addr(0x1005); // $5,000 USDC debt; 1 WETH ($3,000, 10 % bonus) and 0.1 WBTC ($6,000, 8 % bonus); no protocol fee
+  const dustChain = () => {
+    const st = chain();
+    st.reserves[0].cfg = { bonus: 11_000n, decimals: 18n, lpf: 0n };
+    st.reserves[2].cfg = { bonus: 10_800n, decimals: 8n, lpf: 0n };
+    st.users.set(DUST, user(ucfg({ coll: [0n, 2n], debt: [1n] }), 0n, { [WETH]: 10n ** 18n, [WBTC]: 10n ** 7n }, { [USDC]: 5_000n * 10n ** 6n }, 5_000n * E8));
+    return st;
+  };
+  const pairP = (coll, price, unit, bonus) => ({
+    ruleset: AAVE_RULESET_V3_8, totalDebtBase: 5_000n * E8, hf: HF,
+    debt: { unit: 10n ** 6n, price: E8, userDebt: 5_000n * 10n ** 6n }, collateral: { unit, price, userBalance: coll, bonus, protocolFeeBps: 0n },
+  });
+  const grossAt = (p, x, cPrice, cUnit) => {
+    const o = aaveLiquidationOutcome(p, 2_500n * 10n ** 6n, x);
+    return floorDiv(o.collateralToLiquidator * cPrice, cUnit) - ceilDiv(o.debtToCover * E8, 10n ** 6n);
+  };
+
+  it("1. pairs rank on what v3.8 executes after the close-factor cap AND the dust rule: WBTC ($199.99 at the cap) beats WETH ($249.99 at the cap, but it leaves $250 of WETH and reverts; dust-safe it is $181.81)", async () => {
+    const pWeth = pairP(10n ** 18n, 3_000n * E8, 10n ** 18n, 11_000n);
+    const pWbtc = pairP(10n ** 7n, 60_000n * E8, 10n ** 8n, 10_800n);
+    const cap = 2_500n * 10n ** 6n;
+    assert.equal(aaveCloseFactor(pWeth).maxLiquidatableDebt, cap);
+    assert.equal(aaveLiquidationOutcome(pWeth, cap, cap).dustRevert, true, "WETH at the cap: MUST_NOT_LEAVE_DUST (LiquidationLogic.sol:299-325)");
+    assert.equal(aaveLiquidationOutcome(pWbtc, cap, cap).dustRevert, false);
+    assert.ok(grossAt(pWeth, cap, 3_000n * E8, 10n ** 18n) > grossAt(pWbtc, cap, 60_000n * E8, 10n ** 8n), "pre-dust ranking would pick WETH");
+    const st = dustChain();
+    const { by } = await size(st, [node(st), node(st)], [DUST]);
+    const r = by[DUST];
+    assert.equal(r.status, "SIZED", r.error);
+    assert.deepEqual([r.debtAsset, r.collateralAsset, r.liquidationBonusBps], [USDC, WBTC, 10_800n]);
+    assert.equal(r.pairBonusBase, grossAt(pWbtc, cap, 60_000n * E8, 10n ** 8n));
+    assert.equal(r.pairBonusBase, 19_999_940_000n); // $199.9994
+    assert.ok(r.plan.grossBonusBase > 18_181_818_109n, "the WBTC plan beats WETH's best dust-safe plan ($181.81818109)");
+  });
+
+  it("2. a warm catalog never supplies a sized value: decimals are re-read at the NEW pin; a provider split there refuses the chain, an agreed change is used", async () => {
+    let split = false;
+    const st = chain();
+    const nodes = [node(st), node(st, { lie: (n, t, _a, v) => (split && n === "decimals" && t === WBTC ? [18n] : v) })];
+    const sizer = I.createAaveV3Sizer();
+    const first = await size(st, nodes, [LIQ, EM, EM_OFF], sizer);
+    assert.equal(first.by[LIQ].status, "SIZED");
+    st.head = HEAD + 1n;
+    st.hash = `0x${"cd".repeat(32)}`;
+    split = true;
+    const second = await size(st, nodes, [LIQ, EM, EM_OFF], sizer);
+    assert.equal(second.timing.sizingRounds, 1, "warm catalog: the decimals ride in the one sizing round");
+    for (const w of [LIQ, EM, EM_OFF]) assert.equal(second.by[w].status, "SIZING_STATE_MISMATCH", w);
+    split = false;
+    st.reserves[2].tokenDecimals = 18n; // both providers agree on the new value: this round's value is used, not the cache's 8
+    const third = await size(st, nodes, [LIQ, EM, EM_OFF], sizer);
+    assert.deepEqual([third.by[LIQ].status, third.by[EM_OFF].status, third.by[EM].status], ["RESERVE_DECIMALS_MISMATCH", "RESERVE_DECIMALS_MISMATCH", "SIZED"]);
+  });
+
+  it("3. the Pool flash source is read from the pinned configuration word: bit 63 off, or no capacity, is refused by name; aToken totalSupply caps the borrow; frozen blocks nothing", async () => {
+    let st = chain();
+    st.reserves[1].cfg.flash = false; // USDC: every candidate's only debt
+    let { by } = await size(st, [node(st), node(st)]);
+    for (const w of [LIQ, EM, EM_OFF]) assert.equal(by[w].status, "FLASHLOAN_DISABLED", w);
+    st = chain();
+    st.reserves[1].virtual = 0n;
+    ({ by } = await size(st, [node(st), node(st)]));
+    assert.equal(by[LIQ].status, "FLASHLOAN_NO_CAPACITY");
+    st = chain();
+    st.reserves[1].supply = 5_000n * 10n ** 6n; // ValidationLogic.sol:236 totalSupply() >= amount
+    ({ by } = await size(st, [node(st), node(st)]));
+    assert.equal(by[LIQ].status, "SIZED", by[LIQ].error);
+    // reach = 5,000 USDC: WBTC's dust-safe size there (~$4,694.84, leaving $1,000 of WBTC) still beats WETH's 5 %
+    assert.equal(by[LIQ].collateralAsset, WBTC);
+    assert.ok(by[LIQ].plan.borrowAmount <= 5_000n * 10n ** 6n && by[LIQ].plan.borrowAmount > 4_690n * 10n ** 6n, String(by[LIQ].plan.borrowAmount));
+    st = chain();
+    st.reserves[0].cfg.frozen = true;
+    st.reserves[1].cfg.frozen = true;
+    ({ by } = await size(st, [node(st), node(st)]));
+    assert.deepEqual([by[LIQ].status, by[LIQ].collateralAsset, by[LIQ].plan.lender], ["SIZED", WETH, "AAVE_V3"]);
+    assert.equal(I.decodeReserveConfiguration(1n << 63n).flashLoanEnabled, true);
+    assert.equal(I.decodeReserveConfiguration((1n << 63n) - 1n).flashLoanEnabled, false);
+  });
+
+  it("4. gas rounds UP once over the exact WETH/debt ratio (3000.00000050 $/ETH, 1e6 gas at 1 gwei -> 3,000,001 USDC units, not 3,000,000)", async () => {
+    const st = chain();
+    st.reserves[0].price = 300_000_000_050n;
+    st.baseFee = 10n ** 9n;
+    const { by } = await size(st, [node(st), node(st)]);
+    for (const w of [LIQ, EM, EM_OFF]) {
+      assert.equal(by[w].status, "SIZED", by[w].error);
+      assert.equal(by[w].plan.gasCostDebt, ceilDiv(I.AAVE_V3_LIQUIDATION_GAS_UNITS * 10n ** 9n * 300_000_000_050n * 10n ** 6n, 10n ** 18n * E8));
+      assert.equal(by[w].plan.gasCostDebt, 3_000_001n, w);
+      assert.equal(by[w].plan.swapLeg.breakevenOut, by[w].plan.borrowAmount + by[w].plan.flashFee + 3_000_001n);
+    }
+    assert.deepEqual(I.aaveV3GasCostDebt({ wethPrice: 300_000_000_050n, debtPrice: E8, debtUnit: 10n ** 6n, gasUnits: 1_000_000n, gasPriceWei: 10n ** 9n }), { gasCostDebt: 3_000_001n, debtUnitsPerEth: 3_000_000_001n });
+  });
+
+  it("follow-up: a zero WETH price refuses every candidate as WETH_PRICE_ZERO, including WBTC/USDC borrowers that hold no WETH", async () => {
+    const st = chain();
+    st.reserves[0].price = 0n;
+    const { by } = await size(st, [node(st), node(st)]);
+    for (const w of [LIQ, EM, EM_OFF]) assert.equal(by[w].status, "WETH_PRICE_ZERO", w);
+    assert.throws(() => I.aaveV3GasCostDebt({ wethPrice: 0n, debtPrice: E8, debtUnit: 10n ** 6n, gasUnits: 1n, gasPriceWei: 1n }), /WETH_PRICE_ZERO/);
   });
 });
 

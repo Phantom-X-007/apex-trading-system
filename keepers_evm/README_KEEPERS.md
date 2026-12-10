@@ -261,13 +261,18 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   candidate, all in flight together; the first cycle also reads a reserve / eMode catalog in 2 rounds). It reads the
   wiring (`POOL_REVISION() == 12` = aave-v3-origin v3.8, PoolAddressesProvider `getPool` / `getPriceOracle` /
   `getPoolDataProvider` == the address-book values), every reserve's configuration bitmap (decoded exactly), grace
-  period and virtual balance, AaveOracle `BASE_CURRENCY_UNIT` (1e8) and `getAssetsPrices`, eMode bonus + collateral
-  bitmap, and each user's configuration bitmap, eMode and aToken / variable-debt balances. It picks the (debt,
-  collateral) pair with the largest oracle-valued bonus under the v3.8 close factor (50 % of the ACCOUNT's total debt
-  when HF > 0.95e18 and both reserve positions are >= $2,000) and runs `sizeEvmFlashloanLiquidation` with the exact
-  `AAVE_V3_8` ruleset, the Pool's own flash loan (capacity = virtual balance, fee = `FLASHLOAN_PREMIUM_TOTAL`) and an
-  ORACLE_MARK valuation: `candidate.sizing.plan.swapLeg.breakevenOut` is what a real swap must return. A shared-read
-  failure or disagreement refuses every candidate of that chain with its code; a candidate's own refuses only it.
+  period, virtual balance, aToken `totalSupply()` and underlying `decimals()`, AaveOracle `BASE_CURRENCY_UNIT` (1e8)
+  and `getAssetsPrices`, eMode bonus + collateral bitmap, and each user's configuration bitmap, eMode and aToken /
+  variable-debt balances. No sized value comes from the catalog cache (round 2): each cached field is re-read in the
+  pinned round and compared (`AAVE_CATALOG_CHANGED`) or used from that round. It picks the (debt, collateral) pair
+  with the largest oracle-valued bonus minus flash fee at the amount v3.8 would actually execute (close factor: 50 %
+  of the ACCOUNT's total debt when HF > 0.95e18 and both reserve positions are >= $2,000; then MUST_NOT_LEAVE_DUST;
+  within the flash capacity) and runs `sizeEvmFlashloanLiquidation` with the exact `AAVE_V3_8` ruleset, the Pool's own
+  flash loan (FLASHLOAN_ENABLED bit 63, active, not paused; capacity = min(virtual balance, aToken totalSupply); fee =
+  `FLASHLOAN_PREMIUM_TOTAL`) and an ORACLE_MARK valuation: `candidate.sizing.plan.swapLeg.breakevenOut` is what a real
+  swap must return. Costs round up and proceeds down (gas once over the exact WETH / debt price ratio). A shared-read
+  failure or disagreement refuses every candidate of that chain with its code (`WETH_PRICE_ZERO` included); a
+  candidate's own refuses only it (`FLASHLOAN_DISABLED`, `FLASHLOAN_NO_CAPACITY`, `MUST_NOT_LEAVE_DUST`, ...).
   Next PR: swap pools and an Aave liquidation livePlan.
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
