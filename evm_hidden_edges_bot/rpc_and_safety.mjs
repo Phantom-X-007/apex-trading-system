@@ -672,7 +672,7 @@ export function isLogRangeLimitError(err) {
   if (err.code === "RPC_RESPONSE_TOO_LARGE" || err.code === "RPC_LOG_PAGES_EXCEEDED" || err.httpStatus === 413) return true;
   const answer = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport) ? err : err.rpcError;
   if (answer) {
-    const msg = String(answer.message ?? "");
+    const msg = providerText(answer.message);
     if (BEYOND_HEAD_RE.test(msg) || ARCHIVE_RE.test(msg)) return false;
     return Number(answer.code) === -32005 || LOG_RANGE_LIMIT_RE.test(msg) || (Number(answer.code) === -32602 && /^invalid params\.?$/i.test(msg.trim()));
   }
@@ -787,17 +787,35 @@ export const RATE_LIMIT_RPC_SHAPES = Object.freeze([
 ]);
 export const NO_ANSWER_RPC_SHAPES = Object.freeze(["RATE_LIMIT", "ARCHIVE", "LOG_RANGE"]);
 const EXECUTION_WORDING_RE = /revert|execution|invalid opcode|out of gas|gas required|insufficient funds|nonce/i;
+/**
+ * #842 r7: the text of a provider-supplied JSON value, for wording checks and log lines. It never throws: a JSON object
+ * can carry members named "toString" / "valueOf" that are not functions, and String() of such an object is a TypeError
+ * (Codex r6: a well-formed HTTP 500 error with object-valued diagnostics became a NETWORK failure through that throw).
+ * A string is itself, null / undefined is "", anything else is String(v) when that works and "" when it does not.
+ */
+export function providerText(v) {
+  if (typeof v === "string") return v;
+  if (v === null || v === undefined) return "";
+  try {
+    return String(v);
+  } catch {
+    return "";
+  }
+}
 function cleanProviderError(er) {
   if (!er || typeof er !== "object" || typeof er.code !== "number" || er.code === 3) return false;
+  // data first: an error that carries any data is never a closed-list refusal, whatever its diagnostics say
+  if (![er.data, er.data?.data, er.data?.originalError?.data, er.error?.data].every((d) => d === undefined || d === null)) return false;
   for (const x of [er, er.data, er.data?.originalError, er.error]) {
-    if (x && typeof x === "object" && (x.code === 3 || EXECUTION_WORDING_RE.test(String(x.message ?? "")))) return false;
+    // wording is matched on string fields only
+    if (x && typeof x === "object" && (x.code === 3 || (typeof x.message === "string" && EXECUTION_WORDING_RE.test(x.message)))) return false;
   }
-  return [er.data, er.data?.data, er.data?.originalError?.data, er.error?.data].every((d) => d === undefined || d === null);
+  return true;
 }
 /** The closed-list shape (NO_ANSWER_RPC_SHAPES) of JSON-RPC error `er` in a reply with HTTP `status` to `method`, else null. */
 export function noAnswerRpcShape(status, method, er) {
   if (!Number.isInteger(status) || (status >= 200 && status <= 299) || !cleanProviderError(er)) return null;
-  const msg = String(er.message ?? "");
+  const msg = providerText(er.message);
   if ((status === 429 || (status >= 500 && status <= 599)) && RATE_LIMIT_RPC_SHAPES.some((s) => s.code === er.code && s.re.test(msg))) return "RATE_LIMIT";
   if (method !== "eth_getLogs" || status < 400 || status > 499 || status === 429) return null;
   if (ARCHIVE_RE.test(msg)) return "ARCHIVE";
@@ -933,7 +951,7 @@ export function makeRpc(url, {
   let learned = null; // a smaller log page this endpoint proved it needs (kept only after such a page was answered)
   /** The typed no-answer of a non-2xx reply that carries no JSON-RPC answer for us (`er`: a closed-list error, kept whole). */
   function noAnswerOf(status, shape, er) {
-    const w = er != null ? ` (${shape === "ARCHIVE" ? "ARCHIVE_UNAVAILABLE " : ""}${er?.code} ${String(er?.message ?? "").slice(0, 200)})` : "";
+    const w = er != null ? ` (${shape === "ARCHIVE" ? "ARCHIVE_UNAVAILABLE " : ""}${er?.code} ${providerText(er?.message).slice(0, 200)})` : "";
     const msg = `RPC HTTP ${status ?? "?"} from ${redacted}${w}`;
     if (shape === "ARCHIVE") return new RpcNoAnswerError(msg, "ARCHIVE_UNAVAILABLE", { network: false, code: "ARCHIVE_UNAVAILABLE", httpStatus: status, rpcError: er, final: true });
     if (shape === "LOG_RANGE") return new RpcNoAnswerError(msg, "LOG_RANGE_LIMIT", { network: false, httpStatus: status, rpcError: er, final: true });
@@ -1021,7 +1039,7 @@ export function makeRpc(url, {
     if (v.kind === "RPC_ERROR") {
       const er = v.error;
       const obj = typeof er === "object" ? er : null;
-      throw new RpcAnswerError(String((obj ? obj.message : er) || "rpc error"), obj?.code, obj?.data, { rpcError: er, httpStatus });
+      throw new RpcAnswerError(providerText((obj ? obj.message : er) || "rpc error"), obj?.code, obj?.data, { rpcError: er, httpStatus });
     }
     return { result: v.result, bytes: v.bytes };
   }
@@ -1096,11 +1114,11 @@ export function isProviderAnswerError(error) {
   }
   for (const e of [error, error.data, error.data?.originalError, error.error]) {
     if (!e || typeof e !== "object") continue;
-    if (Number(e.code) === 3 || CALL_ERROR_WORDING_RE.test(String(e.message ?? ""))) return false;
+    if (Number(e.code) === 3 || CALL_ERROR_WORDING_RE.test(providerText(e.message))) return false;
   }
   const code = Number(error.code);
   if (code === -32005 || code === -32603 || code === -32002) return true;
-  return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(String(error.message ?? ""));
+  return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(providerText(error.message));
 }
 
 /**
@@ -1174,9 +1192,9 @@ function isPinHashRefusal(e) {
   const whole = !body && e instanceof RpcAnswerError && e.rpcError && typeof e.rpcError === "object" ? [e.rpcError] : [];
   for (const x of body ? [rpc, e] : [rpc, ...whole]) {
     for (const d of [x.data, x.data?.data, x.data?.originalError?.data, x.error?.data]) if (d !== undefined && d !== null) return false;
-    if (x.code === 3 || /revert/i.test(String(x.message ?? ""))) return false;
+    if (x.code === 3 || /revert/i.test(providerText(x.message))) return false;
   }
-  return NOT_CANONICAL_RE.test(String(rpc.message ?? ""));
+  return NOT_CANONICAL_RE.test(providerText(rpc.message));
 }
 /** The recorded form of an error-as-answer: its JSON-RPC code (or our error code), message (bounded) and data (whole). */
 function answerErrorOf(e) {
@@ -1185,7 +1203,7 @@ function answerErrorOf(e) {
   const rpc = src.transport === true && src.rpcError && typeof src.rpcError === "object" ? src.rpcError : src;
   const whole = src instanceof RpcAnswerError && src.rpcError && typeof src.rpcError === "object" ? src.rpcError : {}; // (r5: the whole error object)
   const data = [rpc.data, rpc.data?.data, rpc.data?.originalError?.data, rpc.error?.data, whole.error?.data].find((d) => typeof d === "string") ?? null;
-  return { code: rpc.code ?? null, message: String(rpc.message ?? "").slice(0, 120), data }; // (data whole: the simulation compares it byte for byte)
+  return { code: rpc.code ?? null, message: providerText(rpc.message).slice(0, 120), data }; // (data whole: the simulation compares it byte for byte)
 }
 
 // W68 round 6: where each state read takes its block parameter (eth_getLogs takes a filter and is never "pinned")
