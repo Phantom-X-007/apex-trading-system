@@ -671,3 +671,89 @@ describe("W69 Morpho Blue r3 P2: an unreadable borrower index never claims compl
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 4 (Codex REQUEST_CHANGES at 4166e152): each test below fails on 4166e152 and passes after the fix.
+// The assumption rounds 2-3 shared: "a status document only needs the newest settled Blue result", so a newer result
+// could replace an older one nobody had reported yet. Every finished scan is now reported exactly once, in order.
+// ---------------------------------------------------------------------------------------------------------------
+/** Every Blue result one status document reports: the earlier (late) ones in completion order, then the primary one. */
+const blueReports = (doc) => {
+  const s = doc.scanners.morpho_blue_liq;
+  return [...(s.earlierResults ?? []), s].filter((r) => r.status !== "PENDING" && r.status !== "BUSY");
+};
+/** The Blue scan's RPC with eth_getBlockByNumber held until release(), then failing on every provider. */
+function heldFailingBlueRpc() {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const mock = rpcOver([node(), node()]);
+  const blue = { ...mock, providers: mock.providers.map((p) => ({ ...p, async call(method, params) {
+    if (method === "eth_getBlockByNumber") { await held; throw new Error("provider down"); }
+    return p.call(method, params);
+  } })) };
+  return { blue, release: () => release() };
+}
+
+describe("W69 Morpho Blue r4: a late failure is never erased by a faster successor", () => {
+  it("warm index; cycle 3's held scan fails after its document; cycle 4 settles first: cycle 3's error is reported once, late, before cycle 4's", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r4-late-fail-"));
+    tmpDirs.push(stateDir);
+    const cfg = runnerCfg(stateDir);
+    const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
+    const healthy = rpcOver([node(), node()]);
+    const failing = heldFailingBlueRpc();
+    let blue = healthy;
+    const calls = { n: 0 };
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, lastAlerts: new Map(), say: () => {}, morphoState: {}, live: stubLive(calls),
+      rpcFor: (name) => (name === "morpho_blue_liq" ? blue : healthy) };
+    const onDisk = () => JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8"));
+    const docs = [];
+    for (const c of [1, 2]) {
+      await R.runCycle({ ...ctx, cycle: c, blueLiqWaitMs: 5000 }); // two healthy scans warm the index
+    }
+    blue = failing.blue;
+    const third = await R.runCycle({ ...ctx, cycle: 3, blueLiqWaitMs: 0 });
+    assert.equal(third.scanners.morpho_blue_liq.status, "PENDING");
+    failing.release();
+    await new Promise((r) => setTimeout(r, 100)); // cycle 3's scan fails after its document was written
+    blue = healthy;
+    for (const c of [4, 5]) {
+      const doc = await R.runCycle({ ...ctx, cycle: c, blueLiqWaitMs: 5000 }); // cycle 4's own scan settles before its document
+      const disk = onDisk(); // what a status consumer reads
+      const key = (d) => blueReports(d).map((r) => [r.scanCycle ?? null, r.status, r.error ?? null, r.late ?? false]);
+      assert.deepEqual(key(disk), key(doc), `cycle ${c}: returned == on disk`);
+      docs.push(disk);
+    }
+    const all = docs.flatMap(blueReports);
+    const fromThree = all.filter((r) => r.scanCycle === 3);
+    assert.equal(fromThree.length, 1, "cycle 3's failure is reported exactly once");
+    assert.equal(fromThree[0].late, true);
+    assert.equal(fromThree[0].error, "SCAN_QUORUM_UNMET");
+    assert.deepEqual(fromThree[0].candidates, []);
+    const four = blueReports(docs[0]);
+    assert.deepEqual(four.map((r) => r.scanCycle ?? 4), [3, 4], "completion order: cycle 3's late result, then cycle 4's own");
+    assert.equal(four[1].status, "OK");
+    assert.equal(four[1].late, undefined);
+    assert.deepEqual(blueReports(docs[1]).map((r) => r.scanCycle ?? 5), [5], "nothing reported twice");
+    assert.equal(calls.n, 5);
+  });
+  it("unreported results are bounded: past the cap the oldest go, counted in droppedUnreported, never silently", async () => {
+    const holder = {};
+    for (let c = 1; c <= R.BLUE_LIQ_UNREPORTED_MAX + 5; c++) {
+      const run = R.startBlueLiqScan(async () => ({ scanner: "morpho_blue_liq", status: "ERROR", error: `E${c}`, evaluated: 0, candidates: [], summary: {} }), { holder, cycle: c });
+      await run.promise; // settles; no cycle ever snapshots it
+    }
+    const last = R.startBlueLiqScan(async () => ({ scanner: "morpho_blue_liq", status: "OK", error: null, evaluated: 0, candidates: [], summary: {} }), { holder, cycle: 99 });
+    await last.promise;
+    const s = last.snapshot();
+    assert.equal(s.status, "OK");
+    assert.equal(s.earlierResults.length, R.BLUE_LIQ_UNREPORTED_MAX - 1);
+    assert.equal(s.droppedUnreported, 6);
+    assert.deepEqual(s.earlierResults.map((r) => r.scanCycle), Array.from({ length: R.BLUE_LIQ_UNREPORTED_MAX - 1 }, (_, i) => i + 7));
+    const again = R.startBlueLiqScan(async () => ({ scanner: "morpho_blue_liq", status: "OK", error: null, evaluated: 0, candidates: [], summary: {} }), { holder, cycle: 100 });
+    await again.promise;
+    const s2 = again.snapshot();
+    assert.equal(s2.earlierResults, undefined, "drained once");
+    assert.equal(s2.droppedUnreported, undefined, "the drop count is reported once");
+  });
+});
