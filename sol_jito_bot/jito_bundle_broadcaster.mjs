@@ -308,6 +308,9 @@ function exactLamports(value, label) {
   throw new RangeError(`${label} must be an exact non-negative integer`);
 }
 
+/** #850 round 3: live client -> the frozen provider list it built (module-private: nothing else can register one). */
+const LIVE_RPC_QUORUM = new WeakMap();
+
 /**
  * Live Solana JSON-RPC client (https only). Reads plus `simulateTransaction` and `getSignatureStatuses`; it has NO
  * `sendTransaction`: every live transaction leaves through a Jito bundle. Endpoints fail over with per-endpoint
@@ -350,12 +353,12 @@ export function createLiveSolanaRpcClient({ rpcUrls, fetchImpl = globalThis.fetc
 
   const allIndices = endpoints.map((_, i) => i);
   const call = (method, params = []) => callIndices(allIndices, method, params, true);
-  const providerCalls = providerGroups.map((g) => ({
+  const providerCalls = Object.freeze(providerGroups.map((g) => Object.freeze({
     provider: g.provider,
     call: (method, params = []) => callIndices(g.indices, method, params, false),
-  }));
+  })));
 
-  return {
+  const client = {
     redactedUrls: safe,
     providers: providerCalls,
     call,
@@ -407,6 +410,17 @@ export function createLiveSolanaRpcClient({ rpcUrls, fetchImpl = globalThis.fetc
       return call("getSignatureStatuses", [signatures.map(String), { searchTransactionHistory }]);
     },
   };
+  LIVE_RPC_QUORUM.set(client, providerCalls);
+  return client;
+}
+
+/**
+ * #850 round 3: the per-provider calls `createLiveSolanaRpcClient` built from ITS OWN configured URLs (one entry per
+ * `providerIdentity`), or null for any other object. The only provider list a Kamino plan-feeding read accepts: a reader,
+ * a hand-built `{ providers }` or a later edit of `client.providers` never reaches it.
+ */
+export function liveRpcQuorumProviders(rpc) {
+  return (rpc !== null && typeof rpc === "object" && LIVE_RPC_QUORUM.get(rpc)) || null;
 }
 
 /**
