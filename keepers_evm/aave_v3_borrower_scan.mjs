@@ -24,6 +24,10 @@
  *             pin at the anchor's height with another hash, or a pin below the anchor (same-height fork / the agreed
  *             head went back), or a pin past it whose scan providers name another hash for the anchor block (read in
  *             the same round as the health batch)                  -> REORG_BELOW_CURSOR
+ *           #847 r3: that last read is the shared anchor vote (rpc_and_safety anchorsOnPinnedChain, the Compound scan's):
+ *           a provider's anchor-block answer counts only when its pin confirmation succeeds AFTER the reply (else it is
+ *           absent: it can neither confirm the anchor nor report a reorg); a confirmed JSON-RPC error answer at any HTTP
+ *           status (or a malformed block) refuses: CURSOR_ANSWER_MISMATCH; fewer than 2 distinct confirmed: CURSOR_UNCONFIRMED
  *           r4 (Codex r3): the refusal itself persists the evidence (markReorgEvidence: `reconciling: true`, one
  *           synchronous atomic save) BEFORE the scan returns, whatever index run is in flight or queued; that run's
  *           commits keep the flag (they never write it back off). RECONCILING_INDEX (already on disk) records nothing.
@@ -35,7 +39,8 @@
  *   SCAN    getUserAccountData for every stored borrower in ONE parallel Multicall3 round per provider (all chunks in
  *           flight at once, up to 64 x 146 = 9,344 borrowers), pinned to the pin's hash, each batch attesting chain id,
  *           block number, timestamp and BASEFEE; any row that differs between providers -> SCAN_STATE_MISMATCH, no
- *           candidates
+ *           candidates. #847 r3: a confirmed provider's JSON-RPC error answer (any HTTP status) on the batch is also
+ *           SCAN_STATE_MISMATCH (the shared reader's only mode), never outvoted by two agreeing batches
  *   CLASSIFY exact BigInt: liquidatable iff totalDebtBase > 0 and healthFactor < 1e18 (ValidationLogic: HF == 1e18 is
  *           NOT liquidatable); a row that reverted or does not decode to 6 uint256 is `unreadable`, never a candidate
  *   INDEX   in the background (never awaited by the cycle, at most one run in flight per chain, at most one start per
@@ -66,7 +71,7 @@ import {
   borrowersForMarket, loadBorrowerIndex, markReorgEvidence, reorgLookbackBlocksFor, runBorrowerIndexer,
 } from "../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
 import {
-  SafetyError, defineFn, errText, eventTopic, makeFailoverRpc, openScanQuorum, quantityToBig, toQuantity,
+  SafetyError, anchorsOnPinnedChain, defineFn, errText, eventTopic, makeFailoverRpc, openScanQuorum,
 } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { createAaveV3Sizer } from "./aave_v3_liquidation_inputs.mjs";
 import { HEALTH_FACTOR_LIQUIDATION_THRESHOLD, aaveCloseFactor } from "./flashloan_cascade_planner.mjs";
@@ -290,10 +295,13 @@ export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now
       if (anchor && q.head.number < anchor.block) return refuse("REORG_BELOW_CURSOR", `the agreed pin ${q.head.number} is below the index anchor ${anchor.block}`);
       const [hs, oc] = await Promise.allSettled([
         scanAaveV3Health({ quorum: q, chainId: c.chainId, borrowers }),
-        anchor && q.head.number > anchor.block ? cursorOnChain(q.scanProviders, anchor) : true,
+        // #847 r3 (Codex finding 2): the shared anchor vote (rpc_and_safety anchorsOnPinnedChain, the Compound scan's
+        // too): a confirmed error answer refuses (CURSOR_ANSWER_MISMATCH), a provider that fails its post-read pin
+        // confirmation is absent (it can neither confirm the anchor nor report a reorg)
+        anchor && q.head.number > anchor.block ? anchorsOnPinnedChain(q, [anchor]) : [],
       ]);
-      if (oc.status === "rejected") throw oc.reason; // CURSOR_UNCONFIRMED: ancestry unproven, no run on this pin
-      if (!oc.value) return refuse("REORG_BELOW_CURSOR", `block ${anchor.block} is not the index anchor's block on the scan providers' chain`);
+      if (oc.status === "rejected") throw oc.reason; // CURSOR_UNCONFIRMED / CURSOR_ANSWER_MISMATCH: ancestry unproven, no run on this pin
+      if (oc.value.length) return refuse("REORG_BELOW_CURSOR", `block ${anchor.block} is not the index anchor's block on the scan providers' chain`);
       kickIndex(c, q, nowMs); // r4: an ordinary run only on a pin whose ancestry holds the anchor (whatever the health batch did)
       if (hs.status === "rejected") throw hs.reason;
       const h = hs.value;
@@ -316,22 +324,4 @@ export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now
     while ([...st.values()].some((s) => s.running)) await Promise.all([...st.values()].map((s) => s.running));
   };
   return source;
-}
-
-/**
- * r2: true when >= 2 scan providers name `cursor.hash` for block `cursor.block` (each asked once, in parallel); false
- * when any of them names another hash (that block left the canonical chain: a reorg below the cursor). Fewer than 2
- * answers is CURSOR_UNCONFIRMED (no candidates: the cursor's ancestry is unproven, never assumed).
- */
-export async function cursorOnChain(providers, cursor) {
-  const got = await Promise.allSettled((providers ?? []).map(async (p) => {
-    const b = await p.call("eth_getBlockByNumber", [toQuantity(cursor.block), false]);
-    if (!b || typeof b !== "object" || typeof b.hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(b.hash)) throw new SafetyError("RPC_MALFORMED", "cursor block has no hash");
-    if (quantityToBig(b.number, "block.number") !== cursor.block) throw new SafetyError("RPC_MALFORMED", "cursor block number mismatch");
-    return b.hash.toLowerCase();
-  }));
-  const hashes = got.filter((r) => r.status === "fulfilled").map((r) => r.value);
-  if (hashes.some((h) => h !== cursor.hash)) return false;
-  if (hashes.length < 2) throw new SafetyError("CURSOR_UNCONFIRMED", `${hashes.length} scan provider(s) confirmed the index cursor block ${cursor.block}, 2 required`);
-  return true;
 }

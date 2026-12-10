@@ -209,7 +209,7 @@ npm run watch:keepers
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
     accounts and sizes them (planner input + an oracle-marked plan, status only), but the per-asset swap pools and an
     Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
-    `compoundV3` has no discovery feed;
+    `compoundV3`: the discovery feed exists (W69 Compound v3 below, status only); no plan is built from it yet;
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the runner
     still refuses them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`); the signer's MEV-Share path below is not routed yet (P5);
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
@@ -361,7 +361,7 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   a mapping of the shared `classifyProviderOutcome` (failover causes are read, never hidden behind
   `RPC_ALL_ENDPOINTS_FAILED`); #842's 2xx exception is followed exactly (another id / `{}` / no result at 200 is a
   MALFORMED answer that refuses, non-JSON at 200 is absent). The quote and wiring batches use
-  `callMany({ strictAnswers: true })`: one provider's error answer refuses them (`QUOTE_STATE_MISMATCH`,
+  the shared `callMany` (strict: its only mode since #847 r3): one provider's error answer refuses them (`QUOTE_STATE_MISMATCH`,
   `WIRING_STATE_MISMATCH`).
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
@@ -388,6 +388,87 @@ blocks) and `body: [{ hash: target }, { tx: ours, canRevert: false }]`, our one 
   `buildMultiBuilderFanoutPlan`, where only the `mev-share` builder gets a payload and the others are `REFUSED`.
 - **Not yet:** no runner source calls this path. `keeper_runner.mjs` still refuses 2-tx bundles until P5 routes
   `svr_oracle_backrun`.
+
+## W69 Compound v3 (Comet) borrower discovery (Lane B, read-only)
+
+`compound_v3_borrower_scan.mjs`, behind `KEEPER_COMPOUND_V3_DISCOVERY=1` (default 0), for every Comet in Compound's
+`deployments/{mainnet,base,arbitrum}/*/roots.json` (comet @ f766f515): 6 on Ethereum, 5 on Base, 4 on Arbitrum. Each
+was checked on two public providers (same `baseToken()`, `numAssets()` and every `getAssetInfo(i)`), and its creation
+block by `eth_getCode` on two archive providers. The base token is re-checked every cycle (`COMET_WIRING_CHANGED`).
+
+- **Discovery:** the shared borrower index with a Comet event profile: `Withdraw` (borrower = `src`, topic1),
+  `Supply` (`dst`) and `AbsorbDebt` (`borrower`) in ONE `eth_getLogs` per range (topic0 OR-list, the indexer's new
+  `shapes` option), one index file per Comet (`compound_v3_borrowers_<chainId>_<comet>.json`), each range agreed by
+  >= 2 providers that confirm the pin, durable cursor, reorg re-read; zero-debt accounts are pruned by a pinned,
+  quorum-agreed `borrowBalanceOf`. Background only (at most one run per chain, one start a minute).
+  **Residual:** `transferBase` can open a borrow without any of these events (comet `CometWithExtendedAssetList.sol`
+  :866-901); such an account is found when it next withdraws, repays or is absorbed.
+- **Health scan, per cycle:** `openScanQuorum`, then ONE pinned multicall round per provider: per Comet
+  `baseToken()`, `baseTokenPriceFeed()`, `numAssets()`, `getAssetInfo(0..23)`; per indexed account `isLiquidatable` +
+  `borrowBalanceOf` + `userBasic`. When any account borrows, ONE verify round reads `getPrice` and
+  `userCollateral(account, asset)` of the assets each borrower is in (round 2: every borrower is recomputed).
+  Candidates: each Comet's largest debt first, round-robin over Comets (base units of two Comets are never compared),
+  at most 64 per chain.
+- **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement (`isLiquidatable`,
+  balances, collateral) or an unattested batch give that chain a code and no candidates. A reverted row is
+  `unreadable`; `isLiquidatable` true with zero debt is refused; neither is ever a candidate.
+- **Round 2 (same fixes as the Aave scan's round 2, shared code):** a chain with fewer than 2 distinct providers is
+  refused alone (`RPC_PROVIDERS_INSUFFICIENT` every cycle, no I/O, no candidates); the other chains and the keeper keep
+  running. The agreed pin must contain every Comet's index cursor: a pin below one is `INDEX_AHEAD_OF_HEAD`, a cursor
+  block with another hash (at the pin, or on both scan providers via the shared `anchorsOnPinnedChain`, in the health
+  round) is `REORG_BELOW_CURSOR`; either publishes no candidates and starts the index at once, which rewinds through
+  the reorg lookback (`rewindBelowCursor`; a deeper drop stays refused). Every RPC reply is stream-read under the Aave
+  scan's 2 MiB cap (`aaveV3Rpc`): a larger log reply is `RPC_RESPONSE_TOO_LARGE`, its range is halved down to the
+  500-block floor, then `RANGE_LIMIT_AT_FLOOR` with the cursor unchanged.
+- **Round 3 (same fix as the Aave scan's round 3, #830):** no reorg state in memory. Each Comet's index file stores its
+  anchor (the agreed pin its committed range was confirmed on) and, once reorg evidence is seen, `reconciling: true`,
+  through the shared indexer (`quorum.headHash`, `reconcile`). Over every Comet of the chain, in the Aave order:
+  `INDEX_AHEAD_OF_HEAD`, `RECONCILING_INDEX`, `CURSOR_UNANCHORED` (a pre-r3 file), `REORG_BELOW_CURSOR`; each publishes
+  no candidates on that chain and starts a reconciling run at once. A failed, short or interrupted re-read
+  (`DISCOVERY_BEHIND`, `RANGE_LIMIT_AT_FLOOR`, a restart) leaves the flag set; only an agreed re-read on the pin's hash
+  clears it.
+- **Round 4 (same fix as the Aave scan's round 4, #830):** the refusing scan itself saves `reconciling: true` into every
+  indexed Comet's file before it returns, even while an index pass is in flight, so a restart in that window still
+  reports `RECONCILING_INDEX`. A pass pinned before that evidence never clears a flag, including on the Comets it reaches
+  only afterwards (all its runs share the pass's `evidenceSeq`); ordinary passes start only once every anchor is confirmed.
+- **Settings:** `KEEPER_COMPOUND_V3_CHAINS` (default `1,8453,42161`), `KEEPER_COMPOUND_V3_RPC_URLS_<chainId>` (else the
+  Aave scan's `KEEPER_AAVE_V3_RPC_URLS_<chainId>`; >= 2 distinct providers, else that chain alone is refused),
+  `KEEPER_COMPOUND_V3_START_BLOCK_<chainId>` (only later than each Comet's creation) and
+  `KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN` (default 32 ranges of 10,000 blocks per Comet per run; Arbitrum's backfill is
+  ~44k ranges for its oldest Comet, so raise it or set a later start block).
+- **Restack + pre-review hardening (rules of the #833 / #842 / #874 reviews; `DISCOVERY_RULES` in the module):**
+  R1 every state read is pinned by the agreed head's hash; the anchor-block read counts for a provider only when its
+  pin confirmation succeeds after the reply. R2 the anchor read maps the shared `classifyProviderOutcome` (an error
+  answer refuses: `CURSOR_ANSWER_MISMATCH`), >= 2 distinct provider identities everywhere, every pinned batch (health,
+  cross-check, index prune) strict. R7 per Comet every account is in exactly one bucket: healthy, or flagged =
+  live (a candidate) + dead (`NO_COLLATERAL`) + refused (closed list: `ROW_UNREADABLE`, `LIQUIDATABLE_WITHOUT_DEBT`,
+  `PRICE_UNREADABLE`, `COLLATERAL_UNREADABLE`, `ACCOUNTING_MISMATCH`, `OVER_CANDIDATE_CAP`, a Comet-level code); any
+  refused account or failed index run makes the chain `DEGRADED`, a Comet whose cursor is not within two index
+  intervals of the pin `BACKFILL_IN_PROGRESS`; only a whole scan is `OK`. R8 no provider text in the status file
+  (closed codes), JSON type-checked before any pattern, nothing throws out of the cycle. R9 `isLiquidatable` is
+  cross-checked by recomputing Comet's own accounting at the same pin (`userBasic`, `totalsBasic`, `baseScale`,
+  `getPrice`, `userCollateral`, exact BigInt with Comet's scales); a refused price is never replaced.
+- **Round 2 (#847, Codex REQUEST_CHANGES at 4aba3f42):** (1) the accounting check runs in BOTH directions
+  (`accountingBucket`): a bucket stands only when `isLiquidatable` and the recomputation agree, else the account is
+  `ACCOUNTING_MISMATCH` and the chain `DEGRADED`. (2) Coverage (`cometCoverage`) is complete only when a Comet's index
+  covers [configured start, pin]: a later stored start, a last run that stopped below its own pin (chunk budget) or a
+  cursor past polling lag is `BACKFILL_IN_PROGRESS`. (3) ONE answer rule (shared `classifyProviderOutcome`) at the log,
+  head, anchor and pinned-state reads: a JSON-RPC error at any HTTP status is an answer that never agrees (log window
+  held, head `SCAN_HEADER_MISMATCH`); a refused or unconfirmed pin is no answer (that provider is absent). (4) The
+  runner starts the scan only after the existing `live.execute` call has started; index files load in a worker (or one
+  small turn), cached by file identity; rows go out in slices that yield. (5) One builder writes every status record:
+  closed codes and numeric `context` only (`RPC_PROVIDERS_INSUFFICIENT { required: 2, distinct: 1 }`), no prose.
+- **Round 3 (#847, Codex REQUEST_CHANGES at e4c747b5):** rounds 1-2 assumed each call site opts into the answer rule
+  (a `strictAnswers` flag, its own anchor vote, its own wrapping of range errors), and every caller that forgot was
+  wrong. The option is gone: (1) the shared pinned reader (`openScanQuorum` `callMany` / `callManyAttested`) is strict
+  for EVERY caller (Aave v3 health, Morpho pre-liquidation, Euler EVC, the indexer's prune too): a confirmed provider's
+  JSON-RPC error answer at any HTTP status refuses the read (`SCAN_STATE_MISMATCH` or the caller's code). (2) ONE anchor
+  vote, `rpc_and_safety` `anchorsOnPinnedChain`, for Compound and Aave (Aave's lenient `cursorOnChain` is deleted): a
+  confirmed error answer is `CURSOR_ANSWER_MISMATCH`, an unconfirmed provider is absent. (3) ONE function,
+  `classifyLogReadOutcome`, decides each provider's log read from its endpoints' outcomes and its pin confirmation (the
+  pin first; `LOG_RANGE_REFUSED` is a typed closed-list no-answer that survives the failover wrapper): a range limit or
+  a no-answer never vetoes two confirmed, agreeing log lists; the range is halved only when the rest cannot agree.
+- **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list; nothing is planned or signed.
 
 ## OEV P2: SVR oracle-update opportunity evaluator (Lane B, read-only, library only)
 

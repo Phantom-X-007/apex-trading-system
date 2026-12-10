@@ -42,7 +42,7 @@
  *             is an answer: any result, and any JSON-RPC error of any code / message / data (code 3 "execution
  *             failed", -32000 "gas required exceeds allowance", -32015, unknown codes, missing data). An error never
  *             agrees with a result, so one confirmed error refuses the plan, its code recorded. The simulation, the gas
- *             estimate and the quote step (q.callMany strictAnswers) all use it.
+ *             estimate and the quote step (q.callMany: strict, the shared reader's only mode since #847 r3) all use it.
  *   SIM       every confirmed answer's raw bytes (the revert data, or the success return data) are identical across
  *             providers (case-insensitive hex), and none is malformed or an error without revert data, else
  *             SIM_PROVIDER_DISAGREEMENT; only then is the agreed answer decoded.
@@ -261,7 +261,7 @@ export async function planMorphoBlueExecutions({ q, chainId, morpho, executor = 
     if (!venue) throw refuse("CHAIN_UNSUPPORTED", `no verified Uniswap V3 venue for chain ${String(chainId).slice(0, 12)}`);
     const shared = [{ target: venue.router, fn: FN.factory }, { target: venue.quoter, fn: FN.factory }, ...(executor ? [{ target: executor, fn: FN.operator }] : [])];
     const quotes = (c) => (c.collateralToken === c.loanToken ? [] : UNIV3_FEE_TIERS.map((f) => ({ target: venue.quoter, fn: FN.quote, args: [c.collateralToken, c.loanToken, c.plan.seizedAssets, f, 0n] })));
-    const opts = { mismatchCode: "QUOTE_STATE_MISMATCH", strictAnswers: true }; // r4: any provider error refuses (classifyProviderOutcome)
+    const opts = { mismatchCode: "QUOTE_STATE_MISMATCH" }; // r4: any provider error refuses (classifyProviderOutcome; the shared reader's only mode, #847 r3)
     const [s, ...qs] = await Promise.allSettled([q.callMany(shared, opts), ...todo.map((c) => q.callMany(quotes(c), opts))]);
     timing.quoteMs = Math.round(clock() - t0);
     if (s.status === "rejected") throw s.reason;

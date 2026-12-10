@@ -693,7 +693,7 @@ function heldFailingBlueRpc() {
   const held = new Promise((r) => { release = r; });
   const mock = rpcOver([node(), node()]);
   const blue = { ...mock, providers: mock.providers.map((p) => ({ ...p, async call(method, params) {
-    if (method === "eth_getBlockByNumber") { await held; throw new Error("provider down"); }
+    if (method === "eth_getBlockByNumber") { await held; throw Object.assign(new Error("provider down"), { transport: true, network: true }); } // (#847 r2: typed no-answer)
     return p.call(method, params);
   } })) };
   return { blue, release: () => release() };
