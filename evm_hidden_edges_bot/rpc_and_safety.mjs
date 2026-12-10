@@ -650,6 +650,43 @@ export function retryAfterMs(v, nowMs) {
 }
 
 /**
+ * #876 round 3: the wall-clock backoff budget of one read on one provider. A budget `{ ms }` becomes ONE deadline,
+ * fixed when the provider's first request starts (startDeadline) and never reset: every retry, every wait and every
+ * later URL of that provider reads the same deadline, so none can START after it (a fallback URL never gets a fresh
+ * budget). Time is the clock of the client that started it, never earlier than the nominal end of the last wait.
+ * A pinned read gets PINNED_READ_BACKOFF_MAX_MS per provider (the documented "under 20 s per read" of the backoff).
+ */
+export const PINNED_READ_BACKOFF_MAX_MS = 20_000;
+function startDeadline(b, now) {
+  if (b.deadlineAt === undefined) {
+    b.clock = now;
+    b.at = now();
+    b.deadlineAt = b.at + b.ms;
+  }
+  return b;
+}
+function deadlineNow(b) {
+  b.at = Math.max(b.at, b.clock());
+  return b.at;
+}
+/** True once a started deadline has passed: no request and no wait may start. */
+function deadlinePassed(b) {
+  return Boolean(b) && b.deadlineAt !== undefined && deadlineNow(b) > b.deadlineAt;
+}
+async function deadlineSleep(b, sleepImpl, ms) {
+  const from = b === null ? 0 : deadlineNow(b);
+  await sleepImpl(ms);
+  if (b !== null) b.at = Math.max(b.clock(), from + ms); // a wait counts at least its nominal length
+}
+/** The provider's read gave no answer because its backoff deadline was spent (no request was sent). */
+function budgetExhausted(redacted, b, why = "") {
+  return Object.assign(
+    new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED: the provider's ${b.ms} ms backoff deadline is spent${why}; no answer)`, { network: true }),
+    { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true, budgetExhausted: true },
+  );
+}
+
+/**
  * W69 hardening. On HTTP 429, a read whose answer is fixed (isPinnedRead, or eth_getLogs over a hex range) is asked
  * again up to rateLimitRetries times. Each wait is exponential with jitter, capped at rateLimitMaxDelayMs, and never
  * shorter than Retry-After. The defaults (6 retries, 500 ms base, 8 s cap: under 20 s per read) are the budget that kept
@@ -657,8 +694,10 @@ export function retryAfterMs(v, nowMs) {
  * 7 of 8 rounds SCAN_QUORUM_UNMET). When Retry-After asks for longer than the cap, or the budget is spent, the read
  * fails with RPC_RATE_LIMITED: that endpoint gives no answer this round. Any other 429 is retried as before.
  * Head-read backoff (#876 follow-up): call(method, params, { rateLimitBudget }) gives any read, pinned or not, the
- * same backoff under a shared time budget `{ ms }` of wall-clock time (round 2: request durations and waits are both
- * taken off it, by `now`; a wait, or a Retry-After, longer than what is left gives up at once with RPC_RATE_LIMITED). openScanQuorum uses it for the unpinned head read.
+ * same backoff under a wall-clock budget `{ ms }` (round 3: one deadline, fixed when the first request starts and kept
+ * by every retry and every later URL of the provider that is handed the same object; see startDeadline). A request
+ * never starts past it, and a wait (or a Retry-After) that would end past it gives up at once: RPC_RATE_LIMITED.
+ * openScanQuorum uses it for the unpinned head read. A pinned read without one gets PINNED_READ_BACKOFF_MAX_MS.
  * On any other 4xx, the JSON-RPC error body is read under a 64 KiB cap and kept as `rpcError`. That reply is final and
  * never re-sent. publicnode's 403 "Archive requests require a personal token" is tagged ARCHIVE_UNAVAILABLE: this URL
  * cannot serve that range, which is no answer, not an outage.
@@ -698,60 +737,49 @@ export function makeRpc(url, {
   async function post(body, backoff) {
     let last;
     let limited = 0;
-    const budget = backoff && typeof backoff === "object" ? backoff : null; // { ms }: shared, spent by each wait
-    // round 2: the budget is wall-clock time. Every request's duration (a slow 429 too) and every wait is charged
-    // (a wait as at least its nominal length), so no retry starts after the budget is spent
-    let mark = now();
-    const charge = (atLeastMs = 0) => {
-      if (budget === null) return;
-      const t = now();
-      budget.ms -= Math.max(atLeastMs, t - mark);
-      mark = t;
-    };
-    try {
-      for (let attempt = 0; attempt <= retries; attempt++) {
+    // round 3: a budget `{ ms }` is ONE wall-clock deadline for this provider's read, fixed when its first request
+    // starts and shared by every retry, every wait and every URL of the provider (makeFailoverRpc passes the same object
+    // on). Nothing starts past it: not a request, not a wait (a wait must also END by it)
+    const budget = backoff && typeof backoff === "object" ? startDeadline(backoff, now) : null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      if (budget !== null && deadlinePassed(budget)) throw budgetExhausted(redacted, budget, limited ? ` after ${limited} backoff retries` : last ? ` (${errText(last, 80)})` : "");
+      try {
+        const res = await fetchImpl(target, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res?.status === 429 && backoff) {
+          res.body?.cancel?.()?.catch?.(() => {});
+          const expo = rateLimitBaseMs * 2 ** limited;
+          const wait = Math.max(retryAfterMs(res.headers?.get?.("retry-after"), now()) ?? 0, Math.min(rateLimitMaxDelayMs, expo / 2 + random() * (expo / 2)));
+          if (limited < rateLimitRetries && wait <= rateLimitMaxDelayMs && (budget === null || deadlineNow(budget) + wait <= budget.deadlineAt)) {
+            limited++;
+            attempt--; // a rate limit spends the backoff budget, not the transport retries
+            await deadlineSleep(budget, sleepImpl, wait);
+            continue; // (the deadline is read again before the next request)
+          }
+          throw Object.assign(new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED after ${limited} backoff retries)`, { network: true }), { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true });
+        }
+        if (!res || !res.ok) throw await httpError(res);
+        // round 2: the reply's UTF-8 bytes (as streamed), which the cumulative eth_getLogs page cap adds up
+        const { text, bytes } = maxResponseBytes === null ? await res.text().then((t) => ({ text: t, bytes: Buffer.byteLength(t, "utf8") })) : await readBodyCappedCounted(res, maxResponseBytes);
         try {
-          const res = await fetchImpl(target, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(body),
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-          if (res?.status === 429 && backoff) {
-            res.body?.cancel?.()?.catch?.(() => {});
-            charge(); // this request's own duration
-            const expo = rateLimitBaseMs * 2 ** limited;
-            const wait = Math.max(retryAfterMs(res.headers?.get?.("retry-after"), now()) ?? 0, Math.min(rateLimitMaxDelayMs, expo / 2 + random() * (expo / 2)));
-            if (limited < rateLimitRetries && wait <= rateLimitMaxDelayMs && (budget === null || wait <= budget.ms)) {
-              limited++;
-              attempt--; // a rate limit spends the backoff budget, not the transport retries
-              await sleepImpl(wait);
-              charge(wait);
-              if (budget === null || budget.ms >= 0) continue;
-            }
-            throw Object.assign(new RpcTransportError(`RPC HTTP 429 from ${redacted} (RPC_RATE_LIMITED after ${limited} backoff retries)`, { network: true }), { code: "RPC_RATE_LIMITED", httpStatus: 429, final: true });
-          }
-          if (!res || !res.ok) throw await httpError(res);
-          // round 2: the reply's UTF-8 bytes (as streamed), which the cumulative eth_getLogs page cap adds up
-          const { text, bytes } = maxResponseBytes === null ? await res.text().then((t) => ({ text: t, bytes: Buffer.byteLength(t, "utf8") })) : await readBodyCappedCounted(res, maxResponseBytes);
-          try {
-            return { out: JSON.parse(text), bytes };
-          } catch {
-            throw new RpcTransportError(`RPC non-JSON response from ${redacted}`, { network: true });
-          }
-        } catch (e) {
-          if ((e instanceof SafetyError && e.code === "RPC_RESPONSE_TOO_LARGE") || e?.final) throw e; // an answer: never re-read
-          last = e instanceof RpcTransportError ? e : new RpcTransportError(`RPC request to ${redacted} failed: ${errText(e, 120)}`, { network: true });
-          if (attempt < retries) {
-            await sleepImpl(retryDelayMs);
-            charge(retryDelayMs);
-          }
+          return { out: JSON.parse(text), bytes };
+        } catch {
+          throw new RpcTransportError(`RPC non-JSON response from ${redacted}`, { network: true });
+        }
+      } catch (e) {
+        if ((e instanceof SafetyError && e.code === "RPC_RESPONSE_TOO_LARGE") || e?.final) throw e; // an answer: never re-read
+        last = e instanceof RpcTransportError ? e : new RpcTransportError(`RPC request to ${redacted} failed: ${errText(e, 120)}`, { network: true });
+        if (attempt < retries) {
+          if (budget !== null && deadlineNow(budget) + retryDelayMs > budget.deadlineAt) throw budgetExhausted(redacted, budget, ` (${errText(last, 80)})`);
+          await deadlineSleep(budget, sleepImpl, retryDelayMs);
         }
       }
-      throw last;
-    } finally {
-      charge(); // what is left is shared with this provider's next URL
     }
+    throw last;
   }
   async function rpcCall(method, params, backoff) {
     const id = nextId++;
@@ -806,7 +834,8 @@ export function makeRpc(url, {
     if (rateLimitBudget !== null && !(rateLimitBudget && typeof rateLimitBudget === "object" && Number.isFinite(rateLimitBudget.ms))) throw new SafetyError("INVALID_INPUT", "rateLimitBudget must be { ms }");
     const f = method === "eth_getLogs" && Array.isArray(params) ? params[0] : null;
     if (f && typeof f === "object" && BLOCK_NUMBER_RE.test(f.fromBlock) && BLOCK_NUMBER_RE.test(f.toBlock) && BigInt(f.fromBlock) <= BigInt(f.toBlock)) return getLogsPaged(f, params);
-    return (await rpcCall(method, params, rateLimitBudget ?? isPinnedRead(method, params))).result;
+    // round 3: a pinned read without a caller's budget gets its own deadline of PINNED_READ_BACKOFF_MAX_MS
+    return (await rpcCall(method, params, rateLimitBudget ?? (isPinnedRead(method, params) ? { ms: PINNED_READ_BACKOFF_MAX_MS } : false))).result;
   }
   return { call, url: undefined, redacted };
 }
@@ -864,6 +893,9 @@ export function isPinnedRead(method, params) {
  * a mispointed RPC); one that has not answered yet (down) is asked again on its next use.
  * W69: `providers` = one such failover client per DISTINCT provider (rpcProviderKey: one per registrable domain) over
  * that provider's own URLs, for the armed scan quorum (openScanQuorum). Each keeps its own rotation; none notifies.
+ * #876 round 3: a read's 429 backoff deadline (a caller's rateLimitBudget, or PINNED_READ_BACKOFF_MAX_MS for a pinned
+ * read) is ONE per provider, handed to each of its URLs in turn; once it has passed, a later URL is not asked at all
+ * (RPC_RATE_LIMITED, budget-exhausted: no answer, never a disagreement).
  */
 export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now = () => Date.now(), primaryRetryMs = 60_000, clientFactory = makeRpc, ...opts } = {}) {
   const list = [...new Set((urls || []).map((u) => String(u || "").trim()).filter(Boolean))];
@@ -872,6 +904,7 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
   const verified = new Array(list.length).fill(expectChainId === undefined);
   const banned = new Array(list.length).fill(false);
   const failures = new Array(list.length).fill(0);
+  const providerOf = list.map((u, i) => rpcProviderKey(u) ?? clients[i].redacted);
 
   async function verifyChain(i) {
     if (verified[i] || banned[i]) return !banned[i];
@@ -891,13 +924,30 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     const pinned = isPinnedRead(method, params);
     let providerAnswer = null; // a pinned read's first provider error in an HTTP 200 (rethrown as is if no endpoint answers)
     let rateLimited = 0; // endpoints that gave RPC_RATE_LIMITED (429 past the backoff budget)
+    // round 3: ONE deadline per provider for this read, shared by all of that provider's URLs: the caller's budget, or
+    // for a pinned read PINNED_READ_BACKOFF_MAX_MS per provider (started by the provider's first request)
+    const deadlines = new Map();
+    const optsFor = (i) => {
+      if (callOpts?.rateLimitBudget) return callOpts;
+      if (!pinned) return callOpts;
+      const key = providerOf[i];
+      if (!deadlines.has(key)) deadlines.set(key, { ms: PINNED_READ_BACKOFF_MAX_MS });
+      return { ...callOpts, rateLimitBudget: deadlines.get(key) };
+    };
     for (let step = 0; step < idxs.length; step++) {
       const k = (st.pos + step) % idxs.length;
       const i = idxs[k];
       if (banned[i]) continue;
+      const opts1 = optsFor(i);
+      if (deadlinePassed(opts1?.rateLimitBudget)) {
+        // a later URL of a provider whose deadline is spent: not asked at all (no chain-id check, no read)
+        lastErr = budgetExhausted(clients[i].redacted, opts1.rateLimitBudget, " before this URL was asked");
+        rateLimited++;
+        continue;
+      }
       try {
         await verifyChain(i);
-        const out = callOpts === undefined ? await clients[i].call(method, params) : await clients[i].call(method, params, callOpts);
+        const out = opts1 === undefined ? await clients[i].call(method, params) : await clients[i].call(method, params, opts1);
         if (k !== st.pos) {
           if (notify) onSwitch(clients[idxs[st.pos]].redacted, clients[i].redacted);
           st.pos = k;
@@ -937,7 +987,7 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
   const all = list.map((_, i) => i);
   const groups = new Map();
   list.forEach((u, i) => {
-    const key = rpcProviderKey(u) ?? clients[i].redacted;
+    const key = providerOf[i];
     (groups.get(key) ?? groups.set(key, []).get(key)).push(i);
   });
   const providers = [...groups].map(([provider, idxs]) => {

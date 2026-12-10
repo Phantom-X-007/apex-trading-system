@@ -514,3 +514,131 @@ describe("W69 free RPC round 2 (Codex REQUEST_CHANGES at fe623c36)", () => {
     assert.deepEqual(over.waits, []);
   });
 });
+
+describe("W69 free RPC round 3 (Codex REQUEST_CHANGES at 155cca1d): one deadline per provider per read", () => {
+  const isHead = (req) => req.method === "eth_getBlockByNumber" && req.params[0] === "latest";
+  const PIN = toQuantity(HEAD);
+  const isPin = (req) => req.method === "eth_getBalance" && req.params[1] === PIN;
+  const ONE = (n) => `https://u${n}.oneprovider.io/k`; // one registrable domain: one provider, n URLs
+  /**
+   * One provider ("alpha", `urls` URLs) and an independent peer ("beta") on a virtual clock. `reply(req, url, k)` gives
+   * null (answer) or { ms, retryAfter } for the k-th matching request: a 429 that takes `ms` to arrive. Every request's
+   * start time is recorded.
+   */
+  function rig(urls, reply, match) {
+    let t = 0;
+    const clock = () => t;
+    const alphas = Array.from({ length: urls }, (_, n) => provider("alpha", { url: ONE(n + 1) }));
+    const beta = provider("beta");
+    const starts = [];
+    let k = 0;
+    const inner = fetchOver([...alphas, beta]);
+    const fetchImpl = async (u, init) => {
+      const req = JSON.parse(init.body);
+      starts.push({ host: new URL(u).host, method: req.method, t, head: isHead(req) });
+      if (new URL(u).host.endsWith("oneprovider.io") && match(req)) {
+        const r = reply(req, u, ++k);
+        if (r) {
+          t += r.ms;
+          return new Response("{}", { status: 429, headers: r.retryAfter === undefined ? {} : { "retry-after": String(r.retryAfter) } });
+        }
+      }
+      if (req.method === "eth_getBalance") return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x0" }), { status: 200 });
+      return inner(u, init);
+    };
+    const waits = [];
+    const sleepImpl = async (ms) => void (waits.push(ms), (t += ms));
+    const rpc = A.aaveV3Rpc([...alphas.map((p) => p.url), beta.url], CHAIN, { fetchImpl, retries: 0, random: () => 0.5, sleepImpl, clientFactory: (u, o) => makeRpc(u, { ...o, now: clock }) });
+    return { rpc, clock, starts, waits, alphas, beta };
+  }
+
+  it("Codex fixture: the fallback URL never starts a head read at 12.375 s on a 10 s budget; control at 4.375 s opens", async () => {
+    const run = async (ms) => {
+      const r = rig(2, (req, u, k) => (u.startsWith(ONE(1)) && k <= 2 ? { ms, retryAfter: k === 2 ? 7 : undefined } : null), isHead);
+      const out = await openScanQuorum(r.rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS: 30, clock: r.clock }).then((q) => ({ q }), (e) => ({ e }));
+      return { ...out, ...r };
+    };
+    const slow = await run(6_000);
+    assert.equal(slow.e?.code, "SCAN_QUORUM_UNMET", "6 s + 375 ms + 6 s: the provider's 10 s deadline is spent on its primary");
+    assert.match(slow.e.message, /scan head: 1 distinct provider\(s\) answered, 2 required; 1 RPC_RATE_LIMITED \(no answer\)/);
+    assert.doesNotMatch(slow.e.message, /MISMATCH|NOT_CANONICAL|disagree/);
+    assert.deepEqual(slow.waits, [375]);
+    assert.deepEqual(slow.alphas[1].requests, [], "zero requests to the secondary: no chain-id check, no head read");
+    const control = await run(2_000);
+    assert.equal(control.q?.providers, 2, "2 s + 375 ms + 2 s: the secondary is asked inside the deadline");
+    const second = control.starts.filter((s) => s.host === "u2.oneprovider.io" && s.method === "eth_getBlockByNumber");
+    assert.deepEqual(second.map((s) => s.t), [4_375]);
+  });
+
+  it("pinned reads: one 20 s deadline per provider across its URLs (a fallback URL never restarts the backoff)", async () => {
+    const pinned = (p) => p.call("eth_getBalance", [addr(1), PIN]);
+    // the primary's 429s take 11 s each: 11 s + 375 ms + 11 s = 22.375 s, past the provider's 20 s deadline (before
+    // round 3 the secondary then started a fresh 6-retry backoff at 22.375 s)
+    const r = rig(2, (req, u) => (u.startsWith(ONE(1)) ? { ms: 11_000 } : null), isPin);
+    const e = await pinned(r.rpc.providers[0]).then(() => null, (x) => x);
+    assert.equal(e?.code, "RPC_ALL_ENDPOINTS_FAILED");
+    assert.deepEqual(r.waits, [375]);
+    assert.equal(e.rateLimited, true, "named: every URL of the provider gave RPC_RATE_LIMITED (no answer)");
+    const firstPin = r.starts.find((s) => s.method === "eth_getBalance").t;
+    assert.ok(r.starts.filter((s) => s.method === "eth_getBalance").every((s) => s.t <= firstPin + S.PINNED_READ_BACKOFF_MAX_MS));
+    assert.deepEqual(r.starts.filter((x) => x.host === "u2.oneprovider.io"), [], "the secondary is not asked once the provider's deadline is spent");
+    // control: the same 429s answered at once leave the secondary its share of the same deadline
+    const r2 = rig(2, (req, u) => (u.startsWith(ONE(1)) ? { ms: 0 } : null), isPin);
+    assert.equal(await pinned(r2.rpc.providers[0]), "0x0");
+    assert.deepEqual(r2.starts.filter((x) => x.host === "u2.oneprovider.io" && x.method === "eth_getBalance").length, 1);
+    // a bare client (one URL) keeps the documented "under 20 s per read" bound on a slow 429 too
+    const r3 = rig(1, () => ({ ms: 3_000 }), isPin);
+    const e3 = await pinned(r3.rpc.providers[0]).then(() => null, (x) => x);
+    assert.equal(e3?.rateLimited, true);
+    const t3 = r3.starts.filter((s) => s.method === "eth_getBalance").map((s) => s.t);
+    assert.ok(t3.at(-1) - t3[0] <= S.PINNED_READ_BACKOFF_MAX_MS, `pinned starts ${t3}`);
+  });
+
+  it("property: random durations, 429s, Retry-After and 1-3 URLs per provider: no attempt starts after the provider's deadline; the outcome is an answer or a named no-answer, never a disagreement", async () => {
+    let seed = 0x876c0de;
+    const rnd = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+      return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+    const RETRY_AFTER = [undefined, undefined, 0, 1, 3, 7, 9, 11, 10_000_000];
+    const plan = () => {
+      const p429 = pick([0, 0.4, 0.8, 1]);
+      return () => (rnd() < p429 ? { ms: Math.floor(rnd() * 6_000), retryAfter: pick(RETRY_AFTER) } : null);
+    };
+    let opened = 0;
+    let unmet = 0;
+    for (let trial = 0; trial < 150; trial++) {
+      // head reads: the 10 s budget of the default 30 s gate
+      const urls = 1 + Math.floor(rnd() * 3);
+      const r = rig(urls, plan(), isHead);
+      const out = await openScanQuorum(r.rpc, { chainId: CHAIN, nowMs: NOW_MS, maxHeadLagS: 30, clock: r.clock }).then((q) => ({ q }), (e) => ({ e }));
+      const alphaStarts = r.starts.filter((s) => s.host.endsWith("oneprovider.io"));
+      const t0 = alphaStarts.find((s) => s.method === "eth_getBlockByNumber").t;
+      const late = alphaStarts.filter((s) => s.t >= t0 && s.t > t0 + S.SCAN_HEAD_BACKOFF_MAX_MS && (s.head || s.method === "eth_chainId"));
+      assert.deepEqual(late, [], `trial ${trial} (${urls} URL(s)): a request started after the deadline ${t0 + S.SCAN_HEAD_BACKOFF_MAX_MS}`);
+      if (out.q) {
+        assert.equal(out.q.providers, 2, `trial ${trial}`);
+        opened++;
+      } else {
+        assert.equal(out.e.code, "SCAN_QUORUM_UNMET", `trial ${trial}: ${out.e.code} ${out.e.message}`);
+        assert.match(out.e.message, /1 RPC_RATE_LIMITED \(no answer\)/, `trial ${trial}`);
+        assert.doesNotMatch(out.e.message, /MISMATCH|NOT_CANONICAL|disagree/);
+        unmet++;
+      }
+      // pinned reads: the 20 s deadline per provider
+      const p = rig(urls, plan(), isPin);
+      const got = await p.rpc.providers[0].call("eth_getBalance", [addr(1), PIN]).then((v) => ({ v }), (e) => ({ e }));
+      const pins = p.starts.filter((s) => s.method === "eth_getBalance");
+      assert.ok(pins.every((s) => s.t <= pins[0].t + S.PINNED_READ_BACKOFF_MAX_MS), `trial ${trial} pinned: ${pins.map((s) => s.t)}`);
+      assert.ok(p.starts.every((s) => s.t <= pins[0].t + S.PINNED_READ_BACKOFF_MAX_MS), `trial ${trial} pinned: no chain-id check past the deadline either`);
+      if (got.e) {
+        assert.equal(got.e.code, "RPC_ALL_ENDPOINTS_FAILED", `trial ${trial} pinned: ${got.e.message}`);
+        assert.equal(got.e.rateLimited, true, `trial ${trial} pinned: named no-answer`);
+      } else assert.equal(got.v, "0x0");
+    }
+    assert.ok(opened > 10 && unmet > 10, `both outcomes exercised: opened ${opened}, unmet ${unmet}`);
+  });
+});
