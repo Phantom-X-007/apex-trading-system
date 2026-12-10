@@ -284,10 +284,12 @@ async function pinnedRepliesOn(quorum, p, probe, live, under) {
 const distinct = (rows) => new Set(rows.map((r) => r.id).filter((id) => id !== null)).size;
 
 /**
- * R1 + R2 (+ R5 with `pullProbe`: the same call with step 0 approving the sized pull - 1) over every pinned provider in
- * parallel -> { actual, gasEstimate, gasEstimates } or throws its refusal.
+ * R1 + R2 (+ R5 with `pullProbe`: the same call with step `pullStep` approving the sized pull - 1) over every pinned
+ * provider in parallel -> { actual, gasEstimate, gasEstimates } or throws its refusal. `pullStep` (default 0n, the Aave
+ * liquidationCall) is the index of the step whose pull is measured (#848: Compound's buyCollateral follows the absorb).
  */
-export async function simulateOnQuorum(quorum, { executor, operator, binding, pullProbe = null }) {
+export async function simulateOnQuorum(quorum, { executor, operator, binding, pullProbe = null, pullStep = 0n }) {
+  if (typeof pullStep !== "bigint" || pullStep < 0n) throw refuse("INVALID_INPUT", "pullStep must be a step index (bigint >= 0)");
   if (typeof quorum?.confirmPin !== "function" || typeof quorum?.head?.hash !== "string" || !Array.isArray(quorum?.scanProviders)) {
     throw refuse("SIM_QUORUM_UNMET", "no pinned scan quorum (scanProviders / confirmPin / head hash)");
   }
@@ -312,8 +314,8 @@ export async function simulateOnQuorum(quorum, { executor, operator, binding, pu
     if (distinct(pulls) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(pulls)} distinct provider(s) answered the pull probe at the pin's hash, 2 required`, { detail: { distinctProviders: distinct(pulls) } });
     if (pulls.some((x) => x.key !== pulls[0].key || x.key === "MALFORMED")) throw refuse("SIM_PROVIDER_DISAGREEMENT", `${pulls.length} confirmed pull-probe answers differ`, { detail: { answers: pulls.length, distinctAnswers: new Set(pulls.map((x) => x.key)).size } });
     const u = pulls[0].key.startsWith("REVERT:0x") && pulls[0].key.length > 9 ? decodeV3Revert(pulls[0].key.slice(7)) : null;
-    if (!(u?.name === "StepFailed" && u.args[0] === 0n)) {
-      throw refuse("SIM_PULL_MISMATCH", "with step 0 approving the sized pull - 1 the simulation did not fail at step 0: the Pool pulls less than sized", { detail: { revertSelector: revertSelectorOf(pulls[0].key.startsWith("REVERT:") ? pulls[0].key.slice(7) : null) } });
+    if (!(u?.name === "StepFailed" && u.args[0] === pullStep)) {
+      throw refuse("SIM_PULL_MISMATCH", `with step ${pullStep} approving the sized pull - 1 the simulation did not fail at step ${pullStep}: the protocol pulls less than sized`, { detail: { revertSelector: revertSelectorOf(pulls[0].key.startsWith("REVERT:") ? pulls[0].key.slice(7) : null) } });
     }
   }
   const gases = got.filter((g) => g.gas.answer).map((g) => ({ id: g.id, a: g.gas }));

@@ -17,6 +17,10 @@
  *
  * Plan id (aaveV3PlanId): "aave_v3_liquidation:<chainId>:<keccak256 of chainId|borrower|debtAsset|collateralAsset|
  * pinned block hash|calldata keccak>": it binds the chain, the borrower, both assets, the pin and the exact calldata.
+ * #848 (Compound v3 absorb + buyCollateral, R6): the SAME journal (one file, one rule) serves every source in
+ * HANDOFF_PLAN_SOURCES; only the source tag and the three bound addresses differ. compoundV3PlanId:
+ * "compound_v3_absorb_buy:<chainId>:<keccak256 of chainId|comet|baseToken|asset|pinned block hash|calldata keccak>" (the
+ * absorbed accounts are in the calldata, so the calldata keccak binds them). The AAVE_* codes below apply to every source.
  *
  * Bound: per chain the file keeps the records whose pinned block is within AAVE_HANDOFF_RETAIN_BLOCKS (50,000) of the
  * newest pinned block recorded on that chain, at most AAVE_HANDOFF_MAX_ENTRIES_PER_CHAIN (10,000) records per chain
@@ -37,6 +41,13 @@ export const AAVE_HANDOFF_JOURNAL_SCHEMA = "APEX_AAVE_V3_HANDOFF_V1";
 export const AAVE_HANDOFF_RETAIN_BLOCKS = 50_000n;
 export const AAVE_HANDOFF_MAX_ENTRIES_PER_CHAIN = 10_000;
 export const AAVE_PLAN_SOURCE = "aave_v3_liquidation";
+export const COMPOUND_PLAN_SOURCE = "compound_v3_absorb_buy";
+/** #848: every plan source this journal admits, and the three addresses (in order) its plan id binds. */
+export const HANDOFF_PLAN_SOURCES = Object.freeze({
+  [AAVE_PLAN_SOURCE]: (p) => [p?.borrower, p?.debtAsset, p?.collateralAsset],
+  [COMPOUND_PLAN_SOURCE]: (p) => [p?.comet, p?.baseToken, p?.asset],
+});
+const knownSource = (s) => typeof s === "string" && Object.hasOwn(HANDOFF_PLAN_SOURCES, s);
 /** The journal's refusal codes (closed list; each refuses that plan only unless it says "every plan"). */
 export const AAVE_HANDOFF_CODES = Object.freeze([
   "AAVE_PLAN_ALREADY_FORWARDED", "AAVE_PLAN_PIN_BELOW_JOURNAL_FLOOR", "AAVE_PLAN_ID_UNBOUND",
@@ -46,26 +57,33 @@ export const AAVE_HANDOFF_CODES = Object.freeze([
 const ADDR_RE = /^0x[0-9a-f]{40}$/;
 const HASH_RE = /^0x[0-9a-f]{64}$/;
 const DEC_RE = /^(0|[1-9][0-9]{0,30})$/;
-const ID_RE = /^aave_v3_liquidation:[1-9][0-9]{0,15}:0x[0-9a-f]{64}$/;
+const ID_RE = /^(aave_v3_liquidation|compound_v3_absorb_buy):[1-9][0-9]{0,15}:0x[0-9a-f]{64}$/;
+/** The source an id names (null for anything that is not a well-formed id). */
+const sourceOfId = (id) => (typeof id === "string" && ID_RE.test(id) ? id.slice(0, id.indexOf(":")) : null);
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
-/** The bound plan id (see the module comment). Every field must already be canonical (lower-case hex). */
-export function aaveV3PlanId({ chainId, borrower, debtAsset, collateralAsset, pinHash, calldataKeccak }) {
+/** The bound plan id of a known `source` (see the module comment). Every field must already be canonical (lower-case hex). */
+export function handoffPlanId({ source, chainId, addresses, pinHash, calldataKeccak }) {
+  if (!knownSource(source) || !Array.isArray(addresses) || addresses.length !== 3) return null;
   if (!Number.isSafeInteger(chainId) || chainId <= 0) return null;
-  if (![borrower, debtAsset, collateralAsset, pinHash, calldataKeccak].every((x) => typeof x === "string")) return null; // strings only: nothing is converted
-  const parts = [borrower, debtAsset, collateralAsset].map((a) => a.toLowerCase());
+  if (![...addresses, pinHash, calldataKeccak].every((x) => typeof x === "string")) return null; // strings only: nothing is converted
+  const parts = addresses.map((a) => a.toLowerCase());
   const pin = pinHash.toLowerCase();
   const cdk = calldataKeccak.toLowerCase();
   if (!parts.every((a) => ADDR_RE.test(a)) || !HASH_RE.test(pin) || !HASH_RE.test(cdk)) return null;
   const digest = keccak256(Buffer.from([String(chainId), ...parts, pin, cdk].join("|"), "utf8"));
-  return `${AAVE_PLAN_SOURCE}:${chainId}:${digest.toLowerCase()}`;
+  return `${source}:${chainId}:${digest.toLowerCase()}`;
 }
+export const aaveV3PlanId = ({ chainId, borrower, debtAsset, collateralAsset, pinHash, calldataKeccak }) => handoffPlanId({ source: AAVE_PLAN_SOURCE, chainId, addresses: [borrower, debtAsset, collateralAsset], pinHash, calldataKeccak });
+/** #848: the Compound v3 absorb + buyCollateral plan id (the absorbed accounts are bound through the calldata keccak). */
+export const compoundV3PlanId = ({ chainId, comet, baseToken, asset, pinHash, calldataKeccak }) => handoffPlanId({ source: COMPOUND_PLAN_SOURCE, chainId, addresses: [comet, baseToken, asset], pinHash, calldataKeccak });
 
 /** The record a plan becomes (null: its id does not bind its own fields or its calldata). */
 function recordOf(plan) {
   if (!plan || typeof plan !== "object" || typeof plan.data !== "string" || !/^0x(?:[0-9a-fA-F]{2})+$/.test(plan.data)) return null;
   const cdk = keccak256(Buffer.from(plan.data.slice(2), "hex")).toLowerCase();
-  const id = aaveV3PlanId({ chainId: plan.chainId, borrower: plan.borrower, debtAsset: plan.debtAsset, collateralAsset: plan.collateralAsset, pinHash: plan.pricedAtBlockHash, calldataKeccak: cdk });
+  if (!knownSource(plan.source)) return null;
+  const id = handoffPlanId({ source: plan.source, chainId: plan.chainId, addresses: HANDOFF_PLAN_SOURCES[plan.source](plan), pinHash: plan.pricedAtBlockHash, calldataKeccak: cdk });
   if (id === null || plan.id !== id || plan.calldataKeccak !== cdk || typeof plan.pricedAtBlock !== "bigint" || plan.pricedAtBlock < 0n) return null;
   return { k: "fwd", id, chainId: plan.chainId, pin: plan.pricedAtBlock.toString(), pinHash: plan.pricedAtBlockHash.toLowerCase(), calldataKeccak: cdk };
 }
@@ -78,7 +96,7 @@ function validRecord(r) {
   if (r === null || typeof r !== "object" || Array.isArray(r)) return false;
   if (r.k === "fwd") {
     return Object.keys(r).length === 6 && str(r.id, ID_RE) && Number.isSafeInteger(r.chainId) && r.chainId > 0
-      && r.id.startsWith(`${AAVE_PLAN_SOURCE}:${r.chainId}:`) && str(r.pin, DEC_RE) && str(r.pinHash, HASH_RE) && str(r.calldataKeccak, HASH_RE);
+      && r.id.startsWith(`${sourceOfId(r.id)}:${r.chainId}:`) && str(r.pin, DEC_RE) && str(r.pinHash, HASH_RE) && str(r.calldataKeccak, HASH_RE);
   }
   if (r.k === "floor") {
     return Object.keys(r).length === 3 && r.schema === AAVE_HANDOFF_JOURNAL_SCHEMA && r.floors !== null && typeof r.floors === "object"
@@ -175,7 +193,7 @@ function compacted(records, floors, { retain, maxPerChain }) {
 
 const refusal = (plan, reason) => ({
   id: typeof plan?.id === "string" && ID_RE.test(plan.id) ? plan.id : "?", chainId: Number.isSafeInteger(plan?.chainId) ? plan.chainId : null,
-  kind: plan?.kind === "V3" ? "V3" : null, source: AAVE_PLAN_SOURCE, outcome: "SKIPPED", reason,
+  kind: plan?.kind === "V3" ? "V3" : null, source: knownSource(plan?.source) ? plan.source : AAVE_PLAN_SOURCE, outcome: "SKIPPED", reason,
 });
 
 /**
@@ -253,7 +271,7 @@ export function aaveHandoffStatus(res) {
       id: typeof r?.id === "string" && ID_RE.test(r.id) ? r.id : "?",
       chainId: Number.isSafeInteger(r?.chainId) ? r.chainId : null,
       kind: r?.kind === "V3" ? "V3" : null,
-      source: AAVE_PLAN_SOURCE,
+      source: sourceOfId(r?.id) ?? (knownSource(r?.source) ? r.source : AAVE_PLAN_SOURCE),
       outcome: typeof r?.outcome === "string" && CODE_RE.test(r.outcome) ? r.outcome : "UNKNOWN",
       reason: typeof r?.reason === "string" && CODE_RE.test(r.reason) ? r.reason : null,
     };

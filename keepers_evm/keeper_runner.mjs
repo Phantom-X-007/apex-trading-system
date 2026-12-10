@@ -1076,6 +1076,7 @@ export async function runKeeperCycle({
   let aaveLiveArgs = null; // the existing call's scan / price context, reused by the separate Aave call
   let aaveV3Handoff = null;
   let compoundV3P = null;
+  let compoundV3Handoff = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -1540,8 +1541,6 @@ export async function runKeeperCycle({
           });
           cascadePlans = overdriveRanking.plans;
         }
-        // W69 Compound v3: absorb + buyCollateral plans simulated on >= 2 providers, same rule (status only unless forwarding)
-        if (config.cascade?.liveForwarding === true && compoundV3P) cascadePlans = [...cascadePlans, ...compoundV3LivePlans(await compoundV3P.catch(() => null))];
         // W68 scan price trust: the hash of every scan block, and the block the ETH/USD price was read at (the armed
         // boundary proves it canonical before the price prices a plan or the breaker); STATIC: an operator override
         const scanBlocks = new Map();
@@ -1575,6 +1574,13 @@ export async function runKeeperCycle({
     if (live && config.cascade?.liveForwarding === true && aaveV3P) {
       const plans = aaveV3LivePlans(await aaveV3P.catch(() => null));
       if (plans.length) aaveV3Handoff = await handOverAaveV3Plans({ live, plans, args: aaveLiveArgs, journal: aaveV3Journal ?? openAaveV3HandoffJournal({ dir: config.stateDir }), onError: () => events.push({ ts: new Date(now()).toISOString(), level: "error", event: "aave_v3_live_execution_error", error: "AAVE_LIVE_EXECUTION_ERROR" }) });
+    }
+    // W69 Compound v3 (#848 R6 / R7): the same boundary for absorb + buyCollateral plans — never in the existing call,
+    // the SAME durable journal (lookup, record + fsync, then hand over; at most once across cycles and restarts), then
+    // their OWN live.execute call after the Aave one, with the same scan / price context
+    if (live && config.cascade?.liveForwarding === true && compoundV3P) {
+      const plans = compoundV3LivePlans(await compoundV3P.catch(() => null));
+      if (plans.length) compoundV3Handoff = await handOverAaveV3Plans({ live, plans, args: aaveLiveArgs, journal: aaveV3Journal ?? openAaveV3HandoffJournal({ dir: config.stateDir }), onError: () => events.push({ ts: new Date(now()).toISOString(), level: "error", event: "compound_v3_live_execution_error", error: "COMPOUND_LIVE_EXECUTION_ERROR" }) });
     }
 
     // W62 B16: observation only, after the money path. Runs every cycle the scan block runs - even when every scan
@@ -1655,6 +1661,7 @@ export async function runKeeperCycle({
     ...(aaveV3Status ? { aaveV3Discovery: aaveV3Status } : {}),
     ...(aaveV3Handoff ? { aaveV3Handoff } : {}),
     ...(compoundV3Status ? { compoundV3Discovery: compoundV3Status } : {}),
+    ...(compoundV3Handoff ? { compoundV3Handoff } : {}),
     ...(overdriveRanking ? { overdriveRanking: { forwardedIds: overdriveRanking.ids, dropped: overdriveRanking.dropped, ...(overdriveRanking.unranked ? { unranked: overdriveRanking.unranked } : {}) } } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -1673,6 +1680,7 @@ export async function runKeeperCycle({
       broadcastedCount: statusDoc.broadcastedCount,
       liveBroadcast: liveExecution?.broadcast ?? 0,
       ...(aaveV3Handoff ? { aaveLiveBroadcast: aaveV3Handoff.broadcast } : {}),
+      ...(compoundV3Handoff ? { compoundLiveBroadcast: compoundV3Handoff.broadcast } : {}),
       durationMs: statusDoc.durationMs,
       subEvents: events,
     },
@@ -4472,8 +4480,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg, { exec }) : null;
     // W69: null unless KEEPER_COMPOUND_V3_DISCOVERY=1 (a chain without >= 2 distinct providers is refused alone, r2)
     const compCfg = compoundV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.compoundV3RpcFactory ? { rpcFactory: deps.compoundV3RpcFactory } : {}) });
-    // W69 PR 2: each Comet with candidates is quoted and simulated on the executor (FLASH_MORPHO); a plan reaches the
-    // signer only when armed AND KEEPER_CASCADE_LIVE_PLANS=1, else it is recorded in keeper_status.json only
+    // W69 PR 2: each Comet with live candidates is quoted and simulated on the executor (FLASH_MORPHO); a plan reaches
+    // the signer only when armed AND KEEPER_CASCADE_LIVE_PLANS=1, through the handoff journal, else keeper_status.json only
     const compExec = compCfg ? createCompoundV3ExecPlanner({ executors: aaveV3ExecutorsFromEnv(env, compCfg.chains.map((c) => c.chainId)), settings: config.cascade }) : null;
     liveSources.compoundV3Discovery = compCfg ? createCompoundV3DiscoverySource(compCfg, { exec: compExec }) : null;
   } catch (err) {

@@ -14,10 +14,11 @@ import * as C from "../../compound_v3_borrower_scan.mjs";
 import * as E from "../../executor_v3_encoder.mjs";
 import * as L from "../../evm_live_signer.mjs";
 import { UNIV3_VENUES, FN as UFN } from "../../aave_v3_liquidation_exec.mjs";
+import * as J from "../../aave_v3_handoff_journal.mjs";
 import { cometQuoteCollateral } from "../../flashloan_cascade_planner.mjs";
 import { keeperLiveSpec } from "../../keeper_live_plans.mjs";
 import { keeperCascadeSettings, loadRunnerConfig, main, runKeeperCycle } from "../../keeper_runner.mjs";
-import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, abiDecode, abiEncode, defineFn, makeFailoverRpc, openScanQuorum, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, abiDecode, abiEncode, defineFn, keccak256, makeFailoverRpc, openScanQuorum, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -49,6 +50,7 @@ const SETTINGS = keeperCascadeSettings({});
 const FLASH_STEPS_ARGS = ["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"];
 const LF_WETH = 930_000_000_000_000_000n;
 const LF_WBTC = 900_000_000_000_000_000n;
+const BUY_SEL = defineFn(X.BUY_COLLATERAL_SIG, ["address", "uint256", "uint256", "address"], []).selector.toLowerCase();
 
 // ---- chain truth: the USDC Comet (6-decimal base), one liquidatable account holding 5 WETH ----------------------------
 function chain() {
@@ -110,7 +112,7 @@ function answer(s, target, name, args) {
     case "getCollateralReserves": return [s.collateralReserves[args[0]]];
     case "quoteCollateral": {
       try {
-        return [cometQuoteCollateral(MODEL(s), assetModel(s, ASSETS.find((a) => a.asset === args[0])), args[1]) + s.quoteSkew];
+        return [cometQuoteCollateral(MODEL(s), assetModel(s, ASSETS.find((a) => a.asset === args[0])), args[1]) + s.quoteSkew + (args[1] !== X.QUOTE_PROBE_BASE ? s.quoteSkewAtAmount ?? 0n : 0n)];
       } catch {
         return REVERT; // Comet divides by a zero discounted price
       }
@@ -154,7 +156,15 @@ function node(st, over = {}) {
         assert.equal(params[0].from, OPERATOR, "simulated from the executor's operator");
         if (s.down) throw Object.assign(new Error("down"), { transport: true, network: true });
         if (s.simRevert) throw new RpcAnswerError("execution reverted", 3, s.simRevert);
-        const minProfit = E.abiDecode(FLASH_STEPS_ARGS, `0x${params[0].data.slice(10)}`)[6];
+        const decoded = E.abiDecode(FLASH_STEPS_ARGS, `0x${params[0].data.slice(10)}`);
+        const minProfit = decoded[6];
+        // R5: Comet's buyCollateral pulls exactly baseAmount (doTransferIn); a smaller approval fails that step
+        const buyAt = decoded[4].findIndex((st) => String(st[6]).slice(0, 10) === BUY_SEL);
+        if (buyAt >= 0) {
+          const baseAmount = E.abiDecode(["address", "uint256", "uint256", "address"], `0x${String(decoded[4][buyAt][6]).slice(10)}`)[2];
+          const pulls = s.pullsLess ? baseAmount - 1n : baseAmount;
+          if (decoded[4][buyAt][4] < pulls) throw new RpcAnswerError("execution reverted", 3, E.encodeV3Error("StepFailed(uint256)", [BigInt(buyAt)]));
+        }
         if (minProfit > s.simProfit) throw new RpcAnswerError("execution reverted", 3, E.encodeV3Error("InsufficientProfit(uint256,uint256)", [s.simProfit, minProfit]));
         return "0x";
       }
@@ -283,14 +293,17 @@ describe("W69 Compound v3 execution: storefront, quote, 2-provider simulation, g
     assert.equal(r.gasUnits, 840_000n);
     assert.equal(r.netProfitWei, r.profitWei - 840_000n * BASE_FEE);
     assert.ok(r.priorityBidWei > 0n && r.netAfterBidWei === r.netProfitWei - r.priorityBidWei);
-    assert.deepEqual(nodes.map((n) => [n.sims, n.estimates]), [[1, 1], [1, 1]]);
+    assert.deepEqual(nodes.map((n) => [n.sims, n.estimates]), [[2, 1], [2, 1]], "R5: the main probe + the under-approved pull probe, one estimate");
     // the simulated calldata is the plan's (minProfit = MAX probe)
     const sim = E.abiDecode(FLASH_STEPS_ARGS, `0x${nodes[0].simData[0].slice(10)}`);
     assert.deepEqual([sim[0], sim[1], sim[2], sim[3], sim[6]], [0n, MORPHO, USDC, r.quote.baseAmount, MAXU]);
     assert.equal(Object.keys(r).includes("livePlan"), false);
     const lp = r.livePlan;
     assert.deepEqual([lp.kind, lp.chainId, lp.to, lp.source, lp.pricedAtBlock, lp.pricedAtBlockHash], ["V3", 1, EXEC, "compound_v3_absorb_buy", HEAD, HASH]);
-    assert.equal(lp.id, `compound_v3_absorb_buy:1:${COMET}:${WETH}`);
+    // R6: the id binds chain, Comet, base token, asset, the pin hash and the calldata keccak (the journal re-derives it)
+    assert.equal(lp.id, J.compoundV3PlanId({ chainId: 1, comet: COMET, baseToken: USDC, asset: WETH, pinHash: HASH, calldataKeccak: r.calldataKeccak }));
+    assert.equal(r.planId, lp.id);
+    assert.deepEqual([lp.comet, lp.baseToken, lp.asset, lp.absorbed], [COMET, USDC, WETH, [LIQ]]);
     assert.equal(lp.expectedProfitWei, r.netProfitWei);
     assert.equal(X.compoundV3LivePlans({ chains: [{ candidates: [{ execution: r }, { execution: { status: "QUOTE_SHORTFALL" } }] }] }).length, 1);
   });
@@ -324,7 +337,8 @@ describe("W69 Compound v3 execution: storefront, quote, 2-provider simulation, g
     const st = { ...chain(), simRevert: E.encodeV3Error("StepFailed(uint256)", [1n]) }; // e.g. NotForSale inside buyCollateral
     const { r } = await run(st, [node(st), node(st)]);
     assert.equal(r.status, "SIM_REVERTED");
-    assert.match(r.error, /StepFailed/);
+    assert.equal(r.detail.revertSelector, E.encodeV3Error("StepFailed(uint256)", [1n]).slice(0, 10), "R4: the executor error as its selector, never text");
+    assert.equal("error" in r, false);
     assert.equal(r.quote.asset, WETH, "the quote is recorded with the refusal");
     const ok = chain();
     assert.equal((await run(ok, [node(ok), node(ok, { simProfit: 501n * E6 })])).r.status, "SIM_PROVIDER_DISAGREEMENT");
@@ -425,6 +439,7 @@ describe("W69 Compound v3 execution: signer handoff", () => {
     const st = chain();
     const { r } = await run(st, [node(st), node(st)]);
     const discovery = async () => ({ chains: [{ chainId: 1, candidates: [{ borrower: LIQ, execution: r }, { borrower: addr(0x1003), execution: { status: "IN_COMET_PLAN" } }] }] });
+    // R6 / R7: never inside the existing call; with the flag, the plan follows in its OWN call through the journal
     for (const [flag, want] of [["0", 0], ["1", 1]]) {
       const dir = mkTmp("w69-comet-fwd-");
       const config = loadRunnerConfig({ KEEPER_LIVE_ARMED: "0", KEEPER_STATE_DIR: dir, KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" });
@@ -432,8 +447,9 @@ describe("W69 Compound v3 execution: signer handoff", () => {
       const seen = [];
       const live = { execute: async (a) => (seen.push(a), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
       await runKeeperCycle({ config, live, compoundV3Discovery: discovery, now: () => NOW_MS });
-      assert.equal(seen.length, 1);
-      const plans = seen[0].cascadePlans ?? [];
+      assert.equal(seen.length, 1 + want);
+      assert.equal(seen[0].cascadePlans, undefined, "the existing call never carries a Compound plan");
+      const plans = seen[1]?.cascadePlans ?? [];
       assert.equal(plans.length, want, `flag ${flag}`);
       if (want) assert.equal(plans[0], r.livePlan);
     }
@@ -484,5 +500,122 @@ describe("W69 Compound v3 execution: signer handoff", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// =====================================================================================================================
+// Restack + pre-review hardening (the #833 plan-builder rules R1-R6, EXEC_PLAN_RULES)
+describe("W69 Compound v3 execution hardening: R1-R6 (restack onto #833 / #842)", () => {
+  const HOSTS3 = [...HOSTS, "https://rpc.gamma.invalid/k"];
+  const quorum3 = (nodes) => openScanQuorum(makeFailoverRpc(HOSTS3, { expectChainId: 1, retries: 0, clientFactory: (u) => nodes[HOSTS3.indexOf(u)] }), { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30, concurrency: 64 });
+  const plan = async (q, st, { settings = SETTINGS } = {}) => (await X.createCompoundV3ExecPlanner({ executors: new Map([[1, EXEC]]), settings })({ quorum: q, chainId: 1, candidates: [candidate(st)] })).results[0];
+  /** `n` answers every Multicall3 batch that `pick(calls)` selects with a well-formed JSON-RPC error (HTTP 500). */
+  const errorOn = (n, pick) => {
+    const call = n.call.bind(n);
+    n.call = async (method, params) => {
+      if (method === "eth_call" && params[0].to.toLowerCase() === MULTICALL3_ADDRESS) {
+        const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
+        if (pick(calls)) throw new RpcAnswerError("execution reverted: provider guard", -32000, undefined, { rpcError: { code: -32000, message: "execution reverted: provider guard" }, httpStatus: 500 });
+      }
+      return call(method, params);
+    };
+    return n;
+  };
+  const QUOTE_SEL = UFN.quote.selector.toLowerCase();
+
+  it("R1: a provider whose pin confirmation fails after its simulation replies is not counted -> SIM_QUORUM_UNMET", async () => {
+    const st = chain();
+    const liar = node(st);
+    const call = liar.call.bind(liar);
+    liar.call = async (method, params) => {
+      if (method === "eth_call" && params[0].to.toLowerCase() === MULTICALL3_ADDRESS && abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`)[0].length === MC3_VIEWS.size) throw new Error("header not found");
+      return call(method, params);
+    };
+    const r = await plan(await quorumOf([node(st), liar]), st);
+    assert.equal(r.status, "SIM_QUORUM_UNMET");
+  });
+
+  it("R2: one provider's JSON-RPC error answer on a quote-leg batch refuses that Comet (QUOTE_STATE_MISMATCH), never outvoted by two agreeing providers", async () => {
+    const st = chain();
+    const nodes = [node(st), node(st), errorOn(node(st), (calls) => calls.some(([, , cd]) => cd.slice(0, 10).toLowerCase() === QUOTE_SEL))];
+    const r = await plan(await quorum3(nodes), st);
+    assert.equal(r.status, "QUOTE_STATE_MISMATCH");
+    assert.equal(nodes.reduce((a, n) => a + n.sims, 0), 0, "nothing simulated");
+    // the same on the wiring / storefront round
+    const w = [node(st), node(st), errorOn(node(st), (calls) => calls.some(([t]) => String(t).toLowerCase() === V1.router))];
+    assert.equal((await plan(await quorum3(w), st)).status, "WIRING_STATE_MISMATCH");
+  });
+
+  it("R3: gas units round UP (ceil(estimate x 1.2)); base units per ETH round up so proceeds round down; minimum net must be > 0", async () => {
+    const st = { ...chain(), gas: 700_001n };
+    const r = await plan(await quorumOf([node(st), node(st)]), st);
+    assert.equal(r.status, "SIMULATED_READY");
+    assert.equal(r.gasUnits, 840_002n, "ceil(840,001.2)");
+    assert.equal(r.gasCostWei, 840_002n * BASE_FEE);
+    const odd = { ...chain(), prices: { ...chain().prices, [WFEED]: 3_000n * E8 + 1n } };
+    const r2 = await plan(await quorumOf([node(odd), node(odd)]), odd);
+    assert.equal(r2.profitWei, (500n * E6 * WAD) / (3_000n * E6 + 1n), "ceil(3000.00000001 x 1e6) base units per ETH");
+    assert.throws(() => X.createCompoundV3ExecPlanner({ settings: { ...SETTINGS, minNetProfitWei: 0n } }), (e) => e.code === "INVALID_INPUT");
+  });
+
+  it("R4: one builder; the status holds closed codes, whitelisted numbers and the calldata keccak + byte length only — never calldata or provider text", async () => {
+    const st = chain();
+    const r = await plan(await quorumOf([node(st), node(st)]), st);
+    assert.equal(r.calldataKeccak, keccak256(Buffer.from(r.livePlan.data.slice(2), "hex")).toLowerCase());
+    assert.equal(r.calldataBytes, (r.livePlan.data.length - 2) / 2);
+    const text = JSON.stringify(r, (_k, v) => (typeof v === "bigint" ? String(v) : v));
+    assert.equal(text.includes(r.livePlan.data.slice(10, 74)), false, "no calldata");
+    const allowed = new Set(["status", "executor", "quote", "storefront", "calldataKeccak", "calldataBytes", "flashLender", "simulatedProfit", "profitWei", "gasEstimate", "gasEstimates", "gasUnits", "gasCostWei", "netProfitWei", "priorityBidWei", "maxPriorityFeePerGasWei", "netAfterBidWei", "planId", "detail", "planOf"]);
+    for (const k of Object.keys(r)) assert.ok(allowed.has(k), k);
+    // a revert whose reason is provider / contract text: the record carries its selector, never the text
+    const loud = { ...chain(), simRevert: E.encodeV3Error("Error(string)", ["secret-provider-text"]) };
+    const bad = await plan(await quorumOf([node(loud), node(loud)]), loud);
+    assert.equal(bad.status, "SIM_REVERTED");
+    assert.equal(JSON.stringify(bad, (_k, v) => (typeof v === "bigint" ? String(v) : v)).includes("secret-provider-text"), false);
+    assert.equal(X.compoundExecStatusRecord({ status: "MADE_UP", error: "x", data: "0xdead" }).status, "EXEC_ERROR");
+    assert.deepEqual(Object.keys(X.compoundExecStatusRecord({ status: "MADE_UP", error: "x", data: "0xdead" })), ["status"]);
+  });
+
+  it("R5: minAmount is quoteCollateral(asset, baseAmount) read at the pin (= the model, else MODEL_MISMATCH); flash = approval = baseAmount; the pull is measured (SIM_PULL_MISMATCH)", async () => {
+    const st = chain();
+    const nodes = [node(st), node(st)];
+    const r = await plan(await quorumOf(nodes), st);
+    const d = E.abiDecode(FLASH_STEPS_ARGS, `0x${r.livePlan.data.slice(10)}`);
+    const buy = d[4].find((x) => String(x[6]).slice(0, 10) === BUY_SEL);
+    const [, minAmount, baseAmount] = E.abiDecode(["address", "uint256", "uint256", "address"], `0x${String(buy[6]).slice(10)}`);
+    assert.deepEqual([d[3], buy[4], baseAmount], [r.quote.baseAmount, r.quote.baseAmount, r.quote.baseAmount], "flash amount = approval = what Comet pulls");
+    assert.equal(minAmount, r.quote.collateralOut);
+    assert.equal(minAmount, cometQuoteCollateral(MODEL(st), assetModel(st, ASSETS[0]), baseAmount));
+    // Comet's own quote at this baseAmount differs from the model (the 1e30 probe still matches) -> refused
+    const skew = { ...chain(), quoteSkewAtAmount: 1n };
+    assert.equal((await plan(await quorumOf([node(skew), node(skew)]), skew)).status, "MODEL_MISMATCH");
+    // a Comet that pulls less than baseAmount: the under-approved probe does not fail at the buy step -> refused
+    const less = { ...chain(), pullsLess: true };
+    const rl = await plan(await quorumOf([node(less), node(less)]), less);
+    assert.equal(rl.status, "SIM_PULL_MISMATCH");
+  });
+
+  it("R6: a plan id is handed to live.execute at most once across cycles and restarts (the same durable journal as Aave), in its own call", async () => {
+    const st = chain();
+    const r = await plan(await quorumOf([node(st), node(st)]), st);
+    const dir = mkTmp("w69-comet-once-");
+    const cfg = () => {
+      const config = loadRunnerConfig({ KEEPER_LIVE_ARMED: "0", KEEPER_STATE_DIR: dir, KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" });
+      config.cascade = keeperCascadeSettings({ KEEPER_CASCADE_LIVE_PLANS: "1" });
+      return config;
+    };
+    const discovery = async () => ({ chains: [{ chainId: 1, candidates: [{ borrower: LIQ, execution: r }] }] });
+    const handed = [];
+    const live = { execute: async (a) => { handed.push(...(a.cascadePlans ?? []).map((p) => p.id)); return { planned: 0, broadcast: 0, results: [] }; }, statusFields: () => ({}) };
+    for (let cycle = 0; cycle < 3; cycle++) await runKeeperCycle({ config: cfg(), live, compoundV3Discovery: discovery, now: () => NOW_MS }); // each cycle opens the journal afresh (a restart)
+    assert.deepEqual(handed, [r.livePlan.id], "handed over exactly once");
+    const doc = JSON.parse(fs.readFileSync(cfg().statusPath, "utf8"));
+    assert.deepEqual(doc.compoundV3Handoff.results.map((x) => [x.source, x.reason]), [["compound_v3_absorb_buy", "AAVE_PLAN_ALREADY_FORWARDED"]]);
+    const journal = fs.readFileSync(path.join(dir, J.AAVE_HANDOFF_JOURNAL_FILE), "utf8");
+    assert.equal(journal.trim().split("\n").length, 1);
+    assert.equal(JSON.parse(journal).id, r.livePlan.id);
+    // a plan whose id does not bind its own fields is refused (AAVE_PLAN_ID_UNBOUND), never handed over
+    const forged = { ...r.livePlan, asset: WBTC };
+    assert.deepEqual(J.openAaveV3HandoffJournal({ dir: mkTmp("w69-comet-forge-") }).admit([forged]).refused.map((x) => x.reason), ["AAVE_PLAN_ID_UNBOUND"]);
   });
 });

@@ -463,12 +463,23 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
     revert `quoteCollateral`); a Comet that prices no WETH (and whose base is not WETH) is `NO_NATIVE_PRICE`.
   - QUOTE: QuoterV2 of all / half / a quarter of each asset's buyable collateral (the Comet's inventory plus the absorbed
     amount, capped by the flash capacity; a leg worth under the minimum net profit is skipped), one batch per leg at fee
-    tiers 100 / 500 / 3000 / 10000; best leg must return >= baseAmount + 1, else `QUOTE_SHORTFALL`.
-  - SIMULATE: the Aave plan's 2-provider `eth_call` (minProfit = MAX -> `InsufficientProfit(actual)`) and
-    `eth_estimateGas`, then net = profit (wei at the Comet's own WETH / base prices) - gas x 1.2 x pinned base fee and
-    the cascade bid rule. Executor: `KEEPER_EXECUTOR_V3_ADDRESS_<chainId>` (else `APEX_EXECUTOR_V3_ADDRESS_<chainId>`).
-  Only with `KEEPER_LIVE_ARMED=1` AND `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer
-  (re-simulated, capped, journaled before send). The executor's owner must allowlist Morpho Blue as a flash provider and
+    tiers 100 / 500 / 3000 / 10000 plus the Comet's own `quoteCollateral(asset, baseAmount)` at the pin (must equal the
+    model: it is the buy's `minAmount`); best leg must return >= baseAmount + 1, else `QUOTE_SHORTFALL`.
+  - SIMULATE: the Aave plan's 2-provider `simulateOnQuorum` (minProfit = MAX -> `InsufficientProfit(actual)`,
+    `eth_estimateGas`, and the R5 pull probe: buyCollateral approving baseAmount - 1 must fail at that step), then
+    the Aave plan's `planEconomics`: net = profit (wei at the Comet's own WETH / base prices, rounded down) -
+    ceil(gas x 1.2) x pinned base fee, and the cascade bid rule. Executor: `KEEPER_EXECUTOR_V3_ADDRESS_<chainId>` (else
+    `APEX_EXECUTOR_V3_ADDRESS_<chainId>`).
+  - **Restack + pre-review hardening (`EXEC_PLAN_RULES` R1-R6 of the Aave plan, in the module):** every batch
+    `strictAnswers` (`WIRING_STATE_MISMATCH` / `QUOTE_STATE_MISMATCH`; a failed leg batch refuses its Comet); costs
+    round up, proceeds down, `minNetProfitWei` > 0; one status builder (`compoundExecStatusRecord`: closed codes,
+    whitelisted numbers, `calldataKeccak` + `calldataBytes`, never calldata or provider text); flash = approval =
+    baseAmount = what Comet pulls, measured; the plan id (`compoundV3PlanId`: chain, Comet, base token, asset, pin hash,
+    calldata keccak) goes through the SAME durable handoff journal as Aave (its source tag generalised).
+  Only with `KEEPER_LIVE_ARMED=1` AND `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer:
+  through the handoff journal (lookup, record + fsync, then hand over: at most once across cycles and restarts), in its
+  OWN `live.execute` call after the existing one and the Aave one (`compoundV3Handoff` in keeper_status.json), never
+  inside the existing call; the signer re-simulates, caps and journals it before send. The executor's owner must allowlist Morpho Blue as a flash provider and
   each Comet plus SwapRouter02 as targets; until then the simulation reverts `ProviderNotAllowed` / `TargetNotAllowed`.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
