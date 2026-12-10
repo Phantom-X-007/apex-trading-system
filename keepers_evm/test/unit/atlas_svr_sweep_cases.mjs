@@ -22,15 +22,26 @@ export const SUB = JSON.parse(ACK.raw).result;
 const NOTES = CAPTURE.filter((c) => JSON.parse(c.raw).method === "solver_subscription");
 const chainOf = (c) => Number(BigInt(JSON.parse(c.raw).params.result.partial_user_operation.chainId));
 export const BASE = NOTES.filter((c) => chainOf(c) === 8453);
+export const ARB = NOTES.filter((c) => chainOf(c) === 42161);
+/** R7b: simulated wall clocks start at the capture's last receipt (every captured report is then minutes old, inside the
+ * default 10-minute freshness bound); a 1970 or real-time clock would refuse the 2026-12-09 reports AUCTION_FUTURE / _STALE. */
+export const FIX_NOW = Math.max(...CAPTURE.map((c) => c.recvMs));
+/** A frame with word 0 of hints.rawReport (the report's observation timestamp, unix seconds) replaced by `sec`. */
+export function withReportTs(raw, sec) {
+  const m = JSON.parse(raw);
+  const h = m.params.result.partial_user_operation.hints;
+  h.rawReport = `0x${BigInt(sec).toString(16).padStart(64, "0")}${h.rawReport.slice(66)}`;
+  return JSON.stringify(m);
+}
 export const FOREIGN = NOTES.filter((c) => !ATLAS_PINS[chainOf(c)]);
 export const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 3_000) => { const end = Date.now() + ms; while (!fn() && Date.now() < end) await tick(5); return fn(); };
 export const uuid = (n) => `${n.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
 /** A captured Base auction with a fresh id (and optional deadline bump). */
-export function baseAuction(n, sub = SUB) {
+export function baseAuction(n, sub = SUB, reportSec = null) {
   const m = JSON.parse(BASE[0].raw);
   m.params.result.auction_id = uuid(n); m.params.subscription = sub;
-  return JSON.stringify(m);
+  return reportSec === null ? JSON.stringify(m) : withReportTs(JSON.stringify(m), reportSec);
 }
 const ackFor = (id) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: id });
 const SUB2 = "11111111-2222-4333-8444-555555555555";
@@ -71,7 +82,7 @@ const control = () => { const hooks = []; return { onStop: (f) => hooks.push(f),
 /** A client on a fake socket and a fake clock (wall `now` and `monotonicNow` both read the simulated time), subscribed.
  * opts may be a function of the control object (adapter-shape rows build adapters that hook stop()). */
 function harness(opts = {}, W = fakeWs()) {
-  let t = 1_000_000;
+  let t = FIX_NOW;
   const got = []; const refused = [];
   const ctl = control();
   const o = typeof opts === "function" ? opts(ctl, () => t) : opts;
@@ -85,11 +96,12 @@ function harness(opts = {}, W = fakeWs()) {
   };
   return h;
 }
-/** The client keeps running: after the bad input, a fresh valid auction on a (re)subscribed socket is delivered. */
+/** The client keeps running: after the bad input, a fresh valid auction on a (re)subscribed socket is delivered (its report
+ * is stamped 12 s behind the client's own wall high-water mark, so a row that moved the simulated wall clock still tests delivery). */
 async function stillDelivers(h, n = 900) {
   if (!h.c.stats().subscribed) await h.subscribe(h.sub === SUB2 ? SUB : SUB2);
   const before = h.c.stats().auctions;
-  h.W.all.at(-1).msg(baseAuction(n, h.sub));
+  h.W.all.at(-1).msg(baseAuction(n, h.sub, Math.floor(h.c.stats().wallHighMs / 1_000) - 12));
   return h.c.stats().auctions === before + 1;
 }
 
@@ -111,7 +123,8 @@ const staticRow = (group, input, value, mk, expectName) => row(group, input, val
   if (expectName) assert.match(o.err.message, expectName);
   assert.equal(o.sockets, 0, "a socket was opened on a bad config");
 });
-for (const k of ["reconnectDelayMs", "maxReconnectDelayMs", "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs", "checkIntervalMs"]) {
+for (const k of ["reconnectDelayMs", "maxReconnectDelayMs", "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs", "checkIntervalMs",
+  "maxReportAgeMs", "maxReportSkewMs", "dedupWindowMs"]) {
   for (const [label, v] of BAD_INT) staticRow("client option", k, label, (W) => createAtlasSvrClient({ WebSocketImpl: W, [k]: v }), new RegExp(k));
 }
 // Timer overflow (Codex R2): any delay that reaches setTimeout / setInterval must fit 2^31-1 ms, or Node fires it in 1 ms.
@@ -122,6 +135,9 @@ staticRow("timer", "closeGraceMs", "2^31", (W) => createAtlasSvrClient({ WebSock
 staticRow("timer", "maxReconnectDelayMs", "< reconnectDelayMs", (W) => createAtlasSvrClient({ WebSocketImpl: W, reconnectDelayMs: 10, maxReconnectDelayMs: 5 }), /maxReconnectDelayMs/);
 staticRow("client option", "maxFrameBytes", "huge (16 MiB + 1)", (W) => createAtlasSvrClient({ WebSocketImpl: W, maxFrameBytes: 16 * 1024 * 1024 + 1 }), /maxFrameBytes/);
 staticRow("client option", "seenCap", "huge (1e6 + 1)", (W) => createAtlasSvrClient({ WebSocketImpl: W, seenCap: 1_000_001 }), /seenCap/);
+// R7b rule D: the window must cover the freshness bound, or an evicted id could come back with its old, still-fresh report.
+staticRow("client option", "dedupWindowMs", "< maxReportAgeMs", (W) => createAtlasSvrClient({ WebSocketImpl: W, maxReportAgeMs: 600_000, dedupWindowMs: 599_999 }), /dedupWindowMs/);
+staticRow("client option", "maxReportAgeMs", "huge (1 day + 1)", (W) => createAtlasSvrClient({ WebSocketImpl: W, maxReportAgeMs: 86_400_001 }), /maxReportAgeMs/);
 for (const [label, v] of [["null", null], ["number", 5], ["string", "x"], ["array", []]]) staticRow("client option", "options object", label, (W) => { void W; return createAtlasSvrClient(v); }, /options/);
 staticRow("client option", "options object", "unknown key (typo headblock)", (W) => createAtlasSvrClient({ WebSocketImpl: W, headblock: () => 1 }), /unknown option headblock/);
 for (const [label, v] of [["null", null], ["number", 5], ["empty", ""], ["http scheme", "http://127.0.0.1/"], ["no host", "wss://"], ["object", {}], ["symbol", Symbol("u")]]) {
@@ -271,10 +287,11 @@ for (const [label, kind, fn] of BEHAVIOURS) {
   });
 }
 
-// 2d. now() after start: an unreadable clock is BAD_CLOCK (frame refused, checkStale changes nothing), then recovers.
+// 2d. now() after start: an unreadable clock is BAD_CLOCK (frame refused, checkStale changes nothing), then recovers. R7b: the
+// auction itself is AUCTION_CLOCK_UNAVAILABLE (no wall time to judge its report age against: never accepted).
 for (const [label, , fn] of BEHAVIOURS.filter(([l]) => !["fractional", "unsafe 2^53", "huge 1e308"].includes(l)).concat([["undefined", "value", () => undefined], ["null", "value", () => null]])) {
   row("callback", "now() at run time", label, "BAD_CLOCK, no retire, recovers", async () => {
-    let bad = false; let t = 1_000_000;
+    let bad = false; let t = FIX_NOW;
     const h = harness({ now: () => (bad ? fn() : t) });
     await h.subscribe();
     bad = true;
@@ -287,6 +304,7 @@ for (const [label, , fn] of BEHAVIOURS.filter(([l]) => !["fractional", "unsafe 2
     return { during, stale, after: h.c.stats(), sockets: h.W.all.length, stop: h.stop };
   }, (o) => {
     assert.equal(o.during.refusals.BAD_CLOCK, 2, "frame + checkStale");
+    assert.equal(o.during.refusals.AUCTION_CLOCK_UNAVAILABLE, 1);
     assert.equal(o.during.auctions, 0);
     assert.equal(o.stale, REFUSAL.BAD_CLOCK);
     assert.equal(o.sockets, 1, "a bad clock reading retired the socket");
@@ -388,7 +406,7 @@ for (const [label, raw, code] of FRAMES) {
 // 5. File I/O at run time: never thrown; counted (writeErrors / droppedRecords / lastWriteError); JSONL never above its cap.
 const shadowRow = (value, expect, opts, drive, check) => row("file I/O", value.split(":")[0], value, expect, async () => {
   const d = shadowDir(); const W = fakeWs();
-  const s = startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: d, WebSocketImpl: W, statusEveryMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, ...opts });
+  const s = startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: d, WebSocketImpl: W, statusEveryMs: 60_000, reconnectDelayMs: 1, maxReconnectDelayMs: 2, now: () => FIX_NOW, ...opts });
   const w = W.all[0]; w.open(); w.msg(ACK.raw);
   const extra = await drive({ d, s, w });
   let closeThrew = null;
@@ -484,7 +502,7 @@ const NATIVE = typeof globalThis.WebSocket === "function";
 const nativeRow = (value, expect, frames, opts, check) => row("native websocket", value.split(":")[0], value, expect, async () => {
   if (!NATIVE) return { skipped: true, stop: () => {} };
   const peer = await loopbackPeer(frames);
-  const c = createAtlasSvrClient({ url: peer.url, closeGraceMs: 50, ...opts });
+  const c = createAtlasSvrClient({ url: peer.url, closeGraceMs: 50, now: () => FIX_NOW, ...opts });
   const want = frames.length - 1; // every frame after the ack is counted as a refusal or an auction
   await waitFor(() => { const s = c.stats(); return s.auctions + Object.values(s.refusals).reduce((a, b) => a + b, 0) >= want; }, 5_000);
   await tick(20);
@@ -648,7 +666,10 @@ for (const s of ADAPTER_SHAPES) {
   }, (o) => {
     assert.equal(o.stall, REFUSAL.STREAM_STALE, "a bad wall clock masked a stall");
     if (o.ok) { assert.equal(o.during.auctions, 1); assert.equal(o.first, undefined, "checkStale was not OK"); assert.equal(o.during.refusals.BAD_CLOCK, undefined); }
-    else { assert.equal(o.during.auctions, 0); assert.equal(o.first, REFUSAL.BAD_CLOCK); assert.equal(o.during.refusals.BAD_CLOCK, 2, "frame + checkStale"); }
+    else {
+      assert.equal(o.during.auctions, 0); assert.equal(o.first, REFUSAL.BAD_CLOCK); assert.equal(o.during.refusals.BAD_CLOCK, 2, "frame + checkStale");
+      assert.equal(o.during.refusals.AUCTION_CLOCK_UNAVAILABLE, 1, "R7b: an auction with no trustworthy wall time is refused by name, never accepted");
+    }
     assert.equal(o.recovered, true);
     assert.equal(o.st.internalErrors, 0);
   });
@@ -710,7 +731,7 @@ export const ADAPTER_ROWS = Object.freeze(adapterRows);
 //   a row (all fail closed). (R6 allowed BASELINE + CHECK and Codex R6 showed 140 s; R7 measures the retire, not just
 //   STREAM_STALE, because a CLOCK_FAULT retires the socket too.)
 // BAD_CLOCK is counted iff the sequence has an unreadable or backward reading. Then the replacement socket delivers.
-const B = 1_000_000_000_000; const X = 30_000; const CHECK = 5_000; const THRESHOLD = 120_000;
+const B = FIX_NOW; const X = 30_000; const CHECK = 5_000; const THRESHOLD = 120_000;
 const BASELINE = (Math.floor(THRESHOLD / CHECK) + 1) * CHECK; // 125 s
 const inStep = (s) => s >= X && s < X + CHECK; // the one check interval a transient disturbance lasts
 export const TIME_SEQUENCES = Object.freeze([

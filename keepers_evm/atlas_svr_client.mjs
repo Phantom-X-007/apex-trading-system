@@ -23,10 +23,16 @@
 //   C. Process containment: every value handed to any settle callback, on any invocation, gets a rejection handler; and the
 //      standalone shadow process (runStandaloneShadow, the file run as main, never on import) counts any unhandled rejection
 //      or uncaught exception in its status file, logs one bounded line and keeps running (it holds no funds, sends nothing).
-//   D. One row per auction identity: an auction_id is bound on first acceptance to (chain, user-operation hash, every parsed
-//      field) and never forgotten within the process. A replay is DUPLICATE_AUCTION (identical) or AUCTION_REPLAY_CHANGED
-//      (anything differs: deadline, hash, chain, ...), never written; a chain at `seenCap` identities refuses new auctions
-//      DEDUP_FULL (counted, fail closed) instead of evicting, because an evicted random id could not be told from a new one.
+//   D. One row per (chain, auction_id) per de-dup window (R7b). Every auction must carry the signed oracle report
+//      (hints.rawReport); its observation timestamp is read from the report BYTES only (word 0), never from any other field.
+//      Rule 1: a report older than maxReportAgeMs (default 10 min), or more than maxReportSkewMs (default 2 min) in the
+//      future, relative to the wall clock's high-water mark, is AUCTION_STALE / AUCTION_FUTURE (counted, never written, not
+//      liveness); an unreadable wall clock is AUCTION_CLOCK_UNAVAILABLE. Rule 2: an accepted id is bound to a digest of the
+//      whole parsed auction and held while its report is within dedupWindowMs (default 2 x maxReportAgeMs + skew) of that
+//      high-water mark; a replay inside the window is DUPLICATE_AUCTION (identical) or AUCTION_REPLAY_CHANGED (anything
+//      differs). An id evicted after the window can only come back with the SAME report (refused by rule 1, because
+//      dedupWindowMs >= maxReportAgeMs and the high-water mark never decreases) or with a NEW report (new content, a new row).
+//      `seenCap` per chain is a last-resort memory cap: at it, the oldest-by-report id is evicted early (`dedupEvictedEarly`).
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -57,8 +63,11 @@ export const REFUSAL = Object.freeze(Object.fromEntries([
   "STREAM_STALE", "DUPLICATE_AUCTION", "NOT_CHECKSUMMED",
   // R5 input sweep: bad head telemetry / clock readings, a failed or uncorrelated result query, a caught internal error.
   "BAD_HEAD", "BAD_CLOCK", "QUERY_FAILED", "RESULT_MISMATCH", "INTERNAL_ERROR",
-  // R7: repeated bad monotonic readings (rule B); a replayed auction id whose content changed, a chain at its dedup cap (rule D).
-  "CLOCK_FAULT", "AUCTION_REPLAY_CHANGED", "DEDUP_FULL",
+  // R7: repeated bad monotonic readings (rule B); a replayed auction id whose content changed (rule D).
+  "CLOCK_FAULT", "AUCTION_REPLAY_CHANGED",
+  // R7b (rule D): the report is outside [high-water - maxReportAgeMs, high-water + maxReportSkewMs], no usable wall clock,
+  // or no observation timestamp in the report bytes.
+  "AUCTION_STALE", "AUCTION_FUTURE", "AUCTION_CLOCK_UNAVAILABLE", "REPORT_TIMESTAMP_MISSING",
 ].map((k) => [k, k])));
 /** Rule B: this many consecutive bad monotonic readings force a reconnect (CLOCK_FAULT). */
 export const CLOCK_FAULT_AFTER = 3;
@@ -320,9 +329,11 @@ function readClock(fn) {
 const defaultMonotonicNow = () => performance.now();
 
 const CLIENT_OPTS = Object.freeze(["url", "WebSocketImpl", "onAuction", "onRefusal", "headBlock", "now", "monotonicNow", "reconnectDelayMs", "maxReconnectDelayMs",
-  "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs", "checkIntervalMs"]);
+  "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs", "checkIntervalMs", "maxReportAgeMs", "maxReportSkewMs", "dedupWindowMs"]);
+const DAY_MS = 86_400_000;
 const CLIENT_INT_MAX = Object.freeze({ reconnectDelayMs: MAX_TIMER_MS, maxReconnectDelayMs: MAX_TIMER_MS, closeGraceMs: MAX_TIMER_MS,
-  staleAfterMs: Number.MAX_SAFE_INTEGER, maxFrameBytes: 16 * 1024 * 1024, seenCap: 1_000_000, latencyCap: 1_000_000, checkIntervalMs: MAX_TIMER_MS });
+  staleAfterMs: Number.MAX_SAFE_INTEGER, maxFrameBytes: 16 * 1024 * 1024, seenCap: 1_000_000, latencyCap: 1_000_000, checkIntervalMs: MAX_TIMER_MS,
+  maxReportAgeMs: DAY_MS, maxReportSkewMs: DAY_MS, dedupWindowMs: 7 * DAY_MS });
 
 function checkOptions(options, allowed, where) {
   if (options === undefined) return {};
@@ -336,16 +347,22 @@ function checkOptions(options, allowed, where) {
 function clientConfig(options, where = "createAtlasSvrClient") {
   const { url = ATLAS_SVR_WS_URL, WebSocketImpl = globalThis.WebSocket, onAuction = () => {}, onRefusal = () => {}, headBlock = null, now = Date.now,
     monotonicNow = defaultMonotonicNow, reconnectDelayMs = 1_000, maxReconnectDelayMs = 30_000, staleAfterMs = 120_000, maxFrameBytes = 262_144, seenCap = 65_536, latencyCap = 2_048,
-    closeGraceMs = 5_000, checkIntervalMs = 5_000 } = checkOptions(options, CLIENT_OPTS, where);
+    closeGraceMs = 5_000, checkIntervalMs = 5_000, maxReportAgeMs = 600_000, maxReportSkewMs = 120_000, dedupWindowMs: dedupWindowOpt } =
+    checkOptions(options, CLIENT_OPTS, where);
+  const dedupWindowMs = dedupWindowOpt === undefined && Number.isSafeInteger(maxReportAgeMs) && Number.isSafeInteger(maxReportSkewMs)
+    ? 2 * maxReportAgeMs + maxReportSkewMs : dedupWindowOpt;
   if (typeof url !== "string" || !/^wss?:\/\/\S+$/i.test(url)) throw new TypeError(`${where}: url must be a ws:// or wss:// URL`);
   if (typeof WebSocketImpl !== "function") throw new TypeError("WebSocketImpl required");
   for (const [k, f] of Object.entries({ onAuction, onRefusal, now, monotonicNow })) if (typeof f !== "function") throw new TypeError(`${where}: ${k} must be a function`);
   if (typeof headBlock !== "function" && !toHead(headBlock).ok) throw new RangeError(`${where}: headBlock must be null, an integer in [0, 2^64) or a function`);
-  const ints = { reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap, closeGraceMs, checkIntervalMs };
+  const ints = { reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap, closeGraceMs, checkIntervalMs,
+    maxReportAgeMs, maxReportSkewMs, dedupWindowMs };
   for (const [k, v] of Object.entries(ints)) {
     if (!Number.isSafeInteger(v) || v < 1 || v > CLIENT_INT_MAX[k]) throw new RangeError(`${k} must be a positive integer <= ${CLIENT_INT_MAX[k]}`);
   }
   if (maxReconnectDelayMs < reconnectDelayMs) throw new RangeError("maxReconnectDelayMs must be >= reconnectDelayMs");
+  // Rule D safety: an id leaves the window only once its report is older than maxReportAgeMs, so a same-report replay is stale.
+  if (dedupWindowMs < maxReportAgeMs) throw new RangeError("dedupWindowMs must be >= maxReportAgeMs");
   const t0 = readClock(now);
   if (t0 === null) throw new RangeError(`${where}: now() must synchronously return finite, non-negative ms`);
   const m0 = readClock(monotonicNow);
@@ -367,9 +384,9 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * subscription (CHAIN_NOT_PINNED is returned only after validateAuctionResult, the same validator a pinned auction passes:
  * every field, the SVR hints, a valid head reading and the deadline; only the pin comparisons differ. The shared stream is
  * mostly other chains). Every other refused frame (garbage, oversize, unknown, RPC error, wrong subscription, bad field,
- * address mismatch, BAD_HEAD, BAD_CLOCK, repeated ack, duplicate or changed replay) leaves the stall timer and all other
- * state untouched. (A new, valid pinned auction refused only because its chain is at the dedup cap, DEDUP_FULL, is live:
- * the subscription demonstrably delivers.)
+ * address mismatch, BAD_HEAD, BAD_CLOCK, repeated ack, duplicate or changed replay, and every rule D window refusal:
+ * AUCTION_STALE / AUCTION_FUTURE / AUCTION_CLOCK_UNAVAILABLE / REPORT_TIMESTAMP_MISSING) leaves the stall timer and all
+ * other state untouched. A stale-but-valid frame is NOT liveness: a peer replaying old auctions must not mask a stall.
  *
  * External inputs never end the process (R5 sweep): every socket event handler and timer callback is guarded; callbacks
  * (onAuction, onRefusal) that throw or return a rejecting promise are counted in `callbackErrors`; a head provider or clock
@@ -379,17 +396,28 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * setup or subscribe send throws counts in `errors` and is retired (backoff reconnect). Anything else caught by a guard
  * counts `internalErrors` (expected 0).
  *
- * Dedup (rule D: at most one accepted auction per auction_id per client, across reconnects, for ANY order or replay of
- * frames): the first acceptance binds the id to a digest of the whole parsed auction (chain, user-operation hash, deadline,
- * every field). A later frame with that id is DUPLICATE_AUCTION if identical and AUCTION_REPLAY_CHANGED otherwise; neither
- * reaches onAuction. Ids are never evicted (memory is bounded by `seenCap` ids per pinned chain, ~250 bytes each, so
- * <= ~16 MB per chain at the default 65,536): a chain at its cap refuses every further new auction DEDUP_FULL (counted,
- * `dedupFull` in stats) until the process restarts. R2-R6
- * evicted the lowest deadline and refused replays at or below it; a replay of an evicted id with a RAISED deadline was
- * then indistinguishable from a new auction (Codex R6 P2), so eviction itself is gone. */
+ * Dedup (rule D, R7b bounded report-timestamp window). IDENTITY RULE: at most one accepted row per (chain, auction_id) per
+ * de-dup window, across reconnects, for ANY order or replay of frames. Time reference H = the wall clock's high-water mark
+ * (the largest readable now() so far; it never decreases, so a backward wall step, BAD_CLOCK, cannot reopen a window). The
+ * report time R = the uint32 observation timestamp in word 0 of hints.rawReport (the report bytes the DON signs and the chain
+ * verifies on transmit; this client does not verify signatures, so R is only as honest as the peer, but no other field is
+ * ever read for it: a forged or added timestamp field outside the report changes nothing). For a valid pinned auction:
+ *   - no rawReport timestamp: REPORT_TIMESTAMP_MISSING (it could not be windowed); unreadable now(): AUCTION_CLOCK_UNAVAILABLE;
+ *   - rule 1: H - R > maxReportAgeMs: AUCTION_STALE; R - H > maxReportSkewMs: AUCTION_FUTURE (counted, never written);
+ *   - rule 2: ids whose R < H - dedupWindowMs are evicted first (`dedupEvicted`); then an id still held is DUPLICATE_AUCTION
+ *     if the whole parsed auction is identical and AUCTION_REPLAY_CHANGED if anything differs (deadline, hash, report,
+ *     chain, ...). Neither reaches onAuction. Otherwise the id is accepted and held with its R.
+ * Why eviction is safe: an evicted id has R < H_evict - dedupWindowMs <= H_now - maxReportAgeMs, so a replay with the same
+ * report is AUCTION_STALE; only a NEW report can bring the id back, and that is new content (a new row, by the rule above).
+ * Memory: at the measured ~8,200 auctions/day/chain the default 22-minute window holds ~125 ids per chain. `seenCap` ids
+ * per chain (~250 bytes each) is a last-resort cap: if a chain reaches it INSIDE the window, the oldest-by-R id is evicted
+ * early and counted `dedupEvictedEarly` (a replay of that id while its report is still fresh could then be written again;
+ * a nonzero count voids the identity guarantee for that run and is visible in the status file). New auctions are never
+ * refused for memory. (R7 refused new ids DEDUP_FULL at the cap until restart: ~8 days of live traffic. R2-R6 evicted the
+ * lowest DEADLINE, which a replay could raise: Codex R6 P2. R is signed report content, and the window only moves forward.) */
 export function createAtlasSvrClient(options) {
   const { url, WebSocketImpl, onAuction, onRefusal, headBlock, now, monotonicNow, t0, m0, reconnectDelayMs, maxReconnectDelayMs, staleAfterMs,
-    maxFrameBytes, seenCap, latencyCap, closeGraceMs, checkIntervalMs } = clientConfig(options);
+    maxFrameBytes, seenCap, latencyCap, closeGraceMs, checkIntervalMs, maxReportAgeMs, maxReportSkewMs, dedupWindowMs } = clientConfig(options);
   let ws = null; let subscriptionId = null; let closed = false; let retries = 0; let timer = null;
   let lastFrameMs = null; let stale = false;
   // Time (R6, R7 rule B: fail toward stall). Elapsed time for the stall timer comes ONLY from monotonicNow (default
@@ -403,9 +431,11 @@ export function createAtlasSvrClient(options) {
   // check interval when checkStale runs every checkIntervalMs (the shadow status timer). The wall clock `now` only stamps
   // frames (recvMs, report lag); a backward wall step is BAD_CLOCK and changes no timer.
   let monoLast = m0; let monoOwed = 0; let clockBad = 0; let elapsed = 0; let aliveAt = 0; let checksSinceAlive = 0; let wallLast = t0;
-  const seen = new Map(); const seenPerChain = new Map(); const parseUs = []; const lagMs = [];
+  let wallHigh = t0; // rule D time reference: the largest readable wall reading, never decreases
+  // Rule D: auctionId -> {identity, chainId, tsMs}; per chain, a min-heap of held ids by (report ms, arrival seq).
+  const seen = new Map(); const heaps = new Map(); let seq = 0; const parseUs = []; const lagMs = [];
   const st = { frames: 0, auctions: 0, duplicates: 0, connects: 0, closes: 0, errors: 0, hardClosed: 0, unreleased: 0, internalErrors: 0,
-    callbackErrors: { onAuction: 0, onRefusal: 0 }, refusals: {} };
+    dedupEvicted: 0, dedupEvictedEarly: 0, callbackErrors: { onAuction: 0, onRefusal: 0 }, refusals: {} };
   const conns = new WeakMap(); // socket -> {transport, closeSeen, grace}
   const retiring = new Set(); // retired sockets inside their close grace window
   const OK = Object.freeze({ ok: true });
@@ -417,6 +447,7 @@ export function createAtlasSvrClient(options) {
     if (w === null) { countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: now() unreadable`)); return null; }
     if (w < wallLast) countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: wall clock stepped back ${wallLast - w} ms`));
     wallLast = w;
+    if (w > wallHigh) wallHigh = w;
     return w;
   }
   /** Monotonic elapsed ms since the client started (never decreases), or null if monotonicNow() is unreadable. A bad
@@ -504,33 +535,77 @@ export function createAtlasSvrClient(options) {
       sock.onmessage = guard((ev) => handleFrame(sock, ev));
     } catch { st.errors++; retire(sock); }
   }
-  /** Rule D: an auction_id -> "<chainId>:<digest of the whole parsed auction>", never evicted. */
+  /** Rule D: an auction_id -> "<chainId>:<digest of the whole parsed auction>" (includes the report digest and R). */
   const identityOf = (a) => `${a.chainId}:${crypto.createHash("sha256").update(jsonl(a)).digest("hex").slice(0, 32)}`;
+  const before = (x, y) => x.tsMs < y.tsMs || (x.tsMs === y.tsMs && x.seq < y.seq);
+  function heapPush(h, e) {
+    h.push(e);
+    for (let i = h.length - 1; i > 0;) { const p = (i - 1) >> 1; if (!before(h[i], h[p])) break; [h[i], h[p]] = [h[p], h[i]]; i = p; }
+  }
+  function heapPop(h) {
+    const top = h[0]; const last = h.pop();
+    if (h.length > 0) {
+      h[0] = last;
+      for (let i = 0; ;) {
+        const l = 2 * i + 1; const r = l + 1; let m = i;
+        if (l < h.length && before(h[l], h[m])) m = l;
+        if (r < h.length && before(h[r], h[m])) m = r;
+        if (m === i) break;
+        [h[i], h[m]] = [h[m], h[i]]; i = m;
+      }
+    }
+    seen.delete(top.id);
+    return top;
+  }
+  /** Rule 2: drop every held id of `chainId` (all chains if null) whose report is older than the window behind wallHigh. */
+  function evictExpired(chainId = null) {
+    const floor = wallHigh - dedupWindowMs;
+    for (const [c, h] of heaps) {
+      if (chainId !== null && c !== chainId) continue;
+      while (h.length > 0 && h[0].tsMs < floor) { heapPop(h); st.dedupEvicted++; }
+    }
+  }
+  /** Rule D, for a valid pinned auction: null if accepted (and now held), else the refusal. Never touches liveness. */
+  function admit(r, recvMs) {
+    if (r.reportTimestamp === null) return refuse(REFUSAL.REPORT_TIMESTAMP_MISSING, r.auctionId);
+    if (recvMs === null) return refuse(REFUSAL.AUCTION_CLOCK_UNAVAILABLE, r.auctionId);
+    const tsMs = r.reportTimestamp * 1_000;
+    if (wallHigh - tsMs > maxReportAgeMs) return refuse(REFUSAL.AUCTION_STALE, `${r.auctionId} report ${wallHigh - tsMs} ms old`);
+    if (tsMs - wallHigh > maxReportSkewMs) return refuse(REFUSAL.AUCTION_FUTURE, `${r.auctionId} report ${tsMs - wallHigh} ms ahead`);
+    evictExpired(r.chainId);
+    const id = identityOf(r);
+    const held = seen.get(r.auctionId);
+    if (held !== undefined) {
+      if (held.identity === id) { st.duplicates++; return refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId); }
+      return refuse(REFUSAL.AUCTION_REPLAY_CHANGED, `${r.auctionId} chain ${r.chainId} deadline ${r.deadline}`);
+    }
+    let h = heaps.get(r.chainId);
+    if (h === undefined) { h = []; heaps.set(r.chainId, h); }
+    const e = { id: r.auctionId, tsMs, seq: seq++ };
+    seen.set(r.auctionId, { identity: id, chainId: r.chainId, tsMs });
+    heapPush(h, e);
+    while (h.length > seenCap) { heapPop(h); st.dedupEvictedEarly++; } // last resort: oldest report first
+    return null;
+  }
   function handleFrame(sock, ev) {
     if (closed) return;
     if (sock !== ws) { countRefusal(refuse(REFUSAL.STALE_SOCKET)); return; }
     st.frames++;
     let raw;
     try { raw = ev !== null && typeof ev === "object" && "data" in ev ? ev.data : ev; } catch { countRefusal(refuse(REFUSAL.MALFORMED_ENVELOPE, "event")); return; }
-    const recvMs = wallNow("frame");
-    if (recvMs === null) return; // BAD_CLOCK counted: the frame cannot be stamped
+    const recvMs = wallNow("frame"); // null: unreadable (BAD_CLOCK counted); the frame then changes no state at all
     const recvElapsed = elapsedNow("frame");
     if (recvElapsed === null) return; // BAD_CLOCK counted: the frame cannot prove liveness
-    lastFrameMs = recvMs;
+    if (recvMs !== null) lastFrameMs = recvMs;
     const t0 = process.hrtime.bigint();
     const r = parseAtlasFrame(raw, { subscriptionId, headBlock, maxFrameBytes });
     ring(parseUs, Number(process.hrtime.bigint() - t0) / 1_000, latencyCap);
     if (closed || sock !== ws) return; // the head provider closed the client or replaced the socket mid-frame
+    if (recvMs === null && !(r.ok && r.kind === "auction")) return; // unstamped: as before R7b, nothing is acted on
     if (!r.ok) { if (r.code === REFUSAL.CHAIN_NOT_PINNED) markAlive(recvElapsed); countRefusal(r); return; }
     if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; markAlive(recvElapsed); } return; }
-    const id = identityOf(r);
-    if (seen.has(r.auctionId)) {
-      if (seen.get(r.auctionId) === id) { st.duplicates++; countRefusal(refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId)); return; }
-      countRefusal(refuse(REFUSAL.AUCTION_REPLAY_CHANGED, `${r.auctionId} chain ${r.chainId} deadline ${r.deadline}`)); return;
-    }
-    const n = seenPerChain.get(r.chainId) ?? 0;
-    if (n >= seenCap) { markAlive(recvElapsed); countRefusal(refuse(REFUSAL.DEDUP_FULL, `chain ${r.chainId} at ${seenCap} ids`)); return; }
-    seen.set(r.auctionId, id); seenPerChain.set(r.chainId, n + 1);
+    const no = admit(r, recvMs); // rule D: window, then de-dup (an unreadable clock is AUCTION_CLOCK_UNAVAILABLE, never accepted)
+    if (no !== null) { countRefusal(no); return; }
     markAlive(recvElapsed);
     st.auctions++;
     if (r.reportTimestamp !== null) ring(lagMs, recvMs - r.reportTimestamp * 1_000, latencyCap);
@@ -546,6 +621,7 @@ export function createAtlasSvrClient(options) {
     const before = st.refusals[REFUSAL.BAD_CLOCK] ?? 0;
     wallNow("checkStale"); // only to report a bad / stepped-back wall clock; it feeds no timer
     elapsedNow("checkStale"); // a bad reading has already added its check interval (and may have retired the socket)
+    evictExpired(); // rule 2 also runs on a quiet stream (memory falls back to the window without new frames)
     checksSinceAlive++; // rule B backstop: each check is at least one check interval of silence, whatever the clock says
     const silentMs = Math.max(elapsed - aliveAt, checksSinceAlive * checkIntervalMs);
     if (silentMs > staleAfterMs) {
@@ -559,8 +635,9 @@ export function createAtlasSvrClient(options) {
     checkStale,
     close: guard(() => { closed = true; if (timer) clearTimeout(timer); timer = null; retire(ws, { reconnect: false }); }),
     stats: () => ({ ...st, callbackErrors: { ...st.callbackErrors }, refusals: { ...st.refusals }, subscribed: subscriptionId !== null, stale, lastFrameMs,
-      elapsedMs: elapsed, sinceAliveMs: elapsed - aliveAt, seen: seen.size, retiring: retiring.size,
-      dedupFull: [...seenPerChain].filter(([, n]) => n >= seenCap).map(([c]) => c), checksSinceAlive, clockBad,
+      elapsedMs: elapsed, sinceAliveMs: elapsed - aliveAt, seen: seen.size, retiring: retiring.size, wallHighMs: wallHigh,
+      dedupHeld: Object.fromEntries([...heaps].map(([c, h]) => [c, h.length])), dedupWindowMs, maxReportAgeMs, maxReportSkewMs, seenCap,
+      checksSinceAlive, clockBad,
       parseUsP50: pct(parseUs, 50), parseUsP99: pct(parseUs, 99), reportLagMsP50: pct(lagMs, 50), reportLagMsP99: pct(lagMs, 99) }),
   });
 }

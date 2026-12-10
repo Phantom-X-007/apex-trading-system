@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { runStandaloneShadow, startAtlasShadow } from "../../atlas_svr_client.mjs";
-import { ACK, baseAuction, fakeWs, tick } from "./atlas_svr_sweep_cases.mjs";
+import { ACK, FIX_NOW, baseAuction, fakeWs, tick } from "./atlas_svr_sweep_cases.mjs";
 
 console.log(`LISTENERS_AT_IMPORT ${process.listenerCount("unhandledRejection")} ${process.listenerCount("uncaughtException")}`);
 
@@ -34,7 +34,7 @@ if (!CASES[name] || !["main", "library"].includes(mode)) { console.error(`usage:
 const W = fakeWs();
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-standalone-"));
 let hostile = true;
-const opts = { env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: dir, WebSocketImpl: W, statusEveryMs: 20, reconnectDelayMs: 1, maxReconnectDelayMs: 2,
+const opts = { env: { KEEPER_ATLAS_SHADOW: "1" }, now: () => FIX_NOW, stateDir: dir, WebSocketImpl: W, statusEveryMs: 20, reconnectDelayMs: 1, maxReconnectDelayMs: 2,
   headBlock: () => (hostile ? CASES[name]() : null) };
 let stop;
 if (mode === "main") stop = runStandaloneShadow(opts).stop;
