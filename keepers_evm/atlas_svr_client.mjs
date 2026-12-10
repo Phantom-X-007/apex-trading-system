@@ -152,6 +152,28 @@ export async function queryAtlasResult(params, { fetchImpl = globalThis.fetch, t
   return parseResultResponse(await res.json());
 }
 
+const MAX_TIMER_MS = 2_147_483_647; // Node clamps a larger setTimeout delay to 1 ms
+const NATIVE_WS = typeof globalThis.WebSocket === "function" ? globalThis.WebSocket : null; // (accessing it loads undici)
+const UNDICI_GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
+
+/** Native (undici) WebSocket has no terminate(), and its close() waits for the peer's close reply with no deadline (tested:
+ * a peer that withholds it keeps the socket CLOSING and its TCP connection open indefinitely). The hard-close path is the
+ * documented WebSocketInit `dispatcher`: it delegates every request to the current global dispatcher and hands the upgraded
+ * TCP socket to `onSocket` (handler `onUpgrade` in undici 6, `onRequestUpgrade` in undici 7). null if undici is absent. */
+function nativeTransportInit(onSocket) {
+  if (typeof globalThis[UNDICI_GLOBAL_DISPATCHER]?.dispatch !== "function") return null;
+  const hook = { onUpgrade: 2, onRequestUpgrade: 3 }; // index of the socket argument
+  return { dispatcher: { dispatch(opts, handler) {
+    const h = new Proxy(handler, { get(target, k) {
+      const v = Reflect.get(target, k, target);
+      if (typeof v !== "function") return v;
+      if (!(k in hook)) return v.bind(target);
+      return (...args) => { onSocket(args[hook[k]]); return v.apply(target, args); };
+    } });
+    return globalThis[UNDICI_GLOBAL_DISPATCHER].dispatch(opts, h);
+  } } };
+}
+
 const pct = (arr, p) => { if (arr.length === 0) return null; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))]; };
 
 /** WS client: reconnect with capped backoff, data-silence staleness, bounded dedup + latency rings. Sends SUBSCRIBE_FRAME only.
@@ -159,7 +181,15 @@ const pct = (arr, p) => { if (arr.length === 0) return null; const s = [...arr].
  * Socket ownership: exactly one socket is current (`ws`). A socket stops being current in one place (`retire`), which
  * clears the subscription and schedules the single reconnect; it never waits for that socket's close event (a half-open
  * peer may never send one). A retired socket's late open, frames, error or close can then neither deliver an auction,
- * resubscribe, clear a stall nor schedule a second reconnect.
+ * resubscribe, clear a stall nor schedule a second reconnect. Retiring calls close(); if no close event follows within
+ * `closeGraceMs` the socket is hard-closed (terminate(), or the captured native TCP socket's destroy()); a socket with
+ * neither path loses every listener and is counted `unreleased`. So at most one socket is open beyond those in grace.
+ *
+ * Liveness (the stall timer): only a frame proving the subscription delivers is live — the ack that opens it, an auction
+ * that is accepted (new, pinned, above the dedup floor), or a fully validated auction for another Atlas chain on the same
+ * subscription (CHAIN_NOT_PINNED is returned only after every structural check passed; the shared stream is mostly other
+ * chains). Every other refused frame (garbage, oversize, unknown, RPC error, wrong subscription, bad field, address
+ * mismatch, repeated ack, duplicate or below-floor replay) leaves the stall timer and all other state untouched.
  *
  * Dedup (at most once per auction_id per client, across reconnects, bounded memory): ids are kept per pinned chain up to
  * `seenCap` each; beyond that the LOWEST deadline is evicted and becomes that chain's floor. An auction at or below its
@@ -167,16 +197,20 @@ const pct = (arr, p) => { if (arr.length === 0) return null; const s = [...arr].
  * head, far above the floor of the seenCap-th older deadline). */
 export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = globalThis.WebSocket, onAuction = () => {}, onRefusal = () => {},
   headBlock = null, now = Date.now, reconnectDelayMs = 1_000, maxReconnectDelayMs = 30_000, staleAfterMs = 120_000,
-  maxFrameBytes = 262_144, seenCap = 4_096, latencyCap = 2_048 } = {}) {
+  maxFrameBytes = 262_144, seenCap = 4_096, latencyCap = 2_048, closeGraceMs = 5_000 } = {}) {
   if (typeof WebSocketImpl !== "function") throw new TypeError("WebSocketImpl required");
-  for (const [k, v] of Object.entries({ reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap })) {
+  for (const [k, v] of Object.entries({ reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap, closeGraceMs })) {
     if (!Number.isSafeInteger(v) || v < 1) throw new RangeError(`${k} must be a positive integer`);
   }
+  if (closeGraceMs > MAX_TIMER_MS) throw new RangeError(`closeGraceMs must be <= ${MAX_TIMER_MS}`);
   if (maxReconnectDelayMs < reconnectDelayMs) throw new RangeError("maxReconnectDelayMs must be >= reconnectDelayMs");
   let ws = null; let subscriptionId = null; let closed = false; let retries = 0; let timer = null;
   let lastFrameMs = null; let aliveMs = now(); let stale = false; // aliveMs: last frame proving a live subscription
   const seen = new Map(); const seenPerChain = new Map(); const dedupFloor = new Map(); const parseUs = []; const lagMs = [];
-  const st = { frames: 0, auctions: 0, duplicates: 0, connects: 0, closes: 0, errors: 0, refusals: {} };
+  const st = { frames: 0, auctions: 0, duplicates: 0, connects: 0, closes: 0, errors: 0, hardClosed: 0, unreleased: 0, refusals: {} };
+  const conns = new WeakMap(); // socket -> {transport, closeSeen, grace}
+  const retiring = new Set(); // retired sockets inside their close grace window
+  const markAlive = (ms) => { aliveMs = ms; stale = false; };
   const countRefusal = (r) => { st.refusals[r.code] = (st.refusals[r.code] ?? 0) + 1; onRefusal(r); };
   const ring = (arr, v, cap) => { arr.push(v); if (arr.length > cap) arr.shift(); };
   function schedule() {
@@ -190,17 +224,41 @@ export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = g
     if (sock === null || sock !== ws) return;
     ws = null; subscriptionId = null;
     try { sock.close(); } catch { /* already closing */ }
+    const c = conns.get(sock);
+    if (c && !c.closeSeen && !c.grace) {
+      retiring.add(sock);
+      c.grace = setTimeout(() => hardClose(sock, c), closeGraceMs);
+      c.grace.unref?.();
+    }
     if (reconnect) schedule();
+  }
+  /** close() got no close event within closeGraceMs: release the transport without the peer. */
+  function hardClose(sock, c) {
+    retiring.delete(sock); c.grace = null;
+    if (c.closeSeen) return;
+    try {
+      if (typeof sock.terminate === "function") { sock.terminate(); st.hardClosed++; return; }
+      if (c.transport && typeof c.transport.destroy === "function") { c.transport.destroy(); st.hardClosed++; return; }
+    } catch { /* fall through: count it */ }
+    sock.onopen = null; sock.onmessage = null; sock.onerror = null; sock.onclose = null;
+    st.unreleased++;
   }
   function connect() {
     if (closed || ws !== null) return;
     subscriptionId = null; aliveMs = now(); stale = false;
     let sock;
-    try { sock = new WebSocketImpl(url); } catch { st.errors++; schedule(); return; }
-    ws = sock; st.connects++;
+    const c = { transport: null, closeSeen: false, grace: null };
+    const init = WebSocketImpl === NATIVE_WS ? nativeTransportInit((t) => { c.transport = t; }) : null;
+    try { sock = init ? new WebSocketImpl(url, init) : new WebSocketImpl(url); } catch { st.errors++; schedule(); return; }
+    ws = sock; st.connects++; conns.set(sock, c);
     sock.onopen = () => { if (sock === ws && !closed) sock.send(SUBSCRIBE_FRAME); };
     sock.onerror = () => { st.errors++; };
-    sock.onclose = () => { st.closes++; if (sock !== ws) return; ws = null; subscriptionId = null; schedule(); };
+    sock.onclose = () => {
+      st.closes++; c.closeSeen = true; c.transport = null;
+      if (c.grace) { clearTimeout(c.grace); c.grace = null; retiring.delete(sock); }
+      if (sock !== ws) return;
+      ws = null; subscriptionId = null; schedule();
+    };
     sock.onmessage = (ev) => handleFrame(sock, ev && typeof ev === "object" && "data" in ev ? ev.data : ev);
   }
   function remember(a) {
@@ -219,15 +277,15 @@ export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = g
     const t0 = process.hrtime.bigint();
     const r = parseAtlasFrame(raw, { subscriptionId, headBlock, maxFrameBytes });
     ring(parseUs, Number(process.hrtime.bigint() - t0) / 1_000, latencyCap);
-    if (r.ok || (subscriptionId !== null && r.code !== REFUSAL.SUBSCRIPTION_MISMATCH)) { aliveMs = recvMs; stale = false; }
-    if (!r.ok) { countRefusal(r); return; }
-    if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; } return; }
+    if (!r.ok) { if (r.code === REFUSAL.CHAIN_NOT_PINNED) markAlive(recvMs); countRefusal(r); return; }
+    if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; markAlive(recvMs); } return; }
     if (seen.has(r.auctionId)) { st.duplicates++; countRefusal(refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId)); return; }
     const floor = dedupFloor.get(r.chainId);
     if (floor !== undefined && r.deadline <= floor) {
       st.duplicates++; countRefusal(refuse(REFUSAL.BELOW_DEDUP_FLOOR, `${r.auctionId} deadline ${r.deadline} <= ${floor}`)); return;
     }
     remember(r);
+    markAlive(recvMs);
     st.auctions++;
     if (r.reportTimestamp !== null) ring(lagMs, recvMs - r.reportTimestamp * 1_000, latencyCap);
     onAuction(Object.freeze({ ...r, recvMs }));
@@ -243,7 +301,7 @@ export function createAtlasSvrClient({ url = ATLAS_SVR_WS_URL, WebSocketImpl = g
   return Object.freeze({
     checkStale,
     close() { closed = true; if (timer) clearTimeout(timer); timer = null; retire(ws, { reconnect: false }); },
-    stats: () => ({ ...st, refusals: { ...st.refusals }, subscribed: subscriptionId !== null, stale, lastFrameMs, seen: seen.size,
+    stats: () => ({ ...st, refusals: { ...st.refusals }, subscribed: subscriptionId !== null, stale, lastFrameMs, seen: seen.size, retiring: retiring.size,
       dedupFloor: Object.fromEntries([...dedupFloor].map(([c, d]) => [c, d.toString()])),
       parseUsP50: pct(parseUs, 50), parseUsP99: pct(parseUs, 99), reportLagMsP50: pct(lagMs, 50), reportLagMsP99: pct(lagMs, 99) }),
   });
