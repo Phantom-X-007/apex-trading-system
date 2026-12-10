@@ -418,6 +418,12 @@ evaluation's own options whose report digest and pin are present and whose bundl
 head (`REPORT_UNCONFIRMED` / `REPORT_STALE`); it names `calldataKeccak`, `reportKeccak` and `pinHash`. `oev_result_reconciler.mjs` (read-only, >= 2
 providers): WON / LOST (winner, priority fee + coinbase transfer) / NOT_LANDED / UNKNOWN, and a bounded rolling table of
 winning-bid shares. `oev_shade_calibration.mjs --eth-usd <price>` prints a shade-table proposal for the owner; nothing applies it.
+Round 2 rules: each provider's step replies are all settled and decided by `classifyProviderReplies` (an error or malformed
+reply = an answer that disagrees; only no-answers = absent); only identified views make the 2-provider quorum but every
+answer vetoes; `evidenceViolation` checks logs against the request and receipts against their logs (`answerErrors` lists
+its closed codes); an unusable trace leaves `winningBidWei` null; a WON result carries `rivalAlsoLanded`; block heights are
+bigints >= 0 with pin <= head (`BLOCK_HEIGHT_INVALID`); the rolling table is bounded on every row and never throws on table
+input; USD samples are exact decimals and the proposal returns a closed-list refusal instead of throwing.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 

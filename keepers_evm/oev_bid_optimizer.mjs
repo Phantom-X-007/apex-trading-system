@@ -13,7 +13,8 @@
  *        (REPORT_UNCONFIRMED otherwise), and still be inside its bundle window at the caller's head (headBlock <
  *        trigger.maxBlock, else REPORT_STALE); the option must be one of that evaluation's own options
  *        (OPTION_NOT_IN_EVALUATION). The bid names what it was derived from: calldataKeccak, reportKeccak, pinHash.
- *   R3   exact BigInt; net after bid = net - bid >= minNetWei >= 1 (strictly positive).
+ *   R3   exact BigInt; net after bid = net - bid >= minNetWei >= 1 (strictly positive). Block heights (pin.number,
+ *        headBlock) are bigints >= 0 with the pin not above the head, else BLOCK_HEIGHT_INVALID (blockHeightRefusal).
  *   R4   every record is closed-form: a reason from OEV_BID_REASONS, whitelisted numbers, hashes; no free-text field.
  *   R8   JSON types before patterns; the function never throws (OPTIMIZER_ERROR).
  */
@@ -26,7 +27,7 @@ export const DEFAULT_OEV_BID_CONFIG = Object.freeze({ perTxCapWei: 0n, dailyCapW
 /** R4: the closed list of NO_BID reasons. */
 export const OEV_BID_REASONS = Object.freeze(new Set([
   "CONFIG_INVALID", "BID_CAP_ZERO", "NET_UNCERTAIN", "REPORT_UNCONFIRMED", "REPORT_STALE", "OPTION_INVALID", "OPTION_NOT_IN_EVALUATION",
-  "DAILY_CAP_EXHAUSTED", "NET_BELOW_MIN", "BID_ZERO", "OPTIMIZER_ERROR",
+  "DAILY_CAP_EXHAUSTED", "NET_BELOW_MIN", "BID_ZERO", "OPTIMIZER_ERROR", "BLOCK_HEIGHT_INVALID",
 ]));
 const isBig = (v) => typeof v === "bigint";
 const isU = (v) => isBig(v) && v >= 0n;
@@ -61,6 +62,15 @@ export function shadeWei(table, netWei) {
   return { bucket: k, shadeWei: s };
 }
 
+/**
+ * Round 2 (Codex blocker 5): block heights are bigints >= 0 and the pin is not above the caller's head (the evaluation
+ * cannot be pinned at a block the caller has not reached). true = refuse BLOCK_HEIGHT_INVALID. (trigger.maxBlock is then
+ * > pin.number >= 0; every other numeric input is a typed bigint / safe integer with its own lower bound above.)
+ */
+export function blockHeightRefusal(pinNumber, headBlock) {
+  return !isU(pinNumber) || !isU(headBlock) || pinNumber > headBlock;
+}
+
 const no = (reason, extra = {}) => ({ schema: OEV_BID_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, status: "NO_BID", reason: OEV_BID_REASONS.has(reason) ? reason : "OPTIMIZER_ERROR", bidWei: 0n, ...extra });
 
 /**
@@ -87,7 +97,9 @@ function planChecked({ evaluation, option, flags = [], headBlock }, config) {
     return no("REPORT_UNCONFIRMED");
   }
   const src = { reportKeccak: report.calldataKeccak, pinHash: pin.hash, pinNumber: pin.number, windowMaxBlock: trigger.maxBlock };
-  if (!isBig(headBlock) || headBlock >= trigger.maxBlock) return no("REPORT_STALE", src);
+  if (!isBig(headBlock)) return no("REPORT_STALE", src);
+  if (blockHeightRefusal(pin.number, headBlock)) return no("BLOCK_HEIGHT_INVALID", src);
+  if (headBlock >= trigger.maxBlock) return no("REPORT_STALE", src);
   const net = option?.expectedNetBeforeBidWei;
   if (!isObj(option) || !isBig(net) || !isU(option.gasCostWei) || !isBig(option.gasUnits) || option.gasUnits <= 0n || !isHash(option.calldataKeccak)
     || !Number.isSafeInteger(option.calldataBytes) || option.calldataBytes < 4 || (option.kind !== "SINGLE" && option.kind !== "BATCH")) {
