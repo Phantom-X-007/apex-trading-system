@@ -424,5 +424,20 @@ no solver-operation builder and no submit call (a test scans the source for them
     sequences (fresh / stale / future / boundary reports, pinned and other chains, malformed frames, exact and changed
     replays, floods past a small cap, wall-clock back steps and unreadable readings, reconnects), and with the whole client
     over 400 sequences (rows across reconnects, the stall timer, retirement by the first check past the threshold).
+- **Round 9 (strict structure; `oev_p6_atlas_svr_r9_strict.test.mjs`).** "Passes the shared validator" now means *fully
+  decoded*, not *present*. `hints.rawReport` and `hints.forwardData` (both required) are decoded by the Ethereum SVR
+  listener's own decoder, moved unchanged to `svr_report_abi.mjs` (the listener keeps its lenient mode). The Atlas client
+  uses strict mode, which applies OCR2Aggregator's rules (libocr @ 7112dc75): the report must be exactly 160 + 32n bytes, the
+  offsets canonical, 1 to 31 observations, int192 values in sorted order and observer indices below 31. `forwardData` must
+  be exactly `forward(aggregator, transmitSecondary(ctx, report, rs, ss, rawVs))`, with the aggregator's exact calldata
+  length and 1 to 31 signatures. The forward target must equal `hints.aggregator`, the transmitted report must equal
+  `hints.rawReport` byte for byte, and `medianPrice` must equal `observations[n/2]`. Any failure is refused with a named code
+  (`REPORT_ABI_INVALID`, `REPORT_OBSERVATIONS_UNSORTED`, `NOT_SVR_FORWARD`, `FORWARD_ABI_INVALID`, `NOT_TRANSMIT_SECONDARY`,
+  `TRANSMIT_ABI_INVALID`, `BAD_HINT`) on every chain. It never produces a row and never counts as liveness. Example: a
+  32-byte "timestamp only" report no longer keeps a socket current. An ack is accepted only from a JSON-RPC 2.0 response
+  that has exactly one of result/error, `id` equal to the subscribe id and a UUID result. Anything else is
+  `MALFORMED_ENVELOPE`, `UNKNOWN_RESPONSE` or `RPC_ERROR`, does not use up the connection's one ack, and a later valid ack
+  still counts. A repeated ack is `UNKNOWN_RESPONSE`. The R8 model generator also emits 60 report / forwardData shapes and
+  24 malformed responses.
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.

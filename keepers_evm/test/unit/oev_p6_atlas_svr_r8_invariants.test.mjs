@@ -6,13 +6,16 @@
 //       sighting of its key in the window, with room to hold it), for pinned and other chains alike, or the first ack of a
 //       connection, moves the stall timer. So with no such frame for staleAfterMs the socket is retired within
 //       staleAfterMs + one check interval, whatever else the peer sends.
-// The first two tests are Codex's round 7 blockers (both fail on 4a2c615a). Run:
+// The first two tests are Codex's round 7 blockers (both fail on 4a2c615a). R9: the generator also emits every malformed
+// report / forwardData shape and every malformed JSON-RPC response of atlas_svr_r9_shapes.mjs, and the reference model's
+// "valid" means FULLY DECODED (each shape's named refusal, before any chain, window or ack rule). Run:
 //   node --test keepers_evm/test/unit/oev_p6_atlas_svr_r8_invariants.test.mjs
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 
 import { REFUSAL, classifyFrame, createAtlasSvrClient, createFrameClassifier } from "../../atlas_svr_client.mjs";
-import { ACK, ARB, BASE, FIX_NOW, FOREIGN, SUB, fakeWs, uuid } from "./atlas_svr_sweep_cases.mjs";
+import { ACK, ARB, BASE, FIX_NOW, FOREIGN, SUB, fakeWs, uuid, withReport } from "./atlas_svr_sweep_cases.mjs";
+import { RESPONSES, SHAPES } from "./atlas_svr_r9_shapes.mjs";
 
 const SUBS = [SUB, "11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666", "33333333-4444-4555-8666-777777777777"];
 const ack = (id) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: id });
@@ -27,14 +30,15 @@ function rng(seed) {
 const int = (r, lo, hi) => lo + Math.floor(r() * (hi - lo + 1));
 const pick = (r, arr) => arr[Math.floor(r() * arr.length)];
 
-/** A captured frame as a fast text template: subscription, auction id, deadline, gas and report word 0 spliced in. */
+/** A captured frame as a fast text template: subscription, auction id, deadline, gas and report word 0 spliced in (R9: in
+ * both places the report travels, hints.rawReport and the transmitted report inside hints.forwardData). */
 function template(raw) {
   const m = JSON.parse(raw);
   m.params.subscription = "@@SUB@@"; m.params.result.auction_id = "@@AID@@";
   const u = m.params.result.partial_user_operation;
   const deadline = BigInt(u.deadline); const gas = u.gas;
   u.deadline = "@@DL@@"; u.gas = "@@GAS@@";
-  u.hints.rawReport = `0x@@W0@@${u.hints.rawReport.slice(66)}`;
+  withReport(u.hints, (r) => `@@W0@@${r.slice(64)}`);
   const text = JSON.stringify(m);
   delete u.hints.rawReport;
   return { chain: chainOf(raw), text, textNoReport: JSON.stringify(m), deadline, gas };
@@ -43,23 +47,35 @@ const SRCS = [BASE[0].raw, ARB[0].raw, ...FOREIGN.slice(0, 2).map((n) => n.raw)]
 const PINNED = new Set([8453, 42161]);
 assert.equal(new Set(SRCS.map((s) => s.chain)).size, 4, "Base, Arbitrum and two unpinned chains");
 
-/** A frame description -> raw text. kind: ack | garbage | method | auction {src, id, reportSec (null: no rawReport), dl, badGas, sub}. */
+/** A frame description -> raw text. kind: ack | resp {resp: RESPONSES index} | garbage | method | auction {src, id,
+ * reportSec (null: no rawReport), dl, badGas, sub, shape: null | {k: SHAPES index, seed}}. Deterministic in p. */
 function build(p) {
   if (p.kind === "ack") return ack(p.sub);
+  if (p.kind === "resp") return RESPONSES[p.resp].text(p.sub);
   if (p.kind === "garbage") return "{not json";
   if (p.kind === "method") return JSON.stringify({ jsonrpc: "2.0", method: "eth_subscription", params: { subscription: p.sub, result: {} } });
   const s = SRCS[p.src];
-  const t = p.reportSec === null ? s.textNoReport : s.text.replace("@@W0@@", p.reportSec.toString(16).padStart(64, "0"));
-  return t.replace("@@SUB@@", p.sub).replace("@@AID@@", p.id).replace("@@DL@@", `0x${(s.deadline + BigInt(p.dl)).toString(16)}`)
+  const t = p.reportSec === null ? s.textNoReport : s.text.split("@@W0@@").join(p.reportSec.toString(16).padStart(64, "0"));
+  const text = t.replace("@@SUB@@", p.sub).replace("@@AID@@", p.id).replace("@@DL@@", `0x${(s.deadline + BigInt(p.dl)).toString(16)}`)
     .replace("@@GAS@@", p.badGas ? "0x00" : s.gas);
+  if (!p.shape) return text;
+  const m = JSON.parse(text);
+  SHAPES[p.shape.k].apply(m.params.result.partial_user_operation.hints, p.shape.seed);
+  return JSON.stringify(m);
 }
 
 /** Random frame descriptions: fresh / stale / future / boundary reports, pinned and other chains, malformed frames,
- * exact and changed replays, missing reports, floods beyond the cap, acks (first, repeated, foreign ids). */
+ * exact and changed replays, missing reports, floods beyond the cap, acks (first, repeated, foreign ids), and (R9) every
+ * malformed report / forwardData shape (fresh report time, new or held ids) and every malformed JSON-RPC response. */
 function genFrames(r, g, { age, skew, cap }) {
   const now = sec(g.wallTrue);
   const u = r();
-  if (u < 0.06 || (g.lastAck === null && r() < 0.4)) { const sub = r() < 0.8 ? SUBS[g.conn % SUBS.length] : pick(r, SUBS); if (g.lastAck === null) g.lastAck = sub; return [{ kind: "ack", sub }]; }
+  if (u < 0.06 || (g.lastAck === null && r() < 0.4)) {
+    const sub = r() < 0.8 ? SUBS[g.conn % SUBS.length] : pick(r, SUBS);
+    if (r() < 0.4) return [{ kind: "resp", resp: int(r, 0, RESPONSES.length - 1), sub }]; // never an ack: the allowance stays
+    if (g.lastAck === null) g.lastAck = sub;
+    return [{ kind: "ack", sub }];
+  }
   if (u < 0.09) return [{ kind: "garbage" }];
   if (u < 0.11) return [{ kind: "method", sub: g.lastAck ?? SUB }];
   const sub = r() < 0.92 ? (g.lastAck ?? SUBS[0]) : pick(r, SUBS);
@@ -67,7 +83,8 @@ function genFrames(r, g, { age, skew, cap }) {
   const id = () => (r() < 0.6 ? uuid(1 + int(r, 0, 7)) : uuid(0x1000 + g.nextId++));
   const v = r();
   let out;
-  if (v < 0.33) out = [{ src, id: id(), reportSec: now - int(r, 0, 20), dl: 0 }];
+  if (r() < 0.2) out = [{ src, id: id(), reportSec: now - int(r, 0, 20), dl: 0, shape: { k: int(r, 0, SHAPES.length - 1), seed: int(r, 1, 2 ** 30) } }];
+  else if (v < 0.33) out = [{ src, id: id(), reportSec: now - int(r, 0, 20), dl: 0 }];
   else if (v < 0.42) out = [{ src, id: id(), reportSec: now - age / 1_000 - int(r, 1, 120), dl: 0 }];
   else if (v < 0.50) out = [{ src, id: id(), reportSec: now + skew / 1_000 + int(r, 1, 60), dl: 0 }];
   else if (v < 0.56) out = [{ src, id: id(), reportSec: (r() < 0.5 ? now - age / 1_000 : now + skew / 1_000) + int(r, -2, 2), dl: 0 }];
@@ -76,7 +93,7 @@ function genFrames(r, g, { age, skew, cap }) {
   else if (v < 0.85) out = [{ src, id: id(), reportSec: null, dl: 0 }];
   else if (v < 0.89) out = [{ src, id: id(), reportSec: now - 3, dl: 0, badGas: true }];
   else { const reportSec = now - int(r, 0, 10); out = Array.from({ length: cap + 2 }, () => ({ src, id: uuid(0x1000 + g.nextId++), reportSec, dl: 0 })); } // flood
-  for (const p of out) { p.kind = "auction"; p.sub = sub; p.badGas ??= false; g.sent.push(p); }
+  for (const p of out) { p.kind = "auction"; p.sub = sub; p.badGas ??= false; p.shape ??= null; g.sent.push(p); }
   return out;
 }
 /** The wall clock: the true time walks forward; a reading is usually true, sometimes steps back, sometimes unreadable. */
@@ -98,13 +115,21 @@ function model({ wallHigh, age, skew, window, cap }) {
     const quiet = (code) => ({ live: false, row: null, code: w === null ? undefined : code });
     if (p.kind === "garbage") return quiet(REFUSAL.MALFORMED_JSON);
     if (p.kind === "method") return quiet(REFUSAL.UNKNOWN_METHOD);
-    if (p.kind === "ack") { if (w === null || m.sub !== null) return quiet(undefined); m.sub = p.sub; return { live: true, row: null, code: undefined }; }
+    if (p.kind === "resp") return quiet(RESPONSES[p.resp].code); // R9: never an ack, never takes the allowance
+    if (p.kind === "ack") {
+      if (w === null) return quiet(undefined);
+      if (m.sub !== null) return quiet(REFUSAL.UNKNOWN_RESPONSE); // R9: a repeated ack is refused by name
+      m.sub = p.sub; return { live: true, row: null, code: undefined };
+    }
     if (m.sub === null) return quiet(REFUSAL.NOT_SUBSCRIBED);
     if (p.sub !== m.sub) return quiet(REFUSAL.SUBSCRIPTION_MISMATCH);
     if (p.badGas) return quiet(REFUSAL.BAD_FIELD);
+    // R9: valid means FULLY DECODED: a missing or malformed report / forwardData is refused by its own name on every
+    // chain (never CHAIN_NOT_PINNED, never liveness), before the window, the dedup and the cap are consulted.
+    if (p.reportSec === null) return quiet(REFUSAL.REPORT_TIMESTAMP_MISSING);
+    if (p.shape) return quiet(SHAPES[p.shape.k].code);
     const chain = SRCS[p.src].chain; const pinned = PINNED.has(chain);
     const no = (code) => ({ live: false, row: null, code: pinned ? code : REFUSAL.CHAIN_NOT_PINNED });
-    if (p.reportSec === null) return no(REFUSAL.REPORT_TIMESTAMP_MISSING);
     if (w === null) return no(REFUSAL.AUCTION_CLOCK_UNAVAILABLE);
     const ts = p.reportSec * 1_000;
     if (m.H - ts > age) return no(REFUSAL.AUCTION_STALE);
@@ -237,7 +262,10 @@ test("R8 model: classifyFrame matches the reference model frame by frame; I1 and
   console.log(`R8 model: ${JSON.stringify(seen)} in ${Date.now() - started} ms`);
   // The generator must actually reach every branch the invariants talk about.
   for (const k of ["AUCTION_STALE", "AUCTION_FUTURE", "DUPLICATE_AUCTION", "AUCTION_REPLAY_CHANGED", "AUCTION_RATE_EXCEEDED", "AUCTION_CLOCK_UNAVAILABLE",
-    "REPORT_TIMESTAMP_MISSING", "CHAIN_NOT_PINNED", "NOT_SUBSCRIBED", "SUBSCRIPTION_MISMATCH", "BAD_FIELD", "MALFORMED_JSON", "UNKNOWN_METHOD", "LIVE"]) {
+    "REPORT_TIMESTAMP_MISSING", "CHAIN_NOT_PINNED", "NOT_SUBSCRIBED", "SUBSCRIPTION_MISMATCH", "BAD_FIELD", "MALFORMED_JSON", "UNKNOWN_METHOD", "LIVE",
+    // R9: every decoder refusal and every response refusal is reached
+    "REPORT_ABI_INVALID", "REPORT_OBSERVATIONS_UNSORTED", "NOT_SVR_FORWARD", "FORWARD_ABI_INVALID", "NOT_TRANSMIT_SECONDARY", "TRANSMIT_ABI_INVALID",
+    "BAD_HINT", "MALFORMED_ENVELOPE", "UNKNOWN_RESPONSE", "RPC_ERROR"]) {
     assert.ok((seen.kinds[k] ?? 0) > 50, `branch ${k} exercised ${seen.kinds[k] ?? 0} times`);
   }
   assert.ok(seen.reAccepted > 50, `legitimate re-acceptances after the window: ${seen.reAccepted}`);

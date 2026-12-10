@@ -189,7 +189,8 @@ test("R7 rule D property: 300 random permutations / replays / mutations across r
     ["deadline down", (u) => { u.deadline = `0x${(BigInt(u.deadline) - 1n).toString(16)}`; }],
     ["userOpHash", (u, r) => { u.userOpHash = `0x${Math.floor(r() * 0xff).toString(16).padStart(2, "0").repeat(32)}`; }],
     ["maxFeePerGas", (u) => { u.maxFeePerGas = `0x${(BigInt(u.maxFeePerGas) + 1n).toString(16)}`; }],
-    ["medianPrice", (u) => { u.hints.medianPrice = `0x${(BigInt(u.hints.medianPrice) + 1n).toString(16)}`; }],
+    // R9: medianPrice must equal the decoded report's median (else BAD_HINT), so the changed-content mutation is gas.
+    ["gas", (u) => { u.gas = `0x${(BigInt(u.gas) + 1n).toString(16)}`; }],
     ["from dropped", (u) => { delete u.from; }],
   ];
   for (let seed = 1; seed <= 300; seed++) {
