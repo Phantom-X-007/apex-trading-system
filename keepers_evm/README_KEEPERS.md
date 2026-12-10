@@ -340,6 +340,19 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   (`rpcProviderKey` rule). Costs round up (gas units = ceil(estimate x 1.2)), `KEEPER_CASCADE_MIN_NET_PROFIT_ETH`
   must be > 0, step 0 approves exactly the sized pull and the pull is measured (the same call approving pull - 1 must
   fail at step 0 on every provider, else `SIM_PULL_MISMATCH`); the status records only `calldataKeccak` + `calldataBytes`.
+  Round 2 (Codex REQUEST_CHANGES at bd52d1e3): `candidate.execution` is built by ONE function (`execStatusRecord`):
+  a closed-list status (`EXEC_STATUS_CODES`, else `EXEC_ERROR`), whitelisted numbers, the calldata digest, and a
+  `detail` of closed-form values only (`rpcErrorCode` integer, 4-byte `revertSelector`, counts, gas bounds); no
+  provider text and no `error` string reach `keeper_status.json`. Aave plans never ride the existing `live.execute`
+  call: it happens exactly as without Aave, and the plans follow in their OWN call once the scan has resolved.
+  Before that call every plan passes the durable handoff journal `<stateDir>/aave_v3_handoff_journal.jsonl`
+  (`aave_v3_handoff_journal.mjs`): lookup first, record (fsync), then hand over; a recorded plan id is refused
+  `AAVE_PLAN_ALREADY_FORWARDED` in every later cycle and after any restart, whatever became of its transaction
+  (a crash between record and handoff loses that plan, never doubles it). The plan id binds chain, borrower, both
+  assets, the pinned block hash and the calldata keccak. A corrupt / torn / unreadable journal or a failed append
+  forwards nothing (`AAVE_HANDOFF_JOURNAL_*`). Bound: per chain, records within 50,000 blocks of the newest pin, at
+  most 10,000 after a compaction; the floor it leaves refuses older pins (`AAVE_PLAN_PIN_BELOW_JOURNAL_FLOOR`). The
+  Aave call's results in `aaveV3Handoff` carry codes, hashes and integers only.
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,

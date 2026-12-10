@@ -66,6 +66,12 @@
  *               INVALID_INPUT otherwise); net <= 0 is GAS_EXCEEDS_PROFIT, the bid rule's refusals keep their names.
  *   R4 STATUS   keeper_status.json never holds calldata, armed or not: a plan records calldataKeccak + calldataBytes
  *               only. The signer form (livePlan, non-enumerable) carries the bytes, read by the armed runner alone.
+ *               Round 2 (Codex F3): NOTHING derived from raw provider text reaches the status file. Every record the
+ *               planner returns is built by ONE function, execStatusRecord: a status from the closed list
+ *               EXEC_STATUS_CODES (anything else is EXEC_ERROR), the whitelisted numeric fields, the calldata digest,
+ *               the configured executor address, the quote's numbers, and `detail` holding only closed-form values
+ *               (rpcErrorCode: a JSON-RPC error code as an integer; revertSelector: 4 bytes; counts; gas bounds). No
+ *               free-text `error` field exists; an error message never leaves the process.
  *   R5 AMOUNTS  The flash loan is what Aave actually pulls (plan.borrowAmount, #832's aaveV38Executed), and step 0
  *               approves exactly that amount; the request (plan.debtToCover) stays the liquidationCall argument. The
  *               simulated pull is MEASURED, in the same parallel round: a third eth_call per provider, the same call with
@@ -73,19 +79,24 @@
  *               rules: >= 2 distinct providers, identical bytes). The main probe reaching InsufficientProfit proves
  *               pull <= borrowAmount, the under-approved one failing proves pull > borrowAmount - 1: anything else is
  *               SIM_PULL_MISMATCH (a Pool that pulls more than sized already reverts the main probe: SIM_REVERTED).
- *   R6 ONCE     A plan reaches the signer at most once across cycles and restarts through the signer's existing
- *               pending journal (lookup first, one unreconciled record blocks the chain: BLOCKED_PENDING, durable
- *               across restarts); with KEEPER_LIVE_ARMED or KEEPER_CASCADE_LIVE_PLANS off the session's executePlans is
- *               never handed an Aave plan (keeper_runner).
+ *   R6 ONCE     Round 2 (Codex F4): a plan id reaches live.execute AT MOST ONCE across cycles and restarts, whatever
+ *               became of its transaction: keeper_runner hands Aave plans over only through the durable handoff journal
+ *               (aave_v3_handoff_journal.mjs: lookup first, record (fsync) then hand over, AAVE_PLAN_ALREADY_FORWARDED
+ *               forever after; corrupt / unreadable fails closed). The plan id (aaveV3PlanId) binds the chain,
+ *               borrower, both assets, the pinned block hash and the calldata keccak. The signer's pending journal
+ *               (BLOCKED_PENDING) still guards the chain behind it. With KEEPER_LIVE_ARMED or
+ *               KEEPER_CASCADE_LIVE_PLANS off the session is never handed an Aave plan; with both on, Aave plans go
+ *               in their OWN live.execute call after the existing one (Codex F5: the scan never delays it).
  * Refusal codes (that candidate only, unless shared): CHAIN_UNSUPPORTED, VENUE_WIRING_CHANGED, EXECUTOR_NOT_CONFIGURED,
  * EXECUTOR_OPERATOR_UNSET, NO_SWAP_ROUTE, QUOTE_SHORTFALL, SIM_QUORUM_UNMET, SIM_PROVIDER_DISAGREEMENT, SIM_REVERTED,
  * SIM_UNEXPECTED_SUCCESS, SIM_PULL_MISMATCH, SIM_PULL_UNPROVABLE, GAS_ESTIMATE_UNAVAILABLE, GAS_ESTIMATE_MISMATCH, GAS_ESTIMATE_OUT_OF_RANGE,
  * GAS_EXCEEDS_PROFIT, and the bid rule's own (BELOW_MIN_NET_PROFIT, BASE_GAS_EXCEEDS_TX_COST_CAP, ...).
  */
-import { SafetyError, defineFn, errText, keccak256, rpcProviderKey } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { SafetyError, defineFn, keccak256, rpcProviderKey } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { FLASH_KIND, MODE_CALL, STEP_BUILDERS, bindV3Call, decodeV3Revert, encodeFunctionCall } from "./executor_v3_encoder.mjs";
 import { isValidAddress, revertDataOf } from "./evm_live_signer.mjs";
 import { BPS, computeKeeperPriorityBid, debtUnitsToWei, flashFee } from "./flashloan_cascade_planner.mjs";
+import { aaveV3PlanId } from "./aave_v3_handoff_journal.mjs";
 
 export const LIVE_BROADCAST_CAPABLE = false;
 export const AAVE_V3_LIQUIDATION_SOURCE = "aave_v3_liquidation";
@@ -115,7 +126,12 @@ export const FN = Object.freeze({
 });
 
 const refuse = (code, msg, extra = {}) => Object.assign(new SafetyError(code, msg), extra);
-const asRefusal = (e, extra = {}) => ({ status: e?.code ?? "EXEC_ERROR", error: errText(e, 160), ...extra });
+/** R4: a thrown refusal as a status record (closed code + structured detail; the message is never copied). */
+const asRefusal = (e, extra = {}) => {
+  const known = typeof e?.code === "string" && EXEC_STATUS_CODES.has(e.code);
+  const rpc = Number.isSafeInteger(e?.code) ? { rpcErrorCode: e.code } : {};
+  return { status: known ? e.code : "EXEC_ERROR", detail: { ...rpc, ...(e?.detail ?? {}) }, ...extra };
+};
 const ceilDiv = (a, b) => (a + b - 1n) / b; // a >= 0n, b > 0n
 
 /** KEEPER_EXECUTOR_V3_ADDRESS_<chainId> (else the shared APEX_EXECUTOR_V3_ADDRESS_<chainId>, as the signer reads it). */
@@ -147,7 +163,68 @@ export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, d
 }
 
 /** R4: the plan's calldata as keeper_status.json may hold it — a keccak256 and a byte length, never the bytes. */
-export const calldataDigest = (data) => ({ calldataKeccak: keccak256(Buffer.from(String(data).slice(2), "hex")), calldataBytes: (String(data).length - 2) / 2 });
+export const calldataDigest = (data) => ({ calldataKeccak: keccak256(Buffer.from(String(data).slice(2), "hex")).toLowerCase(), calldataBytes: (String(data).length - 2) / 2 });
+
+/** R4: the closed list of statuses a candidate.execution record may carry (anything else becomes EXEC_ERROR). */
+export const EXEC_STATUS_CODES = Object.freeze(new Set([
+  "SIMULATED_READY", "NOT_SIZED", "EXEC_ERROR", "INVALID_INPUT", "FLASH_AMOUNT_INVALID",
+  "CHAIN_UNSUPPORTED", "VENUE_WIRING_CHANGED", "EXECUTOR_NOT_CONFIGURED", "EXECUTOR_OPERATOR_UNSET", "NO_SWAP_ROUTE",
+  "QUOTE_SHORTFALL", "QUOTE_STATE_MISMATCH",
+  "SIM_QUORUM_UNMET", "SIM_PROVIDER_DISAGREEMENT", "SIM_REVERTED", "SIM_UNEXPECTED_SUCCESS", "SIM_PULL_MISMATCH", "SIM_PULL_UNPROVABLE",
+  "GAS_ESTIMATE_UNAVAILABLE", "GAS_ESTIMATE_MISMATCH", "GAS_ESTIMATE_OUT_OF_RANGE", "GAS_EXCEEDS_PROFIT",
+  // the cascade bid rule's refusals (computeKeeperPriorityBid)
+  "BELOW_MIN_NET_PROFIT", "BASE_GAS_EXCEEDS_TX_COST_CAP", "REVERT_BUDGET_EXHAUSTED", "INVALID_BIGINT",
+  // the scan quorum's own refusals (openScanQuorum.callMany on the quote / wiring round)
+  "SCAN_QUORUM_UNMET", "SCAN_PIN_STALE", "STALE_HEAD", "FUTURE_HEAD", "RPC_MALFORMED", "RPC_WRONG_CHAIN", "RPC_RATE_LIMITED",
+  "RPC_ALL_ENDPOINTS_FAILED", "SCAN_BLOCK_NOT_CANONICAL", "SCAN_HEADER_MISMATCH", "SCAN_HEADER_UNATTESTED", "BASE_FEE_MISMATCH",
+  "BASE_FEE_UNATTESTED", "MULTICALL_LENGTH_MISMATCH", "SCAN_STATE_MISMATCH",
+]));
+const SELECTOR_RE = /^0x[0-9a-f]{8}$/;
+const ADDRESS_RE = /^0x[0-9a-f]{40}$/;
+const DIGEST_RE = /^0x[0-9a-f]{64}$/;
+const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
+const EXEC_BIGINTS = ["simulatedProfit", "profitWei", "gasEstimate", "gasUnits", "gasCostWei", "netProfitWei", "priorityBidWei", "maxPriorityFeePerGasWei", "netAfterBidWei"];
+const QUOTE_BIGINTS = ["amountIn", "amountOut", "feeTier", "flashAmount", "debtToCover", "flashFee", "required"];
+const QUOTE_VENUES = new Set(["UNISWAP_V3", "NONE_SAME_ASSET"]);
+/** R4 detail: each key's only admissible shape (a value of any other shape is dropped). */
+const DETAIL_SHAPES = Object.freeze({
+  rpcErrorCode: Number.isSafeInteger,
+  revertSelector: (v) => typeof v === "string" && SELECTOR_RE.test(v),
+  answers: isCount, distinctProviders: isCount, distinctAnswers: isCount, nonQuantity: isCount, malformed: isCount,
+  gasLow: (v) => typeof v === "bigint", gasHigh: (v) => typeof v === "bigint",
+});
+/** R4: 4-byte selector of hex revert data (lower-case), or undefined. */
+export const revertSelectorOf = (data) => (typeof data === "string" && /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(0, 10).toLowerCase() : undefined);
+
+/**
+ * R4 STATUS — THE builder of every record the planner returns (createAaveV3ExecPlanner maps each result through it).
+ * Copies only: a closed-list status, whitelisted bigint / count fields, the calldata digest, the configured executor,
+ * the quote's numbers and closed-form `detail`; everything else (strings from errors, provider replies, any field not
+ * listed) is dropped. A SIMULATED_READY record keeps its non-enumerable signer form (livePlan), never serialised.
+ */
+export function execStatusRecord(r) {
+  const out = { status: typeof r?.status === "string" && EXEC_STATUS_CODES.has(r.status) ? r.status : "EXEC_ERROR" };
+  if (typeof r?.executor === "string" && ADDRESS_RE.test(r.executor)) out.executor = r.executor;
+  if (r?.quote && typeof r.quote === "object") {
+    const q = { venue: QUOTE_VENUES.has(r.quote.venue) ? r.quote.venue : null };
+    for (const k of QUOTE_BIGINTS) if (typeof r.quote[k] === "bigint") q[k] = r.quote[k];
+    out.quote = q;
+  }
+  if (typeof r?.calldataKeccak === "string" && DIGEST_RE.test(r.calldataKeccak)) out.calldataKeccak = r.calldataKeccak;
+  if (isCount(r?.calldataBytes)) out.calldataBytes = r.calldataBytes;
+  for (const k of EXEC_BIGINTS) if (typeof r?.[k] === "bigint") out[k] = r[k];
+  if (isCount(r?.gasEstimates)) out.gasEstimates = r.gasEstimates;
+  if (r?.detail && typeof r.detail === "object") {
+    const d = {};
+    for (const [k, ok] of Object.entries(DETAIL_SHAPES)) if (Object.hasOwn(r.detail, k) && ok(r.detail[k])) d[k] = r.detail[k];
+    if (Object.keys(d).length) out.detail = d;
+  }
+  if (out.status === "SIMULATED_READY" && r?.livePlan && typeof r.livePlan === "object") {
+    if (typeof r.livePlan.id === "string" && /^aave_v3_liquidation:[1-9][0-9]{0,15}:0x[0-9a-f]{64}$/.test(r.livePlan.id)) out.planId = r.livePlan.id;
+    Object.defineProperty(out, "livePlan", { enumerable: false, value: r.livePlan });
+  }
+  return out;
+}
 
 /**
  * R2 distinctness: the repo's rpcProviderKey rule applied to a provider's `provider` tag (makeFailoverRpc tags each
@@ -212,34 +289,38 @@ export async function simulateOnQuorum(quorum, { executor, operator, binding, pu
   const under = pullProbe ? { from: operator, to: executor, data: pullProbe.encode(MAXU), gas: SIM_GAS } : null;
   const got = await Promise.all(quorum.scanProviders.map((p) => pinnedRepliesOn(quorum, p, probe, live, under)));
   const sims = got.filter((g) => g.sim.answer).map((g) => ({ id: g.id, key: simKey(g.sim) }));
-  if (distinct(sims) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(sims)} distinct provider(s) answered the simulation at the pin's hash, 2 required`);
+  if (distinct(sims) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(sims)} distinct provider(s) answered the simulation at the pin's hash, 2 required`, { detail: { distinctProviders: distinct(sims) } });
   if (sims.some((s) => s.key !== sims[0].key || s.key === "MALFORMED")) {
-    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${sims.length} confirmed simulation answers differ (${[...new Set(sims.map((s) => s.key.slice(0, 30)))].join(" / ").slice(0, 120)})`);
+    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${sims.length} confirmed simulation answers differ`, { detail: { answers: sims.length, distinctAnswers: new Set(sims.map((s) => s.key)).size } });
   }
   const key = sims[0].key;
+  const first = got.find((g) => g.sim.answer).sim; // R4 detail: closed-form facts of the agreed answer only
   if (key.startsWith("SUCCESS:")) throw refuse("SIM_UNEXPECTED_SUCCESS", "the minProfit = MAX probe did not revert");
-  if (key.startsWith("ERROR:")) throw refuse("SIM_REVERTED", key.slice(6, 120));
+  if (key.startsWith("ERROR:")) throw refuse("SIM_REVERTED", "every confirmed provider answered the same JSON-RPC error without revert data", { detail: Number.isSafeInteger(first.code) ? { rpcErrorCode: first.code } : {} });
   const data = key.slice(7);
   const d = data === "0x" ? null : decodeV3Revert(data);
-  if (!(d?.name === "InsufficientProfit" && d.args[1] === MAXU)) throw refuse("SIM_REVERTED", d?.name ?? (data === "0x" ? "NO_DATA" : data.slice(0, 10)));
+  if (!(d?.name === "InsufficientProfit" && d.args[1] === MAXU)) throw refuse("SIM_REVERTED", d?.name ?? (data === "0x" ? "NO_DATA" : "UNDECODED"), { detail: { revertSelector: revertSelectorOf(data) } });
   if (pullProbe) {
     const pulls = got.filter((g) => g.pull?.answer).map((g) => ({ id: g.id, key: simKey(g.pull) }));
-    if (distinct(pulls) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(pulls)} distinct provider(s) answered the pull probe at the pin's hash, 2 required`);
-    if (pulls.some((x) => x.key !== pulls[0].key || x.key === "MALFORMED")) throw refuse("SIM_PROVIDER_DISAGREEMENT", `${pulls.length} confirmed pull-probe answers differ`);
+    if (distinct(pulls) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(pulls)} distinct provider(s) answered the pull probe at the pin's hash, 2 required`, { detail: { distinctProviders: distinct(pulls) } });
+    if (pulls.some((x) => x.key !== pulls[0].key || x.key === "MALFORMED")) throw refuse("SIM_PROVIDER_DISAGREEMENT", `${pulls.length} confirmed pull-probe answers differ`, { detail: { answers: pulls.length, distinctAnswers: new Set(pulls.map((x) => x.key)).size } });
     const u = pulls[0].key.startsWith("REVERT:0x") && pulls[0].key.length > 9 ? decodeV3Revert(pulls[0].key.slice(7)) : null;
     if (!(u?.name === "StepFailed" && u.args[0] === 0n)) {
-      throw refuse("SIM_PULL_MISMATCH", `with step 0 approving the sized pull - 1 the simulation did not fail at step 0 (${u?.name ?? pulls[0].key.slice(0, 24)}): the Pool pulls less than sized`);
+      throw refuse("SIM_PULL_MISMATCH", "with step 0 approving the sized pull - 1 the simulation did not fail at step 0: the Pool pulls less than sized", { detail: { revertSelector: revertSelectorOf(pulls[0].key.startsWith("REVERT:") ? pulls[0].key.slice(7) : null) } });
     }
   }
   const gases = got.filter((g) => g.gas.answer).map((g) => ({ id: g.id, a: g.gas }));
-  if (distinct(gases) < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${distinct(gases)} distinct provider(s) estimated gas at the pin's hash, 2 required`);
+  if (distinct(gases) < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${distinct(gases)} distinct provider(s) estimated gas at the pin's hash, 2 required`, { detail: { distinctProviders: distinct(gases) } });
   const odd = gases.filter(({ a }) => !(a.kind === "RESULT" && typeof a.value === "string" && QUANTITY_RE.test(a.value)));
-  if (odd.length) throw refuse("GAS_ESTIMATE_MISMATCH", `${odd.length} of ${gases.length} confirmed eth_estimateGas answers are not a gas quantity (${errText({ message: odd[0].a.kind === "ERROR" ? `${odd[0].a.code}: ${odd[0].a.message}` : "malformed" }, 80)})`);
+  if (odd.length) {
+    const rpcErr = odd.find(({ a }) => a.kind === "ERROR" && Number.isSafeInteger(a.code))?.a.code;
+    throw refuse("GAS_ESTIMATE_MISMATCH", `${odd.length} of ${gases.length} confirmed eth_estimateGas answers are not a gas quantity`, { detail: { answers: gases.length, nonQuantity: odd.length, ...(rpcErr !== undefined ? { rpcErrorCode: rpcErr } : {}) } });
+  }
   const est = gases.map(({ a }) => BigInt(a.value));
   const lo = est.reduce((x, y) => (y < x ? y : x));
   const hi = est.reduce((x, y) => (y > x ? y : x));
-  if (hi * BPS > lo * (BPS + GAS_ESTIMATE_AGREE_BPS)) throw refuse("GAS_ESTIMATE_MISMATCH", `providers estimated ${lo} .. ${hi} gas at the pin's hash (more than ${GAS_ESTIMATE_AGREE_BPS} bp apart)`);
-  if (lo === 0n || hi > MAX_GAS_ESTIMATE) throw refuse("GAS_ESTIMATE_OUT_OF_RANGE", `providers estimated ${lo} .. ${hi} gas, outside (0, ${MAX_GAS_ESTIMATE}]`);
+  if (hi * BPS > lo * (BPS + GAS_ESTIMATE_AGREE_BPS)) throw refuse("GAS_ESTIMATE_MISMATCH", `providers estimated ${lo} .. ${hi} gas at the pin's hash (more than ${GAS_ESTIMATE_AGREE_BPS} bp apart)`, { detail: { answers: gases.length, gasLow: lo, gasHigh: hi } });
+  if (lo === 0n || hi > MAX_GAS_ESTIMATE) throw refuse("GAS_ESTIMATE_OUT_OF_RANGE", `providers estimated ${lo} .. ${hi} gas, outside (0, ${MAX_GAS_ESTIMATE}]`, { detail: { gasLow: lo, gasHigh: hi } });
   return { actual: d.args[0], gasEstimate: hi, gasEstimates: est.length };
 }
 
@@ -312,10 +393,17 @@ async function planOne({ quorum, chainId, deployment, venue, executor, operator,
   const record = { executor, quote, ...digest, simulatedProfit: sim.actual, profitWei, gasEstimate: sim.gasEstimate, gasEstimates: sim.gasEstimates, ...econ };
   if (econ.status !== "SIMULATED_READY") return record;
   // the signer plan: never in keeper_status.json (non-enumerable), reachable only by the armed runner
+  // R6: the id binds chain, borrower, both assets, the pinned block hash and the calldata keccak (the handoff journal
+  // re-derives it from these very fields and refuses a plan whose id does not match: AAVE_PLAN_ID_UNBOUND)
+  const borrower = String(c.borrower).toLowerCase();
+  const debtAsset = String(z.debtAsset).toLowerCase();
+  const collateralAsset = String(z.collateralAsset).toLowerCase();
+  const id = aaveV3PlanId({ chainId, borrower, debtAsset, collateralAsset, pinHash: quorum.head.hash, calldataKeccak: digest.calldataKeccak });
+  if (id === null) throw refuse("INVALID_INPUT", "the plan id cannot be bound (chain / addresses / pin hash)", { quote, extra: digest });
   return Object.defineProperty(record, "livePlan", {
     enumerable: false,
     value: Object.freeze({
-      id: `${AAVE_V3_LIQUIDATION_SOURCE}:${chainId}:${c.borrower}:${z.debtAsset}:${z.collateralAsset}`, source: AAVE_V3_LIQUIDATION_SOURCE, chainId, kind: "V3",
+      id, source: AAVE_V3_LIQUIDATION_SOURCE, chainId, kind: "V3", borrower, debtAsset, collateralAsset, calldataKeccak: digest.calldataKeccak,
       to: executor, data: binding.data, value: 0n, v3: binding, expectedProfitWei: econ.netProfitWei, priorityFeeHintWei: econ.maxPriorityFeePerGasWei,
       pricedAtBlock: quorum.head.number, pricedAtBlockHash: quorum.head.hash, pricedAtBaseFeeWei: baseFeeWei,
     }),
@@ -335,7 +423,7 @@ export function createAaveV3ExecPlanner({ executors = new Map(), settings, clock
     const todo = candidates.map((c) => (c.sizing?.status === "SIZED" && c.sizing.plan ? c : null));
     let results = candidates.map((c, i) => (todo[i] ? null : { status: "NOT_SIZED" }));
     const timing = { quoteMs: 0, simMs: 0, execRounds: 0 };
-    if (!todo.some(Boolean)) return { results, timing };
+    if (!todo.some(Boolean)) return { results: results.map(execStatusRecord), timing };
     const venue = UNIV3_VENUES[chainId];
     const executor = executors.get(chainId) ?? null;
     try {
@@ -365,7 +453,7 @@ export function createAaveV3ExecPlanner({ executors = new Map(), settings, clock
     } catch (e) {
       results = results.map((r) => r ?? asRefusal(e));
     }
-    return { results, timing };
+    return { results: results.map(execStatusRecord), timing }; // R4: every record through the ONE builder
   };
 }
 
