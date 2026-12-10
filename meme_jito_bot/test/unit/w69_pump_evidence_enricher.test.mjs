@@ -14,6 +14,8 @@ import { createMemeBusSession } from '../../meme_jito_runner.mjs';
 import { ReadOnlyRpc, availableBy, stampOrder } from '../../meme_rpc_jito.mjs';
 import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode } from '../../pump_event_decoder.mjs';
+import { mirroredProviders } from './w69_two_provider_mirror.mjs';
+import { HONEST, chainOf } from './w69_meme_stream_fixture.mjs';
 import {
   BONDING_CURVE_DISCRIMINATOR, LIVE_BROADCAST_CAPABLE, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
   decodeBondingCurveAccount, decodeMintAccount, decodeTokenAccount, pumpEvidenceFromReads,
@@ -80,11 +82,13 @@ function realFrame() {
 const FRAME = realFrame();
 const L = FRAME.launch;
 const T0 = CREATE.blockTime * 1000 + 450;
+/** The curve exactly as FRAME's own trades (the create's dev buy) leave it: round 4, no other curve can complete FRAME. */
+const DEV_CURVE = { vtr: 1_072_934_174_081_887n, vsr: 30_001_840_540n, rtr: 793_034_174_081_887n, rsr: 1_840_540n };
 
 /**
  * A healthy world for FRAME; `over` replaces pieces. Holders: curve ATA, deployer, three wallets; they sum to supply as
  * on chain (a short largest-accounts list is every account), and the curve ATA (read with the mint + curve) holds more
- * than the curve's realTokenReserves (600 M).
+ * than the curve's realTokenReserves (793 M, the dev buy's post-trade reserves).
  */
 const tokenAcct = (owner, amount, mint = L.asset) => acct(TOKEN_2022_PROGRAM_ID, tokenAccountBytes({ mint, owner, amount }));
 function world(over = {}) {
@@ -94,7 +98,7 @@ function world(over = {}) {
   ].map(([owner, amount]) => acct(TOKEN_2022_PROGRAM_ID, tokenAccountBytes({ mint: L.asset, owner, amount })));
   return {
     mint: over.mint === undefined ? real('mint_v2_dev_buy') : over.mint,
-    curve: over.curve === undefined ? acct(PUMP_PROGRAM_ID, curveBytes()) : over.curve,
+    curve: over.curve === undefined ? acct(PUMP_PROGRAM_ID, curveBytes(DEV_CURVE)) : over.curve,
     ata: over.ata === undefined ? tokenAcct(L.bondingCurve, 956_000_000_000_000n) : over.ata,
     holders,
     listed: over.listed ?? holders.map(listedAmount),
@@ -108,7 +112,7 @@ function listedAmount(raw) {
   return b.length >= 72 ? b.readBigUInt64LE(64).toString() : '0';
 }
 function mockRpc(w, calls = []) {
-  return {
+  return mirroredProviders({
     async call(method, params) {
       calls.push([method, params]);
       await new Promise((r) => setImmediate(r));
@@ -120,7 +124,7 @@ function mockRpc(w, calls = []) {
       if (params[0][0] === L.asset) return { context: { slot: w.slots.accounts }, value: [w.mint, w.curve, w.ata] };
       return { context: { slot: w.slots.holders }, value: w.holders };
     },
-  };
+  }, { history: () => w.history ?? chainOf(HONEST.frame ?? FRAME) }); // round 8: the frame under test is the whole chain
 }
 function readsFor(w, { startMs = T0, readMs = T0 + 120, headSlot = CREATE.slot + 2 } = {}) {
   return {
@@ -190,7 +194,7 @@ test('clean world: authority, curve liquidity and holders evidence, each stamped
   assert.deepEqual(holders.excluded, [L.bondingCurve]);
   assert.equal(holders.balances.length, 5);
   assert.equal(typeof holders.balances[0][1], 'string');
-  assert.equal(liq.fdvLamports, (33_000_000_000n * 10n ** 15n / 900_000_000_000_000n).toString());
+  assert.equal(liq.fdvLamports, (DEV_CURVE.vsr * 10n ** 15n / DEV_CURVE.vtr).toString());
   assert.equal(summary.extensions.join(), '18,19');
   assert.equal(maxSlot, CREATE.slot + 2);
 });
@@ -293,7 +297,7 @@ test('runner shield receives the enriched evidence and still refuses when any fi
     let now = T0;
     let seq = 0;
     let current = null;
-    const rpc = { call: (method, params) => mockRpc(current).call(method, params) };
+    const rpc = mirroredProviders({ call: (method, params) => mockRpc(current).call(method, params) });
     const enricher = new PumpEvidenceEnricher({ rpc, env: ENV0, nowFn: () => (now += 10), onFrame: (f) => session.push(++seq, f) });
     for (const w of worlds) {
       current = w;
@@ -348,9 +352,11 @@ test('relay wiring: the pump streamFactory routes frames through the enricher be
   }
   const dir = temp('w69-enrich-relay-');
   const calls = [];
+  // the curve as the streamed dev buy left it (TradeEvent post-trade reserves): the stream missed no trade
+  const curve = acct(PUMP_PROGRAM_ID, curveBytes(DEV_CURVE));
   const transport = createYellowstoneStreamTransport({
     endpoint: 'wss://rpc.example/ws', provider: 'helius-laserstream',
-    streamFactory: createPumpRelayStreamFactory({ env: ENV0, rpc: mockRpc(world(), calls), clientOptions: { WebSocketImpl: FakeWS, nowFn: () => T0 } }),
+    streamFactory: createPumpRelayStreamFactory({ env: ENV0, rpc: mockRpc(world({ curve }), calls), clientOptions: { WebSocketImpl: FakeWS, nowFn: () => T0 } }),
   });
   const relay = new SolanaLaserstreamRelay({ root: dir, stateRoot: dir, transport, env: ENV0, haltPollMs: 60_000 });
   const delivered = [];
@@ -391,11 +397,22 @@ test('disarmed-safe: armed env refused, only allowlisted read methods, no sign /
     const result = await mockRpc(w).call(body.method, body.params);
     return { ok: true, text: async () => JSON.stringify({ jsonrpc: '2.0', id: body.id, result }) };
   };
-  const rpc = new ReadOnlyRpc(['https://rpc.example'], { env: ENV0, fetcher });
+  const rpc = new ReadOnlyRpc(['https://rpc.example', 'https://rpc.example.net'], { env: ENV0, fetcher });
   await assert.rejects(rpc.call('sendTransaction', ['x']), /read-only allowlist/);
+  await assert.rejects(rpc.callProvider(1, 'sendTransaction', ['x']), /read-only allowlist/);
   const { frame } = await enrichOnce(world(), { rpc });
   assert.equal(frame.complete, true, 'the real ReadOnlyRpc wire path yields evidence');
-  assert.deepEqual(bodies.map((b) => b.method), ['getMultipleAccounts', 'getTokenLargestAccounts', 'getMultipleAccounts']);
+  assert.deepEqual(bodies.map((b) => b.method).sort(), [
+    'getBlock', 'getBlock', 'getBlock', 'getBlock', 'getBlocks', 'getBlocks',
+    'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getMultipleAccounts', 'getTokenLargestAccounts', 'getTokenLargestAccounts',
+  ]);
+  for (const b of bodies.filter((x) => x.method === 'getBlocks')) { // round 11: [create slot, curve read slot], confirmed
+    assert.deepEqual(b.params, [CREATE.slot, CREATE.slot + 1, { commitment: 'confirmed' }]);
+  }
+  for (const b of bodies.filter((x) => x.method === 'getBlock')) {
+    assert.deepEqual(b.params[1], { commitment: 'confirmed', encoding: 'json', transactionDetails: 'accounts', rewards: false, maxSupportedTransactionVersion: 0 });
+  }
+  await assert.rejects(rpc.callProvider(0, 'getSignaturesForAddress', ['x']), /read-only allowlist/, 'round 11: the address index is never read');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
