@@ -261,23 +261,29 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   candidate, all in flight together; the first cycle also reads a reserve / eMode catalog in 2 rounds). It reads the
   wiring (`POOL_REVISION() == 12` = aave-v3-origin v3.8, PoolAddressesProvider `getPool` / `getPriceOracle` /
   `getPoolDataProvider` == the address-book values), every reserve's configuration bitmap (decoded exactly), grace
-  period, virtual balance, aToken `totalSupply()` and underlying `decimals()`, AaveOracle `BASE_CURRENCY_UNIT` (1e8)
+  period, virtual balance, aToken `totalSupply()`, underlying `decimals()` and underlying `balanceOf(aToken)`, AaveOracle `BASE_CURRENCY_UNIT` (1e8)
   and `getAssetsPrices`, eMode bonus + collateral bitmap, and each user's configuration bitmap, eMode and aToken /
   variable-debt balances. No sized value comes from the catalog cache (round 2): each cached field is re-read in the
   pinned round and compared (`AAVE_CATALOG_CHANGED`) or used from that round. It picks the (debt, collateral) pair
   and request with the largest oracle-valued net (collateral received - actual repayment - flash fee) of what v3.8
   EXECUTES: `aaveV38Executed` (planner) is the one step-1 model (close factor: 50 % of the ACCOUNT's total debt when
   HF > 0.95e18 and both reserve positions are >= $2,000; the collateral limit, which can REDUCE the repayment below the
-  request; protocol fee; MUST_NOT_LEAVE_DUST), and the flash capacity bounds the ACTUAL repayment, never the request
-  (round 3: a request above the capacity that seizes the whole balance can repay within it). The search is exact
+  request; protocol fee; MUST_NOT_LEAVE_DUST; round 4: the underlying collateral must not exceed what the collateral
+  reserve can pay out at the pin — its virtual balance and the aToken's underlying cash, less the repayment when it is
+  flash-borrowed from that same reserve — else `COLLATERAL_LIQUIDITY_SHORT`), and the flash capacity bounds the ACTUAL
+  repayment, never the request (round 3: a request above the capacity that seizes the whole balance can repay within
+  it). Every comparison is `compareAaveChoices`, one total order: higher net, smaller actual repayment, LARGER
+  request, then the debt and the collateral reserve's index in `getReservesList()` at the pin. The search is exact
   (`bestAaveV38Request`; property-tested against a brute-force reference), then `sizeEvmFlashloanLiquidation` runs
   with the exact `AAVE_V3_8` ruleset (searching requests up to the close-factor cap, seeded with the chooser's), the Pool's own
-  flash loan (FLASHLOAN_ENABLED bit 63, active, not paused; capacity = min(virtual balance, aToken totalSupply); fee =
+  flash loan (FLASHLOAN_ENABLED bit 63, active, not paused; capacity = min(virtual balance, aToken totalSupply,
+  underlying cash); fee =
   `FLASHLOAN_PREMIUM_TOTAL`) and an ORACLE_MARK valuation: `candidate.sizing.plan.swapLeg.breakevenOut` is what a real
   swap must return. Costs round up and proceeds down (gas once over the exact WETH / debt price ratio). A shared-read
   failure or disagreement refuses every candidate of that chain with its code (`WETH_PRICE_ZERO` included); a
   candidate's own refuses only it (`FLASHLOAN_DISABLED`, `FLASHLOAN_NO_CAPACITY`, `FLASHLOAN_CAPACITY_SHORT`,
-  `MUST_NOT_LEAVE_DUST`, `ORACLE_NET_NOT_POSITIVE`, `SIZING_SEARCH_BUDGET`, ...).
+  `COLLATERAL_LIQUIDITY_SHORT`, `MUST_NOT_LEAVE_DUST`, `ORACLE_NET_NOT_POSITIVE`, `SIZING_SEARCH_BUDGET`, ...).
+  Receiving aTokens instead of underlying (`receiveAToken = true`, no payout limit) is not modelled (follow-up).
 - **Execution plan (W69 PR 3, `aave_v3_liquidation_exec.mjs`, no new env var):** each SIZED candidate becomes one
   sealed `ApexAtomicFlashExecutorV3.executeFlashSteps` call with `FLASH_AAVE`: the Pool's `flashLoanSimple` of the
   debt asset for the sized ACTUAL repayment (`plan.borrowAmount`, never the request), step 0 `Pool.liquidationCall`

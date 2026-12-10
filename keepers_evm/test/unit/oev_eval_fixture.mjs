@@ -115,6 +115,8 @@ function answer(st, v, target, name, args) {
     case "userEMode": return [0n];
     case "account": return st.accountLie ? st.accountLie(accountOf(st, u, v.prices), args[0], v) : accountOf(st, u, v.prices);
     case "balanceOf": {
+      const under = st.reserves.find((r) => r.asset === target && r.aToken === args[0]); // #832 round 4: the reserve's cash
+      if (under) return [under.cash ?? under.virtual];
       const a = st.reserves.find((r) => r.aToken === target);
       const d = st.reserves.find((r) => r.vDebt === target);
       return [(a ? u?.coll?.[a.asset] : u?.debt?.[d.asset]) ?? 0n];
