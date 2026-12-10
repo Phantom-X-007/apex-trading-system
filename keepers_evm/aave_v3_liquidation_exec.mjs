@@ -5,9 +5,9 @@
  *
  * Executor (sealed, read-only): contracts/ApexAtomicFlashExecutorV3.sol executeFlashSteps (:207-235) with FLASH_AAVE
  * (:56, :223-225): flashLoanSimple(debtAsset, borrowAmount) from the Aave Pool itself -> executeOperation (:264-271) runs
- *   step 0  Pool.liquidationCall(collateral, debt, borrower, debtToCover, false): MODE_CALL approves the fixed
- *           debtToCover (an allowance only, no balance check; reset to 0 after), tokenOut = collateral, so the seized
- *           delta is the live amount (:312-342); the Pool pulls the ACTUAL repayment (LiquidationLogic.sol:445-449)
+ *   step 0  Pool.liquidationCall(collateral, debt, borrower, debtToCover, false): MODE_CALL approves exactly the sized
+ *           pull borrowAmount (R5; an allowance only, reset to 0 after), tokenOut = collateral, so the seized delta is
+ *           the live amount (:312-342); the Pool pulls the ACTUAL repayment (LiquidationLogic.sol:445-449)
  *   step 1  SwapRouter02.exactInputSingle(collateral -> debt), live amountIn patched at byte 132, recipient = executor
  * then the Pool pulls borrowAmount + premium (:269); _checkNoLoss + _settle (:345-356) revert unless the debt-asset gain is
  * >= minProfit (> 0) and sweep it to the treasury. Aave v3.8 allows this nesting: flashLoanSimple is onlyNotReentrant
@@ -23,17 +23,66 @@
  *            V3 factory; executor.operator()) and one callMany per candidate (QuoterV2.quoteExactInputSingle of the
  *            seized collateral at fee tiers 100/500/3000/10000 bps-pips); the best tier must return >= flash repayment
  *            (borrowAmount + premium) + minProfit (1 atom), else QUOTE_SHORTFALL
- *   SIMULATE ONE parallel round on every pinned provider: eth_call(minProfit = MAX) from the executor's operator at the
- *            pin's hash must revert InsufficientProfit(actual, MAX) with the SAME actual on >= 2 providers, and
- *            eth_estimateGas(minProfit = 1) at the pin on >= 2 providers (the max is used, +20 %)
- *   PRICE    net = actual (wei at the pinned oracle) - gasUnits x pinned base fee; the bid is computeKeeperPriorityBid
+ *   SIMULATE ONE parallel round on every pinned provider: eth_call(minProfit = MAX) from the executor's operator and
+ *            eth_estimateGas(minProfit = 1), both at the pin's HASH, under EXEC_PLAN_RULES below
+ *   PRICE    planEconomics: net = proceeds (wei at the pinned oracle) - gas cost; the bid is computeKeeperPriorityBid
  *            (the keeper cascade's own rule and settings: profit share, min net, per-tx cost cap)
+ *
+ * EXEC_PLAN_RULES (pre-review hardening of #833 with the rules from the #842 / #845 / #850 reviews; the ONE place they
+ * are written down — every function below cites them by number):
+ *   R1 PIN      The quote, the simulation eth_call, eth_estimateGas and the base fee all come from the scan's pinned
+ *               block HASH through the scan quorum's own mechanism (openScanQuorum: EIP-1898 { blockHash,
+ *               requireCanonical: true }, callMany, confirmPin), never a block number, never a second mechanism:
+ *                 - wiring, operator() and every quote: quorum.callMany (each provider's pinned Multicall3 batch states
+ *                   the pinned number / timestamp / BASEFEE; rows identical on every answering provider);
+ *                 - eth_call and eth_estimateGas cannot run inside Multicall3 (msg.sender must be the operator), so each
+ *                   is a raw read tagged with the pin's hash, and a provider's replies count only if quorum.confirmPin(p)
+ *                   (the same pinned header batch) succeeds AFTER both replies landed; otherwise they are NO_ANSWER;
+ *                 - the base fee is the pinned header's (quorum.head.baseFeePerGas), which every pinned batch's BASEFEE
+ *                   view attested; never eth_gasPrice, never another block's.
+ *   R2 ANSWERS  ONE pure classifier (classifyPinnedReply). NO_ANSWER is a CLOSED allow-list of transport-level outcomes:
+ *               a network failure / timeout (RpcTransportError, network), an HTTP error with no JSON-RPC body after the
+ *               client's retry / backoff budget (RpcTransportError "RPC HTTP <status>", RPC_RATE_LIMITED; a failover
+ *               client's RPC_ALL_ENDPOINTS_FAILED: no endpoint of that provider returned any JSON-RPC reply), the
+ *               provider refusing the pinned hash (no revert data, not code 3, "header not found" / "unknown block" /
+ *               "not currently canonical" / "block not found" / "missing trie node"), and a failed pin confirmation.
+ *               EVERYTHING else is an ANSWER — any result (hex or malformed) and any JSON-RPC error object of any code
+ *               (3, -32000 "gas required exceeds allowance", -32603, ...). Every confirmed answer must agree: never a
+ *               majority, never a dropped outlier:
+ *                 - SIM: byte-identical (revert data, or the success return, case-insensitive; an error without data
+ *                   by code + message), none malformed, else SIM_PROVIDER_DISAGREEMENT;
+ *                 - GAS: every answer a gas quantity (an error or malformed reply: GAS_ESTIMATE_MISMATCH), the highest
+ *                   within GAS_ESTIMATE_AGREE_BPS (2 %) of the lowest (max x 10^4 <= min x 10_200), else
+ *                   GAS_ESTIMATE_MISMATCH; agreeing estimates outside (0, MAX_GAS_ESTIMATE] GAS_ESTIMATE_OUT_OF_RANGE;
+ *                   the plan is costed at the HIGHEST;
+ *                 - at least two confirmed answers from two DISTINCT providers (providerIdentity: the repo's
+ *                   rpcProviderKey rule on p.provider, trimmed and lower-cased; a blank identity never counts), else
+ *                   SIM_QUORUM_UNMET / GAS_ESTIMATE_UNAVAILABLE.
+ *   R3 ROUNDING Exact BigInt (planEconomics): every cost rounded UP (gas units = ceil(estimate x 1.2), gas cost = units x
+ *               pinned base fee, the flash premium = percentMulCeil, the bid = the per-gas tip charged on the whole gas
+ *               limit), every proceed rounded DOWN (debt units -> wei floors once, at the rounded-UP debtUnitsPerEth).
+ *               No L2 data fee is modelled here (the signer prices the rollup fee at its own head). A plan is forwarded
+ *               only if net after bid >= settings.minNetProfitWei, which must be > 0 (createAaveV3ExecPlanner throws
+ *               INVALID_INPUT otherwise); net <= 0 is GAS_EXCEEDS_PROFIT, the bid rule's refusals keep their names.
+ *   R4 STATUS   keeper_status.json never holds calldata, armed or not: a plan records calldataKeccak + calldataBytes
+ *               only. The signer form (livePlan, non-enumerable) carries the bytes, read by the armed runner alone.
+ *   R5 AMOUNTS  The flash loan is what Aave actually pulls (plan.borrowAmount, #832's aaveV38Executed), and step 0
+ *               approves exactly that amount; the request (plan.debtToCover) stays the liquidationCall argument. The
+ *               simulated pull is MEASURED, in the same parallel round: a third eth_call per provider, the same call with
+ *               step 0 approving borrowAmount - 1, must fail at step 0 (StepFailed(0)) on every confirmed answer (R2
+ *               rules: >= 2 distinct providers, identical bytes). The main probe reaching InsufficientProfit proves
+ *               pull <= borrowAmount, the under-approved one failing proves pull > borrowAmount - 1: anything else is
+ *               SIM_PULL_MISMATCH (a Pool that pulls more than sized already reverts the main probe: SIM_REVERTED).
+ *   R6 ONCE     A plan reaches the signer at most once across cycles and restarts through the signer's existing
+ *               pending journal (lookup first, one unreconciled record blocks the chain: BLOCKED_PENDING, durable
+ *               across restarts); with KEEPER_LIVE_ARMED or KEEPER_CASCADE_LIVE_PLANS off the session's executePlans is
+ *               never handed an Aave plan (keeper_runner).
  * Refusal codes (that candidate only, unless shared): CHAIN_UNSUPPORTED, VENUE_WIRING_CHANGED, EXECUTOR_NOT_CONFIGURED,
  * EXECUTOR_OPERATOR_UNSET, NO_SWAP_ROUTE, QUOTE_SHORTFALL, SIM_QUORUM_UNMET, SIM_PROVIDER_DISAGREEMENT, SIM_REVERTED,
- * SIM_UNEXPECTED_SUCCESS, GAS_ESTIMATE_UNAVAILABLE, GAS_EXCEEDS_PROFIT, and the bid rule's own (BELOW_MIN_NET_PROFIT,
- * BASE_GAS_EXCEEDS_TX_COST_CAP, ...). A provider that is down is no answer, never agreement.
+ * SIM_UNEXPECTED_SUCCESS, SIM_PULL_MISMATCH, SIM_PULL_UNPROVABLE, GAS_ESTIMATE_UNAVAILABLE, GAS_ESTIMATE_MISMATCH, GAS_ESTIMATE_OUT_OF_RANGE,
+ * GAS_EXCEEDS_PROFIT, and the bid rule's own (BELOW_MIN_NET_PROFIT, BASE_GAS_EXCEEDS_TX_COST_CAP, ...).
  */
-import { SafetyError, defineFn, errText, toQuantity } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { SafetyError, defineFn, errText, keccak256, rpcProviderKey } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { FLASH_KIND, MODE_CALL, STEP_BUILDERS, bindV3Call, decodeV3Revert, encodeFunctionCall } from "./executor_v3_encoder.mjs";
 import { isValidAddress, revertDataOf } from "./evm_live_signer.mjs";
 import { BPS, computeKeeperPriorityBid, debtUnitsToWei, flashFee } from "./flashloan_cascade_planner.mjs";
@@ -42,6 +91,10 @@ export const LIVE_BROADCAST_CAPABLE = false;
 export const AAVE_V3_LIQUIDATION_SOURCE = "aave_v3_liquidation";
 export const UNIV3_FEE_TIERS = Object.freeze([100n, 500n, 3_000n, 10_000n]);
 export const GAS_HEADROOM_BPS = 12_000n;
+/** R2 GAS: the highest confirmed estimate may exceed the lowest by at most this many bp. */
+export const GAS_ESTIMATE_AGREE_BPS = 200n;
+/** R2 GAS: ceil(MAX_GAS_ESTIMATE x 1.2) = 30M, the bid rule's and the simulation's gas bound. */
+export const MAX_GAS_ESTIMATE = 25_000_000n;
 export const LIQUIDATION_CALL_SIG = "liquidationCall(address,address,address,uint256,bool)";
 const MAXU = (1n << 256n) - 1n;
 const SIM_GAS = "0x1c9c380"; // 30M, as the scan batches
@@ -61,8 +114,9 @@ export const FN = Object.freeze({
   operator: defineFn("operator()", [], ["address"]),
 });
 
-const refuse = (code, msg) => new SafetyError(code, msg);
+const refuse = (code, msg, extra = {}) => Object.assign(new SafetyError(code, msg), extra);
 const asRefusal = (e, extra = {}) => ({ status: e?.code ?? "EXEC_ERROR", error: errText(e, 160), ...extra });
+const ceilDiv = (a, b) => (a + b - 1n) / b; // a >= 0n, b > 0n
 
 /** KEEPER_EXECUTOR_V3_ADDRESS_<chainId> (else the shared APEX_EXECUTOR_V3_ADDRESS_<chainId>, as the signer reads it). */
 export function aaveV3ExecutorsFromEnv(env, chainIds) {
@@ -75,12 +129,15 @@ export function aaveV3ExecutorsFromEnv(env, chainIds) {
 
 /**
  * Step[] + bound executeFlashSteps call for one sized plan (profit = the debt asset; the Pool is the flash lender).
- * flashAmount = the sized actual repayment (plan.borrowAmount); debtToCover = the liquidationCall request (>= it).
+ * R5: flashAmount = the sized actual repayment (plan.borrowAmount), which step 0 approves exactly; debtToCover = the
+ * liquidationCall request (>= it).
  */
-export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, debtAsset, collateralAsset, debtToCover, flashAmount, feeTier, debtUnitsPerEth, minNetProfitWei }) {
+export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, debtAsset, collateralAsset, debtToCover, flashAmount, feeTier, debtUnitsPerEth, minNetProfitWei, approveAmount = flashAmount }) {
   if (typeof flashAmount !== "bigint" || flashAmount <= 0n || flashAmount > debtToCover) throw refuse("FLASH_AMOUNT_INVALID", "flashAmount must be the actual repayment, 0 < flashAmount <= debtToCover");
+  // approveAmount: only the R5 pull probe passes another value (flashAmount - 1); 0 would mean "the live amount" to the executor
+  if (typeof approveAmount !== "bigint" || approveAmount <= 0n || approveAmount > flashAmount) throw refuse("FLASH_AMOUNT_INVALID", "approveAmount must be in (0, flashAmount]");
   const steps = [STEP_BUILDERS.raw({
-    target: pool, tokenIn: debtAsset, tokenOut: collateralAsset === debtAsset ? undefined : collateralAsset, mode: MODE_CALL, amountIn: debtToCover,
+    target: pool, tokenIn: debtAsset, tokenOut: collateralAsset === debtAsset ? undefined : collateralAsset, mode: MODE_CALL, amountIn: approveAmount,
     callData: encodeFunctionCall(LIQUIDATION_CALL_SIG, [collateralAsset, debtAsset, borrower, debtToCover, false]),
   })];
   if (collateralAsset !== debtAsset) steps.push(STEP_BUILDERS.uniV3ExactInputSingle({ router, tokenIn: collateralAsset, tokenOut: debtAsset, fee: feeTier, recipient: executor }));
@@ -89,46 +146,128 @@ export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, d
   return bindV3Call("FLASH_STEPS", { flashKind: FLASH_KIND.AAVE, provider: pool, loanToken: debtAsset, amount: flashAmount, steps, profitToken: debtAsset, minProfit: 1n, profitToWei });
 }
 
-/** One simulation answer per provider: PROFIT (the InsufficientProfit probe), REVERT (any other), SUCCESS; null = no answer. */
-async function simulateOn(p, tx, tag) {
-  try {
-    await p.call("eth_call", [tx, tag]);
-    return "SUCCESS";
-  } catch (e) {
-    const data = revertDataOf(e);
-    if (!data) return /revert/i.test(String(e?.message ?? "")) ? "REVERT:NO_DATA" : null;
-    const d = decodeV3Revert(data);
-    if (d?.name === "InsufficientProfit" && d.args[1] === MAXU) return `PROFIT:${d.args[0]}`;
-    return `REVERT:${d?.name ?? data.slice(0, 10)}`;
-  }
-}
+/** R4: the plan's calldata as keeper_status.json may hold it — a keccak256 and a byte length, never the bytes. */
+export const calldataDigest = (data) => ({ calldataKeccak: keccak256(Buffer.from(String(data).slice(2), "hex")), calldataBytes: (String(data).length - 2) / 2 });
 
-async function estimateOn(p, tx, blockNumber) {
-  try {
-    const g = BigInt(await p.call("eth_estimateGas", [tx, toQuantity(blockNumber)]));
-    return g > 0n && g <= 30_000_000n ? g : null;
-  } catch {
-    return null;
-  }
+/**
+ * R2 distinctness: the repo's rpcProviderKey rule applied to a provider's `provider` tag (makeFailoverRpc tags each
+ * provider client with rpcProviderKey(url) ?? its redacted URL); trimmed and lower-cased first, a bare host is read as
+ * https://host. A blank or missing tag is null (it never counts as a provider).
+ */
+export function providerIdentity(p) {
+  const s = String(p?.provider ?? "").trim().toLowerCase();
+  if (!s) return null;
+  return rpcProviderKey(s) ?? rpcProviderKey(`https://${s}`) ?? s;
 }
+const NOT_CANONICAL_RE = /not currently canonical|unknown block|header not found|block not found|missing trie node/i;
+const HEX_BYTES_RE = /^0x(?:[0-9a-f]{2})*$/i;
+const QUANTITY_RE = /^0x[0-9a-f]{1,64}$/i;
+/**
+ * R2: THE classifier of one pinned read (pure). `outcome` = { ok: true, value } | { ok: false, error }; `pinConfirmed`
+ * = quorum.confirmPin(p) succeeded after the reply landed (R1). Returns { answer: false, why } for the closed NO_ANSWER
+ * allow-list, else { answer: true, kind: "RESULT", value } or { answer: true, kind: "ERROR", code, message, data }.
+ */
+export function classifyPinnedReply(outcome, { pinConfirmed }) {
+  if (pinConfirmed !== true) return { answer: false, why: "PIN_UNCONFIRMED" };
+  if (outcome?.ok === true) return { answer: true, kind: "RESULT", value: outcome.value };
+  const e = outcome?.error;
+  const msg = String(e?.message ?? "");
+  if (e?.transport === true && (e.network === true || /^RPC HTTP \d{3}\b/.test(msg))) return { answer: false, why: "TRANSPORT" };
+  if (e?.code === "RPC_ALL_ENDPOINTS_FAILED") return { answer: false, why: "TRANSPORT" };
+  const data = revertDataOf(e);
+  if (data === null && Number(e?.code) !== 3 && (e?.code === "SCAN_BLOCK_NOT_CANONICAL" || NOT_CANONICAL_RE.test(msg))) return { answer: false, why: "HASH_REFUSED" };
+  return { answer: true, kind: "ERROR", code: e?.code ?? null, message: msg.slice(0, 200), data };
+}
+/** R2 SIM: an answer's comparison key (identical keys = byte-identical answers). */
+const simKey = (a) => {
+  if (a.kind === "RESULT") return typeof a.value === "string" && HEX_BYTES_RE.test(a.value) ? `SUCCESS:${a.value.toLowerCase()}` : "MALFORMED";
+  return a.data !== null ? `REVERT:${a.data}` : `ERROR:${String(a.code)}:${a.message}`;
+};
 
-/** Simulate one bound call on every pinned provider -> { actual, gasEstimate } or throws its refusal. */
-export async function simulate(quorum, { executor, operator, binding }) {
-  const { head, scanProviders } = quorum;
+/**
+ * R1 + R2: one provider's raw reads at the pin's hash (the probe, the estimate and, for R5, the under-approved pull
+ * probe), all in flight together, then quorum.confirmPin(p) after every one landed; each reply classified.
+ * -> { id, sim, gas, pull } (each a classifyPinnedReply result; pull null without a pull probe).
+ */
+async function pinnedRepliesOn(quorum, p, probe, live, under) {
+  const tag = { blockHash: quorum.head.hash, requireCanonical: true };
+  const settle = (method, tx) => Promise.resolve().then(() => p.call(method, [tx, tag])).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+  const [sim, gas, pull] = await Promise.all([settle("eth_call", probe), settle("eth_estimateGas", live), under ? settle("eth_call", under) : null]);
+  const pinConfirmed = await Promise.resolve().then(() => quorum.confirmPin(p)).then(() => true, () => false);
+  const cls = (o) => (o === null ? null : classifyPinnedReply(o, { pinConfirmed }));
+  return { id: providerIdentity(p), sim: cls(sim), gas: cls(gas), pull: cls(pull) };
+}
+const distinct = (rows) => new Set(rows.map((r) => r.id).filter((id) => id !== null)).size;
+
+/**
+ * R1 + R2 (+ R5 with `pullProbe`: the same call with step 0 approving the sized pull - 1) over every pinned provider in
+ * parallel -> { actual, gasEstimate, gasEstimates } or throws its refusal.
+ */
+export async function simulateOnQuorum(quorum, { executor, operator, binding, pullProbe = null }) {
+  if (typeof quorum?.confirmPin !== "function" || typeof quorum?.head?.hash !== "string" || !Array.isArray(quorum?.scanProviders)) {
+    throw refuse("SIM_QUORUM_UNMET", "no pinned scan quorum (scanProviders / confirmPin / head hash)");
+  }
   const probe = { from: operator, to: executor, data: binding.encode(MAXU), gas: SIM_GAS };
   const live = { from: operator, to: executor, data: binding.encode(1n) };
-  const [sims, gases] = await Promise.all([
-    Promise.all(scanProviders.map((p) => simulateOn(p, probe, { blockHash: head.hash, requireCanonical: true }))),
-    Promise.all(scanProviders.map((p) => estimateOn(p, live, head.number))),
-  ]);
-  const answers = sims.filter((s) => s !== null);
-  if (answers.length < 2) throw refuse("SIM_QUORUM_UNMET", `${answers.length} provider(s) answered the simulation, 2 required`);
-  if (answers.some((s) => s !== answers[0])) throw refuse("SIM_PROVIDER_DISAGREEMENT", `providers simulated ${[...new Set(answers)].join(" / ").slice(0, 120)}`);
-  if (answers[0] === "SUCCESS") throw refuse("SIM_UNEXPECTED_SUCCESS", "the minProfit = MAX probe did not revert");
-  if (answers[0].startsWith("REVERT:")) throw refuse("SIM_REVERTED", answers[0].slice(7));
-  const est = gases.filter((g) => g !== null);
-  if (est.length < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${est.length} provider(s) estimated gas, 2 required`);
-  return { actual: BigInt(answers[0].slice(7)), gasEstimate: est.reduce((a, b) => (b > a ? b : a)) };
+  const under = pullProbe ? { from: operator, to: executor, data: pullProbe.encode(MAXU), gas: SIM_GAS } : null;
+  const got = await Promise.all(quorum.scanProviders.map((p) => pinnedRepliesOn(quorum, p, probe, live, under)));
+  const sims = got.filter((g) => g.sim.answer).map((g) => ({ id: g.id, key: simKey(g.sim) }));
+  if (distinct(sims) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(sims)} distinct provider(s) answered the simulation at the pin's hash, 2 required`);
+  if (sims.some((s) => s.key !== sims[0].key || s.key === "MALFORMED")) {
+    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${sims.length} confirmed simulation answers differ (${[...new Set(sims.map((s) => s.key.slice(0, 30)))].join(" / ").slice(0, 120)})`);
+  }
+  const key = sims[0].key;
+  if (key.startsWith("SUCCESS:")) throw refuse("SIM_UNEXPECTED_SUCCESS", "the minProfit = MAX probe did not revert");
+  if (key.startsWith("ERROR:")) throw refuse("SIM_REVERTED", key.slice(6, 120));
+  const data = key.slice(7);
+  const d = data === "0x" ? null : decodeV3Revert(data);
+  if (!(d?.name === "InsufficientProfit" && d.args[1] === MAXU)) throw refuse("SIM_REVERTED", d?.name ?? (data === "0x" ? "NO_DATA" : data.slice(0, 10)));
+  if (pullProbe) {
+    const pulls = got.filter((g) => g.pull?.answer).map((g) => ({ id: g.id, key: simKey(g.pull) }));
+    if (distinct(pulls) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(pulls)} distinct provider(s) answered the pull probe at the pin's hash, 2 required`);
+    if (pulls.some((x) => x.key !== pulls[0].key || x.key === "MALFORMED")) throw refuse("SIM_PROVIDER_DISAGREEMENT", `${pulls.length} confirmed pull-probe answers differ`);
+    const u = pulls[0].key.startsWith("REVERT:0x") && pulls[0].key.length > 9 ? decodeV3Revert(pulls[0].key.slice(7)) : null;
+    if (!(u?.name === "StepFailed" && u.args[0] === 0n)) {
+      throw refuse("SIM_PULL_MISMATCH", `with step 0 approving the sized pull - 1 the simulation did not fail at step 0 (${u?.name ?? pulls[0].key.slice(0, 24)}): the Pool pulls less than sized`);
+    }
+  }
+  const gases = got.filter((g) => g.gas.answer).map((g) => ({ id: g.id, a: g.gas }));
+  if (distinct(gases) < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${distinct(gases)} distinct provider(s) estimated gas at the pin's hash, 2 required`);
+  const odd = gases.filter(({ a }) => !(a.kind === "RESULT" && typeof a.value === "string" && QUANTITY_RE.test(a.value)));
+  if (odd.length) throw refuse("GAS_ESTIMATE_MISMATCH", `${odd.length} of ${gases.length} confirmed eth_estimateGas answers are not a gas quantity (${errText({ message: odd[0].a.kind === "ERROR" ? `${odd[0].a.code}: ${odd[0].a.message}` : "malformed" }, 80)})`);
+  const est = gases.map(({ a }) => BigInt(a.value));
+  const lo = est.reduce((x, y) => (y < x ? y : x));
+  const hi = est.reduce((x, y) => (y > x ? y : x));
+  if (hi * BPS > lo * (BPS + GAS_ESTIMATE_AGREE_BPS)) throw refuse("GAS_ESTIMATE_MISMATCH", `providers estimated ${lo} .. ${hi} gas at the pin's hash (more than ${GAS_ESTIMATE_AGREE_BPS} bp apart)`);
+  if (lo === 0n || hi > MAX_GAS_ESTIMATE) throw refuse("GAS_ESTIMATE_OUT_OF_RANGE", `providers estimated ${lo} .. ${hi} gas, outside (0, ${MAX_GAS_ESTIMATE}]`);
+  return { actual: d.args[0], gasEstimate: hi, gasEstimates: est.length };
+}
+
+/**
+ * R3 (pure, exact BigInt): proceeds (profitWei, already rounded DOWN) less costs rounded UP; the bid is
+ * computeKeeperPriorityBid (its tip x gas limit is what is charged). Throws INVALID_INPUT unless
+ * settings.minNetProfitWei > 0. -> { gasUnits, gasCostWei, netProfitWei, status, [priorityBidWei,
+ * maxPriorityFeePerGasWei, netAfterBidWei] } with status SIMULATED_READY / GAS_EXCEEDS_PROFIT / the bid rule's refusal.
+ */
+export function planEconomics({ profitWei, gasEstimate, baseFeeWei, settings }) {
+  assertMinNet(settings);
+  for (const [k, v] of [["profitWei", profitWei], ["gasEstimate", gasEstimate], ["baseFeeWei", baseFeeWei]]) {
+    if (typeof v !== "bigint" || v < 0n) throw refuse("INVALID_INPUT", `${k} must be a non-negative bigint`);
+  }
+  if (gasEstimate === 0n || gasEstimate > MAX_GAS_ESTIMATE) throw refuse("INVALID_INPUT", `gasEstimate must be in (0, ${MAX_GAS_ESTIMATE}]`);
+  const gasUnits = ceilDiv(gasEstimate * GAS_HEADROOM_BPS, BPS);
+  const gasCostWei = gasUnits * baseFeeWei;
+  const netProfitWei = profitWei - gasCostWei;
+  const out = { gasUnits, gasCostWei, netProfitWei };
+  if (netProfitWei <= 0n) return { ...out, status: "GAS_EXCEEDS_PROFIT" };
+  const bid = computeKeeperPriorityBid({ netProfitWei, gasUnits, baseFeeWei, bidShareBps: settings.bidShareBps, minNetProfitWei: settings.minNetProfitWei, maxTxCostCapWei: settings.maxTxCostCapWei });
+  const priced = { ...out, priorityBidWei: bid.priorityBidWei, maxPriorityFeePerGasWei: bid.maxPriorityFeePerGasWei, netAfterBidWei: bid.netAfterBidWei };
+  if (!bid.shouldSend) return { ...priced, status: bid.reason };
+  // (the bid rule already refuses net after bid < min; restated here so R3 holds whatever the rule's version)
+  return { ...priced, status: bid.netAfterBidWei >= settings.minNetProfitWei ? "SIMULATED_READY" : "BELOW_MIN_NET_PROFIT" };
+}
+function assertMinNet(settings) {
+  if (typeof settings?.minNetProfitWei !== "bigint" || settings.minNetProfitWei <= 0n) throw refuse("INVALID_INPUT", "settings.minNetProfitWei must be a bigint > 0");
 }
 
 /** Per candidate: QUOTE (already read) -> SIMULATE -> PRICE. Throws its refusal. */
@@ -147,35 +286,37 @@ async function planOne({ quorum, chainId, deployment, venue, executor, operator,
   const amountOut = same ? p.collateralSeized : best.amountOut;
   const quote = { venue: same ? "NONE_SAME_ASSET" : "UNISWAP_V3", amountIn: p.collateralSeized, amountOut, feeTier: best?.feeTier ?? null, flashAmount: p.borrowAmount, debtToCover: p.debtToCover, flashFee: fee, required: p.borrowAmount + fee + 1n };
   // the flash loan is exactly the sized repayment; the swap must return it + premium + minProfit
-  if (amountOut < quote.required) throw Object.assign(refuse("QUOTE_SHORTFALL", `quote ${amountOut} < repayment + minProfit ${quote.required}`), { quote });
-  if (!executor) throw Object.assign(refuse("EXECUTOR_NOT_CONFIGURED", `KEEPER_EXECUTOR_V3_ADDRESS_${chainId} is not set`), { quote });
-  if (!operator) throw Object.assign(refuse("EXECUTOR_OPERATOR_UNSET", "executor.operator() is zero or unreadable"), { quote });
+  if (amountOut < quote.required) throw refuse("QUOTE_SHORTFALL", `quote ${amountOut} < repayment + minProfit ${quote.required}`, { quote });
+  if (!executor) throw refuse("EXECUTOR_NOT_CONFIGURED", `KEEPER_EXECUTOR_V3_ADDRESS_${chainId} is not set`, { quote });
+  if (!operator) throw refuse("EXECUTOR_OPERATOR_UNSET", "executor.operator() is zero or unreadable", { quote });
   const binding = buildAaveV3LiquidationCall({
     executor, pool: deployment.pool, router: venue.router, borrower: c.borrower, debtAsset: z.debtAsset, collateralAsset: z.collateralAsset,
     debtToCover: p.debtToCover, flashAmount: p.borrowAmount, feeTier: best?.feeTier, debtUnitsPerEth: z.debtUnitsPerEth, minNetProfitWei: settings.minNetProfitWei,
   });
+  const digest = calldataDigest(binding.data); // R4: the status file's only trace of the calldata
+  // R5: the pull probe needs a 1-atom under-approval that is still > 0 (0 means "the live amount" to the executor)
+  if (p.borrowAmount < 2n) throw refuse("SIM_PULL_UNPROVABLE", "a 1-atom repayment cannot be under-approved", { quote, extra: digest });
+  const pullProbe = buildAaveV3LiquidationCall({
+    executor, pool: deployment.pool, router: venue.router, borrower: c.borrower, debtAsset: z.debtAsset, collateralAsset: z.collateralAsset,
+    debtToCover: p.debtToCover, flashAmount: p.borrowAmount, feeTier: best?.feeTier, debtUnitsPerEth: z.debtUnitsPerEth, minNetProfitWei: settings.minNetProfitWei, approveAmount: p.borrowAmount - 1n,
+  });
   let sim;
   try {
-    sim = await simulate(quorum, { executor, operator, binding });
+    sim = await simulateOnQuorum(quorum, { executor, operator, binding, pullProbe });
   } catch (e) {
-    throw Object.assign(e, { quote });
+    throw Object.assign(e, { quote, extra: digest });
   }
-  const gasUnits = (sim.gasEstimate * GAS_HEADROOM_BPS) / BPS;
-  const baseFeeWei = quorum.head.baseFeePerGas;
-  const profitWei = debtUnitsToWei(sim.actual, z.debtUnitsPerEth);
-  const gasCostWei = gasUnits * baseFeeWei;
-  const netProfitWei = profitWei - gasCostWei;
-  const record = { status: "SIMULATED_READY", executor, quote, simulatedProfit: sim.actual, profitWei, gasEstimate: sim.gasEstimate, gasUnits, gasCostWei, netProfitWei };
-  if (netProfitWei <= 0n) return { ...record, status: "GAS_EXCEEDS_PROFIT" };
-  const bid = computeKeeperPriorityBid({ netProfitWei, gasUnits, baseFeeWei, bidShareBps: settings.bidShareBps, minNetProfitWei: settings.minNetProfitWei, maxTxCostCapWei: settings.maxTxCostCapWei });
-  const priced = { ...record, priorityBidWei: bid.priorityBidWei, maxPriorityFeePerGasWei: bid.maxPriorityFeePerGasWei, netAfterBidWei: bid.netAfterBidWei };
-  if (!bid.shouldSend) return { ...priced, status: bid.reason };
+  const baseFeeWei = quorum.head.baseFeePerGas; // R1: the pinned header's base fee
+  const profitWei = debtUnitsToWei(sim.actual, z.debtUnitsPerEth); // R3: rounded DOWN
+  const econ = planEconomics({ profitWei, gasEstimate: sim.gasEstimate, baseFeeWei, settings });
+  const record = { executor, quote, ...digest, simulatedProfit: sim.actual, profitWei, gasEstimate: sim.gasEstimate, gasEstimates: sim.gasEstimates, ...econ };
+  if (econ.status !== "SIMULATED_READY") return record;
   // the signer plan: never in keeper_status.json (non-enumerable), reachable only by the armed runner
-  return Object.defineProperty(priced, "livePlan", {
+  return Object.defineProperty(record, "livePlan", {
     enumerable: false,
     value: Object.freeze({
       id: `${AAVE_V3_LIQUIDATION_SOURCE}:${chainId}:${c.borrower}:${z.debtAsset}:${z.collateralAsset}`, source: AAVE_V3_LIQUIDATION_SOURCE, chainId, kind: "V3",
-      to: executor, data: binding.data, value: 0n, v3: binding, expectedProfitWei: netProfitWei, priorityFeeHintWei: bid.maxPriorityFeePerGasWei,
+      to: executor, data: binding.data, value: 0n, v3: binding, expectedProfitWei: econ.netProfitWei, priorityFeeHintWei: econ.maxPriorityFeePerGasWei,
       pricedAtBlock: quorum.head.number, pricedAtBlockHash: quorum.head.hash, pricedAtBaseFeeWei: baseFeeWei,
     }),
   });
@@ -184,9 +325,11 @@ async function planOne({ quorum, chainId, deployment, venue, executor, operator,
 /**
  * Per-chain execution planner the borrower scan calls after the sizer, on the same quorum: ({ quorum, chainId,
  * deployment, candidates (with .sizing) }) -> { results (one per candidate), timing: { quoteMs, simMs, execRounds } }.
- * Never throws. settings: keeperCascadeSettings (bidShareBps, minNetProfitWei, maxTxCostCapWei).
+ * Never throws once created. settings: keeperCascadeSettings (bidShareBps, minNetProfitWei > 0 (R3: else INVALID_INPUT
+ * at creation), maxTxCostCapWei).
  */
 export function createAaveV3ExecPlanner({ executors = new Map(), settings, clock = () => performance.now() }) {
+  assertMinNet(settings); // R3: a minimum net of 0 would forward a break-even plan
   return async ({ quorum, chainId, deployment, candidates }) => {
     const t0 = clock();
     const todo = candidates.map((c) => (c.sizing?.status === "SIZED" && c.sizing.plan ? c : null));
@@ -215,7 +358,7 @@ export function createAaveV3ExecPlanner({ executors = new Map(), settings, clock
           if (qs[i].status === "rejected") throw qs[i].reason;
           return await planOne({ quorum, chainId, deployment, venue, executor, operator: op, settings, c, quoteRows: qs[i].value });
         } catch (e) {
-          return asRefusal(e, e?.quote ? { quote: e.quote } : {});
+          return asRefusal(e, { ...(e?.quote ? { quote: e.quote } : {}), ...(e?.extra ?? {}) });
         }
       }));
       if (executor && op) Object.assign(timing, { simMs: clock() - t1, execRounds: 2 });

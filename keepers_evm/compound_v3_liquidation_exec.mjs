@@ -41,7 +41,7 @@
  */
 import { SafetyError, defineFn, errText } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { FLASH_KIND, MODE_CALL, STEP_BUILDERS, bindV3Call, encodeFunctionCall } from "./executor_v3_encoder.mjs";
-import { FN as UFN, GAS_HEADROOM_BPS, UNIV3_FEE_TIERS, UNIV3_VENUES, simulate } from "./aave_v3_liquidation_exec.mjs";
+import { FN as UFN, GAS_HEADROOM_BPS, UNIV3_FEE_TIERS, UNIV3_VENUES, simulateOnQuorum as simulate } from "./aave_v3_liquidation_exec.mjs";
 import { BPS, COMET_FACTOR_SCALE, WAD, cometQuoteCollateral, computeKeeperPriorityBid, debtUnitsToWei } from "./flashloan_cascade_planner.mjs";
 
 export const LIVE_BROADCAST_CAPABLE = false;

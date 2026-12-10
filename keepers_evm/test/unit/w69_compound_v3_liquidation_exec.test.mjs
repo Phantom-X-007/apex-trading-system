@@ -137,7 +137,7 @@ function node(st, over = {}) {
       }
       if (method === "eth_estimateGas") {
         n.estimates++;
-        assert.equal(params[1], toQuantity(HEAD), "estimateGas is pinned to the scan block");
+        assert.deepEqual(params[1], { blockHash: HASH, requireCanonical: true }, "estimateGas is pinned to the scan block's hash (#833 R1)");
         if (s.down) throw Object.assign(new Error("down"), { transport: true });
         return toQuantity(s.gas);
       }
