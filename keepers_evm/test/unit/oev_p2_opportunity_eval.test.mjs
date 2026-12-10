@@ -128,13 +128,15 @@ describe("OEV P2 evaluator: new-answer HF, sizing, simulation and batching", () 
     assert.equal(batch.expectedNetBeforeBidWei, debtUnitsToWei(750n * E6, perEth) - batch.gasUnits * BASE_FEE);
     assert.ok(batch.expectedNetBeforeBidWei > singles[0].expectedNetBeforeBidWei);
     assert.equal(batch.debtToCover, singles.reduce((a, s) => a + s.debtToCover, 0n));
+    assert.equal(batch.flashAmount, singles.reduce((a, s) => a + s.flashAmount, 0n), "#832 round 3: the flash loan is the sum of the ACTUAL repayments");
     assert.deepEqual(out.batches, [{ debtAsset: USDC, borrowers: [B1, B2, B3], status: "KEPT", expectedNetBeforeBidWei: batch.expectedNetBeforeBidWei }]);
     // the batch calldata, rebuilt from the same items, hashes to the option's calldataHash and decodes to the plan
-    const items = singles.map((s) => ({ borrower: s.borrowers[0], collateralAsset: s.collateralAssets[0], debtToCover: s.debtToCover, feeTier: 500n }));
+    const items = singles.map((s) => ({ borrower: s.borrowers[0], collateralAsset: s.collateralAssets[0], debtToCover: s.debtToCover, flashAmount: s.flashAmount, feeTier: 500n }));
     const binding = O.buildAaveV3BatchCall({ executor: EXEC, pool: D1.pool, router: V1.router, debtAsset: USDC, items });
     assert.equal(keccak256(Buffer.from(binding.data.slice(2), "hex")), batch.calldataHash);
     const [kind, provider, loan, amount, steps, profitToken, minProfit] = E.abiDecode(FLASH_STEPS_ARGS, `0x${binding.data.slice(10)}`);
-    assert.deepEqual([kind, provider, loan, amount, profitToken, minProfit, steps.length], [2n, D1.pool, USDC, batch.debtToCover, USDC, 1n, 6]);
+    assert.deepEqual([kind, provider, loan, amount, profitToken, minProfit, steps.length], [2n, D1.pool, USDC, batch.flashAmount, USDC, 1n, 6]);
+    assert.throws(() => O.buildAaveV3BatchCall({ executor: EXEC, pool: D1.pool, router: V1.router, debtAsset: USDC, items: items.map((it, k) => (k ? it : { ...it, flashAmount: it.debtToCover + 1n })) }), /FLASH_AMOUNT_INVALID/);
     assert.deepEqual(steps.map((s) => s[0]), [D1.pool, V1.router, D1.pool, V1.router, D1.pool, V1.router], "each swap follows its own liquidation (live amount)");
     assert.deepEqual(steps.map((s) => s[2]), [WETH, USDC, WETH, USDC, WSTETH, USDC]);
     assert.deepEqual(liquidatedBorrowers(binding.data), [B1, B2, B3]);
