@@ -83,6 +83,8 @@ function answer(s, target, name, args) {
     if (name === "getAssetInfo") return args[0] === 0n ? [0n, WETH, WFEED, WAD, 0n, 0n, LF_WETH, 0n] : REVERT;
     if (name === "isLiquidatable") return [false];
     if (name === "borrowBalanceOf") return [0n];
+    if (name === "baseScale") return [E6];
+    if (name === "totalsBasic") return [10n ** 15n, 10n ** 15n, 0n, 0n, 0n, 0n, NOW_S, 0n];
     throw new Error(`unmocked ${name} on another Comet`);
   }
   const acct = args[0] === LIQ ? s.account : null;
@@ -96,6 +98,9 @@ function answer(s, target, name, args) {
     }
     case "isLiquidatable": return [acct !== null];
     case "borrowBalanceOf": return [acct?.debt ?? 0n];
+    // the scan's R9 cross-check (getAssetInfo's liquidateCollateralFactor is 0 here, so a debtor is liquidatable)
+    case "totalsBasic": return [10n ** 15n, 10n ** 15n, 0n, 0n, 0n, 0n, NOW_S, 0n];
+    case "userBasic": return acct ? [-acct.debt, 0n, 0n, ASSETS.reduce((m, a, i) => ((acct.coll[a.asset] ?? 0n) > 0n ? m | (1n << BigInt(i)) : m), 0n), 0n] : [0n, 0n, 0n, 0n, 0n];
     case "userCollateral": return [acct?.coll[args[1]] ?? 0n, 0n];
     case "storeFrontPriceFactor": return [s.sfpf];
     case "targetReserves": return [s.target];
@@ -138,7 +143,7 @@ function node(st, over = {}) {
       if (method === "eth_estimateGas") {
         n.estimates++;
         assert.deepEqual(params[1], { blockHash: HASH, requireCanonical: true }, "estimateGas is pinned to the scan block's hash (#833 R1)");
-        if (s.down) throw Object.assign(new Error("down"), { transport: true });
+        if (s.down) throw Object.assign(new Error("down"), { transport: true, network: true });
         return toQuantity(s.gas);
       }
       assert.equal(method, "eth_call");
@@ -147,7 +152,7 @@ function node(st, over = {}) {
         n.sims++;
         n.simData.push(params[0].data);
         assert.equal(params[0].from, OPERATOR, "simulated from the executor's operator");
-        if (s.down) throw Object.assign(new Error("down"), { transport: true });
+        if (s.down) throw Object.assign(new Error("down"), { transport: true, network: true });
         if (s.simRevert) throw new RpcAnswerError("execution reverted", 3, s.simRevert);
         const minProfit = E.abiDecode(FLASH_STEPS_ARGS, `0x${params[0].data.slice(10)}`)[6];
         if (minProfit > s.simProfit) throw new RpcAnswerError("execution reverted", 3, E.encodeV3Error("InsufficientProfit(uint256,uint256)", [s.simProfit, minProfit]));

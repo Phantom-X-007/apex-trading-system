@@ -75,7 +75,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
-  BROADCAST_CAPABLE, RpcAnswerError, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic,
+  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic, isLogRangeLimitError, providerText,
   quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
 } from "./rpc_and_safety.mjs";
 
@@ -142,15 +142,6 @@ const ADDR_LC_RE = /^0x[0-9a-f]{40}$/;
 const ID_LC_RE = /^0x[0-9a-f]{64}$/;
 const HASH_LC_RE = ID_LC_RE;
 const ONBEHALF_WORD_RE = /^0x0{24}[0-9a-fA-F]{40}$/;
-const RANGE_LIMIT_RE = new RegExp(
-  [
-    "block range", "range (?:is )?too (?:large|wide|big)", "too (?:large|wide) (?:a )?(?:block )?range",
-    "too many (?:blocks|results|logs)", "more than \\d[\\d,]* (?:results|logs|blocks)", "response size",
-    "(?:limit|limited) (?:to|exceeded)", "exceed(?:s|ed)? (?:the )?(?:max|maximum|limit)", "max(?:imum)? (?:block )?range",
-    "query timeout", "logs? limit",
-  ].join("|"),
-  "i",
-);
 
 const max = (a, b) => (a > b ? a : b);
 const min = (a, b) => (a < b ? a : b);
@@ -218,20 +209,11 @@ export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit 
 }
 
 /**
- * True when an RPC answer says the eth_getLogs range (or its result) is too large. A JSON-RPC answer with
- * EIP-1474 code -32005 ("limit exceeded") or a known range-limit message counts; so does an HTTP 413 reply.
- * Any other transport failure is an outage, not a range limit.
+ * True when an eth_getLogs answer says the range (or its result) is too large: the indexer then halves its span. W69
+ * hardening: one shared classifier (rpc_and_safety isLogRangeLimitError), which also reads the measured 4xx JSON-RPC
+ * bodies and Tenderly's eth_getLogs-only -32602; makeRpc already pages each provider under its own range.
  */
-export function isRangeLimitError(err) {
-  if (!err || typeof err !== "object") return false;
-  // W69 r2 (#830): a reply over the transport's byte cap (makeRpc maxResponseBytes) is a range too large: halve it
-  if (err.code === "RPC_RESPONSE_TOO_LARGE") return true;
-  const msg = String(err.message || "");
-  const answered = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport);
-  if (answered) return err.code === -32005 || RANGE_LIMIT_RE.test(msg);
-  if (err.transport || err.code === "RPC_ALL_ENDPOINTS_FAILED") return /\bHTTP 413\b/.test(msg);
-  return false;
-}
+export const isRangeLimitError = isLogRangeLimitError;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Index document: in memory BigInt + Map, on disk decimal strings
@@ -251,7 +233,7 @@ export function parseIndexDoc(j, { chainId, morpho }) {
   const mo = reqAddress("morpho", morpho);
   if (!j || typeof j !== "object" || Array.isArray(j)) throw new SafetyError("INDEX_CORRUPT", "index is not an object");
   if (j.schema !== INDEX_SCHEMA) throw new SafetyError("INDEX_CORRUPT", "schema mismatch");
-  if (j.chainId !== cid) throw new SafetyError("INDEX_CHAIN_MISMATCH", `index is for chain ${String(j.chainId).slice(0, 12)}, config is ${cid}`);
+  if (j.chainId !== cid) throw new SafetyError("INDEX_CHAIN_MISMATCH", `index is for chain ${providerText(Number.isSafeInteger(j.chainId) ? j.chainId : typeof j.chainId).slice(0, 12)}, config is ${cid}`);
   if (typeof j.morpho !== "string" || j.morpho !== mo) throw new SafetyError("INDEX_MORPHO_MISMATCH", "index was built for another Morpho address");
   if (!j.markets || typeof j.markets !== "object" || Array.isArray(j.markets)) throw new SafetyError("INDEX_CORRUPT", "markets must be an object");
   const ids = Object.keys(j.markets);
@@ -469,11 +451,12 @@ export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock, even
   if (log.removed === true) return null;
   if (typeof log.address !== "string" || log.address.toLowerCase() !== morpho) throw malformed("log was emitted by another contract");
   const t = log.topics;
-  const shape = Array.isArray(t) ? shapeOf(event, String(t[0]).toLowerCase()) : null;
+  // R8 (#847 hardening): a provider value is type-checked before it is lower-cased or matched, never String()-ed
+  const shape = Array.isArray(t) && typeof t[0] === "string" ? shapeOf(event, t[0].toLowerCase()) : null;
   if (!Array.isArray(t)) throw malformed("Borrow log has no topics");
   if (!shape) throw malformed("topic0 is not Borrow");
   if (t.length !== shape.topicCount) throw malformed(`Borrow log needs ${shape.topicCount} topics`);
-  if (event.byMarket && String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
+  if (event.byMarket && (typeof t[1] !== "string" || t[1].toLowerCase() !== marketId)) throw malformed("log is for another market");
   const w = t[shape.borrowerTopic];
   if (typeof w !== "string" || !ONBEHALF_WORD_RE.test(w)) throw malformed("onBehalf topic is not a clean address word");
   const blockNumber = quantityToBig(log.blockNumber, "log.blockNumber");
