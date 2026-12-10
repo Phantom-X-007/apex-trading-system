@@ -24,7 +24,10 @@
  *             pin at the anchor's height with another hash, or a pin below the anchor (same-height fork / the agreed
  *             head went back), or a pin past it whose scan providers name another hash for the anchor block (read in
  *             the same round as the health batch)                  -> REORG_BELOW_CURSOR
- *           A reconciling run (indexer `reconcile`) first saves `reconciling: true` into the index, then re-reads the
+ *           r4 (Codex r3): the refusal itself persists the evidence (markReorgEvidence: `reconciling: true`, one
+ *           synchronous atomic save) BEFORE the scan returns, whatever index run is in flight or queued; that run's
+ *           commits keep the flag (they never write it back off). RECONCILING_INDEX (already on disk) records nothing.
+ *           A reconciling run (indexer `reconcile`, started after the evidence) then re-reads the
  *           reorg window (rewinding through the lookback when the pin is below the cursor); only a chunk agreed by
  *           >= 2 providers that confirm the pin's hash clears it, in the same save that moves the cursor and anchor.
  *           A failed, short or interrupted re-read (DISCOVERY_BEHIND, RANGE_LIMIT_AT_FLOOR, a crash, a restart)
@@ -36,7 +39,8 @@
  *   CLASSIFY exact BigInt: liquidatable iff totalDebtBase > 0 and healthFactor < 1e18 (ValidationLogic: HF == 1e18 is
  *           NOT liquidatable); a row that reverted or does not decode to 6 uint256 is `unreadable`, never a candidate
  *   INDEX   in the background (never awaited by the cycle, at most one run in flight per chain, at most one start per
- *           indexEveryMs): advance the log index to the same pin and prune zero-debt borrowers. A borrower it finds
+ *           indexEveryMs; r4: an ordinary run starts only once the pin's ancestry holds the anchor, i.e. after the
+ *           refusals above): advance the log index to the same pin and prune zero-debt borrowers. A borrower it finds
  *           is health-scanned from the next cycle on.
  * Latency: the scan adds exactly 2 parallel rounds per provider (head, then one multicall round) for up to 9,344
  * borrowers (ceil(n / 9,344) multicall rounds beyond); the log index never sits on the cycle's path. `timing` reports
@@ -52,13 +56,14 @@
  * Memory (r2): every RPC reply is stream-read under AAVE_V3_MAX_RPC_RESPONSE_BYTES (makeRpc maxResponseBytes); a larger
  * Borrow-log reply is refused (RPC_RESPONSE_TOO_LARGE) and its range halved down to the indexer's floor
  * (RANGE_LIMIT_AT_FLOOR), so transient memory is bounded by the cap x in-flight replies, never by the reply size.
- * Restart (r3): the anchor and the reconciling flag are on disk, so a fresh process applies the same refusals before its
- * first index run lands; nothing reorg-related lives only in memory.
+ * Restart (r3, r4): the anchor and the reconciling flag are on disk, written before the refusing scan returns (not when
+ * a queued run starts), so a fresh process applies the same refusals before its first index run lands; nothing
+ * reorg-related lives only in memory.
  */
 import path from "node:path";
 
 import {
-  borrowersForMarket, loadBorrowerIndex, reorgLookbackBlocksFor, runBorrowerIndexer,
+  borrowersForMarket, loadBorrowerIndex, markReorgEvidence, reorgLookbackBlocksFor, runBorrowerIndexer,
 } from "../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
 import {
   SafetyError, defineFn, errText, eventTopic, makeFailoverRpc, openScanQuorum, quantityToBig, toQuantity,
@@ -210,7 +215,7 @@ export function aaveV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = aaveV3R
  */
 export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now(), sizer = createAaveV3Sizer({ clock }), exec = null } = {}) {
   // r3: no reorg state in memory (the anchor and the reconciling flag live in the index file); `reconcileNext` only
-  // queues a reconciling run for evidence seen while another run was in flight
+  // queues a reconciling run for evidence seen while another run was in flight (r4: that evidence is already on disk)
   const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null, reconcileNext: null }]));
   const kickIndex = (c, q, nowMs, now = false, reconcile = false) => {
     const s = st.get(c.chainId);
@@ -261,24 +266,37 @@ export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now
       const t1 = clock();
       const pinned = { block: q.head.number, blockHash: q.head.hash };
       // r3: every refusal below is reorg evidence (or unknown ancestry): no candidates, and a reconciling index run
-      // starts at once (not on the interval), which first persists `reconciling` in the index file
-      const refuse = (status, error) => {
+      // starts at once (not on the interval). r4: the evidence is persisted HERE, synchronously, before this scan
+      // returns (an in-flight run would only queue the reconciling one, and a restart would lose the queue);
+      // RECONCILING_INDEX passes persist = false (already on disk, and re-recording it would void the run under way)
+      const refuse = (status, error, persist = true) => {
+        let err = error;
+        if (persist) {
+          try {
+            markReorgEvidence(c.file, { chainId: c.chainId, morpho: c.pool, marketId: ALL_RESERVES_MARKET });
+          } catch (e) {
+            err = `${error}; evidence not persisted: ${errText(e, 80)}`; // (still no candidates)
+          }
+        }
         kickIndex(c, q, nowMs, true, true);
-        return { ...out, ...pinned, status, error };
+        return { ...out, ...pinned, status, error: err };
       };
       const cursorBlock = market?.lastIndexedBlock ?? null;
       const anchor = market?.anchor ?? null;
       if (cursorBlock !== null && q.head.number < cursorBlock) return refuse("INDEX_AHEAD_OF_HEAD", `the agreed pin ${q.head.number} is below the index cursor ${cursorBlock}`);
-      if (market?.reconciling) return refuse("RECONCILING_INDEX", `reorg evidence at the index cursor ${cursorBlock}: no candidates until an agreed re-read lands`);
+      if (market?.reconciling) return refuse("RECONCILING_INDEX", `reorg evidence at the index cursor ${cursorBlock}: no candidates until an agreed re-read lands`, false);
       if (cursorBlock !== null && anchor === null) return refuse("CURSOR_UNANCHORED", `the index cursor ${cursorBlock} has no anchor hash: its ancestry is unproven`);
       if (anchor && q.head.number === anchor.block && q.head.hash !== anchor.hash) return refuse("REORG_BELOW_CURSOR", `block ${anchor.block} changed hash under the index anchor`);
       if (anchor && q.head.number < anchor.block) return refuse("REORG_BELOW_CURSOR", `the agreed pin ${q.head.number} is below the index anchor ${anchor.block}`);
-      kickIndex(c, q, nowMs);
-      const [h, onChain] = await Promise.all([
+      const [hs, oc] = await Promise.allSettled([
         scanAaveV3Health({ quorum: q, chainId: c.chainId, borrowers }),
         anchor && q.head.number > anchor.block ? cursorOnChain(q.scanProviders, anchor) : true,
       ]);
-      if (!onChain) return refuse("REORG_BELOW_CURSOR", `block ${anchor.block} is not the index anchor's block on the scan providers' chain`);
+      if (oc.status === "rejected") throw oc.reason; // CURSOR_UNCONFIRMED: ancestry unproven, no run on this pin
+      if (!oc.value) return refuse("REORG_BELOW_CURSOR", `block ${anchor.block} is not the index anchor's block on the scan providers' chain`);
+      kickIndex(c, q, nowMs); // r4: an ordinary run only on a pin whose ancestry holds the anchor (whatever the health batch did)
+      if (hs.status === "rejected") throw hs.reason;
+      const h = hs.value;
       const t2 = clock();
       const sz = h.candidates.length ? await sizer({ quorum: q, chainId: c.chainId, deployment: c, candidates: h.candidates }) : null;
       const sized = sz ? h.candidates.map((x, i) => ({ ...x, sizing: sz.results[i] })) : h.candidates;

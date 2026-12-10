@@ -10,8 +10,8 @@ import { after, describe, it } from "node:test";
 import * as A from "../../aave_v3_borrower_scan.mjs";
 import { aaveCloseFactor } from "../../flashloan_cascade_planner.mjs";
 import { main } from "../../keeper_runner.mjs";
-import { loadBorrowerIndex, borrowersForMarket, parseIndexDoc, runBorrowerIndexer, serializeIndex } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
-import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, makeRpc, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { loadBorrowerIndex, borrowersForMarket, markReorgEvidence, parseIndexDoc, runBorrowerIndexer, serializeIndex } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
+import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, makeRpc, openScanQuorum, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 
 const WAD = 10n ** 18n;
 const MAX = (1n << 256n) - 1n;
@@ -625,6 +625,105 @@ describe("W69 Aave v3 r3: reorg evidence persists until an agreed re-read reconc
     const r2 = by(await src2({ nowMs: NOW_MS + 600 }));
     assert.equal(r2[1].status, "OK", r2[1].error);
     assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ]);
+  });
+
+  // r4 (Codex r3, #830): reorg evidence seen while an ordinary index pass is in flight must reach the disk before the
+  // scan returns, not when that pass ends (a restart in between used to publish from the unreconciled index).
+  const heldOrdinaryPass = async (eth, src) => {
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    for (const n of eth) n.holdLogs = hold;
+    const r = by(await src({ nowMs: NOW_MS + 1_100 })); // past KEEPER_AAVE_V3_INDEX_EVERY_S: an ordinary pass starts
+    assert.equal(r[1].status, "OK", r[1].error);
+    assert.equal(r[1].indexRunning, false, "(reported before the kick)");
+    assert.equal(by(await src({ nowMs: NOW_MS + 1_150 }))[1].indexRunning, true, "the ordinary pass is held in flight");
+    return release;
+  };
+
+  it("Codex r3 fixture 1: same-height fork seen while an ordinary pass is in flight -> flag on disk before the scan returns; a restart stays RECONCILING_INDEX", async () => {
+    const { eth, dir, cfg, src } = await seeded();
+    const release = await heldOrdinaryPass(eth, src);
+    for (const n of eth) n.forkFrom = HEAD - 3n; // same height, another branch from 16292123
+    const r1 = by(await src({ nowMs: NOW_MS + 1_200 }));
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR");
+    assert.deepEqual(r1[1].candidates, []);
+    assert.equal(ethMarket(dir).reconciling, true, "the evidence is durable when the scan returns");
+    for (const n of eth) n.forkFrom = null; // back on the indexed branch, logs still held
+    const src2 = A.createAaveV3DiscoverySource(cfg); // a fresh process over the same file
+    const r2 = by(await src2({ nowMs: NOW_MS + 1_300 }));
+    assert.equal(r2[1].status, "RECONCILING_INDEX", r2[1].error);
+    assert.deepEqual(r2[1].candidates, [], `never ${LIQ} from the unreconciled index`);
+    assert.deepEqual(r2[8453].candidates.map((c) => c.borrower), [LIQ], "Base unaffected");
+    release();
+    await src.indexing();
+    await src2.indexing();
+    const r3 = by(await src2({ nowMs: NOW_MS + 1_400 }));
+    await src2.indexing();
+    const r4 = by(await src2({ nowMs: NOW_MS + 1_500 }));
+    assert.equal(r4[1].status, "OK", `${r3[1].status} / ${r4[1].error}`);
+    assert.deepEqual(r4[1].candidates.map((c) => c.borrower), [LIQ], "candidates again only after a two-provider re-read");
+    assert.equal(ethMarket(dir).reconciling, false);
+  });
+
+  it("Codex r3 fixture 2: forward pin (16292128) whose ancestry left the anchor, during an in-flight pass -> flag on disk; a restart stays RECONCILING_INDEX", async () => {
+    const { eth, dir, cfg, src } = await seeded();
+    const release = await heldOrdinaryPass(eth, src);
+    for (const n of eth) {
+      n.head = HEAD + 2n;
+      n.forkFrom = HEAD - 3n;
+    }
+    const r1 = by(await src({ nowMs: NOW_MS + 2_300 })); // past the interval too: no ordinary pass on an unproven pin
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR");
+    assert.deepEqual(r1[1].candidates, []);
+    assert.equal(ethMarket(dir).reconciling, true, "the evidence is durable when the scan returns");
+    for (const n of eth) n.forkFrom = null;
+    const src2 = A.createAaveV3DiscoverySource(cfg);
+    const r2 = by(await src2({ nowMs: NOW_MS + 2_400 }));
+    assert.equal(r2[1].status, "RECONCILING_INDEX", r2[1].error);
+    assert.deepEqual(r2[1].candidates, []);
+    release();
+    await src.indexing();
+    await src2.indexing();
+    await src2({ nowMs: NOW_MS + 2_500 });
+    await src2.indexing();
+    const r4 = by(await src2({ nowMs: NOW_MS + 2_600 }));
+    assert.equal(r4[1].status, "OK", r4[1].error);
+    assert.deepEqual(r4[1].candidates.map((c) => c.borrower), [LIQ]);
+  });
+
+  it("a commit from a pass that started before the evidence (ordinary or reconciling) never clears the flag; only a re-read started after it does", async () => {
+    const { eth, dir } = await seeded();
+    const file = ethFile(dir);
+    const rpc = rpcOver(eth);
+    const pass = async (reconcile, held) => {
+      const q = await openScanQuorum(rpc, { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30 });
+      for (const n of eth) n.holdLogs = held;
+      return runBorrowerIndexer({
+        rpc, file, chainId: 1, morpho: D1.pool, event: A.AAVE_V3_BORROW_EVENT, markets: [{ marketId: A.ALL_RESERVES_MARKET, startBlock: S0 }],
+        quorum: { providers: q.scanProviders, callMany: q.callMany, confirmPin: q.confirmPin, head: q.head.number, headHash: q.head.hash },
+        reorgLookbackBlocks: 12n, pruneZeroBorrowShares: true, rewindBelowCursor: true, reconcile,
+      });
+    };
+    for (const reconcile of [false, true]) {
+      let release;
+      const running = pass(reconcile, new Promise((r) => { release = r; }));
+      await new Promise((r) => setTimeout(r, 30)); // its pin is taken, its log reads are held
+      markReorgEvidence(file, { chainId: 1, morpho: D1.pool, marketId: A.ALL_RESERVES_MARKET });
+      assert.equal(ethMarket(dir).reconciling, true);
+      release();
+      const res = await running;
+      const m = res.markets[A.ALL_RESERVES_MARKET];
+      assert.equal(m.status, "OK", m.error);
+      assert.ok(m.chunks >= 1, "the pass committed a range");
+      assert.equal(m.reconciling, true, `reconcile=${reconcile}: the run reports the flag`);
+      assert.equal(ethMarket(dir).reconciling, true, `reconcile=${reconcile}: its commit kept the evidence on disk`);
+    }
+    const ordinary = await pass(false, null); // an ordinary pass started after the evidence: never clears either
+    assert.equal(ordinary.markets[A.ALL_RESERVES_MARKET].reconciling, true);
+    assert.equal(ethMarket(dir).reconciling, true);
+    const agreed = await pass(true, null); // a reconciling re-read started after the evidence, agreed on its pin
+    assert.equal(agreed.markets[A.ALL_RESERVES_MARKET].reconciling, false);
+    assert.equal(ethMarket(dir).reconciling, false);
   });
 
   it("an index cursor with no persisted anchor hash (a file from before r3) is never trusted: refused, re-read, then OK", async () => {
