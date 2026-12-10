@@ -242,6 +242,12 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   block whose hash changed (`REORG_BELOW_CURSOR`), publishes no candidates and starts the index run at once; it rewinds
   through the reorg lookback (a drop of at most the lookback; deeper stays refused) and re-reads before candidates
   return.
+- **Persisted reconciliation (r3):** the index file stores the agreed pin every committed range was confirmed on
+  (`anchorBlock` / `anchorHash`, same atomic save as the cursor). Any reorg evidence (a same-height hash change, a pin
+  below the anchor, the anchor block off the providers' chain) or a cursor with no anchor (`CURSOR_UNANCHORED`) starts
+  a reconciling index run, which first saves `reconciling: true`; while it is set the chain reports
+  `RECONCILING_INDEX` with no candidates, across restarts. Only a re-read agreed by >= 2 providers on the pin's hash
+  clears it; a failed one (`DISCOVERY_BEHIND`, `RANGE_LIMIT_AT_FLOOR`) leaves it set.
 - **Memory (r2):** every RPC reply is stream-read under a 2 MiB cap (`AAVE_V3_MAX_RPC_RESPONSE_BYTES`); a larger reply
   is `RPC_RESPONSE_TOO_LARGE`, and a Borrow-log range is halved down to the 500-block floor (`RANGE_LIMIT_AT_FLOOR`).
 - **Free providers (W69 hardening):** the shared client (`evm_hidden_edges_bot/rpc_and_safety.mjs` `makeRpc`) handles

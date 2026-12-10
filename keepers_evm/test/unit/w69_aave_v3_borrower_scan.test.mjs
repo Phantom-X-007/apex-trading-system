@@ -10,7 +10,7 @@ import { after, describe, it } from "node:test";
 import * as A from "../../aave_v3_borrower_scan.mjs";
 import { aaveCloseFactor } from "../../flashloan_cascade_planner.mjs";
 import { main } from "../../keeper_runner.mjs";
-import { loadBorrowerIndex, borrowersForMarket } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
+import { loadBorrowerIndex, borrowersForMarket, parseIndexDoc, runBorrowerIndexer, serializeIndex } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
 import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, defineFn, makeFailoverRpc, makeRpc, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 
 const WAD = 10n ** 18n;
@@ -433,14 +433,14 @@ describe("W69 Aave v3 r2: reorg below the durable index cursor", () => {
   const seeded = async () => {
     const eth = [node(), node()];
     const base = [mkBase(), mkBase()];
-    const { dir, src } = sourceFor({ 1: eth, 8453: base });
+    const { dir, cfg, src } = sourceFor({ 1: eth, 8453: base });
     await src({ nowMs: NOW_MS });
     await src.indexing();
     const ok = await src({ nowMs: NOW_MS + 100 });
     assert.equal(ok.chains[0].status, "OK");
     assert.equal(ok.chains[0].index.lastIndexedBlock, HEAD, "the Ethereum index cursor is at block 16292126");
     assert.equal(HEAD, 16_292_126n);
-    return { eth, base, dir, src };
+    return { eth, base, dir, cfg, src };
   };
   const by = (out) => Object.fromEntries(out.chains.map((c) => [c.chainId, c]));
 
@@ -511,6 +511,165 @@ describe("W69 Aave v3 r2: reorg below the durable index cursor", () => {
     assert.equal(r2[1].status, "OK", r2[1].error);
     assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ]);
     for (const n of eth) assert.equal(n.methods.filter((m) => m === "eth_getBlockByNumber").length, 2, "head + the cursor block, same round as the health batch");
+  });
+});
+
+describe("W69 Aave v3 r3: reorg evidence persists until an agreed re-read reconciles the index", () => {
+  const mkBase = () => node({ chainId: 8453, pool: A.AAVE_V3_DEPLOYMENTS[8453].pool, head: A.AAVE_V3_DEPLOYMENTS[8453].startBlock + 999n,
+    events: EVENTS().map((e) => ({ ...e, block: e.block - S0 + A.AAVE_V3_DEPLOYMENTS[8453].startBlock })) });
+  const by = (out) => Object.fromEntries(out.chains.map((c) => [c.chainId, c]));
+  const NEWLIQ = addr(0x1005); // only on the fork: liquidatable, larger debt than LIQ
+  const ethFile = (dir) => path.join(dir, "aave_v3_borrowers_1.json");
+  const ethMarket = (dir) => loadBorrowerIndex(ethFile(dir), { chainId: 1, morpho: D1.pool }).markets.get(A.ALL_RESERVES_MARKET);
+  const seeded = async () => {
+    const eth = [node(), node()];
+    const base = [mkBase(), mkBase()];
+    const { dir, cfg, src } = sourceFor({ 1: eth, 8453: base });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    const ok = by(await src({ nowMs: NOW_MS + 100 }));
+    assert.equal(ok[1].status, "OK");
+    assert.deepEqual(ok[1].candidates.map((c) => c.borrower), [LIQ]);
+    assert.equal(ok[1].index.lastIndexedBlock, HEAD);
+    return { eth, base, dir, cfg, src };
+  };
+  /** Same height, another branch from HEAD - 3: EDGE's Borrow at HEAD - 3 is NEWLIQ's on the fork. */
+  const sameHeightFork = (eth) => {
+    for (const n of eth) {
+      n.forkFrom = HEAD - 3n;
+      n.events = EVENTS().map((e) => (e.who === EDGE ? { ...e, who: NEWLIQ } : e));
+      n.accounts.set(NEWLIQ, ROW(40_000n * 10n ** 8n, 35_000n * 10n ** 8n, 900_000_000_000_000_000n));
+    }
+  };
+  const omitCanonical = (logs) => logs.filter((l) => l.topics[2] !== word(NEWLIQ)); // one provider drops a canonical log
+
+  it("Codex r2 #1: a failed same-height re-read (DISCOVERY_BEHIND) keeps the chain reconciling: no candidate until an agreed re-read lands", async () => {
+    const { eth, dir, src } = await seeded();
+    sameHeightFork(eth);
+    eth[0].lieLogs = omitCanonical;
+    const r1 = by(await src({ nowMs: NOW_MS + 200 }));
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR");
+    assert.deepEqual(r1[1].candidates, []);
+    await src.indexing();
+    for (const t of [400, 1_400, 2_400]) { // every cycle, on and off the index interval, the failed re-read stays a refusal
+      const r = by(await src({ nowMs: NOW_MS + t }));
+      assert.equal(r[1].index.status, "DISCOVERY_BEHIND");
+      assert.notEqual(r[1].status, "OK", "the unchanged index never publishes after a failed re-read");
+      assert.deepEqual(r[1].candidates, []);
+      assert.deepEqual(r[8453].candidates.map((c) => c.borrower), [LIQ], "Base unaffected");
+      await src.indexing();
+      assert.equal(ethMarket(dir).reconciling, true, "the reconciling state is on disk");
+    }
+    eth[0].lieLogs = null;
+    const r3 = by(await src({ nowMs: NOW_MS + 2_600 }));
+    assert.deepEqual(r3[1].candidates, [], "still pending until the agreed re-read has landed");
+    await src.indexing();
+    const r4 = by(await src({ nowMs: NOW_MS + 2_800 }));
+    assert.equal(r4[1].status, "OK", r4[1].error);
+    assert.deepEqual(r4[1].candidates.map((c) => c.borrower), [NEWLIQ, LIQ], "the reconciled index");
+    assert.equal(ethMarket(dir).reconciling, false);
+  });
+
+  it("Codex r2 #1 (byte cap): a same-height re-read ending RANGE_LIMIT_AT_FLOOR keeps the chain reconciling", async () => {
+    const { eth, src } = await seeded();
+    sameHeightFork(eth);
+    for (const n of eth) n.lieLogs = () => { throw Object.assign(new Error("reply over the byte cap"), { code: "RPC_RESPONSE_TOO_LARGE" }); };
+    assert.equal(by(await src({ nowMs: NOW_MS + 200 }))[1].status, "REORG_BELOW_CURSOR");
+    await src.indexing();
+    const r2 = by(await src({ nowMs: NOW_MS + 400 }));
+    assert.equal(r2[1].index.status, "RANGE_LIMIT_AT_FLOOR");
+    assert.notEqual(r2[1].status, "OK");
+    assert.deepEqual(r2[1].candidates, []);
+  });
+
+  it("Codex r2 #2: restart while a same-height fork is pending -> the persisted cursor hash refuses before the re-read lands; then the new index", async () => {
+    const { eth, dir, cfg } = await seeded();
+    sameHeightFork(eth);
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    for (const n of eth) n.holdLogs = hold;
+    const src2 = A.createAaveV3DiscoverySource(cfg); // a fresh process over the same files
+    const r1 = by(await src2({ nowMs: NOW_MS + 200 }));
+    assert.equal(r1[1].status, "REORG_BELOW_CURSOR", r1[1].error);
+    assert.deepEqual(r1[1].candidates, [], "the old index never publishes after a restart");
+    assert.deepEqual(r1[8453].candidates.map((c) => c.borrower), [LIQ]);
+    await new Promise((r) => setTimeout(r, 20));
+    const r2 = by(await src2({ nowMs: NOW_MS + 400 })); // the re-read is still held
+    assert.equal(r2[1].status, "RECONCILING_INDEX");
+    assert.deepEqual(r2[1].candidates, []);
+    assert.equal(ethMarket(dir).reconciling, true);
+    release();
+    await src2.indexing();
+    const r3 = by(await src2({ nowMs: NOW_MS + 600 }));
+    assert.equal(r3[1].status, "OK", r3[1].error);
+    assert.deepEqual(r3[1].candidates.map((c) => c.borrower), [NEWLIQ, LIQ]);
+    assert.ok(!stored(dir).includes(EDGE), "the orphaned sighting is gone");
+  });
+
+  it("the reconciling state survives a restart even when the providers return to the indexed branch: refused until a re-read agrees", async () => {
+    const { eth, cfg, src } = await seeded();
+    sameHeightFork(eth);
+    eth[0].lieLogs = omitCanonical;
+    await src({ nowMs: NOW_MS + 200 });
+    await src.indexing(); // the failed re-read: reconciling on disk
+    for (const n of eth) {
+      n.forkFrom = null;
+      n.events = EVENTS();
+      n.lieLogs = null;
+    }
+    const src2 = A.createAaveV3DiscoverySource(cfg);
+    const r1 = by(await src2({ nowMs: NOW_MS + 400 }));
+    assert.equal(r1[1].status, "RECONCILING_INDEX");
+    assert.deepEqual(r1[1].candidates, []);
+    await src2.indexing();
+    const r2 = by(await src2({ nowMs: NOW_MS + 600 }));
+    assert.equal(r2[1].status, "OK", r2[1].error);
+    assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ]);
+  });
+
+  it("an index cursor with no persisted anchor hash (a file from before r3) is never trusted: refused, re-read, then OK", async () => {
+    const { eth, dir, cfg } = await seeded();
+    const j = JSON.parse(fs.readFileSync(ethFile(dir), "utf8"));
+    const m = j.markets[A.ALL_RESERVES_MARKET];
+    assert.equal(m.anchorBlock, HEAD.toString());
+    assert.equal(m.anchorHash, eth[0].hashAt(HEAD));
+    delete m.anchorBlock;
+    delete m.anchorHash;
+    fs.writeFileSync(ethFile(dir), `${JSON.stringify(j)}\n`);
+    const src2 = A.createAaveV3DiscoverySource(cfg);
+    const r1 = by(await src2({ nowMs: NOW_MS + 200 }));
+    assert.equal(r1[1].status, "CURSOR_UNANCHORED");
+    assert.deepEqual(r1[1].candidates, []);
+    await src2.indexing();
+    const r2 = by(await src2({ nowMs: NOW_MS + 400 }));
+    assert.equal(r2[1].status, "OK", r2[1].error);
+    assert.deepEqual(r2[1].candidates.map((c) => c.borrower), [LIQ]);
+  });
+});
+
+describe("W69 Aave v3 r3: index anchor / reconciling fields are strict", () => {
+  const ID = A.ALL_RESERVES_MARKET;
+  const doc = (m) => ({ schema: "apex.morpho_borrower_index.v1", chainId: 1, morpho: D1.pool, markets: { [ID]: { startBlock: "10", lastIndexedBlock: "20", borrowers: [], ...m } } });
+  const parse = (m) => parseIndexDoc(doc(m), { chainId: 1, morpho: D1.pool });
+  const H = `0x${"ab".repeat(32)}`;
+  it("round-trips, and a market without them serializes with no extra keys", () => {
+    const m = parse({ anchorBlock: "25", anchorHash: H, reconciling: true }).markets.get(ID);
+    assert.deepEqual([m.anchor, m.reconciling], [{ block: 25n, hash: H }, true]);
+    assert.deepEqual(JSON.parse(serializeIndex(parse({ anchorBlock: "25", anchorHash: H, reconciling: true }))).markets[ID], doc({ anchorBlock: "25", anchorHash: H, reconciling: true }).markets[ID]);
+    assert.deepEqual(Object.keys(JSON.parse(serializeIndex(parse({}))).markets[ID]), ["startBlock", "lastIndexedBlock", "borrowers"]);
+  });
+  it("refuses an anchor below the cursor, a malformed hash, half an anchor or a non-true flag (INDEX_CORRUPT)", () => {
+    for (const m of [{ anchorBlock: "19", anchorHash: H }, { anchorBlock: "25", anchorHash: H.toUpperCase().replace("0X", "0x") }, { anchorBlock: "25" },
+      { anchorHash: H }, { reconciling: false }, { reconciling: "1" }, { lastIndexedBlock: null, reconciling: true }]) {
+      assert.throws(() => parse(m), (e) => e.code === "INDEX_CORRUPT", JSON.stringify(m));
+    }
+  });
+  it("reconcile without the pin's headHash (or headHash beside a headBlock override) is refused before any I/O", async () => {
+    const q = { providers: [], callMany: async () => [], confirmPin: async () => true, head: 30n };
+    const base = { rpc: { call: async () => { throw new Error("no I/O"); } }, file: path.join(tmpDir(), "x.json"), chainId: 1, morpho: D1.pool, markets: [{ marketId: ID, startBlock: 10n }] };
+    await assert.rejects(runBorrowerIndexer({ ...base, quorum: q, reconcile: true }), (e) => e.code === "INVALID_INPUT");
+    await assert.rejects(runBorrowerIndexer({ ...base, quorum: { ...q, headHash: H }, headBlock: 29n }), (e) => e.code === "INVALID_INPUT");
+    await assert.rejects(runBorrowerIndexer({ ...base, quorum: { ...q, headHash: "0x12" } }), (e) => e.code === "INVALID_INPUT");
   });
 });
 
