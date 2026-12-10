@@ -439,5 +439,14 @@ no solver-operation builder and no submit call (a test scans the source for them
   `MALFORMED_ENVELOPE`, `UNKNOWN_RESPONSE` or `RPC_ERROR`, does not use up the connection's one ack, and a later valid ack
   still counts. A repeated ack is `UNKNOWN_RESPONSE`. The R8 model generator also emits 60 report / forwardData shapes and
   24 malformed responses.
+- **Envelope first (R10):** every frame's JSON-RPC 2.0 envelope is classified once, before any other parsing, by the pure
+  `classifyEnvelope`. A notification has a string `method` and no `id`, `result` or `error`; a response has an `id`, exactly
+  one of `result`/`error`, and no `method`/`params`. A server request (`method` plus `id`) is `SERVER_REQUEST`; `method` with
+  `result`/`error`, or a response with `params`, is `MIXED_ENVELOPE`; a batch, a non-object, a bad `jsonrpc` or any unknown
+  top-level member is `MALFORMED_ENVELOPE` (the live feed sends none). Only `solver_subscription` reaches the auction
+  validator, and its `params` must be exactly `{subscription, result}`. An invalid envelope is never a row, never liveness
+  and never enters the de-dup memory, so the next valid notification of that auction is still its first sighting. Every
+  frame of the 2026-12-09 capture is a plain envelope. The result query also requires the reply's JSON-RPC `id` to be the
+  request's (`RESULT_MISMATCH` otherwise).
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.

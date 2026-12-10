@@ -134,7 +134,6 @@ test("R7b: a timestamp anywhere outside the report bytes cannot bypass rule 1 (e
     ["hints.observationsTimestamp", (u) => { u.hints.observationsTimestamp = fresh; }],
     ["hints.reportTimestamp (hex)", (u) => { u.hints.reportTimestamp = `0x${fresh.toString(16)}`; }],
     ["hints.timestamp + hints.validFromTimestamp", (u) => { u.hints.timestamp = String(fresh); u.hints.validFromTimestamp = fresh; }],
-    ["params.reportTimestamp (envelope)", (_u, _r, p) => { p.reportTimestamp = fresh; }],
   ];
   for (const [label, fn] of forged) {
     h.send(frame(uuid(9), R0, { fn }));
@@ -143,6 +142,8 @@ test("R7b: a timestamp anywhere outside the report bytes cannot bypass rule 1 (e
   for (const [label, fn, code] of [
     ["result.reportTimestamp", (_u, r) => { r.reportTimestamp = fresh; }, REFUSAL.UNKNOWN_FIELD],
     ["partial_user_operation.timestamp", (u) => { u.timestamp = fresh; }, REFUSAL.UNKNOWN_FIELD],
+    // R10: params must be exactly {subscription, result} (the live feed sends nothing else): refused before any window.
+    ["params.reportTimestamp (envelope)", (_u, _r, p) => { p.reportTimestamp = fresh; }, REFUSAL.MALFORMED_ENVELOPE],
     // R9: a report or forwardData that does not decode exactly is refused before any window is consulted.
     ["rawReport bytes appended after word 0", (u) => { u.hints.rawReport += fresh.toString(16).padStart(64, "0"); }, REFUSAL.REPORT_ABI_INVALID],
     ["forwardData carries a fresh word", (u) => { u.hints.forwardData = `0x${fresh.toString(16).padStart(64, "0")}`; }, REFUSAL.NOT_SVR_FORWARD],

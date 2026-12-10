@@ -246,6 +246,7 @@ const resultOf = (out) => { const l = out.split("\n").find((x) => x.startsWith("
 const EXPECT = { // case -> processFaults counted by the standalone process
   "codex-r6-1": { unhandledRejection: 0, uncaughtException: 0 }, // contained by settle() itself (rule C, first half)
   "adapter-drops-rejection": { unhandledRejection: 1, uncaughtException: 0 },
+  "adapter-drops-primitive": { unhandledRejection: 1, uncaughtException: 0 }, // R10: strict mode counted 2 on cece992f
   "poisoned-species": { unhandledRejection: 1, uncaughtException: 0 },
   "adapter-timer-throws": { unhandledRejection: 0, uncaughtException: 1 },
 };
