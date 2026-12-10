@@ -490,11 +490,6 @@ def _date_to_utc_ms(date_str: str) -> int:
     return int(round(dt.timestamp() * 1000.0))
 
 
-def _utc_ms_to_date(ts_ms: int) -> str:
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
-    return dt.strftime("%Y-%m-%d")
-
-
 # ---------------------------------------------------------------------------
 # 2. Data Structures & Configuration
 # ---------------------------------------------------------------------------
