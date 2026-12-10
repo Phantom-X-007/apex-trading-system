@@ -213,7 +213,7 @@ export function aaveV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = aaveV3R
  * The runner's per-cycle source: ({ nowMs }) -> { schema, liveBroadcastCapable: false, chains: [...] }. Never throws
  * for one chain's trouble (that chain reports its code and no candidates); chains run in parallel.
  */
-export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now(), sizer = createAaveV3Sizer({ clock }) } = {}) {
+export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now(), sizer = createAaveV3Sizer({ clock }), exec = null } = {}) {
   // r3: no reorg state in memory (the anchor and the reconciling flag live in the index file); `reconcileNext` only
   // queues a reconciling run for evidence seen while another run was in flight (r4: that evidence is already on disk)
   const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null, reconcileNext: null }]));
@@ -299,8 +299,11 @@ export function createAaveV3DiscoverySource(cfg, { clock = () => performance.now
       const h = hs.value;
       const t2 = clock();
       const sz = h.candidates.length ? await sizer({ quorum: q, chainId: c.chainId, deployment: c, candidates: h.candidates }) : null;
-      const candidates = sz ? h.candidates.map((x, i) => ({ ...x, sizing: sz.results[i] })) : h.candidates;
-      return { ...out, ...h, candidates, providers: q.providers, timing: { headMs: t1 - t0, healthMs: t2 - t1, healthRounds: Math.ceil(Math.ceil(borrowers.length / MC3_ROWS_PER_CALL) / scanConcurrencyFor(borrowers.length)), ...(sz?.timing ?? {}) } };
+      const sized = sz ? h.candidates.map((x, i) => ({ ...x, sizing: sz.results[i] })) : h.candidates;
+      // EXECUTE (W69 PR 3, aave_v3_liquidation_exec.mjs): quote + 2-provider simulation on the same quorum and pin
+      const x = sz && exec ? await exec({ quorum: q, chainId: c.chainId, deployment: c, candidates: sized }) : null;
+      const candidates = x ? sized.map((y, i) => ({ ...y, execution: x.results[i] })) : sized;
+      return { ...out, ...h, candidates, providers: q.providers, timing: { headMs: t1 - t0, healthMs: t2 - t1, healthRounds: Math.ceil(Math.ceil(borrowers.length / MC3_ROWS_PER_CALL) / scanConcurrencyFor(borrowers.length)), ...(sz?.timing ?? {}), ...(x?.timing ?? {}) } };
     } catch (e) {
       return { ...out, status: e?.code ?? "SCAN_ERROR", error: errText(e, 160) };
     }

@@ -315,7 +315,54 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   candidate's own refuses only it (`FLASHLOAN_DISABLED`, `FLASHLOAN_NO_CAPACITY`, `FLASHLOAN_CAPACITY_SHORT`,
   `COLLATERAL_LIQUIDITY_SHORT`, `MUST_NOT_LEAVE_DUST`, `ORACLE_NET_NOT_POSITIVE`, `SIZING_SEARCH_BUDGET`, ...).
   Receiving aTokens instead of underlying (`receiveAToken = true`, no payout limit) is not modelled (follow-up).
-  Next PR: swap pools and an Aave liquidation livePlan.
+- **Execution plan (W69 PR 3, `aave_v3_liquidation_exec.mjs`, no new env var):** each SIZED candidate becomes one
+  sealed `ApexAtomicFlashExecutorV3.executeFlashSteps` call with `FLASH_AAVE`: the Pool's `flashLoanSimple` of the
+  debt asset for the sized ACTUAL repayment (`plan.borrowAmount`, never the request), step 0 `Pool.liquidationCall`
+  (fixed debtToCover request, approved as an allowance; seized collateral measured), step 1 SwapRouter02
+  `exactInputSingle` back to the debt asset at the live amount; profit token = the debt asset. Aave v3.8 allows the
+  nesting (`flashLoanSimple` is `onlyNotReentrant`, `liquidationCall` `nonReentrant`). On the same quorum and pin:
+  ONE round quotes the seized collateral on Uniswap V3 QuoterV2 (fee tiers 100 / 500 / 3000 / 10000; the router and
+  quoter `factory()` are re-checked) and refuses `QUOTE_SHORTFALL` below repayment + premium + 1 atom; ONE round runs
+  `eth_call` (minProfit = MAX -> `InsufficientProfit(actual)`, from the executor's `operator()`, at the pin's hash) and
+  `eth_estimateGas` at the pin on every provider: >= 2 must agree byte for byte (`SIM_PROVIDER_DISAGREEMENT`,
+  `SIM_QUORUM_UNMET`, `SIM_REVERTED`, `GAS_ESTIMATE_UNAVAILABLE`). Net = profit (wei at the pinned oracle) - gas x 1.2
+  x pinned base fee (`GAS_EXCEEDS_PROFIT`), then the cascade bid rule (`computeKeeperPriorityBid`, the
+  `KEEPER_CASCADE_*` settings). The executor is `KEEPER_EXECUTOR_V3_ADDRESS_<chainId>` (else
+  `APEX_EXECUTOR_V3_ADDRESS_<chainId>`, as the signer reads it); unset -> `EXECUTOR_NOT_CONFIGURED` with the quote
+  recorded. `candidate.execution` is status only (no calldata). Only with `KEEPER_LIVE_ARMED=1` AND
+  `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer, which re-simulates, caps, journals
+  and submits it like every cascade plan (a chain not armed in the session is refused `CHAIN_NOT_ARMED`).
+  Pre-review hardening (`EXEC_PLAN_RULES` R1-R6 at the top of the module, from the #842 / #845 / #850 reviews):
+  `eth_estimateGas` is pinned by the pin's HASH too, and a provider's replies count only after its `confirmPin`
+  succeeds; ONE classifier (`classifyPinnedReply`) treats only transport failures, a refused pin hash and a failed pin
+  confirmation as no answer: every JSON-RPC error is an answer that must agree (`GAS_ESTIMATE_MISMATCH` past 2 % or on
+  any error, `GAS_ESTIMATE_OUT_OF_RANGE`, costed at the highest estimate), from >= 2 DISTINCT providers
+  (`rpcProviderKey` rule). Costs round up (gas units = ceil(estimate x 1.2)), `KEEPER_CASCADE_MIN_NET_PROFIT_ETH`
+  must be > 0, step 0 approves exactly the sized pull and the pull is measured (the same call approving pull - 1 must
+  fail at step 0 on every provider, else `SIM_PULL_MISMATCH`); the status records only `calldataKeccak` + `calldataBytes`.
+  Round 2 (Codex REQUEST_CHANGES at bd52d1e3): `candidate.execution` is built by ONE function (`execStatusRecord`):
+  a closed-list status (`EXEC_STATUS_CODES`, else `EXEC_ERROR`), whitelisted numbers, the calldata digest, and a
+  `detail` of closed-form values only (`rpcErrorCode` integer, 4-byte `revertSelector`, counts, gas bounds); no
+  provider text and no `error` string reach `keeper_status.json`. Aave plans never ride the existing `live.execute`
+  call: it happens exactly as without Aave, and the plans follow in their OWN call once the scan has resolved.
+  Before that call every plan passes the durable handoff journal `<stateDir>/aave_v3_handoff_journal.jsonl`
+  (`aave_v3_handoff_journal.mjs`): lookup first, record (fsync), then hand over; a recorded plan id is refused
+  `AAVE_PLAN_ALREADY_FORWARDED` in every later cycle and after any restart, whatever became of its transaction
+  (a crash between record and handoff loses that plan, never doubles it). The plan id binds chain, borrower, both
+  assets, the pinned block hash and the calldata keccak. A corrupt / torn / unreadable journal or a failed append
+  forwards nothing (`AAVE_HANDOFF_JOURNAL_*`). Bound: per chain, records within 50,000 blocks of the newest pin, at
+  most 10,000 after a compaction; the floor it leaves refuses older pins (`AAVE_PLAN_PIN_BELOW_JOURNAL_FLOOR`). The
+  Aave call's results in `aaveV3Handoff` carry codes, hashes and integers only.
+  Round 2 Phase B (on #842 r6's shared transport, Codex F1 / F2): one rule for both PRs — a well-formed JSON-RPC 2.0
+  response for the request id (result, or error with integer code and string message) is an ANSWER at any HTTP
+  status and all answers must agree; NO ANSWER is the closed list (network failure, timeout, a body that is not a
+  well-formed response for the id as #842's transport classifies it, a refused pin hash, a failed pin confirmation),
+  and a no-answer provider is simply absent (>= 2 distinct providers must still agree). `classifyPinnedReply` is now
+  a mapping of the shared `classifyProviderOutcome` (failover causes are read, never hidden behind
+  `RPC_ALL_ENDPOINTS_FAILED`); #842's 2xx exception is followed exactly (another id / `{}` / no result at 200 is a
+  MALFORMED answer that refuses, non-JSON at 200 is absent). The quote and wiring batches use
+  `callMany({ strictAnswers: true })`: one provider's error answer refuses them (`QUOTE_STATE_MISMATCH`,
+  `WIRING_STATE_MISMATCH`).
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,

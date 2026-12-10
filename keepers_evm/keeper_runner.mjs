@@ -138,6 +138,8 @@ import {
 } from "./backrun_multihop_auction_engine.mjs";
 import { keeperLiveOverdriveSources } from "./multihop_live_source.mjs";
 import { AAVE_V3_SCAN_SCHEMA, aaveV3DiscoveryConfig, createAaveV3DiscoverySource } from "./aave_v3_borrower_scan.mjs";
+import { aaveV3ExecutorsFromEnv, aaveV3LivePlans, createAaveV3ExecPlanner } from "./aave_v3_liquidation_exec.mjs";
+import { aaveHandoffStatus, openAaveV3HandoffJournal } from "./aave_v3_handoff_journal.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
 import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
@@ -985,6 +987,36 @@ export function applySkyPokeBark({ plans = [], keepers, spotterAddress, multical
   return { plans: out, skipped };
 }
 
+/**
+ * W69 PR 3 round 2: the Aave v3 forwarding boundary. Lookup + record in the durable handoff journal FIRST (R6), then
+ * ONE live.execute call with only the admitted plans and the existing call's scan / price context (no keeper plans; no
+ * call at all when nothing is admitted or that context is missing). Returns the status block (closed-form fields only,
+ * R4: no provider text); never throws.
+ */
+export async function handOverAaveV3Plans({ live, plans, args, journal, onError = () => {} }) {
+  const admitted = journal && typeof journal.admit === "function" ? journal.admit(plans) : { forward: [], refused: plans.map((p) => ({ id: p?.id, chainId: p?.chainId, kind: p?.kind, outcome: "SKIPPED", reason: "AAVE_HANDOFF_JOURNAL_UNREADABLE" })), compactionFailed: false };
+  let res = { planned: 0, broadcast: 0, skipped: 0, results: [] };
+  if (admitted.forward.length && args) {
+    try {
+      res = await live.execute({ ...args, keepers: {}, cascadePlans: admitted.forward });
+    } catch {
+      res = { error: true, planned: 0, broadcast: 0, results: [] };
+      onError();
+    }
+  } else if (admitted.forward.length) {
+    // the existing call failed before its scan context was read: the admitted plans are recorded and not handed over
+    // (at-most-once: never retried under the same id)
+    res = { planned: 0, broadcast: 0, skipped: admitted.forward.length, results: admitted.forward.map((p) => ({ id: p.id, chainId: p.chainId, kind: p.kind, outcome: "SKIPPED", reason: "AAVE_LIVE_CONTEXT_MISSING" })) };
+  }
+  const out = aaveHandoffStatus(res);
+  const refused = aaveHandoffStatus({ results: admitted.refused }).results;
+  return {
+    offered: plans.length, handedOver: args ? admitted.forward.length : 0, refused: refused.length,
+    ...(admitted.compactionFailed ? { journalCompactionFailed: true } : {}),
+    ...out, results: [...out.results, ...refused],
+  };
+}
+
 export async function runKeeperCycle({
   config,
   breaker = null,
@@ -1001,6 +1033,7 @@ export async function runKeeperCycle({
   cascade = null,
   backrunMultihop = null,
   aaveV3Discovery = null, // W69: read-only Aave v3 borrower health feed (aave_v3_borrower_scan.mjs); status only
+  aaveV3Journal = null, // W69 PR 3 r2: the Aave handoff journal (default: opened on config.stateDir when a plan is to be handed over)
 } = {}) {
   const startedMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -1037,6 +1070,8 @@ export async function runKeeperCycle({
   let backrunOverdrive = null;
   let overdriveRanking = null;
   let aaveV3P = null;
+  let aaveLiveArgs = null; // the existing call's scan / price context, reused by the separate Aave call
+  let aaveV3Handoff = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -1514,11 +1549,23 @@ export async function runKeeperCycle({
         // round 2 F2: the Base feed too (read on Base's own scan): a session that arms Base but not chain 1 proves its
         // ETH/USD on 8453's signer URLs; the armed session picks the feed of a chain it probes (chain 1 first)
         const basePriceAt = staticPrice ? "STATIC" : baseOracle.ok ? { number: baseOracle.blockNumber, hash: baseOracle.blockHash } : null;
+        aaveLiveArgs = { ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads };
         liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
       }
+    }
+
+    // W69 PR 3 round 2 (Codex F5 + F4): the Aave v3 scan is never on the existing execution / reconciliation path. The
+    // call above happens exactly when it does without Aave (it never awaits the scan); Aave plans (simulated on >= 2
+    // providers, bid by the cascade rule, KEEPER_CASCADE_LIVE_PLANS=1 only) go in their OWN live.execute call once the
+    // scan has resolved (the cycle awaits it for the status document anyway), with the same scan / price context and
+    // no keeper plans. A rejected scan forwards nothing. Every plan passes the durable handoff journal first (R6: lookup,
+    // record + fsync, then hand over; AAVE_PLAN_ALREADY_FORWARDED forever after, across restarts).
+    if (live && config.cascade?.liveForwarding === true && aaveV3P) {
+      const plans = aaveV3LivePlans(await aaveV3P.catch(() => null));
+      if (plans.length) aaveV3Handoff = await handOverAaveV3Plans({ live, plans, args: aaveLiveArgs, journal: aaveV3Journal ?? openAaveV3HandoffJournal({ dir: config.stateDir }), onError: () => events.push({ ts: new Date(now()).toISOString(), level: "error", event: "aave_v3_live_execution_error", error: "AAVE_LIVE_EXECUTION_ERROR" }) });
     }
 
     // W62 B16: observation only, after the money path. Runs every cycle the scan block runs - even when every scan
@@ -1595,6 +1642,7 @@ export async function runKeeperCycle({
     ...(cascadeOverdrive ? { cascadeOverdrive: summarizeCascadeOverdrive(cascadeOverdrive) } : {}),
     ...(backrunOverdrive ? { backrunMultihop: summarizeBackrunMultihop(backrunOverdrive) } : {}),
     ...(aaveV3Status ? { aaveV3Discovery: aaveV3Status } : {}),
+    ...(aaveV3Handoff ? { aaveV3Handoff } : {}),
     ...(overdriveRanking ? { overdriveRanking: { forwardedIds: overdriveRanking.ids, dropped: overdriveRanking.dropped, ...(overdriveRanking.unranked ? { unranked: overdriveRanking.unranked } : {}) } } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -1612,6 +1660,7 @@ export async function runKeeperCycle({
       totalReady,
       broadcastedCount: statusDoc.broadcastedCount,
       liveBroadcast: liveExecution?.broadcast ?? 0,
+      ...(aaveV3Handoff ? { aaveLiveBroadcast: aaveV3Handoff.broadcast } : {}),
       durationMs: statusDoc.durationMs,
       subEvents: events,
     },
@@ -4405,7 +4454,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     liveSources = keeperLiveOverdriveSources(env, config);
     // W69: null unless KEEPER_AAVE_V3_DISCOVERY=1 (a chain without >= 2 distinct providers is refused alone, r2)
     const aaveCfg = aaveV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.aaveV3RpcFactory ? { rpcFactory: deps.aaveV3RpcFactory } : {}) });
-    liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg) : null;
+    // W69 PR 3: each sized candidate is quoted and simulated on the executor; a plan reaches the signer only when armed
+    // AND KEEPER_CASCADE_LIVE_PLANS=1 (runKeeperCycle), else it is recorded in keeper_status.json only
+    const exec = aaveCfg ? createAaveV3ExecPlanner({ executors: aaveV3ExecutorsFromEnv(env, aaveCfg.chains.map((c) => c.chainId)), settings: config.cascade }) : null;
+    liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg, { exec }) : null;
   } catch (err) {
     stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
     return 2;
