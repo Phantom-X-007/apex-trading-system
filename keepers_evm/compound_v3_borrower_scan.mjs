@@ -67,8 +67,10 @@
  *   R2 ANSWERS  No reply-classification rule of its own: the anchor read maps the shared classifyProviderOutcome (#842):
  *               a well-formed JSON-RPC error at any HTTP status is an ANSWER (it refuses: CURSOR_ANSWER_MISMATCH), every
  *               answer must name the same hash, and >= 2 DISTINCT providers (rpcProviderKey identity) must confirm.
- *               Every pinned batch (health, verify, and the index's prune reads) runs with strictAnswers: one
- *               provider's confirmed error answer refuses it as SCAN_STATE_MISMATCH, never outvoted by two agreeing rows.
+ *               Every pinned batch (health, verify, and the index's prune reads) goes through the shared reader, whose
+ *               only mode (#847 r3: no strictAnswers option any more, for any caller) refuses one provider's confirmed
+ *               error answer as SCAN_STATE_MISMATCH, never outvoted by two agreeing rows. The anchor vote is the shared
+ *               rpc_and_safety anchorsOnPinnedChain (#847 r3: the Aave v3 scan calls the same function).
  *               A chain whose configured providers are fewer than 2 distinct identities is refused alone.
  *   R7 BUCKETS  The scan is never on the existing live.execute path (#847 r2: keeper_runner starts it only after that
  *               call has started, and awaits it only for the status document; its index files load off the main thread
@@ -116,7 +118,7 @@ import {
 } from "../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
 import { WORKER_TAG, cometIndexEntry } from "./compound_v3_index_worker.mjs";
 import {
-  SafetyError, classifyProviderOutcome, defineFn, eventTopic, openScanQuorum, quantityToBig, rpcProviderKey, toQuantity,
+  SafetyError, anchorsOnPinnedChain, defineFn, eventTopic, openScanQuorum, providerIdentityOf,
 } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { AAVE_V3_MAX_RPC_RESPONSE_BYTES, aaveV3Rpc } from "./aave_v3_borrower_scan.mjs";
 
@@ -213,12 +215,8 @@ export const INDEX_RUN_CODES = new Set([
 ]);
 const indexCode = (x) => (typeof x === "string" && INDEX_RUN_CODES.has(x) ? x : "INDEX_ERROR");
 
-/** R2 distinctness: a provider client's identity, the repo's rpcProviderKey rule on its `provider` tag (blank: none). */
-export function providerIdentityOf(p) {
-  const s = typeof p?.provider === "string" ? p.provider.trim().toLowerCase() : "";
-  if (!s) return null;
-  return rpcProviderKey(s) ?? rpcProviderKey(`https://${s}`) ?? s;
-}
+/** R2 distinctness: a provider client's identity (#847 r3: the shared rpc_and_safety providerIdentityOf, re-exported). */
+export { providerIdentityOf };
 const distinctIdentities = (ps) => new Set((ps ?? []).map(providerIdentityOf).filter((x) => x !== null)).size;
 /** One index entry per Comet (every account): the event names no market. */
 export const ALL_ACCOUNTS_MARKET = `0x${"00".repeat(32)}`;
@@ -310,7 +308,7 @@ export const SLICES_IN_FLIGHT = 16;
 export const YIELD_EVERY_ACCOUNTS = 5_000;
 const nextTurn = () => new Promise((r) => setImmediate(r));
 async function strictCallMany(quorum, items, what) {
-  const strict = { mismatchCode: "SCAN_STATE_MISMATCH", strictAnswers: true };
+  const strict = { mismatchCode: "SCAN_STATE_MISMATCH" }; // (the shared reader refuses any error answer, #847 r3)
   const n = Math.ceil(items.length / HEALTH_SLICE_ROWS);
   const parts = new Array(n);
   let failure = null;
@@ -407,7 +405,7 @@ function verifyAccount(cx, p, prices, coll) {
 
 /**
  * Health of every indexed borrower of `markets` ([{ name, comet, baseToken }]) through `quorum` (an openScanQuorum of
- * this chain), every batch strictAnswers (R2):
+ * this chain), every batch through the shared strict reader (R2):
  *   HEALTH  per Comet its header views, per account isLiquidatable + borrowBalanceOf + userBasic;
  *   VERIFY  (#847 r2: both directions, R9) when any account borrows (principal < 0): getPrice of the base and of every
  *           asset of its Comet, and userCollateral of every asset in its assetsIn. Every borrowing account, flagged or
@@ -572,51 +570,9 @@ export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = com
   return { chains, indexEveryMs: INDEX_EVERY_MS, chunksPerRun: intEnv(env, "KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN", 32, 1, 100_000) };
 }
 
-/**
- * R1 + R2: are the index anchors (each { block, hash }) blocks of the pinned chain? Per scan provider, in parallel: one
- * eth_getBlockByNumber per anchor, then quorum.confirmPin(p) AFTER every reply landed; a provider's replies count only
- * when that confirmation succeeds (else PIN_UNCONFIRMED: no answer). Each reply is classified by the shared
- * classifyProviderOutcome (#842), never by a rule of this module: a NO_ANSWER provider is absent; an ANSWER that is a
- * JSON-RPC error, or a result that is not a block object of that number with a 32-byte hash (type-checked before any
- * pattern, R8), refuses the check (CURSOR_ANSWER_MISMATCH). A confirmed hash other than the anchor's -> false (the
- * block left the canonical chain); fewer than 2 DISTINCT confirmed providers naming it -> CURSOR_UNCONFIRMED.
- * -> the anchors that are NOT on the pinned chain ([] when all are).
- */
-export async function anchorsOnPinnedChain(quorum, anchors) {
-  if (!anchors.length) return [];
-  const per = await Promise.all((quorum.scanProviders ?? []).map(async (p) => {
-    const replies = await Promise.all(anchors.map((k) => Promise.resolve()
-      .then(() => p.call("eth_getBlockByNumber", [toQuantity(k.block), false]))
-      .then((result) => ({ ok: true, result }), (error) => ({ ok: false, error }))));
-    const pinConfirmed = await Promise.resolve().then(() => quorum.confirmPin(p)).then(() => true, () => false);
-    return { id: providerIdentityOf(p), got: replies.map((o) => classifyProviderOutcome({ ...o, pinConfirmed })) };
-  }));
-  const gone = [];
-  anchors.forEach((k, i) => {
-    const hashes = [];
-    for (const { id, got } of per) {
-      const c = got[i];
-      if (c.kind === "NO_ANSWER") continue;
-      const b = c.error ? null : c.value;
-      const hash = b && typeof b === "object" && !Array.isArray(b) && typeof b.hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(b.hash) ? b.hash.toLowerCase() : null;
-      let num = null;
-      try {
-        num = b && typeof b.number === "string" ? quantityToBig(b.number, "block.number") : null;
-      } catch {
-        num = null;
-      }
-      if (hash === null || num !== k.block) throw new SafetyError("CURSOR_ANSWER_MISMATCH", `a confirmed provider answered the anchor block ${k.block} read with an error or a malformed block`);
-      hashes.push({ id, hash });
-    }
-    if (hashes.some((h) => h.hash !== k.hash)) {
-      gone.push(k);
-      return;
-    }
-    const n = new Set(hashes.map((h) => h.id).filter((x) => x !== null)).size;
-    if (n < 2) throw new SafetyError("CURSOR_UNCONFIRMED", `${n} distinct confirmed provider(s) named the anchor block ${k.block}, 2 required`);
-  });
-  return gone;
-}
+/** R1 + R2: the anchor vote is the shared rpc_and_safety anchorsOnPinnedChain (#847 r3, finding 2: one function for
+ * every borrower scan), re-exported here. */
+export { anchorsOnPinnedChain };
 
 // ---------------------------------------------------------------------------------------------------------------------
 // R8 (#847 r2, Codex blocker 5): ONE builder for every status record of this scanner. A status record holds closed-list
@@ -794,8 +750,8 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
     if (!now && s.lastStartMs !== null && nowMs - s.lastStartMs < cfg.indexEveryMs) return;
     s.lastStartMs = nowMs;
     const evidenceSeq = reorgEvidenceSeqNow(); // r4: one sequence for the whole pass (every Comet's run, in turn)
-    // R2: the index's pinned batches (its zero-debt prune) are strict too: one provider's error answer refuses them
-    const callMany = (items, o = {}) => q.callMany(items, { mismatchCode: "SCAN_STATE_MISMATCH", ...o, strictAnswers: true });
+    // R2: the index's pinned batches (its zero-debt prune) are strict too (the shared reader's only mode, #847 r3)
+    const callMany = (items, o = {}) => q.callMany(items, { mismatchCode: "SCAN_STATE_MISMATCH", ...o });
     s.running = (async () => {
       // #847 r2: the run's work (the shared indexer loads and saves the index file synchronously) begins on a later
       // turn, never inside the scan's own turn; `running` is set now, so no second run starts meanwhile

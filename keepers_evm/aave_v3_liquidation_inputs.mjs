@@ -178,7 +178,7 @@ function parseMarket(w, catalog, rows, blockTs) {
     return { ...r, index: i, tokenDecimals, cfg, price: prices[i], unit: 10n ** cfg.decimals, open: cfg.active && !cfg.paused && grace < blockTs, problem, virtualBalance, aTokenSupply, underlyingBalance, flash };
   });
   const at = 8 + PER_RESERVE * reserves.length;
-  const eModes = new Map(catalog.eModes.map((id, k) => [id, { bonus: v[at + 2 * k][2], bitmap: v[at + 2 * k + 1][0] }]));
+  const eModes = new Map(catalog.eModes.map((id, k) => [id, { lt: v[at + 2 * k][1], bonus: v[at + 2 * k][2], bitmap: v[at + 2 * k + 1][0] }]));
   return { reserves, premium, eModes, wethPrice };
 }
 

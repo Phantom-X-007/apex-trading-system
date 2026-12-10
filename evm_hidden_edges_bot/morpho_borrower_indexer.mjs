@@ -75,7 +75,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
-  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, classifyProviderOutcome, defineFn, errText, eventTopic, isLogRangeLimitError, providerText,
+  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, classifyLogReadOutcome, defineFn, errText, eventTopic, isLogRangeLimitError, providerText,
   quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
 } from "./rpc_and_safety.mjs";
 
@@ -190,6 +190,12 @@ export function sightingsKey(m) {
  * timeout, rate limit, archive / range shapes, a refused or unconfirmed pin) is absent; a confirmed provider's
  * well-formed JSON-RPC error at any HTTP status is an ANSWER that never agrees with a log list, so the window is
  * DISCOVERY_BEHIND (cursor held), never outvoted by two agreeing providers. A range-limit reply still halves the span.
+ * #847 r3 (Codex REQUEST_CHANGES at e4c747b5, finding 3): ONE function, rpc_and_safety classifyLogReadOutcome, decides
+ * each provider's outcome from its endpoints' outcomes and its pin confirmation, the pin FIRST (a provider that failed
+ * its confirmation is absent whatever it returned, a range limit included) and every endpoint behind the failover
+ * wrapper classified on its own (a provider whose every endpoint gave a closed-list no-answer, e.g. LOG_RANGE_REFUSED at
+ * the minimum page, is absent). A range limit never vetoes two confirmed, agreeing log lists: the range is thrown back
+ * to the caller to halve only when the providers left cannot form the quorum.
  */
 export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit = isRangeLimitError, what = "Borrow logs" } = {}) {
   const keys = new Set();
@@ -203,22 +209,23 @@ export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit 
     const after = before && (await witness(p.reconfirm)); // asked after its logs landed
     return { outcome, pinConfirmed: before && after, unconfirmed: !before ? "before its logs" : !after ? "after its logs" : null };
   }));
-  const capped = got.find((g) => !g.outcome.ok && isRangeLimit(g.outcome.error));
-  if (capped) throw capped.outcome.error;
-  const answers = got.map((g) => ({ g, c: classifyProviderOutcome({ ...g.outcome, pinConfirmed: g.pinConfirmed }) })).filter((x) => x.c.kind === "ANSWER");
+  const verdicts = got.map((g) => ({ g, v: classifyLogReadOutcome({ ...g.outcome, pinConfirmed: g.pinConfirmed }, { isRangeLimit }) }));
   // a malformed reply (or a JSON-RPC error the transport marked malformed) refuses as before, whoever else answered
-  const ok = answers.filter((x) => !x.c.error).map((x) => parse(x.c.value));
-  const bad = answers.find((x) => x.c.error && x.g.outcome.error?.code === "RPC_MALFORMED");
+  const ok = verdicts.filter((x) => x.v.kind === "LOGS").map((x) => parse(x.v.value));
+  const bad = verdicts.find((x) => x.v.kind === "ERROR_ANSWER" && x.g.outcome.error?.code === "RPC_MALFORMED");
   if (bad) throw bad.g.outcome.error;
-  if (answers.some((x) => x.c.error)) throw new SafetyError("DISCOVERY_BEHIND", `${what}: a pin-confirmed scan provider answered with an error, which never agrees with a log list`);
-  const absent = got.length - answers.length;
-  const unconfirmed = got.find((g) => g.unconfirmed !== null)?.unconfirmed;
-  if (ok.length < 2) {
-    const why = unconfirmed ? `; SCAN_PIN_UNCONFIRMED: ${unconfirmed}, a scan provider does not confirm the pin` : "";
-    throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required (${absent} gave no answer${why})`);
+  if (verdicts.some((x) => x.v.kind === "ERROR_ANSWER")) throw new SafetyError("DISCOVERY_BEHIND", `${what}: a pin-confirmed scan provider answered with an error, which never agrees with a log list`);
+  if (ok.length >= 2) {
+    if (ok.some((m) => sightingsKey(m) !== sightingsKey(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the ${what}`);
+    return ok[0]; // (a range-limited or absent third provider never vetoes two confirmed, agreeing lists)
   }
-  if (ok.some((m) => sightingsKey(m) !== sightingsKey(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the ${what}`);
-  return ok[0];
+  // too few log lists: a confirmed provider's range limit asks the caller to halve the span (the floor still applies)
+  const capped = verdicts.find((x) => x.v.kind === "RANGE_LIMIT");
+  if (capped) throw capped.v.error;
+  const absent = verdicts.filter((x) => x.v.kind === "NO_ANSWER").length;
+  const unconfirmed = got.find((g) => g.unconfirmed !== null)?.unconfirmed;
+  const why = unconfirmed ? `; SCAN_PIN_UNCONFIRMED: ${unconfirmed}, a scan provider does not confirm the pin` : "";
+  throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required (${absent} gave no answer${why})`);
 }
 
 /**

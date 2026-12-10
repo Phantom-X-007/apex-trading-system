@@ -988,7 +988,7 @@ describe("W69 Compound v3 r2: RPC reply memory is bounded by the byte cap (the A
 
 // =====================================================================================================================
 // Restack + pre-review hardening (rules from the #833 / #842 / #874 reviews): R1 pin confirmation, R2 shared answer
-// classification + strictAnswers + distinct providers, R7 bucket accounting + coverage, R8 inputs, R9 cross-check.
+// classification + strict pinned reads + distinct providers, R7 bucket accounting + coverage, R8 inputs, R9 cross-check.
 describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 / #842)", () => {
   const H = HEADS[1];
   /** Index everything at HEAD on `nodes`, then move every provider's head past the anchor (an ancestry read is due). */
@@ -1029,7 +1029,7 @@ describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 /
     await src.indexing();
   });
 
-  it("R2: one provider's JSON-RPC error answer on the health batch refuses it (strictAnswers -> SCAN_STATE_MISMATCH), whatever two others agree", async () => {
+  it("R2: one provider's JSON-RPC error answer on the health batch refuses it (SCAN_STATE_MISMATCH), whatever two others agree", async () => {
     const nodes = [node(), node(), node()];
     const { src } = sourceFor({ 1: nodes });
     await src({ nowMs: NOW_MS });
@@ -1089,7 +1089,7 @@ describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 /
           default: throw new Error(`unexpected view ${k}`);
         }
       };
-      const quorum = { head: { number: H, hash: `0x${"ab".repeat(32)}` }, callMany: async (items, o) => (assert.equal(o?.strictAnswers, true, "R2: every batch strict"), items.map(row)) };
+      const quorum = { head: { number: H, hash: `0x${"ab".repeat(32)}` }, callMany: async (items, o) => (assert.equal(o?.mismatchCode, "SCAN_STATE_MISMATCH", "R2: every batch names the state-mismatch refusal (#847 r3: strict is the shared reader's only mode, no option to pass)"), items.map(row)) };
       const h = await C.scanCompoundV3Health({ quorum, markets, borrowers });
       let live = 0;
       for (const st of h.markets) {
@@ -1557,7 +1557,7 @@ describe("W69 Compound v3 round 2 (Codex REQUEST_CHANGES at 4aba3f42)", () => {
           },
         }));
         const q = await openScanQuorum({ providers: ps }, { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30 });
-        return q.callMany([{ target: OTHER, fn: PROBE }], { mismatchCode: "SCAN_STATE_MISMATCH", strictAnswers: true }).then((rows) => (rows[0].value[0] === 2n ? "B" : "A"), (e) => e.code);
+        return q.callMany([{ target: OTHER, fn: PROBE }], { mismatchCode: "SCAN_STATE_MISMATCH" }).then((rows) => (rows[0].value[0] === 2n ? "B" : "A"), (e) => e.code);
       },
     };
     const noPinWitness = NO_ANSWER.filter((k) => k !== "PIN_UNCONFIRMED"); // (head / pinned batch: the read itself is the pin's witness)
@@ -1774,5 +1774,64 @@ describe("W69 Compound v3 round 2 (Codex REQUEST_CHANGES at 4aba3f42)", () => {
       assert.ok(C.SCAN_STATUS_CODES.has(rec.status));
       check(C.compoundV3StatusDoc({ chains: [rec], status: pick() }), `builder ${i}`);
     }
+  });
+});
+
+// =====================================================================================================================
+// #847 round 3 (Codex REQUEST_CHANGES at e4c747b5, finding 3): Codex's two production-transport replays on the Compound
+// scan. The third provider sits behind the real transport (compoundV3Rpc = makeFailoverRpc + makeRpc, 2 MiB cap) over a
+// fixture fetch; a range limit (or a failed pin confirmation) never vetoes two confirmed, agreeing log lists.
+// (The model test of the one log-read function and the Aave / Morpho replays: w69_one_answer_rule_r3.test.mjs.)
+describe("#847 r3 finding 3: Compound v3 log quorum through the production transport", () => {
+  const callsIn = (params) => {
+    const data = String(params?.[0]?.data ?? "");
+    return data.length >= 138 ? Number(BigInt(`0x${data.slice(74, 138)}`)) : -1;
+  };
+  /** A fetch over three fixture nodes; `mode` makes the third misbehave (down / range35 / tooLarge / refuseConfirm). */
+  function fetchOver(nodes, mode) {
+    return async (url, init) => {
+      const i = HOSTS.findIndex((h) => new URL(h).host === new URL(url).host);
+      const { id, method, params } = JSON.parse(init.body);
+      const reply = (status, body) => new Response(typeof body === "string" ? body : JSON.stringify({ jsonrpc: "2.0", id, ...body }), { status, headers: { "content-type": "application/json" } });
+      if (i === 2) {
+        if (mode.down) throw new TypeError("fetch failed");
+        if (method === "eth_getLogs" && mode.range35) return reply(400, { error: { code: 35, message: "ranges over 100 blocks are not supported on free plan" } });
+        if (method === "eth_getLogs" && mode.tooLarge) return reply(200, `{"jsonrpc":"2.0","id":${id},"result":[{"data":"0x${"00".repeat(C.COMPOUND_V3_MAX_RPC_RESPONSE_BYTES)}"}]}`);
+        if (method === "eth_call" && mode.refuseConfirm && callsIn(params) === MC3_VIEWS.size) return reply(200, { error: { code: -32000, message: "header not found" } });
+      }
+      try {
+        return reply(200, { result: await nodes[i].call(method, params) });
+      } catch (e) {
+        return reply(200, { error: { code: -32000, message: String(e?.message ?? e) } });
+      }
+    };
+  }
+  async function replay(setMode) {
+    const nodes = [node(), node(), node()];
+    const mode = {};
+    setMode(mode);
+    const dir = tmpDir();
+    const rpc = C.compoundV3Rpc(HOSTS, 1, { fetchImpl: fetchOver(nodes, mode), retries: 0 });
+    const cfg = { ...C.compoundV3DiscoveryConfig(envFor([1], { KEEPER_COMPOUND_V3_RPC_URLS_1: HOSTS.join(",") }), { stateDir: dir, rpcFactory: () => rpc }), indexEveryMs: 1_000 };
+    const { second } = await twoCycles(C.createCompoundV3DiscoverySource(cfg));
+    return { second, dir, nodes };
+  }
+  it("3a: the third provider always answers HTTP 400 code 35 -> the two agreeing providers advance every Comet (was DISCOVERY_BEHIND at e4c747b5)", async () => {
+    const { second, dir, nodes } = await replay((m) => { m.range35 = true; });
+    assert.equal(second.index.usdc.status, "OK");
+    assert.deepEqual(SORTED(stored(dir)), SORTED([SAFE, LIQ, LIQ2]));
+    assert.equal(nodes[2].filters.length, 0, "the third provider's eth_getLogs never reached its node");
+    assert.equal(second.status, "OK");
+  });
+  it("3b: the third provider exceeds the response cap AND fails its pin confirmation -> absent; every Comet advances (was RANGE_LIMIT_AT_FLOOR at e4c747b5)", async () => {
+    const { second, dir } = await replay((m) => { m.tooLarge = true; m.refuseConfirm = true; });
+    assert.equal(second.index.usdc.status, "OK");
+    assert.deepEqual(SORTED(stored(dir)), SORTED([SAFE, LIQ, LIQ2]));
+    assert.equal(second.status, "OK");
+  });
+  it("control: the third provider down at the network -> every Comet advances", async () => {
+    const { second, dir } = await replay((m) => { m.down = true; });
+    assert.equal(second.index.usdc.status, "OK");
+    assert.deepEqual(SORTED(stored(dir)), SORTED([SAFE, LIQ, LIQ2]));
   });
 });

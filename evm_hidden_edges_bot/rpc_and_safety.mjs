@@ -491,6 +491,7 @@ export const FN_AGGREGATE3 = defineFn(
 export const READ_ONLY_METHODS = Object.freeze(new Set([
   "eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_gasPrice", "eth_getCode",
   "eth_getLogs", "eth_getBalance", "eth_feeHistory", "eth_estimateGas", "eth_maxPriorityFeePerGas", "net_version",
+  "eth_getStorageAt", // W69 OEV P2: one pinned storage word (read-only)
 ]));
 export function assertReadOnlyMethod(method) {
   if (typeof method !== "string" || !READ_ONLY_METHODS.has(method)) {
@@ -669,6 +670,8 @@ export function isLogRangeLimitError(err) {
   if (!err || typeof err !== "object") return false;
   // round 2: an archive refusal is no answer, read before any range wording ("... for this block range" would match)
   if (err.code === "ARCHIVE_UNAVAILABLE") return false;
+  // #847 r3: an endpoint that refused even the minimum page cannot serve ANY smaller range: no answer, never "halve"
+  if (err.code === "LOG_RANGE_REFUSED") return false;
   if (err.code === "RPC_RESPONSE_TOO_LARGE" || err.code === "RPC_LOG_PAGES_EXCEEDED" || err.httpStatus === 413) return true;
   const answer = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport) ? err : err.rpcError;
   if (answer) {
@@ -1066,7 +1069,11 @@ export function makeRpc(url, {
         r = await rpcCall("eth_getLogs", [{ ...f, fromBlock: toQuantity(a), toBlock: toQuantity(b) }, ...params.slice(1)], scope, true);
       } catch (e) {
         if (!isLogRangeLimitError(e) || e.code === "RPC_RESPONSE_TOO_LARGE") throw e;
-        if (b - a + 1n <= BigInt(MIN_LOG_PAGE_BLOCKS)) throw new SafetyError("LOG_RANGE_REFUSED", `${redacted} refuses eth_getLogs over ${b - a + 1n} blocks (${errText(e, 80)})`);
+        // #847 r3 (Codex finding 3a): a TYPED closed-list no-answer (LOG_RANGE_LIMIT), so its classification survives
+        // makeFailoverRpc's RPC_ALL_ENDPOINTS_FAILED wrapper (`causes`): a provider whose every endpoint refused is absent
+        if (b - a + 1n <= BigInt(MIN_LOG_PAGE_BLOCKS)) {
+          throw new RpcNoAnswerError(`${redacted} refuses eth_getLogs over ${b - a + 1n} blocks (${errText(e, 80)})`, "LOG_RANGE_LIMIT", { network: false, code: "LOG_RANGE_REFUSED", final: true });
+        }
         page = (b - a + 1n) / 2n > BigInt(MIN_LOG_PAGE_BLOCKS) ? (b - a + 1n) / 2n : BigInt(MIN_LOG_PAGE_BLOCKS);
         shrunk = true;
         continue;
@@ -1204,6 +1211,104 @@ function answerErrorOf(e) {
   const whole = src instanceof RpcAnswerError && src.rpcError && typeof src.rpcError === "object" ? src.rpcError : {}; // (r5: the whole error object)
   const data = [rpc.data, rpc.data?.data, rpc.data?.originalError?.data, rpc.error?.data, whole.error?.data].find((d) => typeof d === "string") ?? null;
   return { code: rpc.code ?? null, message: providerText(rpc.message).slice(0, 120), data }; // (data whole: the simulation compares it byte for byte)
+}
+
+/**
+ * #847 r3 (Codex REQUEST_CHANGES at e4c747b5, finding 3): THE outcome of ONE provider's eth_getLogs read in a log quorum,
+ * from (its per-endpoint outcomes, its pin confirmation). Rounds 1-2 shared one assumption: that each call site opts into
+ * the answer rule, here by testing "is it a range limit?" on the provider's whole outcome BEFORE the pin witness was
+ * applied, and by letting the failover wrapper (RPC_ALL_ENDPOINTS_FAILED) stand for its endpoints. Now:
+ *   outcome = { ok: true, result } | { ok: false, error }; pinConfirmed === false = a pin witness of this provider failed
+ *   (before or after its logs landed); isRangeLimit = the caller's range-limit recogniser (default isLogRangeLimitError).
+ *   1. pinConfirmed === false        -> { kind: "NO_ANSWER", reason: "PIN_UNCONFIRMED" }, WHATEVER it returned (logs, an
+ *      error, a range limit): a provider off the pinned chain is absent.
+ *   2. ok                            -> { kind: "LOGS", value: result }
+ *   3. the endpoints' outcomes: the failover wrapper's `causes` (each URL of this provider), else the error itself; each:
+ *        RANGE_LIMIT  isRangeLimit(it) (the reply or range is too large: RPC_RESPONSE_TOO_LARGE, RPC_LOG_PAGES_EXCEEDED,
+ *                     a -32005 / range-wording answer);
+ *        NO_ANSWER    classifyProviderOutcome NO_ANSWER (the closed list: network, timeout, non-JSON-RPC body, RATE_LIMIT /
+ *                     ARCHIVE / LOG_RANGE shapes incl. LOG_RANGE_REFUSED at the minimum page, a refused pin hash);
+ *        ANSWER       anything else (a JSON-RPC error at any HTTP status, a malformed reply, an untyped error).
+ *      any ANSWER endpoint           -> { kind: "ERROR_ANSWER", error } (the first; never agrees with a log list)
+ *      else any RANGE_LIMIT endpoint -> { kind: "RANGE_LIMIT", error } (the first; absent unless the quorum needs it)
+ *      else                          -> { kind: "NO_ANSWER", reason } (every endpoint gave a closed-list no-answer)
+ * Pure, never throws.
+ */
+export function classifyLogReadOutcome(outcome, { isRangeLimit = isLogRangeLimitError } = {}) {
+  if (outcome?.pinConfirmed === false) return { kind: "NO_ANSWER", reason: "PIN_UNCONFIRMED" };
+  if (outcome?.ok === true) return { kind: "LOGS", value: outcome.result };
+  const error = outcome?.error;
+  const causes = error && typeof error === "object" && error.code === "RPC_ALL_ENDPOINTS_FAILED" && Array.isArray(error.causes) && error.causes.length ? error.causes : [error];
+  const per = causes.map((e) => {
+    let ranged = false;
+    try {
+      ranged = isRangeLimit(e) === true;
+    } catch {
+      ranged = false;
+    }
+    if (ranged) return { kind: "RANGE_LIMIT", e };
+    const c = classifyProviderOutcome({ ok: false, error: e });
+    return c.kind === "NO_ANSWER" ? { kind: "NO_ANSWER", reason: c.reason, e } : { kind: "ANSWER", e };
+  });
+  const answer = per.find((x) => x.kind === "ANSWER");
+  if (answer) return { kind: "ERROR_ANSWER", error: answer.e };
+  const ranged = per.find((x) => x.kind === "RANGE_LIMIT");
+  if (ranged) return { kind: "RANGE_LIMIT", error: ranged.e };
+  return { kind: "NO_ANSWER", reason: per.length > 1 ? "ALL_ENDPOINTS" : per[0].reason };
+}
+
+/** A provider client's identity: the repo's rpcProviderKey rule on its `provider` tag (blank: none, never counted). */
+export function providerIdentityOf(p) {
+  const s = typeof p?.provider === "string" ? p.provider.trim().toLowerCase() : "";
+  if (!s) return null;
+  return rpcProviderKey(s) ?? rpcProviderKey(`https://${s}`) ?? s;
+}
+/**
+ * #847 r3 (Codex REQUEST_CHANGES at e4c747b5, finding 2): THE historical anchor vote, shared by every borrower scan
+ * (Compound v3, Aave v3; was Compound's own, and the Aave scan kept a lenient copy). Are the index anchors (each
+ * { block, hash }) blocks of the pinned chain? Per scan provider of `quorum` (an openScanQuorum), in parallel: one
+ * eth_getBlockByNumber per anchor, then quorum.confirmPin(p) AFTER every reply landed; a provider's replies count only
+ * when that confirmation succeeds (else PIN_UNCONFIRMED: absent, it can neither confirm an anchor nor report a reorg).
+ * Each reply is classified by classifyProviderOutcome: a NO_ANSWER provider is absent; an ANSWER that is a JSON-RPC error
+ * (any HTTP status), or a result that is not a block object of that number with a 32-byte hash (type-checked before any
+ * pattern), refuses the vote (CURSOR_ANSWER_MISMATCH). A confirmed hash other than the anchor's -> that anchor is gone
+ * (the block left the canonical chain: the caller reports REORG_BELOW_CURSOR); fewer than 2 DISTINCT confirmed
+ * providers (providerIdentityOf) naming it -> CURSOR_UNCONFIRMED. -> the anchors that are NOT on the pinned chain.
+ */
+export async function anchorsOnPinnedChain(quorum, anchors) {
+  if (!anchors.length) return [];
+  const per = await Promise.all((quorum.scanProviders ?? []).map(async (p) => {
+    const replies = await Promise.all(anchors.map((k) => Promise.resolve()
+      .then(() => p.call("eth_getBlockByNumber", [toQuantity(k.block), false]))
+      .then((result) => ({ ok: true, result }), (error) => ({ ok: false, error }))));
+    const pinConfirmed = await Promise.resolve().then(() => quorum.confirmPin(p)).then(() => true, () => false);
+    return { id: providerIdentityOf(p), got: replies.map((o) => classifyProviderOutcome({ ...o, pinConfirmed })) };
+  }));
+  const gone = [];
+  anchors.forEach((k, i) => {
+    const hashes = [];
+    for (const { id, got } of per) {
+      const c = got[i];
+      if (c.kind === "NO_ANSWER") continue;
+      const b = c.error ? null : c.value;
+      const hash = b && typeof b === "object" && !Array.isArray(b) && typeof b.hash === "string" && BLOCK_HASH_RE.test(b.hash) ? b.hash.toLowerCase() : null;
+      let num = null;
+      try {
+        num = b && typeof b.number === "string" ? quantityToBig(b.number, "block.number") : null;
+      } catch {
+        num = null;
+      }
+      if (hash === null || num !== k.block) throw new SafetyError("CURSOR_ANSWER_MISMATCH", `a confirmed provider answered the anchor block ${k.block} read with an error or a malformed block`);
+      hashes.push({ id, hash });
+    }
+    if (hashes.some((h) => h.hash !== k.hash)) {
+      gone.push(k);
+      return;
+    }
+    const n = new Set(hashes.map((h) => h.id).filter((x) => x !== null)).size;
+    if (n < 2) throw new SafetyError("CURSOR_UNCONFIRMED", `${n} distinct confirmed provider(s) named the anchor block ${k.block}, 2 required`);
+  });
+  return gone;
 }
 
 // W68 round 6: where each state read takes its block parameter (eth_getLogs takes a filter and is never "pinned")
@@ -1384,6 +1489,33 @@ const QUORUM_REFUSALS = new Set(["RPC_MALFORMED", "RPC_WRONG_CHAIN", "SCAN_BLOCK
  * any code, a malformed reply) refuses the read under that code too: only a NO_ANSWER rejection is left out.
  */
 const PIN_REFUSAL_REASON = "PIN_REFUSED"; // (classifyProviderOutcome's no-answer reason for a refused pin hash)
+/**
+ * #846 r2 (Codex REQUEST_CHANGES at 7433df49, finding 2): ONE provider's pinned read, issued as several Multicall3
+ * chunks, is classified from EVERY chunk outcome it produced (mapSettledLimit: each chunk already issued is awaited,
+ * never raced), not from the first rejection to arrive. `outcomes`: per chunk { status: "fulfilled", value } |
+ * { status: "rejected", reason } | { status: "skipped" } (never issued: an earlier chunk had failed). The rule:
+ *   1. every chunk fulfilled                               -> { kind: "ROWS", rows } (chunk order)
+ *   2. else any rejection with a QUORUM_REFUSALS code      -> { kind: "REFUSAL", reason } (first in chunk order): a
+ *      contradiction, which refuses the read whoever else answered
+ *   3. else any rejection classifyProviderOutcome calls an ANSWER (a JSON-RPC error of any code, a malformed reply)
+ *                                                          -> { kind: "ANSWER_ERROR", reason } (first in chunk order):
+ *      the provider HAS answered this read and one answer is an error, so the read is refused (an error never agrees
+ *      with a result; #847 r3: for every caller, there is no lenient mode)
+ *   4. else (results mixed with no-answers / chunks never issued) -> { kind: "NO_ANSWER", reason }: the provider is
+ *      ABSENT for the WHOLE read: never partially used, never counted as agreeing on any row.
+ * Pure, never throws.
+ */
+export function classifyChunkedBatch(outcomes) {
+  const list = Array.isArray(outcomes) ? outcomes : [];
+  if (list.length && list.every((o) => o?.status === "fulfilled")) return { kind: "ROWS", rows: list.map((o) => o.value) };
+  const rejected = list.filter((o) => o?.status === "rejected");
+  const hard = rejected.find((o) => QUORUM_REFUSALS.has(o.reason?.code));
+  if (hard) return { kind: "REFUSAL", reason: hard.reason };
+  const answer = rejected.find((o) => classifyProviderOutcome({ ok: false, error: o.reason }).kind === "ANSWER");
+  if (answer) return { kind: "ANSWER_ERROR", reason: answer.reason };
+  return { kind: "NO_ANSWER", reason: rejected[0]?.reason ?? new SafetyError("SCAN_QUORUM_UNMET", "no chunk of the pinned read was answered") };
+}
+
 function quorumAnswers(settled, what, answerRefusal = null) {
   const hard = settled.find((r) => r.status === "rejected" && QUORUM_REFUSALS.has(r.reason?.code));
   if (hard) throw hard.reason;
@@ -1479,17 +1611,21 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
   if (pinAge > BigInt(maxHeadLagS)) throw new SafetyError("SCAN_PIN_STALE", `pinned block ${head.number} is ${pinAge}s behind the PC clock when the scan quorum opens (gate ${maxHeadLagS}s)`);
   const parentNumber = MULTICALL3_ATTESTATION_EXCEPTIONS.get(BigInt(chainId))?.blockNumber === "PARENT_CHAIN";
   const tag = { blockHash: head.hash, requireCanonical: true };
-  const step = Math.max(1, chunkSize - MC3_HEADER.length);
-  const batchOn = async (p, items) => {
+  // chunkHeader (#846 r2, finding 3): calls repeated at the head of EVERY chunk, after Multicall3's own views, so a
+  // chunk can attest in the SAME execution the state its rows were read under (e.g. a state override honoured)
+  const batchOn = async (p, items, stateOverride = null, chunkHeader = []) => {
+    const step = Math.max(1, chunkSize - MC3_HEADER.length - chunkHeader.length);
     const chunks = [];
     for (let i = 0; i < items.length; i += step) chunks.push(items.slice(i, i + step));
     if (!chunks.length) chunks.push([]); // (confirmPin: the pinned header views alone)
-    const parts = await mapLimit(chunks, concurrency, async (chunk) => {
+    // #846 r2: every chunk outcome is kept (settled, never raced) and ONE rule decides the provider's read
+    const outcomes = await mapSettledLimit(chunks, concurrency, async (part) => {
+      const chunk = [...chunkHeader, ...part];
       const data = FN_AGGREGATE3.data([[...MC3_HEADER, ...chunk.map((it) => [reqAddress("call.target", it.target), true, it.fn.data(it.args ?? [])])]]);
       const tx = { to: MULTICALL3_ADDRESS, data, gas: "0x1c9c380", gasPrice: toQuantity(head.baseFeePerGas) };
       let raw;
       try {
-        raw = await p.call("eth_call", [tx, tag]);
+        raw = await p.call("eth_call", stateOverride ? [tx, tag, stateOverride] : [tx, tag]);
       } catch (e) {
         // #847 r2: the shared classifier decides. A refused pin hash (PIN_REFUSED) is NO ANSWER: rethrown as is, so this
         // provider is simply absent (quorumAnswers); a not-canonical reply the classifier calls an ANSWER contradicts
@@ -1508,26 +1644,53 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
       if (gotFee !== head.baseFeePerGas) throw new SafetyError("BASE_FEE_MISMATCH", `batch BASEFEE ${gotFee}, pinned head claims ${head.baseFeePerGas}`);
       return rows.slice(MC3_HEADER.length).map(([ok, returnData]) => ({ ok, returnData: String(returnData).toLowerCase() }));
     });
-    return parts.flat();
+    const c = classifyChunkedBatch(outcomes);
+    if (c.kind !== "ROWS") throw c.reason;
+    return c.rows; // per chunk: [chunkHeader rows..., item rows...]
   };
-  // #842 r4 strictAnswers: every rejected batch goes through classifyProviderOutcome; an ANSWER (any JSON-RPC error, a
-  // malformed reply) refuses the read as mismatchCode, so only a transport / pin-hash no-answer is left out
-  const callMany = async (items, { mismatchCode = "SCAN_STATE_MISMATCH", strictAnswers = false } = {}) => {
-    if (!items.length) return [];
-    const answers = quorumAnswers(await Promise.allSettled(heads.map(({ p }) => batchOn(p, items))), "pinned scan read", strictAnswers ? mismatchCode : null);
-    const [first, ...rest] = answers;
+  // #842 r4 / #847 r3: every rejected batch goes through classifyProviderOutcome; an ANSWER (any JSON-RPC error, a
+  // malformed reply) refuses the read as mismatchCode, so only a transport / pin-hash no-answer is left out. #847 r3
+  // (Codex REQUEST_CHANGES at e4c747b5, finding 1): this is the ONLY mode. Rounds 1-2 made it an opt-in
+  // (`strictAnswers`), and every caller that did not opt in (the Aave v3 health scan, the Morpho pre-liquidation
+  // watcher, the Euler EVC scanner, the shared indexer's prune) let two agreeing batches outvote an error answer
+  // #846 r2: a provider's read is the classifyChunkedBatch verdict over ALL its chunk outcomes (one error answer on any
+  // chunk is an answer; results mixed with no-answers leave the provider out of the whole read)
+  // stateOverride (W69 OEV P2): the eth_call state-override set (geth 3rd param) applied to every provider's batch
+  const decodeRow = (r, it) => {
+    if (!r.ok) return { ok: false, error: "CALL_REVERTED", value: null };
+    try {
+      return { ok: true, value: it.fn.decode(r.returnData) };
+    } catch (e) {
+      return { ok: false, error: e.code || "DECODE_FAILED", value: null };
+    }
+  };
+  // one pinned read on every answering provider -> { rows (items), chunkHeaders (per chunk, the chunkHeader rows) };
+  // every row of every chunk (chunkHeader rows included) must be the same bytes on every provider that answered
+  const readMany = async (items, { mismatchCode = "SCAN_STATE_MISMATCH", stateOverride = null, chunkHeader = [] } = {}) => {
+    const answers = quorumAnswers(await Promise.allSettled(heads.map(({ p }) => batchOn(p, items, stateOverride, chunkHeader))), "pinned scan read", mismatchCode);
+    const [first, ...rest] = answers.map((chunks) => chunks.flat());
     for (const other of rest) {
-      const i = first.findIndex((r, k) => r.ok !== other[k].ok || r.returnData !== other[k].returnData);
+      const i = other.length !== first.length ? 0 : first.findIndex((r, k) => r.ok !== other[k].ok || r.returnData !== other[k].returnData);
       if (i >= 0) throw new SafetyError(mismatchCode, `scan providers answered call ${i} differently at block ${head.number} ${head.hash.slice(0, 18)}`);
     }
-    return first.map((r, i) => {
-      if (!r.ok) return { ok: false, error: "CALL_REVERTED", value: null };
-      try {
-        return { ok: true, value: items[i].fn.decode(r.returnData) };
-      } catch (e) {
-        return { ok: false, error: e.code || "DECODE_FAILED", value: null };
+    const rows = [];
+    const chunkHeaders = [];
+    const chunkOf = []; // item i -> the chunk (index into chunkHeaders) it was read in
+    for (const [c, chunk] of answers[0].entries()) {
+      chunkHeaders.push(chunk.slice(0, chunkHeader.length).map((r, j) => decodeRow(r, chunkHeader[j])));
+      for (const r of chunk.slice(chunkHeader.length)) {
+        rows.push(decodeRow(r, items[rows.length]));
+        chunkOf.push(c);
       }
-    });
+    }
+    return { rows, chunkHeaders, chunkOf };
+  };
+  const callMany = async (items, opts = {}) => (items.length ? (await readMany(items, { ...opts, chunkHeader: [] })).rows : []);
+  // callManyAttested (#846 r2, finding 3): callMany whose every chunk also runs `chunkHeader` (>= 1 call) first; the
+  // caller checks each chunk's own header rows before using that chunk's rows (never inferred from another chunk)
+  const callManyAttested = async (items, { chunkHeader, ...opts } = {}) => {
+    if (!Array.isArray(chunkHeader) || !chunkHeader.length || chunkHeader.length > 8) throw new SafetyError("INVALID_INPUT", "chunkHeader must hold 1..8 calls");
+    return readMany(items, { ...opts, chunkHeader });
   };
   // scanProviders (W69 indexer quorum): the providers at or past the pin, the only ones asked for its ranges' logs.
   // The pin's hash is the second-highest head's own word until a pinned batch confirms it: callMany does on every
@@ -1535,7 +1698,7 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
   // it counts (r2: one header-only pinned batch, the same EIP-1898 requireCanonical + header check; a provider on
   // another branch at the pin refuses SCAN_BLOCK_NOT_CANONICAL or SCAN_HEADER_MISMATCH).
   const confirmPin = (p) => batchOn(p, []).then(() => true);
-  return { head, freshHead, gasPriceWei: withGasPrice ? head.baseFeePerGas : null, providers: heads.length, scanProviders: heads.map(({ p }) => p), callMany, confirmPin };
+  return { head, freshHead, gasPriceWei: withGasPrice ? head.baseFeePerGas : null, providers: heads.length, scanProviders: heads.map(({ p }) => p), callMany, callManyAttested, confirmPin };
 }
 
 /**
@@ -1555,6 +1718,30 @@ export async function multicall3(rpc, calls, { blockTag = "latest", address = MU
     return rows.map(([success, returnData]) => ({ success, returnData }));
   });
   return parts.flat();
+}
+/**
+ * #846 r2: ordered async map with at most `limit` calls in flight that SETTLES: after the first rejection no new item
+ * starts, every item already started is awaited, and each outcome is returned in input order ({ status: "fulfilled",
+ * value } | { status: "rejected", reason } | { status: "skipped" } for an item never started). Never rejects.
+ */
+export async function mapSettledLimit(items, limit, fn) {
+  reqInt("limit", limit, { min: 1, max: 64 });
+  const out = items.map(() => ({ status: "skipped" }));
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const k = next++;
+      try {
+        out[k] = { status: "fulfilled", value: await fn(items[k], k) };
+      } catch (reason) {
+        out[k] = { status: "rejected", reason };
+        failed = true;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
 }
 /** Ordered async map with at most `limit` calls in flight. The first rejection stops new work and rejects the whole map. */
 export async function mapLimit(items, limit, fn) {

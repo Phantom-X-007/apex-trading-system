@@ -744,11 +744,25 @@ const headRefuse = (code, detail) => {
   throw new SolRpcHeadRefusal(code, detail);
 };
 
+/**
+ * #850 round 3: THE provider identity (one rule for the armed preflight, the endpoint grouping, the Kamino feed, the
+ * account-reply validator and the executor). `x` is an RPC URL or a provider label: trimmed, then keepers_evm's
+ * `rpcProviderKey` (lower-cased registrable domain; a bare host or label is read as `https://<it>`), so case, whitespace,
+ * a trailing slash, a different path or port and two subdomains of one registrable domain are ONE provider. null for
+ * anything that names no host (non-string, blank, unparseable): such an entry is never a witness.
+ */
+export function providerIdentity(x) {
+  if (typeof x !== "string") return null;
+  const s = x.trim();
+  if (!s) return null;
+  return rpcProviderKey(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `https://${s}`);
+}
+
 /** Distinct providers among `urls` (registrable domain, the same key keepers_evm's armed preflight uses). */
 export function distinctSolRpcHosts(urls) {
   const hosts = new Set();
   for (const u of Array.isArray(urls) ? urls : []) {
-    const k = rpcProviderKey(u);
+    const k = providerIdentity(u);
     if (k) hosts.add(k);
   }
   return hosts;
@@ -758,11 +772,150 @@ export function distinctSolRpcHosts(urls) {
 export function groupSolRpcProviders(urls) {
   const byKey = new Map();
   (Array.isArray(urls) ? urls : []).forEach((u, idx) => {
-    const key = rpcProviderKey(u) ?? String(u).toLowerCase();
+    const key = providerIdentity(u) ?? String(u).toLowerCase();
     if (!byKey.has(key)) byKey.set(key, { provider: key, indices: [] });
     byKey.get(key).indices.push(idx);
   });
   return [...byKey.values()];
+}
+
+// -----------------------------------------------------------------------------
+// #850 round 3: the ONE quorum account read every Kamino plan-feeding read goes through (the feed's and the executor's)
+// -----------------------------------------------------------------------------
+
+/** A quorum account read that cannot rest on >= 2 distinct providers at one slot, byte-equal. */
+export class SolQuorumReadRefusal extends Error {
+  constructor(code, detail = "") {
+    super(`${code}${detail ? `: ${errText(detail, 240)}` : ""}`);
+    this.name = "SolQuorumReadRefusal";
+    this.code = code;
+  }
+}
+const quorumRefuse = (code, detail) => {
+  throw new SolQuorumReadRefusal(code, detail);
+};
+/** The floor of every plan-feeding read: answers from at least this many DISTINCT providers (`providerIdentity`). */
+export const MIN_QUORUM_PROVIDERS = 2;
+/** Discard codes a re-read may cure (a provider still catching up to the pin); every other code refuses at once. */
+const REREAD_CURABLE = new Set(["RPC_QUORUM_UNMET", "REPLY_BELOW_MIN_SLOT"]);
+
+/**
+ * The providers a quorum read is asked on (`given`: a client's `providers` list, read once). Every entry needs a `call`
+ * and a `providerIdentity`; fewer than 2 entries, an unidentifiable one or two with one identity is RPC_QUORUM_UNMET
+ * (PROVIDERS_INSUFFICIENT) before any request. Returns `[{ provider: identity, call }]`.
+ */
+export function quorumProviderList(given, label = "read") {
+  const list = Array.isArray(given) ? [...given] : [];
+  const ids = list.map((p) => providerIdentity(p?.provider));
+  const distinct = new Set(ids.filter(Boolean)).size;
+  if (list.some((p) => typeof p?.call !== "function") || ids.some((id) => !id) || distinct !== list.length || distinct < MIN_QUORUM_PROVIDERS) {
+    quorumRefuse("RPC_QUORUM_UNMET", `${label}: PROVIDERS_INSUFFICIENT (${distinct} distinct of ${list.length} provider entr${list.length === 1 ? "y" : "ies"}; ${MIN_QUORUM_PROVIDERS} distinct required)`);
+  }
+  return list.map((p, i) => ({ provider: ids[i], call: p.call }));
+}
+
+/** The head bound of a read: `headSlot - maxSlotLag`, at least slot 1; null without a head. */
+export function quorumHeadFloor(headSlot, maxSlotLag) {
+  if (headSlot === null || headSlot === undefined) return null;
+  const floor = BigInt(headSlot) - BigInt(maxSlotLag);
+  return floor > 0n ? floor : 1n;
+}
+
+const sameAccount = (a, b) => (a === null || b === null ? a === b : a.owner === b.owner && a.data.equals(b.data));
+
+/**
+ * THE validator for every account-read reply a plan may rest on (W69 #845 round 3). A reply is USED only if it carries a
+ * context slot >= `headFloor` and >= `minContextSlot` (the pin this read sent) and a `providerIdentity`; any other reply is
+ * a named no-answer, never compared, never returned: STALE_SLOT, REPLY_BELOW_MIN_SLOT, PROVIDER_UNIDENTIFIED (#850 round 3:
+ * an unnamed reply is no witness) or the provider's own error code. The used replies must come from >= `quorum` (never
+ * fewer than 2) DISTINCT identities, sit at ONE context slot and be byte-equal.
+ *   replies: [{ provider, slot: bigint, accounts: [{ owner, data } | null] } | { provider, err }]
+ *   -> { ok: true, slot, accounts, used, providers (the distinct identities of the used replies), discarded }
+ *    | { ok: false, code, detail, retrySlot (a higher slot to pin a re-read to, else null), discarded }
+ * Pure: no I/O, no clock.
+ */
+export function validateQuorumAccountReplies(replies, { minContextSlot = null, headFloor = null, quorum = MIN_QUORUM_PROVIDERS } = {}) {
+  const need = Math.max(MIN_QUORUM_PROVIDERS, Number(quorum) || 0);
+  const min = minContextSlot === null || minContextSlot === undefined ? null : BigInt(minContextSlot);
+  const floor = headFloor === null || headFloor === undefined ? null : BigInt(headFloor);
+  const used = [];
+  const discarded = [];
+  for (const [i, r] of (Array.isArray(replies) ? replies : []).entries()) {
+    const id = providerIdentity(r?.provider);
+    const slot = typeof r?.slot === "bigint" && r.slot > 0n && Array.isArray(r.accounts) ? r.slot : null;
+    if (slot === null) discarded.push({ i, code: typeof r?.err?.code === "string" ? r.err.code : "RPC_FAILED", slot: null, detail: errText(r?.err ?? "no context slot", 80) });
+    else if (!id) discarded.push({ i, code: "PROVIDER_UNIDENTIFIED", slot, detail: `reply #${i} names no provider` });
+    else if (floor !== null && slot < floor) discarded.push({ i, code: "STALE_SLOT", slot, detail: `slot ${slot} is below the head bound ${floor}` });
+    else if (min !== null && slot < min) discarded.push({ i, code: "REPLY_BELOW_MIN_SLOT", slot, detail: `slot ${slot} is below the requested minContextSlot ${min}` });
+    // #850 round 4: the record is built from computed values only (a caller's extra `id` / `i` / `slot` never overrides them)
+    else used.push({ i, id, slot, accounts: r.accounts });
+  }
+  const no = (code, detail, retrySlot = null) => ({ ok: false, code, detail, retrySlot, discarded });
+  const hi = used.reduce((m, v) => (m === null || v.slot > m ? v.slot : m), null);
+  const answeredSlots = new Set([...used, ...discarded].filter((v) => v.slot !== null).map((v) => v.slot));
+  const distinct = new Set(used.map((v) => v.id)).size;
+  if (distinct < need) {
+    const stale = discarded.find((d) => d.code === "STALE_SLOT");
+    if (stale) return no("STALE_SLOT", stale.detail);
+    // a used reply plus a lower no-answer: the providers stand at different slots (re-read pinned to the used one)
+    if (hi !== null && answeredSlots.size > 1) return no("PROVIDER_SLOT_MISMATCH", `slots ${[...answeredSlots].sort((a, b) => (a < b ? -1 : 1)).join(" / ")}`, hi);
+    const named = discarded.find((d) => d.code !== "RPC_FAILED" && d.code !== "PROVIDER_UNIDENTIFIED");
+    return named ? no(named.code, named.detail) : no("RPC_QUORUM_UNMET", `${distinct} distinct of ${discarded.length + used.length} provider(s) gave a usable answer (${need} required)`);
+  }
+  if (used.some((v) => v.slot !== hi)) return no("PROVIDER_SLOT_MISMATCH", `slots ${[...new Set(used.map((v) => v.slot))].join(" / ")}`, hi);
+  for (const v of used) {
+    if (v.accounts.length !== used[0].accounts.length || v.accounts.some((a, k) => !sameAccount(a, used[0].accounts[k]))) return no("PROVIDER_DISAGREEMENT", `different bytes at slot ${hi}`);
+  }
+  return { ok: true, slot: hi, accounts: used[0].accounts, used: used.map((v) => v.i), providers: [...new Set(used.map((v) => v.id))], discarded };
+}
+
+const quorumAccountOf = (v) => (v && Array.isArray(v.data) && v.data[1] === "base64" ? { owner: String(v.owner ?? ""), data: Buffer.from(String(v.data[0]), "base64") } : null);
+const quorumCtxSlot = (res) => (Number.isSafeInteger(res?.context?.slot) && res.context.slot > 0 ? BigInt(res.context.slot) : quorumRefuse("RPC_MALFORMED", "context.slot"));
+
+/**
+ * One getMultipleAccounts answered by EVERY used provider of `providers` (`quorumProviderList`, re-checked at every read) at
+ * ONE context slot, byte for byte on every account. Every read is pinned with `minContextSlot` (first max(headFloor,
+ * minSlot), then the highest used slot) and judged by `validateQuorumAccountReplies` against THAT read's pin and the head
+ * bound. Providers at different slots are asked again at the highest one; at most `attempts` reads, then the last read's
+ * named refusal (`SolQuorumReadRefusal`). -> { slot, accounts: [{ owner, data: Buffer } | null], providers, used, discarded }
+ */
+export async function readQuorumAccountsAtOneSlot(providers, keys, { headFloor = null, minSlot = null, label = "quorum read", attempts = 4, retryMs = 150 } = {}) {
+  const floor = headFloor === null || headFloor === undefined ? null : BigInt(headFloor);
+  const least = minSlot === null || minSlot === undefined ? null : BigInt(minSlot);
+  let pin = floor !== null && (least === null || floor > least) ? floor : least;
+  let last = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0 && retryMs > 0) await new Promise((r) => setTimeout(r, retryMs));
+    const quorum = quorumProviderList(providers, label);
+    const params = [keys, { encoding: "base64", commitment: "confirmed", ...(pin ? { minContextSlot: Number(pin) } : {}) }];
+    const settled = await Promise.allSettled(quorum.map(async (p) => {
+      const res = await p.call("getMultipleAccounts", params);
+      if (!Array.isArray(res?.value) || res.value.length !== keys.length) quorumRefuse("RPC_MALFORMED", "getMultipleAccounts");
+      return { slot: quorumCtxSlot(res), accounts: res.value.map(quorumAccountOf) };
+    }));
+    const replies = settled.map((r, i) => ({ provider: quorum[i].provider, ...(r.status === "fulfilled" ? r.value : { err: r.reason }) }));
+    const v = validateQuorumAccountReplies(replies, { minContextSlot: pin, headFloor: floor });
+    if (v.ok) return v;
+    last = v;
+    if (v.retrySlot !== null) {
+      if (pin === null || v.retrySlot > pin) pin = v.retrySlot;
+      continue;
+    }
+    // the first read has no higher pin of ours to wait for; a re-read may still be waiting for a provider to catch up
+    if (attempt === 0 || !REREAD_CURABLE.has(v.code)) quorumRefuse(v.code, `${label}: ${v.detail}`);
+  }
+  return quorumRefuse(last.code, `${label}: no usable answer at one slot in ${attempts} reads (${last.detail})`);
+}
+
+/**
+ * An anchor account, then the anchor and the accounts it names (`dependentsOf(anchorAccount) -> keys`) at ONE slot >= the
+ * anchor read (the Kamino plan read: obligation, then obligation + market + Clock + reserves). -> the second read plus `keys`.
+ */
+export async function readAnchoredQuorumAccounts(providers, anchorKey, dependentsOf, { headFloor = null, label = "plan read", attempts, retryMs } = {}) {
+  const anchor = await readQuorumAccountsAtOneSlot(providers, [anchorKey], { headFloor, label: `${label} (anchor)`, attempts, retryMs });
+  const keys = [anchorKey, ...dependentsOf(anchor.accounts[0])];
+  const got = await readQuorumAccountsAtOneSlot(providers, keys, { headFloor, minSlot: anchor.slot, label, attempts, retryMs });
+  return { ...got, keys };
 }
 
 function parseLatestBlockhashPayload(res) {

@@ -361,7 +361,7 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   a mapping of the shared `classifyProviderOutcome` (failover causes are read, never hidden behind
   `RPC_ALL_ENDPOINTS_FAILED`); #842's 2xx exception is followed exactly (another id / `{}` / no result at 200 is a
   MALFORMED answer that refuses, non-JSON at 200 is absent). The quote and wiring batches use
-  `callMany({ strictAnswers: true })`: one provider's error answer refuses them (`QUOTE_STATE_MISMATCH`,
+  the shared `callMany` (strict: its only mode since #847 r3): one provider's error answer refuses them (`QUOTE_STATE_MISMATCH`,
   `WIRING_STATE_MISMATCH`).
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
@@ -415,7 +415,7 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
 - **Round 2 (same fixes as the Aave scan's round 2, shared code):** a chain with fewer than 2 distinct providers is
   refused alone (`RPC_PROVIDERS_INSUFFICIENT` every cycle, no I/O, no candidates); the other chains and the keeper keep
   running. The agreed pin must contain every Comet's index cursor: a pin below one is `INDEX_AHEAD_OF_HEAD`, a cursor
-  block with another hash (at the pin, or on both scan providers via the Aave scan's `cursorOnChain`, in the health
+  block with another hash (at the pin, or on both scan providers via the shared `anchorsOnPinnedChain`, in the health
   round) is `REORG_BELOW_CURSOR`; either publishes no candidates and starts the index at once, which rewinds through
   the reorg lookback (`rewindBelowCursor`; a deeper drop stays refused). Every RPC reply is stream-read under the Aave
   scan's 2 MiB cap (`aaveV3Rpc`): a larger log reply is `RPC_RESPONSE_TOO_LARGE`, its range is halved down to the
@@ -440,7 +440,7 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   R1 every state read is pinned by the agreed head's hash; the anchor-block read counts for a provider only when its
   pin confirmation succeeds after the reply. R2 the anchor read maps the shared `classifyProviderOutcome` (an error
   answer refuses: `CURSOR_ANSWER_MISMATCH`), >= 2 distinct provider identities everywhere, every pinned batch (health,
-  cross-check, index prune) `strictAnswers`. R7 per Comet every account is in exactly one bucket: healthy, or flagged =
+  cross-check, index prune) strict. R7 per Comet every account is in exactly one bucket: healthy, or flagged =
   live (a candidate) + dead (`NO_COLLATERAL`) + refused (closed list: `ROW_UNREADABLE`, `LIQUIDATABLE_WITHOUT_DEBT`,
   `PRICE_UNREADABLE`, `COLLATERAL_UNREADABLE`, `ACCOUNTING_MISMATCH`, `OVER_CANDIDATE_CAP`, a Comet-level code); any
   refused account or failed index run makes the chain `DEGRADED`, a Comet whose cursor is not within two index
@@ -458,6 +458,16 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   runner starts the scan only after the existing `live.execute` call has started; index files load in a worker (or one
   small turn), cached by file identity; rows go out in slices that yield. (5) One builder writes every status record:
   closed codes and numeric `context` only (`RPC_PROVIDERS_INSUFFICIENT { required: 2, distinct: 1 }`), no prose.
+- **Round 3 (#847, Codex REQUEST_CHANGES at e4c747b5):** rounds 1-2 assumed each call site opts into the answer rule
+  (a `strictAnswers` flag, its own anchor vote, its own wrapping of range errors), and every caller that forgot was
+  wrong. The option is gone: (1) the shared pinned reader (`openScanQuorum` `callMany` / `callManyAttested`) is strict
+  for EVERY caller (Aave v3 health, Morpho pre-liquidation, Euler EVC, the indexer's prune too): a confirmed provider's
+  JSON-RPC error answer at any HTTP status refuses the read (`SCAN_STATE_MISMATCH` or the caller's code). (2) ONE anchor
+  vote, `rpc_and_safety` `anchorsOnPinnedChain`, for Compound and Aave (Aave's lenient `cursorOnChain` is deleted): a
+  confirmed error answer is `CURSOR_ANSWER_MISMATCH`, an unconfirmed provider is absent. (3) ONE function,
+  `classifyLogReadOutcome`, decides each provider's log read from its endpoints' outcomes and its pin confirmation (the
+  pin first; `LOG_RANGE_REFUSED` is a typed closed-list no-answer that survives the failover wrapper): a range limit or
+  a no-answer never vetoes two confirmed, agreeing log lists; the range is halved only when the rest cannot agree.
 - **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list (PR 1).
 - **Execution plan (PR 2, `compound_v3_liquidation_exec.mjs`, no new env var):** per Comet with candidates, one sealed
   `ApexAtomicFlashExecutorV3.executeFlashSteps` call with `FLASH_MORPHO` (Morpho Blue, 0 fee): step 0
@@ -481,7 +491,7 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
     ceil(gas x 1.2) x pinned base fee, and the cascade bid rule. Executor: `KEEPER_EXECUTOR_V3_ADDRESS_<chainId>` (else
     `APEX_EXECUTOR_V3_ADDRESS_<chainId>`).
   - **Restack + pre-review hardening (`EXEC_PLAN_RULES` R1-R6 of the Aave plan, in the module):** every batch
-    `strictAnswers` (`WIRING_STATE_MISMATCH` / `QUOTE_STATE_MISMATCH`; a failed leg batch refuses its Comet); costs
+    strict, the shared reader's only mode since #847 r3 (`WIRING_STATE_MISMATCH` / `QUOTE_STATE_MISMATCH`; a failed leg batch refuses its Comet); costs
     round up, proceeds down, `minNetProfitWei` > 0; one status builder (`compoundExecStatusRecord`: closed codes,
     whitelisted numbers, `calldataKeccak` + `calldataBytes`, never calldata or provider text); flash = approval =
     baseAmount = what Comet pulls, measured; the plan id (`compoundV3PlanId`: chain, Comet, base token, asset, pin hash,
@@ -491,6 +501,27 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   OWN `live.execute` call after the existing one and the Aave one (`compoundV3Handoff` in keeper_status.json), never
   inside the existing call; the signer re-simulates, caps and journals it before send. The executor's owner must allowlist Morpho Blue as a flash provider and
   each Comet plus SwapRouter02 as targets; until then the simulation reverts `ProviderNotAllowed` / `TargetNotAllowed`.
+
+## OEV P2: SVR oracle-update opportunity evaluator (Lane B, read-only, library only)
+
+`oev_opportunity_eval.mjs` prices a Chainlink SVR update (a `decodeSvrHint` trigger plus the EXACT `forward()` calldata
+of the hinted tx, decoded strictly and bound to the trigger) against the Aave v3 Ethereum borrowers: already-on-chain
+refusal on both aggregator views, exact v3.8 HF before / after under an `eth_call` state override of the DualAggregator
+(checked against `getUserAccountData` on >= 2 providers), #832 sizing, #833 quote + simulation, one multi-borrower batch
+per debt asset (each step approves its own repayment; the pull is measured per item). Rules R1-R9 (`OEV_EVAL_RULES` in
+the module): hash-pinned reads confirmed after the reply, the shared reply classification with strict batches, ceil
+costs, one status builder holding closed codes and calldata digests only, every borrower in one bucket (an unreadable one
+makes the cycle DEGRADED). It returns ranked options (net before bid, gas, calldata keccak + bytes) for the bid optimizer
+(P3); no runner wiring, no env var, nothing signed or sent. Latency: `test/bench/oev_eval_latency_bench.mjs`.
+
+Round 2 (Codex review at 7433df49): one pure function, `svrReportAcceptance`, decides whether the pinned DualAggregator
+would accept the report as a new round (config digest, `f + 1` signatures, uint40 epoch-and-round strictly newer, every
+signature ecrecovered (`secp256k1_recover.mjs`, verification only) to an active `s_signers` entry with no index twice,
+observations > f, median in range); the override then writes every word `_report` writes, epoch-and-round included.
+Transmitter authorisation is not checked (the forwarder is not in the trigger). Each chunk of the overridden read carries
+its own attestation (`callManyAttested`); a provider's chunked batch is judged from all its chunk outcomes
+(`classifyChunkedBatch`). Threshold: minimum > 0; offered when net >= minimum (`oevOfferRefusal`, singles and batches,
+cost-cap refusals never offered). A pinned read that contradicts the cached catalog reloads it at that pin.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 

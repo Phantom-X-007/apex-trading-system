@@ -47,7 +47,7 @@
  *               count only when quorum.confirmPin(p) succeeds after they landed (simulateOnQuorum); the base fee is the
  *               pinned header's. Nothing from another block or an earlier cycle is reused.
  *   R2 ANSWERS  No classification of its own: simulateOnQuorum maps the shared classifyProviderOutcome (#842); every
- *               batch is callMany({ strictAnswers: true }): one provider's JSON-RPC error answer refuses it
+ *               batch is the shared callMany (strict: its only mode since #847 r3): one provider's JSON-RPC error answer refuses it
  *               (WIRING_STATE_MISMATCH / QUOTE_STATE_MISMATCH). A leg batch that fails for any reason refuses that
  *               Comet with its code: never a silent drop. >= 2 distinct providers (providerIdentity).
  *   R3 ROUNDING Exact BigInt. Costs round UP: gas units = ceil(estimate x 1.2) (planEconomics; the pre-hardening floor
@@ -373,9 +373,9 @@ export function createCompoundV3ExecPlanner({ executors = new Map(), settings, c
           { target: g.comet, fn: FN.quoteCollateral, args: [x.asset, QUOTE_PROBE_BASE] },
         ]),
       ];
-      // R2: strictAnswers on every batch — one provider's JSON-RPC error answer refuses it
-      const quoteOpts = { mismatchCode: "QUOTE_STATE_MISMATCH", strictAnswers: true };
-      const wiringOpts = { mismatchCode: "WIRING_STATE_MISMATCH", strictAnswers: true };
+      // R2: every batch strict (the shared reader's only mode, #847 r3) — one provider's JSON-RPC error answer refuses it
+      const quoteOpts = { mismatchCode: "QUOTE_STATE_MISMATCH" };
+      const wiringOpts = { mismatchCode: "WIRING_STATE_MISMATCH" };
       // STOREFRONT: one parallel round (shared wiring + every Comet's state)
       const [s, ...sf] = await Promise.allSettled([quorum.callMany(shared, wiringOpts), ...groups.map((g) => quorum.callMany(sfItems(g), quoteOpts))]);
       Object.assign(timing, { storefrontMs: clock() - t0, execRounds: 1 });
