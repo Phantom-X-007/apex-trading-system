@@ -83,6 +83,8 @@ export function genCase(r, id) {
 export const accruedSf = (b) => (BigInt(b.borrowedSf) * BigInt(b.reserveRateBsf)) / BigInt(b.oblRateBsf);
 export const depositKey = (i) => key(10 + i);
 export const borrowKey = (i) => key(20 + i);
+/** A borrow with `sameAs: j` lives in deposit j's reserve (same-reserve liquidation, round 4); otherwise its own reserve. */
+export const borrowReserveKey = (c, i) => (c.borrows[i].sameAs === undefined ? borrowKey(i) : depositKey(c.borrows[i].sameAs));
 
 /** The evaluator's decoded world for a case. */
 export function decodedWorld(c) {
@@ -95,16 +97,25 @@ export function decodedWorld(c) {
   c.deposits.forEach((d, i) => reserves.set(depositKey(i), { ...common, mint: key(40 + i), marketPriceSf: BigInt(d.priceSf), mintDecimals: BigInt(d.decimals),
     availableAmount: BigInt(d.available), borrowedAmountSf: BigInt(d.borrowedSf), feesSf: BigInt(d.feesSf), collateralSupply: BigInt(d.collSupply),
     liquidationThresholdPct: d.thrPct, protocolLiquidationFeePct: d.feePct, minLiquidationBonusBps: d.minBonus, maxLiquidationBonusBps: d.maxBonus }));
-  c.borrows.forEach((b, i) => reserves.set(borrowKey(i), { ...common, mint: key(60 + i), marketPriceSf: BigInt(b.priceSf), mintDecimals: BigInt(b.decimals),
-    borrowFactorPct: BigInt(b.bfPct), cumulativeBorrowRateBsf: BigInt(b.reserveRateBsf), availableAmount: 1_000_000n, collateralSupply: 1_000_000n,
-    minLiquidationBonusBps: b.minBonus, maxLiquidationBonusBps: b.maxBonus }));
+  c.borrows.forEach((b, i) => {
+    if (b.sameAs !== undefined) {
+      // one reserve: its liquidity state is the deposit's; price / decimals / bonus bounds must agree (sameReserveCase copies them)
+      const d = c.deposits[b.sameAs];
+      for (const k of ["priceSf", "decimals", "minBonus", "maxBonus"]) if (String(b[k]) !== String(d[k])) throw new Error(`sameAs ${k} mismatch`);
+      Object.assign(reserves.get(depositKey(b.sameAs)), { borrowFactorPct: BigInt(b.bfPct), cumulativeBorrowRateBsf: BigInt(b.reserveRateBsf) });
+      return;
+    }
+    reserves.set(borrowKey(i), { ...common, mint: key(60 + i), marketPriceSf: BigInt(b.priceSf), mintDecimals: BigInt(b.decimals),
+      borrowFactorPct: BigInt(b.bfPct), cumulativeBorrowRateBsf: BigInt(b.reserveRateBsf), availableAmount: 1_000_000n, collateralSupply: 1_000_000n,
+      minLiquidationBonusBps: b.minBonus, maxLiquidationBonusBps: b.maxBonus });
+  });
   const market = { emergencyMode: 0, closeFactorPct: c.closeFactorPct, insolvencyLtvPct: c.insolvencyPct, minFullLiquidationUsd: BigInt(c.minFullLiq),
     maxLiquidatableUsdAtOnce: BigInt(c.maxAtOnce), priceTriggeredLiquidationDisabled: 0, minValueSkipLtvChecksUsd: BigInt(c.skipLtv),
     minValueSkipBfChecksUsd: BigInt(c.skipBf), permissioningAuthority: ZERO,
     groups: new Map(c.inGroup ? [[1, { maxLiquidationBonusBps: c.groupMaxBonus, liquidationThresholdPct: c.groupThrPct, debtReserve: borrowKey(0) }]] : []) };
   const obligation = { lendingMarket: MAIN, elevationGroup: c.inGroup ? 1 : 0, referrer: ZERO,
     deposits: c.deposits.map((d, i) => ({ reserve: depositKey(i), depositedAmount: BigInt(d.deposited) })),
-    borrows: c.borrows.map((b, i) => ({ reserve: borrowKey(i), cumulativeBorrowRateBsf: BigInt(b.oblRateBsf), borrowedAmountSf: BigInt(b.borrowedSf) })) };
+    borrows: c.borrows.map((b, i) => ({ reserve: borrowReserveKey(c, i), cumulativeBorrowRateBsf: BigInt(b.oblRateBsf), borrowedAmountSf: BigInt(b.borrowedSf) })) };
   return { obligation, market, reserves };
 }
 
@@ -117,7 +128,30 @@ export function rustInput(c, withdrawIdx, repayIdx, liquidityAmount) {
     borrows: c.borrows.map((b) => ({ borrowedSf: accruedSf(b).toString(), priceSf: b.priceSf, decimals: String(b.decimals), bfPct: String(b.bfPct), minBonus: b.minBonus, maxBonus: b.maxBonus })),
     withdrawIdx, repayIdx, closeFactorPct: String(c.closeFactorPct), insolvencyPct: String(c.insolvencyPct), maxAtOnce: c.maxAtOnce, minFullLiq: c.minFullLiq,
     liquidityAmount: String(liquidityAmount),
+    ...(c.borrows[repayIdx].sameAs === withdrawIdx ? { sameReserve: true } : {}),
   };
+}
+
+/**
+ * Round 4: a genCase whose borrow 0 is moved into deposit 0's reserve (same-reserve liquidation). The borrow keeps its USD
+ * value in the deposit's units, price, decimals and bonus bounds; the reserve's total borrow is raised to cover it by moving
+ * whole units out of `available` (total supply unchanged) when the reserve has them.
+ */
+export function sameReserveCase(r, id) {
+  const c = genCase(r, id);
+  const d = c.deposits[0];
+  const b = c.borrows[0];
+  const pb = BigInt(b.priceSf), pd = BigInt(d.priceSf);
+  const borrowedSf = (BigInt(b.borrowedSf) * pb * 10n ** BigInt(d.decimals)) / (pd * 10n ** BigInt(b.decimals)) || 1n;
+  const need = (borrowedSf * BigInt(b.reserveRateBsf)) / BigInt(b.oblRateBsf);
+  let available = BigInt(d.available), resBorrowed = BigInt(d.borrowedSf);
+  if (resBorrowed < need) {
+    const k = (need - resBorrowed + ONE - 1n) / ONE;
+    if (k <= available) [available, resBorrowed] = [available - k, resBorrowed + k * ONE];
+  }
+  c.deposits[0] = { ...d, available: available.toString(), borrowedSf: resBorrowed.toString() };
+  c.borrows[0] = { ...b, borrowedSf: borrowedSf.toString(), priceSf: d.priceSf, decimals: d.decimals, minBonus: d.minBonus, maxBonus: d.maxBonus, sameAs: 0 };
+  return c;
 }
 
 /** Codex round-2 fixture (PR #844 @ a48ec472): $1, 0 dp, 1,129 shares on 2,258 available, 2,030 debt, 80 %, CF 10 %, 95 %, 100/1,500 bp, 10 % fee. */
@@ -127,3 +161,15 @@ export const CODEX_R2_CASE = Object.freeze({
   deposits: [{ deposited: "1129", available: "2258", borrowedSf: "0", feesSf: "0", collSupply: "1129", priceSf: ONE.toString(), decimals: 0, thrPct: 80, minBonus: 100, maxBonus: 1_500, feePct: 10 }],
   borrows: [{ borrowedSf: (2_030n * ONE).toString(), oblRateBsf: ONE.toString(), reserveRateBsf: ONE.toString(), priceSf: ONE.toString(), decimals: 0, bfPct: 100, minBonus: 100, maxBonus: 1_500 }],
 });
+
+/**
+ * Codex round-4 cases (PR #844 @ 030886b2): CODEX_R2_CASE with its borrow moved into its deposit reserve. Reserve total supply
+ * stays ~2,258 (2 units per share); only the available / borrowed split differs. klend repays 203 BEFORE it redeems.
+ *   A: 20 available + 2,238 borrowed -> pre-repay cap 10 shares (false WITHDRAW_RESERVE_ILLIQUID); post-repay 109 -> 218.
+ *   B: 225 available + (2033 x 2^60 - 1) borrowed -> pre-repay rate redeems 217; post-repay (repay 203 >= settle) 218.
+ */
+const codexR4 = (id, available, reserveBorrowedSf) => Object.freeze({ ...CODEX_R2_CASE, id,
+  deposits: [{ ...CODEX_R2_CASE.deposits[0], available: available.toString(), borrowedSf: reserveBorrowedSf.toString() }],
+  borrows: [{ ...CODEX_R2_CASE.borrows[0], sameAs: 0 }] });
+export const CODEX_R4_ILLIQUID_CASE = codexR4("codex_r4_same_reserve_illiquid", 20n, 2_238n * ONE);
+export const CODEX_R4_217_CASE = codexR4("codex_r4_same_reserve_217", 225n, 2_033n * ONE - 1n);

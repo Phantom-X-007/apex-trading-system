@@ -225,6 +225,18 @@ function klendTotalRedeemableCollateral(res) {
   const ceiled = liqToCollCeil(x, res.availableAmount);
   return collToLiq(x, ceiled) <= res.availableAmount ? ceiled : liqToColl(x, res.availableAmount);
 }
+/**
+ * ReserveLiquidity::repay (reserve.rs:1299-1320): total_available_amount += repay_amount (checked u64 add);
+ * borrowed_amount_sf -= min(settle_amount, borrowed_amount_sf). liquidate_obligation applies it to the REPAY reserve in
+ * repay_and_withdraw_from_obligation_post_liquidation (lending_operations.rs:2309-2317 -> 3575-3593) BEFORE it refreshes the
+ * withdraw reserve and reads total_redeemable_collateral_amount (:2323-2334), and before post_liquidate_redeem reads the
+ * exchange rate and redeems (:2626, 2643-2650). When both are the same reserve, the redemption sees the post-repay state.
+ */
+function klendReserveAfterRepay(res, repayAmount, settleSf) {
+  const availableAmount = res.availableAmount + repayAmount;
+  if (availableAmount > U64_MAX) refuse("FIXED_POINT_OVERFLOW", "total_available_amount + repay_amount");
+  return { ...res, availableAmount, borrowedAmountSf: res.borrowedAmountSf - fmin(settleSf, res.borrowedAmountSf) };
+}
 
 /**
  * The liquidator's outcome exactly as klend c3258aaa computes it for a settled debt of `debtLiquidationSf` (Fraction bits:
@@ -239,10 +251,14 @@ function klendTotalRedeemableCollateral(res) {
  * - redeemed shares = min(liquidator shares, min(W, total_redeemable_collateral_amount)) (lending_operations.rs:2330-2333, 2643);
  * - redeemed liquidity = collateral_to_liquidity(shares) (redeem_collateral, reserve.rs:565-585); kept shares count toward
  *   the on-chain minimum as their liquidity equivalent (lending_operations.rs:2680-2685).
+ * - `sameReserve` (repay reserve == withdraw reserve, which klend permits: the handler nets the vault check,
+ *   handler_liquidate_obligation_and_redeem_reserve_collateral.rs:236-251): the redeemable cap and the exchange rate are
+ *   read AFTER ReserveLiquidity::repay(repay_amount, settle) (klendReserveAfterRepay); TLV and seized shares are not (they
+ *   come from calculate_liquidation, before the repay).
  * Legacy inputs `bonusBps` / `debtLiquidationAmount` are converted with from_bps / from_num (exact for whole-bp bonuses).
  * Interest the in-tx refresh accrues after the cached slot is not modelled (it only raises the exchange rate).
  */
-export function klendLiquidationRedeemOutcome({ withdrawRes, depositedShares, depositValueSf, repayValueSf, borrowedSf, debtLiquidationSf, debtLiquidationAmount, bonusRateSf, bonusBps, fullLiquidation }) {
+export function klendLiquidationRedeemOutcome({ withdrawRes, depositedShares, depositValueSf, repayValueSf, borrowedSf, debtLiquidationSf, debtLiquidationAmount, bonusRateSf, bonusBps, fullLiquidation, sameReserve = false }) {
   const bonusRate = bonusRateSf ?? F.fromBps(bonusBps);
   const debtLiq = fmin(debtLiquidationSf ?? F.fromNum(debtLiquidationAmount), borrowedSf);
   const mult = bonusRate + ONE;
@@ -261,12 +277,14 @@ export function klendLiquidationRedeemOutcome({ withdrawRes, depositedShares, de
   const feeRaw = F.ceil(F.mul(F.sub(w, F.div(w, mult)), F.fromPercent(withdrawRes.protocolLiquidationFeePct)));
   const protocolFeeShares = fmin(feeRaw, withdrawShares);
   const liquidatorShares = withdrawShares - protocolFeeShares;
-  const redeemable = klendTotalRedeemableCollateral(withdrawRes);
+  const repayAmount = F.ceil(settleSf);
+  const postRes = sameReserve ? klendReserveAfterRepay(withdrawRes, repayAmount, settleSf) : withdrawRes;
+  const redeemable = klendTotalRedeemableCollateral(postRes);
   const redeemedShares = fmin(liquidatorShares, fmin(withdrawShares, redeemable));
-  const x = klendExchangeRate(withdrawRes);
+  const x = klendExchangeRate(postRes);
   const redeemedLiquidity = redeemedShares === 0n ? 0n : collToLiq(x, redeemedShares);
   const keptShares = liquidatorShares - redeemedShares;
-  return { tlvSf: tlv, settleSf, repayAmount: F.ceil(settleSf), withdrawShares, protocolFeeShares, liquidatorShares, redeemableShares: redeemable, redeemedShares,
+  return { tlvSf: tlv, settleSf, repayAmount, withdrawShares, protocolFeeShares, liquidatorShares, redeemableShares: redeemable, redeemedShares,
     redeemedLiquidity, keptShares, liquidityEquivalent: redeemedLiquidity + collToLiq(x, keptShares) };
 }
 
@@ -372,7 +390,7 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
   // `expectedWithdrawLiquidity` and klend enforces it on chain (LiquidationRewardTooSmall). Shares klend could not redeem stay
   // cTokens the flash execution cannot swap -> WITHDRAW_RESERVE_ILLIQUID (fail closed rather than size a swap off them).
   const out = klendLiquidationRedeemOutcome({ withdrawRes: cr, depositedShares: withdraw.depositedAmount, depositValueSf: withdraw.value, repayValueSf: repay.value,
-    borrowedSf: repay.borrowedSf, debtLiquidationSf, bonusRateSf: bonusRate, fullLiquidation });
+    borrowedSf: repay.borrowedSf, debtLiquidationSf, bonusRateSf: bonusRate, fullLiquidation, sameReserve: repay.reserve === withdraw.reserve });
   // klend reverts LiquidationTooSmall on a zero collateral withdrawal (lending_operations.rs:3588-3590).
   if (out.withdrawShares === 0n || out.liquidatorShares === 0n) refuse("LIQUIDATION_TOO_SMALL", `${out.withdrawShares} collateral shares`);
   if (out.keptShares > 0n || out.redeemedLiquidity === 0n) refuse("WITHDRAW_RESERVE_ILLIQUID", `${out.redeemedShares} of ${out.liquidatorShares} shares redeemable`);
