@@ -17,6 +17,13 @@
 #           APEX edge scanner       every 15 minutes (scripts\scan_edge_opportunities.py), public read-only REST/RPC, logged off
 #           APEX frontier refresh fast   every 30 minutes (scripts.refresh_live_master_app --fast-public-only), public read-only, logged off
 #           APEX frontier refresh daily  daily at 00:45:00 UTC (scripts.refresh_live_master_app), full read-only refresh, logged off
+#           APEX R1 rate map        hourly at HH:15:00, the R1 USD rate map recorder with OKX funding appended, public read-only, logged off
+#           APEX R2 paper book      hourly at HH:25:00 (apex.rates.r2_paper_book over the R1 history), local files only, logged off
+#           APEX liq map snapshot   hourly at HH:40:00 (scripts\hl_liq_map.py snapshot), public HL reads on the shared budget, logged off
+#           APEX O2 liq map adapter hourly at HH:45:00 (apex.liq_desk.o2_liq_map_adapter), local files only, logged off
+#           APEX O3 oracle lag      every 10 minutes (apex.liq_desk.o3_oracle_lag_recorder --once), public read-only, logged off
+#           APEX O1 liquidation shadow  every 5 minutes (apex.liq_desk.o1_liquidation_shadow_log --once), public read-only, logged off
+#             (the Wave 60-61 shadow recorders: docs\pending\W62_RECORDER_SCHEDULE.md; the O4 alert writer is a keepalive loop, shadow only)
 #           APEX outcomes, APEX outcome trades, APEX fullrate: only if already installed, switched to run logged off
 #           APEX time sync          hourly clock resync (as SYSTEM)
 #   power   no sleep and no hibernate while on mains power; wake timers allowed, so an hourly task can wake a sleeping PC
@@ -26,9 +33,14 @@
 # ("APEX Mainnet.bat"); see docs\RUNBOOK.md, "After a power cut". It also cannot change the BIOS: see the same section.
 # After deploy\pc_handover.ps1 (the server took over) it installs only the Control Center, the crypto paper book, the time sync and the
 # power and clock settings.
+#
+# Preview first:  powershell -ExecutionPolicy Bypass -File scripts\install_all_tasks.ps1 -DryRun -NoPause   (-WhatIf is the same switch)
+# It needs no administrator rights, prints every task with its command and triggers, and registers, changes, waits for and stops nothing
+# (no task, no power or clock setting). Its summary goes to logs\install_tasks_dryrun.txt; logs\install_tasks.txt stays the last real run's.
 param(
     [string]$User = "",           # the owner's account; empty: whoever is signed in at the console (an elevated window can be another administrator's)
-    [switch]$NoPause
+    [switch]$NoPause,
+    [Alias("WhatIf")][switch]$DryRun
 )
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
@@ -40,12 +52,18 @@ function Row($what, $result) { $rows.Add([pscustomobject]@{ What = $what; Result
 function Finish($code) {
     $logDir = Join-Path $root "logs"
     New-Item -ItemType Directory -Force $logDir | Out-Null
-    $text = @("APEX install tasks, $((Get-Date).ToUniversalTime().ToString('s'))Z, user $User") + ($rows | ForEach-Object { "{0,-26} {1}" -f $_.What, $_.Result })
-    Set-Content -Path (Join-Path $logDir "install_tasks.txt") -Value $text -Encoding utf8
+    $text = @("APEX install tasks$(if ($DryRun) { ' (DRY RUN)' }), $((Get-Date).ToUniversalTime().ToString('s'))Z, user $User") + ($rows | ForEach-Object { "{0,-26} {1}" -f $_.What, $_.Result })
+    $logName = if ($DryRun) { "install_tasks_dryrun.txt" } else { "install_tasks.txt" }
+    Set-Content -Path (Join-Path $logDir $logName) -Value $text -Encoding utf8
     Write-Host ""
     Write-Host "==================== SUMMARY ===================="
-    $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+    $rows | Format-Table -AutoSize | Out-String -Width 400 | Write-Host
     $bad = @($rows | Where-Object { $_.Result -like "FAILED*" }).Count
+    if ($DryRun) {
+        Write-Host "DRY RUN: nothing was registered, changed or stopped. Saved to logs\$logName."
+        if (-not $NoPause) { Write-Host ""; Read-Host "Press Enter to close" | Out-Null }
+        exit $(if ($bad) { 1 } else { 0 })
+    }
     if ($bad) {
         Write-Host "$bad item(s) FAILED. Send logs\install_tasks.txt to whoever looks after APEX." -ForegroundColor Red
         if ($code -eq 0) { $code = 1 }
@@ -58,7 +76,8 @@ function Finish($code) {
 }
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $admin) {
+if ($DryRun) { Row "mode" "DRY RUN: preview only, nothing is registered or changed" }
+elseif (-not $admin) {
     Row "administrator rights" "FAILED: not elevated. Double-click 'APEX Install Tasks.bat' instead; it asks for them."
     Finish 1
 }
@@ -76,7 +95,21 @@ catch { Row "python" "FAILED: $($_.Exception.Message)"; Finish 1 }
 $handedOver = Test-Path (Join-Path $root "state\HANDED_OVER.json")
 if ($handedOver) { Row "server handover" "state\HANDED_OVER.json found: the server runs the loops, so this PC gets no trading or recording tasks" }
 
+function Describe-Trigger($t) {
+    $s = [string]$t.CimClass.CimClassName -replace '^MSFT_Task', '' -replace 'Trigger$', ''
+    if ($t.StartBoundary) { $s += " from " + $t.StartBoundary }
+    if ($t.Delay) { $s += " delay " + $t.Delay }
+    if ($t.Repetition -and $t.Repetition.Interval) { $s += " every " + $t.Repetition.Interval }
+    $s
+}
+
 function Install-Task($name, $description, $action, $triggers, $settings, [switch]$System) {
+    if ($DryRun) {
+        $who = if ($System) { "SYSTEM" } else { "$User (S4U)" }
+        $when = (@($triggers) | ForEach-Object { Describe-Trigger $_ }) -join "; "
+        Row $name ("DRY RUN, would install as ${who}: " + $action.Execute + " " + $action.Arguments + " | " + $when + " | priority " + $settings.Priority + ", limit " + $settings.ExecutionTimeLimit)
+        return
+    }
     try {
         $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         $wasDisabled = $existing -and $existing.State -eq "Disabled"
@@ -108,9 +141,12 @@ function Startup($delayMinutes = 1) {
 $now = Get-Date
 if ($now.Minute -lt 8) {
     $until = $now.Date.AddHours($now.Hour).AddMinutes(8)
-    Write-Host ("  waiting until {0:HH:mm} so this hour's fund and paper passes start first ({1:N0} min)..." -f $until, ($until - $now).TotalMinutes)
-    Start-Sleep -Seconds ([math]::Ceiling(($until - $now).TotalSeconds))
-    $now = Get-Date
+    if ($DryRun) { Write-Host ("  dry run: a real install would wait until {0:HH:mm} first; start times below assume no wait" -f $until) }
+    else {
+        Write-Host ("  waiting until {0:HH:mm} so this hour's fund and paper passes start first ({1:N0} min)..." -f $until, ($until - $now).TotalMinutes)
+        Start-Sleep -Seconds ([math]::Ceiling(($until - $now).TotalSeconds))
+        $now = Get-Date
+    }
 }
 function Next-At($minute, $second) {
     $t = $now.Date.AddHours($now.Hour).AddMinutes($minute).AddSeconds($second)
@@ -145,6 +181,7 @@ if (-not $handedOver) {
     foreach ($name in "APEX outcomes", "APEX outcome trades", "APEX fullrate") {
         $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         if (-not $t) { Row $name "not installed (optional; keepalive runs the outcome feeds anyway)"; continue }
+        if ($DryRun) { Row $name "DRY RUN, would switch it to run logged off"; continue }
         try {
             Set-ScheduledTask -TaskName $name -Principal (New-ScheduledTaskPrincipal -UserId $User -LogonType S4U -RunLevel Limited) -ErrorAction Stop | Out-Null
             Row $name "kept, now runs logged off too"
@@ -203,6 +240,62 @@ $frontierDailySet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStart
 Install-Task "APEX frontier refresh daily" "Daily 00:45 UTC read-only full frontier refresh (scripts\refresh_live_master_app.py) into state\ (zero keys, zero orders)." `
     $frontierDaily @(New-ScheduledTaskTrigger -Daily -At $utcFrontierAt) $frontierDailySet
 
+# Wave 62 B17: the Wave 60-61 Lane A shadow recorders, each at the cadence its author asked for (docs\pending\W62_RECORDER_SCHEDULE.md).
+# All are PAPER_SHADOW_ONLY: public data only, zero keys, zero orders, network only where the module's own flag asks for it. Below-normal
+# priority (-Priority 8), IgnoreNew so a slow pass is never doubled, and no console log: each writes its own bounded status file. None is
+# handed an arming variable. The O4 alert writer is a loop, so scripts\keepalive.ps1 runs it, in SHADOW mode only.
+# R1: the hourly USD rate map recorder with OKX funding appended (apex.rates.r1_supplement_feeds, which has no CLI of its own). It appends
+# data\recorders\usd_rate_map.jsonl, the history R2 reads; the frontier refresh runs R1 as a dry run and keeps no history. Exit 1 = DEGRADED.
+$r1Rates = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -c `"import sys; from apex.rates.r1_supplement_feeds import record_usd_rate_map_with_supplements as r; sys.exit(0 if r(allow_network=True).get('valid') else 1)`"" -WorkingDirectory $root
+$r1RatesSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Install-Task "APEX R1 rate map" "Hourly at HH:15 the R1 USD rate map recorder with OKX funding (apex.rates.r1_supplement_feeds) into state\paper\usd_rate_map.json and data\recorders\usd_rate_map.jsonl. Public read-only, zero keys, zero orders." `
+    $r1Rates @(New-ScheduledTaskTrigger -Once -At (Next-At 15 0) -RepetitionInterval (New-TimeSpan -Hours 1)) $r1RatesSet
+
+# R2: the rate-arb paper book over the recorded R1 history, ten minutes after R1. Local files only, no network.
+$r2Book = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -m apex.rates.r2_paper_book --history data\recorders\usd_rate_map.jsonl --out state\paper\r2_paper_book.json" -WorkingDirectory $root
+$r2BookSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Install-Task "APEX R2 paper book" "Hourly at HH:25 the R2 rate-arb paper book over the R1 history (apex.rates.r2_paper_book) into state\paper\r2_paper_book.json. Paper only, local files, no network." `
+    $r2Book @(New-ScheduledTaskTrigger -Once -At (Next-At 25 0) -RepetitionInterval (New-TimeSpan -Hours 1)) $r2BookSet
+
+# The forward liquidation map: one snapshot an hour at minute 40 (the script's own --loop minute, away from the fund tick's :06), public
+# clearinghouseState reads through the shared apex.ratelimit budget at research priority. Addresses are never written.
+$liqMap = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 `"$root\scripts\hl_liq_map.py`" snapshot" -WorkingDirectory $root
+$liqMapSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
+Install-Task "APEX liq map snapshot" "Hourly at HH:40 the forward HL liquidation map snapshot (scripts\hl_liq_map.py snapshot) into state\liq_map. Public read-only on the shared rate budget, no addresses stored, zero keys, zero orders." `
+    $liqMap @(New-ScheduledTaskTrigger -Once -At (Next-At 40 0) -RepetitionInterval (New-TimeSpan -Hours 1)) $liqMapSet
+
+# O2: the liq-map snapshots into the O2 engine at HH:45, after the snapshot. Snapshots already in its log are skipped, so a late snapshot is
+# picked up the next hour. Local files only (state\liq_map, data\hl\tape), no network.
+$o2Adapter = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -m apex.liq_desk.o2_liq_map_adapter" -WorkingDirectory $root
+$o2AdapterSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Install-Task "APEX O2 liq map adapter" "Hourly at HH:45 the O2 liq-map adapter (apex.liq_desk.o2_liq_map_adapter) into data\recorders\o2_liq_map_engine.jsonl and state\paper\o2_liq_map_engine.json. Paper only, local files, no network." `
+    $o2Adapter @(New-ScheduledTaskTrigger -Once -At (Next-At 45 0) -RepetitionInterval (New-TimeSpan -Hours 1)) $o2AdapterSet
+
+# O3: one oracle-lag poll every 10 minutes (the audit asks for every 5-15), public reads (Chainlink on chain, Pyth Hermes, Coinbase/Kraken/Binance).
+$o3Lag = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -m apex.liq_desk.o3_oracle_lag_recorder --allow-network --once" -WorkingDirectory $root
+$o3LagSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+Install-Task "APEX O3 oracle lag" "Every 10 minutes one O3 oracle-lag poll (apex.liq_desk.o3_oracle_lag_recorder --allow-network --once) into data\recorders\o3_oracle_lag.jsonl and state\paper\o3_oracle_lag*.json. Public read-only, zero keys, zero orders." `
+    $o3Lag @(Every 10 $now.AddMinutes(3)) $o3LagSet
+
+# O1: one Aave V3 liquidation scan every 5 minutes, the author's --interval-s 300. The public node keeps state for about 25 minutes, so the
+# scan must run this often; the cursor in state\paper resumes where the last one stopped.
+$o1Shadow = New-ScheduledTaskAction -Execute $pyw `
+    -Argument "-B -X specialize=0 -m apex.liq_desk.o1_liquidation_shadow_log --allow-network --once" -WorkingDirectory $root
+$o1ShadowSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
+Install-Task "APEX O1 liquidation shadow" "Every 5 minutes one O1 realized-liquidation scan (apex.liq_desk.o1_liquidation_shadow_log --allow-network --once) into data\recorders\o1_liquidation_shadow.jsonl and state\paper\o1_liquidation_shadow_*.json. Public read-only RPC, zero keys, zero orders." `
+    $o1Shadow @(Every 5 $now.AddSeconds(210)) $o1ShadowSet
+
 # No "APEX master all-stacks" task: scripts\keepalive.ps1 already keeps scripts\run_master_all_stacks.py --loop running (every 15 minutes
 # inside the loop). A second, scheduled copy would run the same paper meta-executor twice and race on its state files.
 
@@ -219,6 +312,13 @@ Install-Task "APEX Control Center" "The APEX dashboard at http://127.0.0.1:8765,
 $ts = New-ScheduledTaskAction -Execute "w32tm.exe" -Argument "/resync /nowait"
 $tsSet = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
 Install-Task "APEX time sync" "Hourly Windows clock resync for APEX (w32tm /resync)." $ts @((Startup 3), (Every 60 $now.AddMinutes(5))) $tsSet -System
+
+if ($DryRun) {
+    Row "power" "DRY RUN, would set: never sleep or hibernate on mains power; wake timers allowed"
+    Row "clock" "DRY RUN, would set: Windows Time automatic, polls time.windows.com every hour"
+    Row "APEX Mainnet" "NOT scheduled, on purpose: after a restart it stays off until you start it (docs\RUNBOOK.md)"
+    Finish 0
+}
 
 # Power: a sleeping PC runs nothing (142 of 336 hours asleep, deploy\README.md). Mains power only: a laptop on battery may still sleep.
 $powerOk = $true
