@@ -18,8 +18,9 @@
  *             The cursor and market list are durable (morpho_blue_markets_<chainId>.json; corrupt: MARKETS_CORRUPT).
  *             A pin behind the saved cursor reads and writes nothing (MARKETS_PIN_BEHIND_CURSOR, DEGRADED); a list the
  *             loader would reject is never written (MARKETS_SELF_CHECK_FAILED). r3: the writer's check IS the loader
- *             (marketListFromBytes on the exact bytes to be renamed in); a list over MARKETS_FILE_MAX_BYTES is bounded
- *             (marketKeepOrder) and the chain stays DEGRADED with MARKETS_FILE_TOO_LARGE (see persistMarketList).
+ *             (marketListFromBytes on the exact bytes to be renamed in). r4: a list over MARKETS_FILE_MAX_BYTES is not
+ *             written at all (the last good file stays); the chain is DEGRADED with MARKETS_FILE_TOO_LARGE every cycle
+ *             and no market is dropped (see persistMarketList).
  *   3. index  runBorrowerIndexer (durable 2-provider Borrow-log index, one file per chain) over the selected markets:
  *             those whose previous pinned read showed totalBorrowAssets > 0, ranked by USD borrow (pinned oracle
  *             usdPx, see USD_STABLES), at most maxMarkets. Each market's startBlock is its CreateMarket block.
@@ -82,7 +83,7 @@ export function morphoBlueLiqEnabled(cfg) {
 }
 
 export function createMorphoBlueLiqState() {
-  return { cursor: null, chunkBlocks: 10_000n, markets: new Map(), totals: new Map(), decimals: new Map(), usdPx: new Map(), droppedMarkets: 0n, loaded: false };
+  return { cursor: null, chunkBlocks: 10_000n, markets: new Map(), totals: new Map(), decimals: new Map(), usdPx: new Map(), marketsFileTooLarge: null, loaded: false };
 }
 
 /**
@@ -132,8 +133,9 @@ export function toWeiOf(st, chainId, tok, nativePriceUsdWad = null) {
 export const MARKETS_SCHEMA = "apex.morpho_blue_markets.v1";
 /**
  * r3: the ONE size limit, read by the loader and the writer through marketListFromBytes. ~350 bytes per market, so
- * ~47,900 markets fit. Morpho's API listed 1,930 markets on Ethereum and 4,509 on Base (2026-12-10). That leaves
- * about 10x headroom on Base, so the limit stays at 16 MiB and the bound in persistMarketList is only a safety net.
+ * ~47,900 markets fit. Morpho's API listed 1,930 markets on Ethereum and 4,509 on Base (2026-12-10), about 10x
+ * headroom on Base. r4: over the limit nothing is written (MARKETS_FILE_TOO_LARGE); the owner raises the limit.
+ * Callers may pass a lower maxBytes (tests); the default is this constant.
  */
 export const MARKETS_FILE_MAX_BYTES = 16 * 1024 * 1024;
 export const marketsFileFor = (cfg) => path.join(path.dirname(cfg.index.path), `morpho_blue_markets_${cfg.chainId}.json`);
@@ -143,8 +145,7 @@ export function serializeMarketList(st, { chainId, morpho }) {
     const { createdBlock, params: p } = st.markets.get(id);
     markets[id] = { createdBlock: String(createdBlock), loanToken: p.loanToken, collateralToken: p.collateralToken, oracle: p.oracle, irm: p.irm, lltv: String(p.lltv) };
   }
-  const droppedMarkets = String(st.droppedMarkets ?? 0n);
-  return `${JSON.stringify({ schema: MARKETS_SCHEMA, chainId, morpho, cursor: st.cursor === null ? null : String(st.cursor), droppedMarkets, markets })}\n`;
+  return `${JSON.stringify({ schema: MARKETS_SCHEMA, chainId, morpho, cursor: st.cursor === null ? null : String(st.cursor), markets })}\n`;
 }
 export function parseMarketList(text, { chainId, morpho, deployBlock }) {
   const bad = (m) => new SafetyError("MARKETS_CORRUPT", m);
@@ -162,7 +163,6 @@ export function parseMarketList(text, { chainId, morpho, deployBlock }) {
   if (j.chainId !== chainId || j.morpho !== morpho) throw bad("file is for another chain or Morpho address");
   const cursor = j.cursor === null ? null : dec(j.cursor, "cursor");
   if (cursor !== null && cursor < deployBlock) throw bad("cursor is before the deploy block");
-  const droppedMarkets = dec(j.droppedMarkets, "droppedMarkets");
   if (!j.markets || typeof j.markets !== "object" || Array.isArray(j.markets)) throw bad("markets must be an object");
   const markets = new Map();
   for (const [id, m] of Object.entries(j.markets)) {
@@ -174,11 +174,12 @@ export function parseMarketList(text, { chainId, morpho, deployBlock }) {
     if (marketIdOf([p.loanToken, p.collateralToken, p.oracle, p.irm, p.lltv]) !== id) throw bad("market id does not hash its params");
     markets.set(id, { createdBlock, params: p });
   }
-  return { cursor, markets, droppedMarkets };
+  return { cursor, markets };
 }
 /** r3: THE definition of a loadable market-list file, used by the loader and the writer: size cap, UTF-8, parse. */
 export function marketListFromBytes(bytes, opts) {
-  if (!Buffer.isBuffer(bytes) || bytes.length > MARKETS_FILE_MAX_BYTES) throw new SafetyError("MARKETS_CORRUPT", `over the ${MARKETS_FILE_MAX_BYTES}-byte size cap`);
+  const maxBytes = opts.maxBytes ?? MARKETS_FILE_MAX_BYTES;
+  if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes) throw new SafetyError("MARKETS_CORRUPT", `over the ${maxBytes}-byte size cap`);
   return parseMarketList(bytes.toString("utf8"), opts);
 }
 /** Missing file: null (first run). Symlink, non-file, oversize, unreadable or invalid: SafetyError (file untouched). */
@@ -187,7 +188,7 @@ export function loadMarketList(file, opts) {
   try {
     const st = fs.lstatSync(file);
     // the size pre-check only avoids reading a huge file; marketListFromBytes applies the same cap to what was read
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MARKETS_FILE_MAX_BYTES) throw new SafetyError("MARKETS_CORRUPT", "not a regular file under the size cap");
+    if (st.isSymbolicLink() || !st.isFile() || st.size > (opts.maxBytes ?? MARKETS_FILE_MAX_BYTES)) throw new SafetyError("MARKETS_CORRUPT", "not a regular file under the size cap");
     bytes = fs.readFileSync(file);
   } catch (e) {
     if (e?.code === "ENOENT") return null;
@@ -197,62 +198,28 @@ export function loadMarketList(file, opts) {
   return marketListFromBytes(bytes, opts);
 }
 /**
- * r3: which markets a list over the size cap keeps, best first. First the markets the last pinned read showed borrowing,
- * in scan order (selectMarkets: USD borrow, then unpriced, id on ties). Then every other market, newest createdBlock
- * first, id ascending on ties. A market that has not borrowed for longest is dropped first.
- */
-export function marketKeepOrder(st) {
-  const borrowing = selectMarkets(st, Infinity);
-  const first = new Set(borrowing);
-  const rest = [...st.markets.keys()].filter((id) => !first.has(id));
-  rest.sort((a, b) => cmpDesc(st.markets.get(a).createdBlock, st.markets.get(b).createdBlock) || cmpAsc(a, b));
-  return [...borrowing, ...rest];
-}
-/**
  * r2 + r3 (Codex at 306fdf88): the write-time check IS the loader: marketListFromBytes (same size cap, UTF-8 decode,
  * parse, per-market id hash, cursor/createdBlock rules) runs on the exact bytes handed to the atomic temp-write +
  * rename. The bytes must re-serialize to themselves with the same cursor. Anything else is MARKETS_SELF_CHECK_FAILED,
- * nothing is written and the existing file is left byte for byte. A list over MARKETS_FILE_MAX_BYTES is bounded:
- * the longest marketKeepOrder prefix that fits is written. Dropped markets leave the in-memory state too, and the
- * file's droppedMarkets counter grows. The cursor has passed them, so they are not rediscovered. Any
- * droppedMarkets > 0 keeps discovery at MARKETS_FILE_TOO_LARGE (chain DEGRADED), including after a restart.
- * The counter counts drop events, so a market re-read inside the reorg lookback and dropped again counts twice.
- * Returns { bytes, markets, dropped }.
+ * nothing is written and the existing file is left byte for byte.
+ * r4 (Codex at f86fc61d): a list over maxBytes is MARKETS_FILE_TOO_LARGE: nothing is written, the last good file
+ * (its cursor and markets agree) stays byte for byte, and st is not touched, so no market leaves the scan. A restart
+ * reloads that file and re-reads CreateMarket logs from its cursor, so nothing is lost, only read again.
+ * Returns { bytes }.
  */
-export function persistMarketList(file, st, { chainId, morpho, deployBlock }) {
-  const ids = { chainId, morpho };
-  let next = st;
-  let text = serializeMarketList(st, ids);
-  if (Buffer.byteLength(text, "utf8") > MARKETS_FILE_MAX_BYTES) {
-    const order = marketKeepOrder(st);
-    const worst = { cursor: st.cursor, markets: new Map(), droppedMarkets: (st.droppedMarkets ?? 0n) + BigInt(order.length) };
-    let used = Buffer.byteLength(serializeMarketList(worst, ids), "utf8") - 1; // the header with the widest counter
-    const empty = Buffer.byteLength(serializeMarketList({ cursor: st.cursor, markets: new Map() }, ids), "utf8");
-    let n = 0;
-    for (; n < order.length; n++) {
-      const one = serializeMarketList({ cursor: st.cursor, markets: new Map([[order[n], st.markets.get(order[n])]]) }, ids);
-      const add = Buffer.byteLength(one, "utf8") - empty + 1; // this entry plus its comma
-      if (used + add > MARKETS_FILE_MAX_BYTES) break;
-      used += add;
-    }
-    next = { cursor: st.cursor, markets: new Map(order.slice(0, n).map((id) => [id, st.markets.get(id)])), droppedMarkets: (st.droppedMarkets ?? 0n) + BigInt(order.length - n) };
-    text = serializeMarketList(next, ids);
-  }
+export function persistMarketList(file, st, { chainId, morpho, deployBlock, maxBytes = MARKETS_FILE_MAX_BYTES }) {
+  const text = serializeMarketList(st, { chainId, morpho });
   const bytes = Buffer.from(text, "utf8");
+  if (bytes.length > maxBytes) throw Object.assign(new SafetyError("MARKETS_FILE_TOO_LARGE", `${st.markets.size} markets serialize to ${bytes.length} bytes, over the ${maxBytes}-byte limit`), { bytes: bytes.length, maxBytes });
   let back;
   try {
-    back = marketListFromBytes(bytes, { chainId, morpho, deployBlock });
+    back = marketListFromBytes(bytes, { chainId, morpho, deployBlock, maxBytes });
   } catch (e) {
     throw new SafetyError("MARKETS_SELF_CHECK_FAILED", `loader would reject it: ${errText(e, 120)}`);
   }
-  if (back.cursor !== next.cursor || serializeMarketList(back, ids) !== text) throw new SafetyError("MARKETS_SELF_CHECK_FAILED", "the loaded list does not re-serialize to the written bytes");
+  if (back.cursor !== st.cursor || serializeMarketList(back, { chainId, morpho }) !== text) throw new SafetyError("MARKETS_SELF_CHECK_FAILED", "the loaded list does not re-serialize to the written bytes");
   writeFileAtomic0600(file, bytes);
-  const dropped = st.markets.size - next.markets.size;
-  if (next !== st) {
-    for (const id of [...st.markets.keys()]) if (!next.markets.has(id)) (st.markets.delete(id), st.totals.delete(id));
-    st.droppedMarkets = next.droppedMarkets;
-  }
-  return { bytes: bytes.length, markets: st.markets.size, dropped };
+  return { bytes: bytes.length };
 }
 
 /** One CreateMarket log -> { marketId, blockNumber, params } (null if removed). Its id must hash its own params. */
@@ -390,7 +357,7 @@ function indexRow(r, head) {
  * One chain's cycle. Never throws: a chain-level failure is status ERROR with its code; per-market trouble is in
  * markets[id].status. `rpc` must be a makeFailoverRpc client over >= 2 distinct providers (rpc.providers).
  */
-export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, morphoState = null, maxMarkets = 32, maxDiscoveryChunks = 16, maxPositions = 4000, maxCandidates = 50 }) {
+export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, morphoState = null, maxMarkets = 32, maxDiscoveryChunks = 16, maxPositions = 4000, maxCandidates = 50, marketsFileMaxBytes = MARKETS_FILE_MAX_BYTES }) {
   const out = { scanner: SCANNER, status: "OK", error: null, evaluated: 0, candidates: [], summary: {} };
   const chainCfg = MORPHO_BLUE_LIQ_CHAINS[cfg?.chainId];
   if (!morphoBlueLiqEnabled(cfg) || !rpc) return { ...out, status: "DISABLED" };
@@ -404,7 +371,7 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
   try {
     const mfile = marketsFileFor(cfg);
     if (!st.loaded) {
-      Object.assign(st, loadMarketList(mfile, { chainId: cfg.chainId, morpho, deployBlock: chainCfg.deployBlock }) ?? {}, { loaded: true });
+      Object.assign(st, loadMarketList(mfile, { chainId: cfg.chainId, morpho, deployBlock: chainCfg.deployBlock, maxBytes: marketsFileMaxBytes }) ?? {}, { loaded: true });
     }
     const ro = readOnlyRpc(rpc);
     const q = await openScanQuorum(rpc, { chainId: cfg.chainId, nowMs, maxHeadLagS: cfg.maxHeadLagS });
@@ -424,18 +391,20 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     }).catch((e) => ({ error: `${e?.code ?? "INDEX_FAILED"}: ${errText(e, 120)}` }));
     const [discovery, idx] = await Promise.all([discoverMarkets(st, ro, q, { morpho, deployBlock: chainCfg.deployBlock, lookback, maxChunks: maxDiscoveryChunks }), indexRun]);
     lap("discoverAndIndex", t1);
-    if (discovery.chunks > 0) {
+    // r4: a refused over-limit write is retried every cycle (until the limit is raised), not only after a new chunk
+    if (discovery.chunks > 0 || st.marketsFileTooLarge) {
       try {
-        const w = persistMarketList(mfile, st, { chainId: cfg.chainId, morpho, deployBlock: chainCfg.deployBlock });
-        Object.assign(discovery, { markets: w.markets, droppedThisCycle: w.dropped });
+        persistMarketList(mfile, st, { chainId: cfg.chainId, morpho, deployBlock: chainCfg.deployBlock, maxBytes: marketsFileMaxBytes });
+        st.marketsFileTooLarge = null;
       } catch (e) {
-        Object.assign(discovery, { status: e?.code === "MARKETS_SELF_CHECK_FAILED" ? e.code : "PERSIST_FAILED", error: errText(e, 120) });
+        if (e?.code === "MARKETS_FILE_TOO_LARGE") st.marketsFileTooLarge = { bytes: e.bytes, maxBytes: e.maxBytes };
+        else Object.assign(discovery, { status: e?.code === "MARKETS_SELF_CHECK_FAILED" ? e.code : "PERSIST_FAILED", error: errText(e, 120) });
       }
     }
-    // r3: a bounded list is not exhaustive. The chain stays DEGRADED until the owner raises MARKETS_FILE_MAX_BYTES and rebuilds the file.
-    if ((st.droppedMarkets ?? 0n) > 0n) {
-      Object.assign(discovery, { droppedMarkets: st.droppedMarkets, complete: false });
-      if (discovery.status === "OK" || discovery.status === "BACKFILL_IN_PROGRESS") Object.assign(discovery, { status: "MARKETS_FILE_TOO_LARGE", error: `${st.droppedMarkets} market(s) dropped to fit ${MARKETS_FILE_MAX_BYTES} bytes` });
+    // r4: the file is stale (the last good one), so the chain is DEGRADED every cycle; the in-memory list and the scan are whole
+    if (st.marketsFileTooLarge) {
+      discovery.marketsFileTooLarge = st.marketsFileTooLarge;
+      if (discovery.status === "OK" || discovery.status === "BACKFILL_IN_PROGRESS") Object.assign(discovery, { status: "MARKETS_FILE_TOO_LARGE", error: `market list is ${st.marketsFileTooLarge.bytes} bytes, over the ${st.marketsFileTooLarge.maxBytes}-byte limit; not written` });
     }
     s.discovery = discovery;
     s.index = idx?.error ? { status: "ERROR", error: idx.error } : idx ? Object.fromEntries(Object.entries(idx.markets).map(([id, r]) => [id, indexRow(r, q.head.number)])) : null;
