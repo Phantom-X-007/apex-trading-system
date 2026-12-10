@@ -627,6 +627,20 @@ CODES: dict[str, dict[str, str]] = {
                            _FLAKY, _RETRY),
     "COMPOUND_V3_SCAN_ERROR": _c("The Compound scan hit an unexpected error — nothing reported", "error", "scanner",
                                  "An internal error in the scanner", "Report it: this is a bot bug"),
+    "SCAN_ERROR": _c("The scan hit an unexpected error — nothing reported", "error", "scanner",
+                     "An internal error in the scanner", "Report it: this is a bot bug"),
+    "ACCOUNTING_UNREADABLE": _c("An account's balances could not be read for the bot's own check — account refused",
+                                "warn", "provider", _FLAKY, _RETRY),
+    "COLLATERAL_UNREADABLE": _c("An account's collateral could not be read — account refused", "warn", "provider",
+                                _FLAKY, _RETRY),
+    "LIQUIDATABLE_WITHOUT_DEBT": _c("The protocol flags an account with no debt as liquidatable — account refused",
+                                    "warn", "safety", _GUARD, "If it persists for one account, report it"),
+    "NO_COLLATERAL": _c("The account has no collateral left to buy — nothing to do", "info", "market", _MARKET, _NONE),
+    "OVER_CANDIDATE_CAP": _c("More liquidatable accounts than one scan reports — the rest were left out", "warn",
+                             "coverage", "The market has more candidates than the per-scan limit",
+                             "Raise the per-scan candidate limit"),
+    "IN_COMET_PLAN": _c("This account is covered by the market's plan", "info", "market", _MARKET, _NONE),
+    "NOT_IN_PLAN": _c("This account was left out of the market's plan", "info", "market", _MARKET, _NONE),
 }
 
 
