@@ -378,8 +378,17 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
  * unreferenced entry that is exactly the dSOL mint string is served, because the plan gate refuses it the moment an
  * instruction references it. `strictDsol: true` (the 3-hop path) refuses any Drift / dSOL entry, referenced or not.
  */
-// W69: `quorumRead(keys) -> { accounts: [{ owner, data: Buffer } | null] }` (the Kamino feed's `readAccounts`) reads every
-// table on >= 2 providers byte-equal (else PROVIDER_DISAGREEMENT / RPC_QUORUM_UNMET) instead of the single `rpc`.
+// W69: `quorumRead(keys) -> { accounts: [{ owner, data: Buffer } | null], providers }` (the Kamino feed's `readAccounts`) reads
+// every table on >= 2 providers byte-equal (else PROVIDER_DISAGREEMENT / RPC_QUORUM_UNMET) instead of the single `rpc`.
+/**
+ * #850 round 2: a quorum read's result must NAME the >= 2 distinct providers whose byte-equal answers it returns (the Kamino
+ * feed's validator reports them). A reader that names none, one, or one twice is RPC_QUORUM_UNMET: never a single reply trusted.
+ */
+export function assertQuorumAttested(providers, label) {
+  const names = Array.isArray(providers) ? providers.filter((p) => typeof p === "string" && p.length > 0) : [];
+  const distinct = new Set(names).size;
+  if (distinct < 2) throw new LiveExecutionRefusal("RPC_QUORUM_UNMET", `${label}: PROVIDERS_INSUFFICIENT (${distinct} distinct provider(s) attested, 2 required)`);
+}
 export async function fetchLookupTables(rpc, keys, { strictDsol = false, quorumRead = null } = {}) {
   const unique = [...new Set(keys)];
   if (!unique.length) return [];
@@ -391,7 +400,9 @@ export async function fetchLookupTables(rpc, keys, { strictDsol = false, quorumR
   let values;
   if (quorumRead) {
     try {
-      values = (await quorumRead(unique))?.accounts;
+      const res = await quorumRead(unique);
+      assertQuorumAttested(res?.providers, "lookup table read");
+      values = res.accounts;
     } catch (err) {
       throw new LiveExecutionRefusal(err?.code ?? "ALT_FETCH_FAILED", errText(err, 120));
     }
@@ -2765,6 +2776,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         } catch (err) {
           refuseLiq(err?.code ?? "KLEND_LIQ_READ_FAILED", errText(err, 120));
         }
+        assertQuorumAttested(st?.providers, "klend plan read");
         // #845 round 2: every account behind the plan was read at ONE slot (byte-equal on every provider at that slot), and
         // that slot is no more than maxSlotLag behind the cycle head (a build later than the head reads newer slots: allowed).
         if (st?.obligationSlot === undefined || st.obligationSlot !== st.slot) refuseLiq("PLAN_READ_SLOTS_DIFFER", `obligation ${st?.obligationSlot} vs reserves ${st?.slot}`);

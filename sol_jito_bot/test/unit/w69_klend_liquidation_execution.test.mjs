@@ -17,7 +17,7 @@ import * as S from "../../sol_live_tx_signer.mjs";
 import * as X from "../../sol_live_executor.mjs";
 import { simulateKlendLiquidationLeg } from "../../klend_liquidation_shadow.mjs";
 import { encodeVerifiedKlendLiquidation } from "../../klend_liquidation_encoder.mjs";
-import { loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
+import { createRunnerKlendLiquidationFeed, loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
 import { base58Encode, decodeClock } from "../../live_pool_snapshot_writer.mjs";
 import { FAKE_JUPITER_BASE, createFakeSolanaNetwork, pubkeyFor } from "../helpers/fake_solana_network.mjs";
 
@@ -31,7 +31,9 @@ const SIM_V0 = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_liq
 // #844 round 3 (klend U68F60 sizing) moved only amounts: flash borrow / repay +1 (ceil of klend's max), min_received 980,132 -> 980,171
 // and the swap legs that follow it; every account and length is unchanged (was 24273f2c...).
 const GOLDEN_V0 = { bytes: 989, sha256: "004e55044570c8ab55eb94d75479b725757d753079b1048cfd72e4b8fb967caa", static: 16, lookups: [[7, 6], [1, 1]] };
-const lutReader = async (keys) => ({ accounts: keys.map((k) => (k === LUT.address ? { owner: LUT.owner, data: Buffer.from(LUT.data, "base64") } : null)) });
+// #850 round 2: a quorum read names the >= 2 distinct providers it rests on (the executor refuses a result that does not).
+const QUORUM = Object.freeze(["p0.invalid", "p1.invalid"]);
+const lutReader = async (keys) => ({ accounts: keys.map((k) => (k === LUT.address ? { owner: LUT.owner, data: Buffer.from(LUT.data, "base64") } : null)), providers: QUORUM });
 const MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
 const COLL = "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E";
@@ -73,7 +75,7 @@ function state({ scale = [130n, 100n], clockShift = 0n, debtMint = S.WSOL_MINT }
   const reserves = new Map([COLL, DEBT].map((k) => [k, K.decodeKlendReserve(raw.get(k))]));
   reserves.set(DEBT, { ...reserves.get(DEBT), mint: debtMint, tokenProgram: S.SPL_TOKEN_PROGRAM_ID });
   const clock = decodeClock(raw.get(CLOCK));
-  return { slot: SLOT, obligationSlot: SLOT, obligation: K.decodeKlendObligation(obligationBytes(...scale)), market: K.decodeKlendLendingMarket(raw.get(MARKET)), clock: { ...clock, unixTimestamp: clock.unixTimestamp + clockShift }, reserves };
+  return { slot: SLOT, obligationSlot: SLOT, obligation: K.decodeKlendObligation(obligationBytes(...scale)), market: K.decodeKlendLendingMarket(raw.get(MARKET)), clock: { ...clock, unixTimestamp: clock.unixTimestamp + clockShift }, reserves, providers: QUORUM };
 }
 const row = (st = state()) => K.evaluateKlendObligation({ address: OBL, ...st, clockUnixTs: st.clock.unixTimestamp, obligationSlot: SLOT, reserveSlot: SLOT });
 const candidate = (r = row(), extra = {}) => ({
@@ -606,7 +608,9 @@ test("R3 validator: a reply is used only at >= minContextSlot and >= the head bo
     const usable = replies.filter((r) => r.slot !== undefined && (floor === null || r.slot >= floor) && (min === null || r.slot >= min));
     const oneSlot = usable.length > 0 && usable.every((r) => r.slot === usable[0].slot);
     const sameBytes = usable.every((r) => r.accounts[0].data.equals(usable[0].accounts[0].data));
-    const expectOk = usable.length >= quorum && oneSlot && sameBytes;
+    // #850 round 2: a caller asking for quorum 1 still gets 2 (no path trusts a single reply)
+    const need = Math.max(2, quorum);
+    const expectOk = usable.length >= need && oneSlot && sameBytes;
     assert.equal(v.ok, expectOk, JSON.stringify({ t, floor: String(floor), min: String(min), quorum, v: v.code, slots: replies.map((r) => String(r.slot ?? r.err.code)) }));
     if (v.ok) {
       for (const i of v.used) {
@@ -614,7 +618,7 @@ test("R3 validator: a reply is used only at >= minContextSlot and >= the head bo
         assert.ok(r.slot === v.slot && (floor === null || r.slot >= floor) && (min === null || r.slot >= min));
         assert.ok(r.accounts[0].data.equals(v.accounts[0].data));
       }
-      assert.ok(v.used.length >= quorum);
+      assert.ok(v.used.length >= need && v.providers.length >= need);
       assert.ok(v.discarded.every((d) => !v.used.includes(d.i)));
     } else {
       assert.match(v.code, /^(STALE_SLOT|REPLY_BELOW_MIN_SLOT|PROVIDER_SLOT_MISMATCH|PROVIDER_DISAGREEMENT|RPC_QUORUM_UNMET|RPC_MALFORMED)$/);
@@ -711,4 +715,94 @@ test("R3 restack (#850): lookup-table reads pass the same reply validator: one s
   const built = await build(resolve({ cfg: { klendLookupTableReader: (keys, o) => (seen.push(o), feed.readAccounts(keys, o)) } }));
   assert.equal(built.addressLookupTables[0].key, T);
   assert.deepEqual(seen, [{ headSlot: SLOT, maxSlotLag: 10n, minSlot: SLOT }]);
+});
+
+// ------------------------------------------------------------------------------------------ #850 round 2 (Codex at 7aaa5d52)
+
+/** One `getMultipleAccounts` provider serving the plan accounts (`slotProvider`) and Kamino's table; `log` records each read's keys. */
+function fullProvider(name, log = []) {
+  const plan = slotProvider(name);
+  const table = kaminoAlt();
+  return {
+    provider: name,
+    async call(method, params) {
+      log.push(params[0]);
+      if (!params[0].every((k) => k === X.KAMINO_MAIN_MARKET_LOOKUP_TABLE)) return plan.call(method, params);
+      return { context: { slot: Number(SLOT) }, value: params[0].map(() => ({ owner: table.owner, data: [table.data.toString("base64"), "base64"] })) };
+    },
+  };
+}
+/** Client shapes a caller can hand the feed; only the last is a quorum. `call` is the failover a plan read must never use. */
+const CLIENT_SHAPES = Object.freeze({
+  "no provider list": () => undefined,
+  "empty provider list": () => [],
+  "one provider": (log) => [fullProvider("p0.invalid", log)],
+  "the same provider twice": (log) => [fullProvider("p0.invalid", log), fullProvider("p0.invalid", log)],
+  "the same provider twice (case / space)": (log) => [fullProvider("p0.invalid", log), fullProvider(" P0.INVALID", log)],
+  "two distinct providers": (log) => [fullProvider("p0.invalid", log), fullProvider("p1.invalid", log)],
+});
+/** A client whose provider list is `good` for the first `goodReads` reads, then `shape` (the plan read is the 2nd read of readObligation). */
+function shapedClient(shape, { goodReads = 0, log = [] } = {}) {
+  let n = 0;
+  const good = [fullProvider("g0.invalid", log), fullProvider("g1.invalid", log)];
+  const bad = shape(log);
+  const single = fullProvider("single.invalid", log);
+  return { call: (method, params) => single.call(method, params), get providers() { return n++ < goodReads ? good : bad; } };
+}
+const feedFor = (rpc) => K.createKlendLiquidationFeed({ rpc, sameSlotRetryMs: 0 });
+/** The fixture's $1 debt reserve relabelled as the WSOL flash reserve AFTER the quorum read (as `state()` does). */
+const asWsolDebt = (st) => {
+  st.reserves.set(DEBT, { ...st.reserves.get(DEBT), mint: S.WSOL_MINT, tokenProgram: S.SPL_TOKEN_PROGRAM_ID });
+  return st;
+};
+const goodFeed = () => feedFor(shapedClient(CLIENT_SHAPES["two distinct providers"]));
+
+test("#850 R2 (Codex fixture): an injected client with no provider list never builds a transaction from one lookup table read (fails on 7aaa5d52)", async () => {
+  const log = [];
+  const single = fullProvider("single.invalid", log);
+  const feed = createRunnerKlendLiquidationFeed({ env: { SOL_JITO_KLEND_LIQ_SCAN: "1" }, rpc: { call: (m, p) => single.call(m, p) } });
+  const got = await buildCode({ cfg: { klendLookupTableReader: (keys, o) => feed.readAccounts(keys, o) } });
+  assert.equal(got, "RPC_QUORUM_UNMET");
+  assert.deepEqual(log, [], "declined before any account read");
+  // and the obligation / plan reads of the same injected client
+  assert.equal(await buildCode({ reader: (a, o) => feed.readObligation(a, o) }), "RPC_QUORUM_UNMET");
+  assert.deepEqual(log, []);
+});
+
+test("#850 R2: every plan-feeding read x every client shape -> only two distinct providers build; the rest decline RPC_QUORUM_UNMET before any build", async () => {
+  const READS = {
+    // readObligation's first read (the obligation alone)
+    "obligation read": (shape) => ({ reader: (a, o) => feedFor(shapedClient(shape)).readObligation(a, o).then(asWsolDebt), cfg: { klendLookupTableReader: (k, o) => goodFeed().readAccounts(k, o) } }),
+    // readObligation's second read (obligation + market + Clock + reserves at one slot), after a good obligation read
+    "plan read": (shape) => ({ reader: (a, o) => feedFor(shapedClient(shape, { goodReads: 1 })).readObligation(a, o).then(asWsolDebt), cfg: { klendLookupTableReader: (k, o) => goodFeed().readAccounts(k, o) } }),
+    "lookup table read": (shape) => ({ reader: (a, o) => goodFeed().readObligation(a, o).then(asWsolDebt), cfg: { klendLookupTableReader: (k, o) => feedFor(shapedClient(shape)).readAccounts(k, o) } }),
+  };
+  const results = {};
+  for (const [read, opts] of Object.entries(READS)) {
+    for (const [name, shape] of Object.entries(CLIENT_SHAPES)) {
+      const got = await buildCode(opts(shape));
+      results[`${read} / ${name}`] = got?.built ? "BUILT" : got;
+      if (got?.built) assert.deepEqual(got.built.addressLookupTables.map((t) => t.key), [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE]);
+    }
+  }
+  const expected = Object.fromEntries(Object.keys(READS).flatMap((read) => Object.keys(CLIENT_SHAPES).map((name) => [`${read} / ${name}`, name === "two distinct providers" ? "BUILT" : "RPC_QUORUM_UNMET"])));
+  assert.deepEqual(results, expected);
+  // the decline happens before any request on that read: a one-provider lookup table read sends nothing
+  const log = [];
+  await assert.rejects(feedFor(shapedClient(CLIENT_SHAPES["one provider"], { log })).readAccounts([X.KAMINO_MAIN_MARKET_LOOKUP_TABLE]), (e) => e.code === "RPC_QUORUM_UNMET" && /PROVIDERS_INSUFFICIENT/.test(e.message));
+  assert.deepEqual(log, []);
+  // the feed reports the providers a read rests on
+  assert.deepEqual((await goodFeed().readAccounts([X.KAMINO_MAIN_MARKET_LOOKUP_TABLE])).providers, ["p0.invalid", "p1.invalid"]);
+  assert.deepEqual((await goodFeed().readObligation(OBL)).providers, ["p0.invalid", "p1.invalid"]);
+});
+
+test("#850 R2: the executor refuses any injected reader result that does not name >= 2 distinct providers (obligation / plan read and lookup tables)", async () => {
+  const ATTESTED = { missing: undefined, empty: [], one: ["a"], duplicate: ["a", "a"], blank: ["a", ""], two: ["a", "b"] };
+  for (const [name, providers] of Object.entries(ATTESTED)) {
+    const want = name === "two" ? "BUILT" : "RPC_QUORUM_UNMET";
+    const plan = await buildCode({ reader: async () => ({ ...state(), providers }) });
+    assert.equal(plan?.built ? "BUILT" : plan, want, `plan read: ${name}`);
+    const lut = await buildCode({ cfg: { klendLookupTableReader: async (keys) => ({ ...(await lutReader(keys)), providers }) } });
+    assert.equal(lut?.built ? "BUILT" : lut, want, `lookup table read: ${name}`);
+  }
 });
