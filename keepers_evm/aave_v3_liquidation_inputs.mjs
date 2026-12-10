@@ -8,16 +8,18 @@
  *           getReserveData (id, aToken, variable debt token) and the underlying decimals(). 2 extra rounds, first cycle
  *   READ    ONE parallel round per provider for all candidates: a shared callMany (wiring re-checked, reserve list
  *           == catalog, AaveOracle BASE_CURRENCY_UNIT + getAssetsPrices, flash premium, per reserve its config
- *           bitmap / grace period / virtual balance / aToken totalSupply / underlying decimals(), per eMode its
+ *           bitmap / grace period / virtual balance / aToken totalSupply / underlying decimals() / underlying
+ *           balanceOf(aToken) (what the reserve can pay out), per eMode its
  *           bonus + collateral bitmap) and, concurrently, one callMany per candidate (user config bitmap, eMode,
  *           aToken + variable debt balanceOf on every reserve). No sized value comes from the catalog cache: each
  *           cached field is re-read in this round and compared (AAVE_CATALOG_CHANGED) or used from this round.
  *   SELECT  per candidate the (debt, collateral) pair and request with the largest oracle-valued net (collateral
  *           received - actual repayment - flash fee) of what v3.8 EXECUTES for it (aaveV38Executed: close-factor cap,
- *           collateral limit that can reduce the repayment, protocol fee, dust revert); the Pool flash capacity bounds
- *           the actual repayment, never the request (exact search: bestAaveV38Request)
+ *           collateral limit that can reduce the repayment, protocol fee, dust revert, collateral the reserve can
+ *           pay out in underlying); the Pool flash capacity bounds the actual repayment, never the request (exact
+ *           search: bestAaveV38Request); ties by compareAaveChoices only
  *   PLAN    sizeEvmFlashloanLiquidation(ruleset AAVE_V3_8): lender = the Pool's own flashloan (capacity =
- *           min(virtual balance, aToken totalSupply) of the debt reserve, FLASHLOAN_ENABLED bit 63 on, active, not
+ *           min(virtual balance, aToken totalSupply, underlying balanceOf(aToken)) of the debt reserve, FLASHLOAN_ENABLED bit 63 on, active, not
  *           paused; fee = FLASHLOAN_PREMIUM_TOTAL); gas rounds UP once over the exact WETH/debt price ratio; the swap is an ORACLE_MARK valuation only
  *           (zero-fee, negligible-impact pool at oracle prices): `swapLeg.breakevenOut` is what a real swap of
  *           `amountIn` must return. Swap pools, gas estimate and a signer plan are PR 3.
@@ -26,10 +28,13 @@
  * ...). A WETH price of 0 refuses the chain (WETH_PRICE_ZERO: every gas conversion needs it). A used reserve with
  * oracle price 0 (ORACLE_PRICE_ZERO) or bitmap decimals != token decimals (RESERVE_DECIMALS_MISMATCH), an unknown
  * eMode (EMODE_UNKNOWN), a debt reserve the Pool will not flash-lend (FLASHLOAN_DISABLED / FLASHLOAN_NO_CAPACITY), a
- * pair with no dust-safe size (MUST_NOT_LEAVE_DUST) or no liquidatable pair refuse that candidate.
+ * pair with no dust-safe size (MUST_NOT_LEAVE_DUST), collateral the reserve cannot pay out at any executable size
+ * (COLLATERAL_LIQUIDITY_SHORT; receiving aTokens instead is not modelled) or no liquidatable pair refuse that candidate.
  */
 import { SafetyError, defineFn, errText } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
-import { AAVE_RULESET_V3_8, BPS, aaveV38Executed, aaveV38StructuralRequests, flashFee, sizeEvmFlashloanLiquidation } from "./flashloan_cascade_planner.mjs";
+import { AAVE_RULESET_V3_8, BPS, aaveV38Executed, aaveV38StructuralRequests, compareAaveChoices, flashFee, sizeEvmFlashloanLiquidation } from "./flashloan_cascade_planner.mjs";
+
+export { compareAaveChoices };
 
 export const LIVE_BROADCAST_CAPABLE = false;
 /** aave-dao/aave-v3-origin branch feat/V3.8 @ aedc9dd4, src/contracts/instances/PoolInstance.sol:15; read on chain. */
@@ -127,7 +132,7 @@ export async function loadAaveV3Catalog({ quorum, chainId, deployment }) {
   };
 }
 
-const PER_RESERVE = 5; // getReserveData, grace period, virtual balance, aToken totalSupply, underlying decimals()
+const PER_RESERVE = 6; // getReserveData, grace period, virtual balance, aToken totalSupply, underlying decimals(), underlying balanceOf(aToken)
 
 /**
  * The shared reads (pinned market state). Throws its code for every candidate on any failure. `rows` are the raw
@@ -157,16 +162,20 @@ function parseMarket(w, catalog, rows, blockTs) {
   if (wethPrice === 0n) throw refuse("WETH_PRICE_ZERO", "the oracle prices WETH at 0: gas cannot be converted into any debt asset");
   const reserves = R.map((r, i) => {
     const [rd, [grace], [virtualBalance], [aTokenSupply]] = v.slice(8 + PER_RESERVE * i, 12 + PER_RESERVE * i);
+    const [underlyingBalance] = v[8 + PER_RESERVE * i + 5]; // underlying.balanceOf(aToken): what the aToken can transfer out
     if (rd[7] !== r.id || rd[8] !== r.aToken || rd[10] !== r.vDebt) throw refuse("AAVE_CATALOG_CHANGED", `reserve ${r.asset} tokens or id changed`);
     const tokenDecimals = v[decimalsRow(i)]?.[0] ?? null; // this round's (pinned, agreed) answer, not the catalog's
     const cfg = decodeReserveConfiguration(rd[0]);
     const problem = prices[i] === 0n ? "ORACLE_PRICE_ZERO" : tokenDecimals !== cfg.decimals ? "RESERVE_DECIMALS_MISMATCH" : null;
     // flashLoanSimple on this reserve (ValidationLogic.sol:228-237 validateFlashloanSimple, feat/V3.8): not paused,
     // active, FLASHLOAN_ENABLED (bit 63), amount <= aToken.totalSupply(); FlashLoanLogic.sol:180 then subtracts the
-    // amount from virtualUnderlyingBalance (checked uint128). Frozen blocks neither flashLoanSimple nor liquidationCall.
-    const flash = { enabled: cfg.active && !cfg.paused && cfg.flashLoanEnabled, capacity: virtualBalance < aTokenSupply ? virtualBalance : aTokenSupply };
+    // amount from virtualUnderlyingBalance (checked uint128) and :182 transfers it out of the aToken (AToken.sol:156-158).
+    // Frozen blocks neither flashLoanSimple nor liquidationCall.
+    const capacity = [virtualBalance, aTokenSupply, underlyingBalance].reduce((a, b) => (a < b ? a : b));
+    const flash = { enabled: cfg.active && !cfg.paused && cfg.flashLoanEnabled, capacity };
     // ValidationLogic.sol:263-279 (feat/V3.8): both reserves active, not paused, grace period ended (< block.timestamp)
-    return { ...r, tokenDecimals, cfg, price: prices[i], unit: 10n ** cfg.decimals, open: cfg.active && !cfg.paused && grace < blockTs, problem, virtualBalance, aTokenSupply, flash };
+    // index: the reserve's position in getReservesList() at this pin (== the catalog's, checked above): the tie key
+    return { ...r, index: i, tokenDecimals, cfg, price: prices[i], unit: 10n ** cfg.decimals, open: cfg.active && !cfg.paused && grace < blockTs, problem, virtualBalance, aTokenSupply, underlyingBalance, flash };
   });
   const at = 8 + PER_RESERVE * reserves.length;
   const eModes = new Map(catalog.eModes.map((id, k) => [id, { bonus: v[at + 2 * k][2], bitmap: v[at + 2 * k + 1][0] }]));
@@ -182,7 +191,7 @@ export async function readAaveV3SizingInputs({ quorum, chainId, deployment, cata
   const R = catalog.reserves;
   const shared = [...w.calls, { target: w.per.oracle, fn: FN.baseUnit }, { target: w.per.oracle, fn: FN.prices, args: [R.map((r) => r.asset)] }, { target: w.pool, fn: FN.premium },
     ...R.flatMap((r) => [{ target: w.pool, fn: FN.reserveData, args: [r.asset] }, { target: w.pool, fn: FN.grace, args: [r.asset] }, { target: w.pool, fn: FN.virtualBalance, args: [r.asset] },
-      { target: r.aToken, fn: FN.totalSupply }, { target: r.asset, fn: FN.decimals }]),
+      { target: r.aToken, fn: FN.totalSupply }, { target: r.asset, fn: FN.decimals }, { target: r.asset, fn: FN.balanceOf, args: [r.aToken] }]),
     ...catalog.eModes.flatMap((id) => [{ target: w.pool, fn: FN.eModeConfig, args: [BigInt(id)] }, { target: w.pool, fn: FN.eModeBitmap, args: [BigInt(id)] }])];
   const perUser = (u) => [{ target: w.pool, fn: FN.userConfig, args: [u] }, { target: w.pool, fn: FN.userEMode, args: [u] }, ...R.flatMap((r) => [{ target: r.aToken, fn: FN.balanceOf, args: [u] }, { target: r.vDebt, fn: FN.balanceOf, args: [u] }])];
   const [s, ...us] = await Promise.allSettled([quorum.callMany(shared, opts), ...borrowers.map((u) => quorum.callMany(perUser(u), opts))]);
@@ -222,9 +231,10 @@ export function aaveV38OracleNet(p, e, premiumBps) {
 
 /**
  * The best request for ONE (debt, collateral) pair: over every request r in 1..cap, maximise aaveV38OracleNet of
- * aaveV38Executed(p, r) subject to — on step-1 OUTPUTS only — no revert, 1 <= actualDebtRepaid <= capacity and
- * netBase >= max(1, atLeast). Ties: smaller actualDebtRepaid, then the LARGER request (an identical outcome: the full
- * seizure region is represented by the cap). Exact, not sampled:
+ * aaveV38Executed(p, r) subject to — on step-1 OUTPUTS only — no revert (dust, collateral liquidity, ...),
+ * 1 <= actualDebtRepaid <= capacity and netBase >= max(1, atLeast). Order: compareAaveChoices (higher net, smaller
+ * actualDebtRepaid, then the LARGER request: an identical outcome, the full seizure region is represented by the cap;
+ * `debtIndex` / `collateralIndex` are the pair's reserve indices). Exact, not sampled:
  *   - the structural requests (aaveV38StructuralRequests: full-seizure start, cap, whole reserve debt, prefix top) are
  *     evaluated directly;
  *   - on the dust-safe prefix 1..prefixTop the repayment IS r and every r is feasible. There proceeds depend on r only
@@ -233,9 +243,9 @@ export function aaveV38OracleNet(p, e, premiumBps) {
  *     rigorous linear bound netBase(r) <= r * kNum / kDen (all roundings dropped in the net's favour:
  *     kNum = debtPrice * ((bonus - 1e4 - premium) * 1e4 - (bonus - 1e4) * protocolFee), kDen = debtUnit * 1e8) falls
  *     below the incumbent, so no lower r can reach it. kNum <= 0: no prefix request can be positive; the scan is skipped.
- * -> { best: { request, e, ...aaveV38OracleNet } | null, blocked: null | code, evals }
+ * -> { best: { request, e, choice, ...aaveV38OracleNet } | null, blocked: null | code, evals }
  */
-export function bestAaveV38Request(p, { capacity, premiumBps, atLeast = 1n }) {
+export function bestAaveV38Request(p, { capacity, premiumBps, atLeast = 1n, debtIndex = 0, collateralIndex = 0 }) {
   let evals = 0;
   const ex = (r) => {
     if (++evals > MAX_PAIR_SEARCH_EVALS) throw refuse("SIZING_SEARCH_BUDGET", `more than ${MAX_PAIR_SEARCH_EVALS} step-1 evaluations for one pair`);
@@ -245,17 +255,18 @@ export function bestAaveV38Request(p, { capacity, premiumBps, atLeast = 1n }) {
   let best = null;
   let nonReverting = false;
   let funded = false;
+  let liquidityShort = false;
   const consider = (r) => {
     const e = ex(r);
+    if (e.reverts === "COLLATERAL_LIQUIDITY_SHORT") liquidityShort = true;
     if (e.reverts !== null) return;
     nonReverting = true;
     if (e.actualDebtRepaid < 1n || e.actualDebtRepaid > capacity) return;
     funded = true;
     const v = aaveV38OracleNet(p, e, premiumBps);
     if (v.netBase < 1n) return;
-    if (!best || v.netBase > best.netBase || (v.netBase === best.netBase && (e.actualDebtRepaid < best.e.actualDebtRepaid || (e.actualDebtRepaid === best.e.actualDebtRepaid && r > best.request)))) {
-      best = { request: r, e, ...v };
-    }
+    const choice = { net: v.netBase, actualDebtRepaid: e.actualDebtRepaid, request: r, debtIndex, collateralIndex };
+    if (!best || compareAaveChoices(choice, best.choice) < 0) best = { request: r, e, choice, ...v };
   };
   for (const r of s.requests) consider(r);
   const { bonus, protocolFeeBps: pf, price: cPrice, unit: cUnit } = p.collateral;
@@ -285,19 +296,41 @@ export function bestAaveV38Request(p, { capacity, premiumBps, atLeast = 1n }) {
       r = good - 1n;
     }
   }
-  const blocked = best ? null : !nonReverting && s.prefixTop === 0n ? "MUST_NOT_LEAVE_DUST" : !funded && s.prefixTop === 0n ? "FLASHLOAN_CAPACITY_SHORT" : "ORACLE_NET_NOT_POSITIVE";
+  // no plan: COLLATERAL_LIQUIDITY_SHORT when the collateral reserve's payout limit rejected a request of this pair (a
+  // structural one, or the one just above the prefix: the prefix ends there because of it), else the earlier codes
+  const short = () => liquidityShort || (s.prefixTop < s.maxLiquidatableDebt && ex(s.prefixTop + 1n).reverts === "COLLATERAL_LIQUIDITY_SHORT");
+  const blocked = best ? null : short() ? "COLLATERAL_LIQUIDITY_SHORT" : !nonReverting && s.prefixTop === 0n ? "MUST_NOT_LEAVE_DUST" : !funded && s.prefixTop === 0n ? "FLASHLOAN_CAPACITY_SHORT" : "ORACLE_NET_NOT_POSITIVE";
   return { best, blocked, evals };
+}
+
+/**
+ * aaveV38Executed's input for one (debt, collateral) pair of a pinned market (debt/collateral entries as built in
+ * selectAaveV3Pair: { r: reserve, amount, bonus }). collateral.liquidity is the collateral reserve's pinned payout
+ * state (virtual balance, underlying balanceOf(aToken)); sameReserve when the repayment is flash-borrowed from it.
+ */
+export function aaveV38PairState(d, c, account) {
+  return {
+    ruleset: AAVE_RULESET_V3_8, totalDebtBase: account.totalDebtBase, hf: account.healthFactor,
+    debt: { unit: d.r.unit, price: d.r.price, userDebt: d.amount },
+    collateral: {
+      unit: c.r.unit, price: c.r.price, userBalance: c.amount, bonus: c.bonus, protocolFeeBps: c.r.cfg.liquidationProtocolFee,
+      liquidity: { virtualBalance: c.r.virtualBalance, underlyingBalance: c.r.underlyingBalance, sameReserve: c.r.asset === d.r.asset },
+    },
+  };
 }
 
 /**
  * The (debt, collateral) pair and request with the largest oracle-valued net (aaveV38OracleNet) that Aave v3.8 would
  * ACTUALLY execute (bestAaveV38Request per pair; every limit — close factor, collateral limit, dust, Pool flash
- * capacity — is read from aaveV38Executed's outputs, never applied to the request). Gas is the same base amount for
- * every pair and does not rank. Ties between pairs: smaller actual repayment, then debt asset, then collateral asset
- * in reserve-list order. A pair whose debt reserve cannot be flash-borrowed from the Pool (FLASHLOAN_ENABLED bit 63
- * off, or zero capacity) is not a plan; when no pair has a plan the candidate is refused with the first code that
- * applied, in the order FLASHLOAN_DISABLED, FLASHLOAN_NO_CAPACITY, FLASHLOAN_CAPACITY_SHORT, MUST_NOT_LEAVE_DUST,
- * ORACLE_NET_NOT_POSITIVE (NO_LIQUIDATABLE_PAIR when no open pair has a bonus above 100 %). Bonus: the user's eMode
+ * capacity, the collateral reserve's underlying payout — is read from aaveV38Executed's outputs, never applied to
+ * the request). Gas is the same base amount for every pair and does not rank. Every comparison, inside a pair and
+ * across pairs, is compareAaveChoices: higher net, then smaller actual repayment, then the LARGER request, then the
+ * debt reserve's and then the collateral reserve's index in getReservesList() at the pin (`reserve.index`; the result
+ * does not depend on the order `market.reserves` is iterated in). A pair whose debt reserve cannot be flash-borrowed
+ * from the Pool (FLASHLOAN_ENABLED bit 63 off, or zero capacity) is not a plan; when no pair has a plan the candidate
+ * is refused with the first code that applied, in the order FLASHLOAN_DISABLED, FLASHLOAN_NO_CAPACITY,
+ * FLASHLOAN_CAPACITY_SHORT, COLLATERAL_LIQUIDITY_SHORT, MUST_NOT_LEAVE_DUST, ORACLE_NET_NOT_POSITIVE
+ * (NO_LIQUIDATABLE_PAIR when no open pair has a bonus above 100 %). Bonus: the user's eMode
  * bonus when the collateral is on that category's collateral bitmap, else the reserve's (LiquidationLogic.sol:226-238).
  * account: { totalDebtBase, healthFactor } of the same pinned block. -> { debt, collateral, debtToCover (the request),
  * actualDebtRepaid, collateralReceived, protocolFee, bonusBase, netBase, closeFactorBps, maxLiquidatableDebt }
@@ -308,6 +341,7 @@ export function selectAaveV3Pair({ market, user, account }) {
   const debts = [];
   const colls = [];
   market.reserves.forEach((r, i) => {
+    if (!Number.isInteger(r.index) || typeof r.virtualBalance !== "bigint" || typeof r.underlyingBalance !== "bigint") throw refuse("SIZING_FIELD_MISSING", `reserve ${r.asset} has no pinned index / payout state`);
     const { coll, debt } = user.balances[i];
     const borrowing = ((user.config >> (2n * r.id)) & 1n) === 1n && debt > 0n; // UserConfiguration.sol:80-104
     const collateral = ((user.config >> (2n * r.id + 1n)) & 1n) === 1n && coll > 0n;
@@ -323,24 +357,20 @@ export function selectAaveV3Pair({ market, user, account }) {
       if (c.bonus <= BPS) continue;
       if (!d.r.flash.enabled) { blocked.add("FLASHLOAN_DISABLED"); continue; }
       if (d.r.flash.capacity === 0n) { blocked.add("FLASHLOAN_NO_CAPACITY"); continue; }
-      const p = {
-        ruleset: AAVE_RULESET_V3_8, totalDebtBase: account.totalDebtBase, hf: account.healthFactor,
-        debt: { unit: d.r.unit, price: d.r.price, userDebt: d.amount },
-        collateral: { unit: c.r.unit, price: c.r.price, userBalance: c.amount, bonus: c.bonus, protocolFeeBps: c.r.cfg.liquidationProtocolFee },
-      };
-      const found = bestAaveV38Request(p, { capacity: d.r.flash.capacity, premiumBps: market.premium, atLeast: best?.netBase ?? 1n });
+      const p = aaveV38PairState(d, c, account);
+      const found = bestAaveV38Request(p, { capacity: d.r.flash.capacity, premiumBps: market.premium, atLeast: best?.netBase ?? 1n, debtIndex: d.r.index, collateralIndex: c.r.index });
       const b = found.best;
       if (!b) { blocked.add(found.blocked); continue; }
-      if (!best || b.netBase > best.netBase || (b.netBase === best.netBase && b.e.actualDebtRepaid < best.actualDebtRepaid)) {
+      if (!best || compareAaveChoices(b.choice, best.choice) < 0) {
         best = {
           debt: d, collateral: c, debtToCover: b.request, actualDebtRepaid: b.e.actualDebtRepaid, collateralReceived: b.e.collateralReceived, protocolFee: b.e.protocolFee,
-          bonusBase: b.bonusBase, netBase: b.netBase, closeFactorBps: b.e.closeFactorBps, maxLiquidatableDebt: b.e.maxLiquidatableDebt,
+          bonusBase: b.bonusBase, netBase: b.netBase, closeFactorBps: b.e.closeFactorBps, maxLiquidatableDebt: b.e.maxLiquidatableDebt, choice: b.choice,
         };
       }
     }
   }
   if (!best) {
-    for (const code of ["FLASHLOAN_DISABLED", "FLASHLOAN_NO_CAPACITY", "FLASHLOAN_CAPACITY_SHORT", "MUST_NOT_LEAVE_DUST", "ORACLE_NET_NOT_POSITIVE"]) {
+    for (const code of ["FLASHLOAN_DISABLED", "FLASHLOAN_NO_CAPACITY", "FLASHLOAN_CAPACITY_SHORT", "COLLATERAL_LIQUIDITY_SHORT", "MUST_NOT_LEAVE_DUST", "ORACLE_NET_NOT_POSITIVE"]) {
       if (blocked.has(code)) throw refuse(code, "no (debt, collateral) pair has an executable Pool flash-loan liquidation");
     }
     throw refuse("NO_LIQUIDATABLE_PAIR", "no open (debt, collateral) pair with a bonus above 100%");
@@ -372,7 +402,10 @@ export function planAaveV3Candidate({ market, pair, account, gasPriceWei, eMode 
   const res = sizeEvmFlashloanLiquidation({
     ruleset: AAVE_RULESET_V3_8, totalDebtBase: account.totalDebtBase, healthFactorE18: account.healthFactor,
     debt: { decimals: d.r.cfg.decimals, priceBase: d.r.price, userDebt: d.amount },
-    collateral: { decimals: c.r.cfg.decimals, priceBase: c.r.price, userBalance: c.amount, liquidationBonusBps: c.bonus, protocolFeeBps: c.r.cfg.liquidationProtocolFee },
+    collateral: {
+      decimals: c.r.cfg.decimals, priceBase: c.r.price, userBalance: c.amount, liquidationBonusBps: c.bonus, protocolFeeBps: c.r.cfg.liquidationProtocolFee,
+      liquidity: { virtualBalance: c.r.virtualBalance, underlyingBalance: c.r.underlyingBalance, sameReserve: c.r.asset === d.r.asset },
+    },
     lenders: [{ id: "AAVE_V3", feeBps: market.premium, capacity: d.r.flash.capacity }], seedDebtToCover: [pair.debtToCover],
     pools: [{ kind: "V2", id: "ORACLE_MARK", reserveIn: c.r.unit * d.r.price * ORACLE_MARK_DEPTH, reserveOut: d.r.unit * c.r.price * ORACLE_MARK_DEPTH, feeBps: 0n }],
     debtUnitsPerEth, gasUnits: AAVE_V3_LIQUIDATION_GAS_UNITS, gasPriceWei, gasCostDebt,
