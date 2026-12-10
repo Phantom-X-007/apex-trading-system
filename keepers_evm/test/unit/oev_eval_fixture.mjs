@@ -46,7 +46,7 @@ export const transWord = ({ answer, obs, rec }) => BigInt.asUintN(192, answer) |
 const hotOf = (w) => ({ agg: (w >> 48n) & M32, sec: (w >> 80n) & M32 });
 const transOf = (w = 0n) => ({ answer: BigInt.asIntN(192, w & ((1n << 192n) - 1n)), obs: (w >> 192n) & M32, rec: (w >> 224n) & M32 });
 
-const cfgWord = ({ lt, bonus, decimals }) => 7_500n | (lt << 16n) | (bonus << 32n) | (decimals << 48n) | (1n << 56n) | (1_000n << 152n);
+const cfgWord = ({ lt, bonus, decimals }) => 7_500n | (lt << 16n) | (bonus << 32n) | (decimals << 48n) | (1n << 56n) | (1n << 63n) | (1_000n << 152n); // active, flash-loan enabled
 /** The chain truth. users: borrower -> { coll: { asset: amount }, debt: { asset: amount } } (config bits follow them). */
 export function oevChain({ users = {}, answer = 3_000n * E8, extra = {} } = {}) {
   const storage = new Map([[13n, hotWord({ agg: ROUND0, sec: ROUND0 })], [transSlot(ROUND0), transWord({ answer, obs: OBS0, rec: NOW_S - 90n })]]);
@@ -108,6 +108,7 @@ function answer(st, v, target, name, args) {
     case "grace": return [0n];
     case "virtualBalance": return [reserveOf(st, args[0]).virtual];
     case "decimals": return [reserveOf(st, target).cfg.decimals];
+    case "totalSupply": return [10n ** 30n];
     case "eModeConfig": return [0n, 0n, 0n];
     case "eModeBitmap": return [0n];
     case "userConfig": return [configOf(st, u)];

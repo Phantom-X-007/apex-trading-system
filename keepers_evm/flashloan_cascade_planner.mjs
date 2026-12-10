@@ -431,7 +431,7 @@ export function aaveLiquidationOutcome(p, maxLiquidatableDebt, debtToCover) {
 }
 
 /** Largest debtToCover <= x that does not revert MUST_NOT_LEAVE_DUST (0n if none). */
-function dustSafeDebt(p, maxDebt, x) {
+export function dustSafeDebt(p, maxDebt, x) {
   if (!aaveLiquidationOutcome(p, maxDebt, x).dustRevert) return x;
   let lo = 0n;
   let hi = x;
@@ -460,7 +460,9 @@ export function sizeEvmFlashloanLiquidation(input) {
   const splitChunks = optBig(input.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
 
   const cf = aaveCloseFactor(p);
-  const gasCostDebt = gasCostInDebtUnits(gasUnits * gasPriceWei, debtUnitsPerEth);
+  // optional exact `gasCostDebt` (debt units, already rounded UP by the caller from its own exact price ratio): a
+  // caller whose debtUnitsPerEth would be a rounded integer passes the exact ceiling instead (absent: unchanged)
+  const gasCostDebt = input.gasCostDebt === undefined ? gasCostInDebtUnits(gasUnits * gasPriceWei, debtUnitsPerEth) : big(input.gasCostDebt, "gasCostDebt");
   const swapCache = new Map();
   const swap = (amount) => {
     let q = swapCache.get(amount);
