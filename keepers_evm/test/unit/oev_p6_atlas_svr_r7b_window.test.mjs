@@ -135,8 +135,6 @@ test("R7b: a timestamp anywhere outside the report bytes cannot bypass rule 1 (e
     ["hints.reportTimestamp (hex)", (u) => { u.hints.reportTimestamp = `0x${fresh.toString(16)}`; }],
     ["hints.timestamp + hints.validFromTimestamp", (u) => { u.hints.timestamp = String(fresh); u.hints.validFromTimestamp = fresh; }],
     ["params.reportTimestamp (envelope)", (_u, _r, p) => { p.reportTimestamp = fresh; }],
-    ["rawReport bytes appended after word 0", (u) => { u.hints.rawReport += fresh.toString(16).padStart(64, "0"); }],
-    ["forwardData carries a fresh word", (u) => { u.hints.forwardData = `0x${fresh.toString(16).padStart(64, "0")}`; }],
   ];
   for (const [label, fn] of forged) {
     h.send(frame(uuid(9), R0, { fn }));
@@ -145,14 +143,18 @@ test("R7b: a timestamp anywhere outside the report bytes cannot bypass rule 1 (e
   for (const [label, fn, code] of [
     ["result.reportTimestamp", (_u, r) => { r.reportTimestamp = fresh; }, REFUSAL.UNKNOWN_FIELD],
     ["partial_user_operation.timestamp", (u) => { u.timestamp = fresh; }, REFUSAL.UNKNOWN_FIELD],
+    // R9: a report or forwardData that does not decode exactly is refused before any window is consulted.
+    ["rawReport bytes appended after word 0", (u) => { u.hints.rawReport += fresh.toString(16).padStart(64, "0"); }, REFUSAL.REPORT_ABI_INVALID],
+    ["forwardData carries a fresh word", (u) => { u.hints.forwardData = `0x${fresh.toString(16).padStart(64, "0")}`; }, REFUSAL.NOT_SVR_FORWARD],
   ]) { h.send(frame(uuid(9), R0, { fn })); assert.equal(h.last(), code, label); }
   assert.equal(h.got.length, 1, "no forged frame was written");
-  // The report bytes ARE the source: without a uint32 observation timestamp in word 0 a frame cannot be windowed.
-  for (const [label, fn] of [
-    ["no rawReport", (u) => { delete u.hints.rawReport; }],
-    ["rawReport shorter than one word", (u) => { u.hints.rawReport = "0x1234"; }],
-    ["word 0 >= 2^32", (u) => { u.hints.rawReport = `0x${(2n ** 32n).toString(16).padStart(64, "0")}${u.hints.rawReport.slice(66)}`; }],
-  ]) { h.send(frame(uuid(10), fresh, { fn })); assert.equal(h.last(), REFUSAL.REPORT_TIMESTAMP_MISSING, label); }
+  // The report bytes ARE the source: without a fully decoded report (uint32 observation timestamp in word 0) a frame
+  // cannot be windowed (R9: anything but an absent report is REPORT_ABI_INVALID from the shared decoder).
+  for (const [label, fn, code] of [
+    ["no rawReport", (u) => { delete u.hints.rawReport; }, REFUSAL.REPORT_TIMESTAMP_MISSING],
+    ["rawReport shorter than one word", (u) => { u.hints.rawReport = "0x1234"; }, REFUSAL.REPORT_ABI_INVALID],
+    ["word 0 >= 2^32", (u) => { u.hints.rawReport = `0x${(2n ** 32n).toString(16).padStart(64, "0")}${u.hints.rawReport.slice(66)}`; }, REFUSAL.REPORT_ABI_INVALID],
+  ]) { h.send(frame(uuid(10), fresh, { fn })); assert.equal(h.last(), code, label); }
   assert.equal(h.c.stats().seen, 0);
   h.c.close();
 });
@@ -197,14 +199,17 @@ test("R7b long run: 30 simulated days at the measured live rate (57 Arbitrum + 4
     onAuction: (a) => { outcome = "fresh"; const k = `${a.chainId}|${a.auctionId}`; if (got.has(k)) dupRows++; got.add(k); } });
   const sock = W.all[0]; sock.open(); sock.msg(ACK.raw);
   // Fast templates: the frame text with the auction id and report word 0 spliced in (the same bytes JSON.stringify would give).
+  // R9: word 0 appears twice (hints.rawReport and the same report inside hints.forwardData); both are spliced.
+  const MARK = 0xfedcba98; const MARK_WORD = MARK.toString(16).padStart(64, "0");
   const tpl = (raw) => {
-    const parts = frame("AID-MARK", 0, { src: raw }).split("AID-MARK");
-    const key = `"rawReport":"0x${"0".repeat(64)}`; const i = parts[1].indexOf(key) + key.length - 64;
-    assert.equal(parts.length, 2); assert.ok(i > 0);
-    return [parts[0], parts[1].slice(0, i), parts[1].slice(i + 64)];
+    const parts = frame("AID-MARK", MARK, { src: raw }).split("AID-MARK");
+    assert.equal(parts.length, 2);
+    const tail = parts[1].split(MARK_WORD);
+    assert.equal(tail.length, 3, "word 0 in rawReport and in forwardData");
+    return [parts[0], ...tail];
   };
   const chains = [{ id: 42161, per10: 57, tpl: tpl(CAPTURE_ARB), next: FIX_NOW }, { id: 8453, per10: 43, tpl: tpl(BASE[0].raw), next: FIX_NOW }];
-  const mk = (ch, n, reportSec) => `${ch.tpl[0]}${uuid(n).slice(0, 24)}${n.toString(16).padStart(12, "0")}${ch.tpl[1]}${reportSec.toString(16).padStart(64, "0")}${ch.tpl[2]}`;
+  const mk = (ch, n, reportSec) => { const w = reportSec.toString(16).padStart(64, "0"); return `${ch.tpl[0]}${uuid(n).slice(0, 24)}${n.toString(16).padStart(12, "0")}${ch.tpl[1]}${w}${ch.tpl[2]}${w}${ch.tpl[3]}`; };
   const END = FIX_NOW + 30 * 24 * 60 * MIN;
   const pending = []; // {at, raw, expect}
   const expectCount = { fresh: 0, DUPLICATE_AUCTION: 0, AUCTION_STALE: 0, AUCTION_REPLAY_CHANGED: 0 };

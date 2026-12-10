@@ -135,7 +135,9 @@ test("malformed and partial frames are refused by name", () => {
   assert.equal(parse(edit(b, (_r, u) => { delete u.hints.aggregator; })).code, REFUSAL.BAD_HINT);
   assert.equal(parse(edit(b, (_r, u) => { u.hints.rawReport = "0x1"; })).code, REFUSAL.BAD_HINT);
   // Hints are an open map (SDK map[string]interface{}): an unknown hint key is tolerated; optional uop keys may be absent.
-  assert.equal(parse(edit(b, (_r, u) => { u.hints.newHint = { a: 1 }; delete u.from; delete u.hints.forwardData; })).ok, true);
+  assert.equal(parse(edit(b, (_r, u) => { u.hints.newHint = { a: 1 }; delete u.from; })).ok, true);
+  // R9: forwardData carries the transmitted report the row is checked against; it is required and fully decoded.
+  assert.equal(parse(edit(b, (_r, u) => { delete u.hints.forwardData; })).code, REFUSAL.BAD_HINT);
   assert.equal(parseAuctionResult(null).code, REFUSAL.MALFORMED_ENVELOPE);
 });
 
@@ -143,7 +145,7 @@ test("unknown message types and RPC errors are refused", () => {
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", method: "solver_other", params: {} })).code, REFUSAL.UNKNOWN_METHOD);
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", hello: 1 })).code, REFUSAL.UNKNOWN_TYPE);
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 7, result: SUB })).code, REFUSAL.UNKNOWN_RESPONSE);
-  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "null" })).code, REFUSAL.UNKNOWN_RESPONSE);
+  assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "null" })).code, REFUSAL.MALFORMED_ENVELOPE, "R9: a non-UUID result is malformed");
   assert.equal(parse(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "nope" } })).code, REFUSAL.RPC_ERROR);
 });
 

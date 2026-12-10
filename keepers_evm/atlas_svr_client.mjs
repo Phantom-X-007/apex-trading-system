@@ -34,14 +34,22 @@
 //      dedupWindowMs >= maxReportAgeMs and the high-water mark never decreases) or with a NEW report (new content, a new row).
 //      R8: rows and liveness are decided by ONE function, classifyFrame (invariants I1 / I2 stated above it). A held
 //      (chain, auction_id) is never evicted inside the window; at `seenCap` per chain a new id is AUCTION_RATE_EXCEEDED.
+//      R9: "passes the validator" means FULLY DECODED: hints.rawReport and hints.forwardData decode exactly (the Ethereum
+//      SVR listener's decoder, shared via svr_report_abi.mjs, strict mode) and agree with each other and the other hints
+//      (decodeSvrHints); an ack is only a well-formed JSON-RPC 2.0 response to OUR subscribe id (responseOf).
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { AbiError, MAX_NUM_ORACLES, SVR_FORWARD_SELECTOR, SVR_TRANSMIT_SECONDARY_SELECTOR, decodeForwardCall, decodeMedianReport,
+  decodeTransmitSecondary, selectorOf } from "./svr_report_abi.mjs";
+
 export const ATLAS_SVR_WS_URL = "wss://svr-bid-endpoint.chain.link/ws/solver";
 export const ATLAS_RESULT_QUERY_URL = "https://solver-query-api-fra.fastlane-labs.xyz/";
-export const SUBSCRIBE_FRAME = Object.freeze(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "solver_subscribe", params: ["userOperations"] }));
+/** The JSON-RPC id of our one request (the subscribe) on every connection: the only id an ack may carry (R9). */
+export const SUBSCRIBE_ID = 1;
+export const SUBSCRIBE_FRAME = Object.freeze(JSON.stringify({ jsonrpc: "2.0", id: SUBSCRIBE_ID, method: "solver_subscribe", params: ["userOperations"] }));
 
 // Pinned per chain. Provenance: (1) the Chainlink docs "Contract References" table (Atlas v1.6.4 + DappControl);
 // (2) FastLane-Labs/atlas-config @ 8f3c6871 configs/chain-configs-multi-version.json, entry "1.6.4" (atlas,
@@ -71,6 +79,9 @@ export const REFUSAL = Object.freeze(Object.fromEntries([
   "AUCTION_STALE", "AUCTION_FUTURE", "AUCTION_CLOCK_UNAVAILABLE", "REPORT_TIMESTAMP_MISSING",
   // R8 (I1): a chain already holds seenCap ids inside the de-dup window; a new id is declined until the window frees space.
   "AUCTION_RATE_EXCEEDED",
+  // R9 (strict structure): hints.rawReport / hints.forwardData that do not decode EXACTLY (shared decoder, svr_report_abi.mjs).
+  "REPORT_ABI_INVALID", "REPORT_OBSERVATIONS_UNSORTED", "NOT_SVR_FORWARD", "FORWARD_ABI_INVALID", "NOT_TRANSMIT_SECONDARY",
+  "TRANSMIT_ABI_INVALID",
 ].map((k) => [k, k])));
 /** Rule B: this many consecutive bad monotonic readings force a reconnect (CLOCK_FAULT). */
 export const CLOCK_FAULT_AFTER = 3;
@@ -152,7 +163,7 @@ function resolveHead(headBlock, chainId) {
   return toHead(v);
 }
 
-/** Pure, chain-independent: every field, hint and deadline check an SVR auction must pass on ANY Atlas chain. The ONE
+/** Pure, chain-independent: every field, hint (fully decoded, R9) and deadline check an SVR auction must pass on ANY Atlas chain. The ONE
  * validator for both pinned and foreign chains (so they cannot drift): parseAuctionResult only adds the per-chain pins on
  * top, and a frame is refused CHAIN_NOT_PINNED (liveness only if classifyFrame also finds its report fresh, I2) only after
  * this returned ok. The head
@@ -180,18 +191,46 @@ function validateAuctionResult(result, headBlock) {
   if (!isObj(h)) return refuse(REFUSAL.HINTS_MISSING);
   if (typeof h.aggregator !== "string" || !ADDR_RE.test(h.aggregator)) return refuse(REFUSAL.BAD_HINT, "aggregator");
   if (typeof h.medianPrice !== "string" || !QTY_RE.test(h.medianPrice) || BigInt(h.medianPrice) === 0n) return refuse(REFUSAL.BAD_HINT, "medianPrice");
-  for (const k of ["rawReport", "forwardData"]) if (Object.hasOwn(h, k) && (typeof h[k] !== "string" || !BYTES_RE.test(h[k]))) return refuse(REFUSAL.BAD_HINT, k);
+  const rpt = decodeSvrHints(h);
+  if (!rpt.ok) return rpt;
   const hd = resolveHead(headBlock, Number(qty.chainId));
   if (!hd.ok) return hd;
   if (hd.head !== null && qty.deadline <= hd.head) return refuse(REFUSAL.STALE_DEADLINE, `${qty.deadline} <= head ${hd.head}`);
-  return { ok: true, u, qty, h };
+  return { ok: true, u, qty, h, rpt };
 }
 
-/** Report struct word 0 = uint32 observationsTimestamp (docs "transmitSecondary"), read from the report BYTES only; anything
- * missing, shorter than one word or wider than uint32 is not a timestamp (null). */
-function reportTimestampOf(h) {
-  const w0 = typeof h.rawReport === "string" && h.rawReport.length >= 66 ? BigInt(h.rawReport.slice(0, 66)) : null;
-  return w0 !== null && w0 < 2n ** 32n ? Number(w0) : null;
+/** R9: "valid" means FULLY DECODED, never "present". hints.rawReport must be exactly one OCR2 median report and
+ * hints.forwardData exactly one forward(aggregator, transmitSecondary(ctx, report, rs, ss, rawVs)) call, both decoded by the
+ * Ethereum SVR listener's decoder (svr_report_abi.mjs, strict mode: the aggregator's own length / offset / range rules), and
+ * the three must agree: forward target == hints.aggregator, the transmitted report == hints.rawReport byte for byte, and
+ * hints.medianPrice == observations[n / 2]. The captures (480-byte reports with 10 observations, 672 with 16) all pass;
+ * a lone timestamp word, a truncated, padded, oversized or garbage report, or a forwardData that does not carry the same
+ * report is a named refusal: never a row, never liveness. Pure; never throws. -> {ok, ts, rawReportBytes,
+ * forwardDataBytes} or a refusal. */
+function decodeSvrHints(h) {
+  if (!Object.hasOwn(h, "rawReport")) return refuse(REFUSAL.REPORT_TIMESTAMP_MISSING, "no hints.rawReport");
+  for (const k of ["rawReport", "forwardData"]) if (typeof h[k] !== "string" || !BYTES_RE.test(h[k])) return refuse(REFUSAL.BAD_HINT, k);
+  const rep = Buffer.from(h.rawReport.slice(2), "hex"); const fd = Buffer.from(h.forwardData.slice(2), "hex");
+  let stage = REFUSAL.REPORT_ABI_INVALID;
+  try {
+    const d = decodeMedianReport(rep, { maxObservations: MAX_NUM_ORACLES, strict: true });
+    if (d.unsorted) return refuse(REFUSAL.REPORT_OBSERVATIONS_UNSORTED, `observation ${d.at}`);
+    const sel = selectorOf(fd);
+    if (sel !== SVR_FORWARD_SELECTOR) return refuse(REFUSAL.NOT_SVR_FORWARD, `forwardData selector ${sel}`);
+    stage = REFUSAL.FORWARD_ABI_INVALID;
+    const f = decodeForwardCall(fd, { strict: true });
+    const innerSel = selectorOf(f.inner);
+    if (innerSel !== SVR_TRANSMIT_SECONDARY_SELECTOR) return refuse(REFUSAL.NOT_TRANSMIT_SECONDARY, `forwardData inner selector ${innerSel}`);
+    stage = REFUSAL.TRANSMIT_ABI_INVALID;
+    const t = decodeTransmitSecondary(f.inner, { strict: true });
+    if (f.to !== h.aggregator.toLowerCase()) return refuse(REFUSAL.BAD_HINT, `forwardData target ${f.to} is not hints.aggregator`);
+    if (!t.report.equals(rep)) return refuse(REFUSAL.BAD_HINT, "forwardData carries a different report than hints.rawReport");
+    const median = d.observations[d.observations.length >> 1];
+    if (median !== BigInt(h.medianPrice)) return refuse(REFUSAL.BAD_HINT, `medianPrice is not the report median ${median}`);
+    return { ok: true, ts: d.observationsTimestamp, rawReportBytes: rep.length, forwardDataBytes: fd.length };
+  } catch (e) {
+    return refuse(stage, e instanceof AbiError ? e.message : errName(e));
+  }
 }
 
 /** A validated `result` -> {r, other}: r is the typed auction or the named refusal (what parseAuctionResult returns); for a
@@ -200,8 +239,8 @@ function reportTimestampOf(h) {
 function auctionOf(result, headBlock) {
   const v = validateAuctionResult(result, headBlock);
   if (!v.ok) return { r: v, other: null };
-  const { u, qty, h } = v;
-  const reportTimestamp = reportTimestampOf(h);
+  const { u, qty, h, rpt } = v;
+  const reportTimestamp = rpt.ts; // word 0 of the fully decoded report (R9), never any other field
   const pin = Object.hasOwn(ATLAS_PINS, String(qty.chainId)) ? ATLAS_PINS[String(qty.chainId)] : null;
   if (!pin) return { r: refuse(REFUSAL.CHAIN_NOT_PINNED, String(qty.chainId)), other: { chainId: String(qty.chainId), auctionId: result.auction_id.toLowerCase(), reportTimestamp } };
   if (u.to.toLowerCase() !== pin.atlas) return { r: refuse(REFUSAL.ATLAS_MISMATCH, u.to), other: null };
@@ -212,9 +251,8 @@ function auctionOf(result, headBlock) {
     atlas: pin.atlas, control: pin.dAppControl, gas: qty.gas, maxFeePerGas: qty.maxFeePerGas, deadline: qty.deadline,
     from: Object.hasOwn(u, "from") ? u.from.toLowerCase() : null, aggregator: h.aggregator.toLowerCase(), medianPrice: BigInt(h.medianPrice),
     reportTimestamp,
-    rawReportSha256: typeof h.rawReport === "string" ? crypto.createHash("sha256").update(h.rawReport.toLowerCase()).digest("hex") : null,
-    rawReportBytes: typeof h.rawReport === "string" ? (h.rawReport.length - 2) / 2 : 0,
-    forwardDataBytes: typeof h.forwardData === "string" ? (h.forwardData.length - 2) / 2 : 0,
+    rawReportSha256: crypto.createHash("sha256").update(h.rawReport.toLowerCase()).digest("hex"),
+    rawReportBytes: rpt.rawReportBytes, forwardDataBytes: rpt.forwardDataBytes,
   }) };
 }
 
@@ -251,12 +289,31 @@ function frameCore(raw, opts) {
     if (m.params.subscription !== subscriptionId) return refuse(REFUSAL.SUBSCRIPTION_MISMATCH, m.params.subscription);
     return auctionOf(m.params.result, headBlock); // {r, other}
   }
-  if (Object.hasOwn(m, "id")) {
-    if (isObj(m.error)) return refuse(REFUSAL.RPC_ERROR, `${safeDetail(m.error.code)}: ${safeDetail(m.error.message)}`);
-    if (m.id === 1 && typeof m.result === "string" && UUID_RE.test(m.result)) return Object.freeze({ ok: true, kind: "subscribed", subscriptionId: m.result });
-    return refuse(REFUSAL.UNKNOWN_RESPONSE, `id ${safeDetail(m.id)}`);
-  }
+  if (Object.hasOwn(m, "id")) return responseOf(m);
   return refuse(REFUSAL.UNKNOWN_TYPE);
+}
+
+const RESPONSE_KEYS = Object.freeze(["jsonrpc", "id", "result", "error"]);
+const ERROR_KEYS = Object.freeze(["code", "message", "data"]);
+/** R9: a JSON-RPC 2.0 response (spec section 5) -> the subscription ack, RPC_ERROR, or a refusal. An ack is ONLY a
+ * well-formed response with exactly one of result / error, id === SUBSCRIBE_ID (our one request on this connection) and a
+ * UUID string result (solver_subscribe). Extra members, both or neither of result / error, an error that is not
+ * {code: integer, message: string, data?}, a result of another type and any other id are refused MALFORMED_ENVELOPE /
+ * UNKNOWN_RESPONSE: never an ack, so they cannot take the connection's one ack (a later valid ack still counts). */
+function responseOf(m) {
+  for (const k of Object.keys(m)) if (!RESPONSE_KEYS.includes(k)) return refuse(REFUSAL.MALFORMED_ENVELOPE, `response member ${k}`);
+  const hasResult = Object.hasOwn(m, "result");
+  if (hasResult === Object.hasOwn(m, "error")) return refuse(REFUSAL.MALFORMED_ENVELOPE, `response with ${hasResult ? "both" : "neither"} result and error`);
+  if (m.id !== SUBSCRIBE_ID) return refuse(REFUSAL.UNKNOWN_RESPONSE, `id ${safeDetail(m.id)}`);
+  if (!hasResult) {
+    const e = m.error;
+    if (!isObj(e) || Object.keys(e).some((k) => !ERROR_KEYS.includes(k)) || !Number.isSafeInteger(e.code) || typeof e.message !== "string") {
+      return refuse(REFUSAL.MALFORMED_ENVELOPE, "response error object");
+    }
+    return refuse(REFUSAL.RPC_ERROR, `${e.code}: ${safeDetail(e.message)}`);
+  }
+  if (typeof m.result !== "string" || !UUID_RE.test(m.result)) return refuse(REFUSAL.MALFORMED_ENVELOPE, "subscribe result is not a subscription id");
+  return Object.freeze({ ok: true, kind: "subscribed", subscriptionId: m.result });
 }
 
 /** Pure: the read-only solver_getSolverOperationResult request body (docs: EIP-55 addresses). P6 never has a signature of its own. */
@@ -290,12 +347,14 @@ export function parseResultResponse(json) {
 //   high-water mark). When a chain already holds seenCap keys inside the window a NEW auction for that chain is declined
 //   AUCTION_RATE_EXCEEDED (counted, in status as refusals + rateDeclined + dedupHeld). Held keys expire as H advances, so the
 //   chain self-heals within dedupWindowMs + maxReportSkewMs of wall time, with no restart.
-// I2 (liveness): a frame is liveness only if it passes the ONE shared validator AND its signed report timestamp (word 0 of
+// I2 (liveness): a frame is liveness only if it passes the ONE shared validator, which FULLY DECODES its report and
+//   forwardData (R9, decodeSvrHints: presence is never enough), AND its signed report timestamp (word 0 of the decoded
 //   hints.rawReport) is inside [H - maxReportAgeMs, H + maxReportSkewMs] AND it is the first sighting of its
 //   (chain, auction_id) in the window with room to hold it: an accepted pinned auction, or the same for an Atlas chain we do
-//   not pin (held in one bounded OTHER pool, never written). The subscription ack is liveness once per connection. Every
-//   other frame (stale, future, missing timestamp, malformed, duplicate, changed replay, rate-declined, unknown, wrong
-//   subscription) is not. With the timer rule in createAtlasSvrClient (checkStale), a socket that receives no live frame
+//   not pin (held in one bounded OTHER pool, never written). The subscription ack (a well-formed response to our subscribe
+//   id, responseOf) is liveness once per connection; a malformed or foreign response never takes that allowance. Every
+//   other frame (stale, future, undecodable or inconsistent report / forwardData, malformed, duplicate, changed replay,
+//   rate-declined, unknown or repeated response, wrong subscription) is not. With the timer rule in createAtlasSvrClient (checkStale), a socket that receives no live frame
 //   for staleAfterMs is retired within staleAfterMs + one check interval, whatever else the peer sends.
 const OTHER_POOL = "other"; // every chain we do not pin shares one bounded pool (the peer chooses chain ids)
 const NOT_LIVE = Object.freeze({ liveness: false });
@@ -352,7 +411,8 @@ export function classifyFrame(state, frame, nowWall) {
   if (wall !== null && wall > state.wallHigh) state.wallHigh = wall;
   const { r, other } = frameOf(frame, { subscriptionId: state.subscriptionId, headBlock: state.headBlock, maxFrameBytes: state.maxFrameBytes });
   if (r.ok && r.kind === "subscribed") {
-    if (wall === null || state.subscriptionId !== null) return NOT_LIVE; // the ack is liveness once per connection
+    if (wall === null) return NOT_LIVE; // unstamped: not acted on (the allowance stays for a later ack)
+    if (state.subscriptionId !== null) return Object.freeze({ liveness: false, refusal: refuse(REFUSAL.UNKNOWN_RESPONSE, "repeated subscription ack") }); // once per connection
     state.subscriptionId = r.subscriptionId;
     return Object.freeze({ liveness: true, subscribed: true });
   }
@@ -360,7 +420,6 @@ export function classifyFrame(state, frame, nowWall) {
   const pinned = r.ok; const a = pinned ? r : other;
   const no = (code, detail) => Object.freeze({ liveness: false,
     refusal: pinned ? refuse(code, detail) : refuse(REFUSAL.CHAIN_NOT_PINNED, `${other.chainId} not live: ${code}`) });
-  if (a.reportTimestamp === null) return no(REFUSAL.REPORT_TIMESTAMP_MISSING, a.auctionId);
   if (wall === null) return no(REFUSAL.AUCTION_CLOCK_UNAVAILABLE, a.auctionId);
   const tsMs = a.reportTimestamp * 1_000; const H = state.wallHigh;
   if (H - tsMs > state.maxReportAgeMs) return no(REFUSAL.AUCTION_STALE, `${a.auctionId} report ${H - tsMs} ms old`);
@@ -507,8 +566,8 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * or a frame that passes the one shared validator with a FRESH signed report timestamp and is the first sighting of its
  * (chain, auction_id) in the window (an accepted pinned auction, or the same for an unpinned Atlas chain, held in one
  * bounded pool and never written; the shared stream is mostly other chains). Every other frame (garbage, oversize,
- * unknown, RPC error, wrong subscription, bad field, address mismatch, BAD_HEAD, BAD_CLOCK, repeated ack, stale / future /
- * missing report, duplicate or changed replay, rate-declined) leaves the timer untouched, so a socket with no live frame
+ * unknown, malformed or foreign response, RPC error, wrong subscription, bad field, address mismatch, BAD_HEAD, BAD_CLOCK,
+ * repeated ack, stale / future / missing / undecodable report, duplicate or changed replay, rate-declined) leaves the timer untouched, so a socket with no live frame
  * for staleAfterMs is retired within staleAfterMs + one check interval whatever else the peer sends.
  *
  * External inputs never end the process (R5 sweep): every socket event handler and timer callback is guarded; callbacks
@@ -524,7 +583,8 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * a backward wall step, BAD_CLOCK, cannot reopen a window). The report time R = the uint32 observation timestamp in word 0
  * of hints.rawReport (the report bytes the DON signs and the chain verifies on transmit; this client does not verify
  * signatures, so R is only as honest as the peer, but no other field is ever read for it). For a valid pinned auction:
- *   - no rawReport timestamp: REPORT_TIMESTAMP_MISSING; unreadable now(): AUCTION_CLOCK_UNAVAILABLE;
+ *   - no rawReport: REPORT_TIMESTAMP_MISSING; a report / forwardData that does not decode exactly (R9): REPORT_ABI_INVALID
+ *     and the other decoder codes; unreadable now(): AUCTION_CLOCK_UNAVAILABLE;
  *   - rule 1: H - R > maxReportAgeMs: AUCTION_STALE; R - H > maxReportSkewMs: AUCTION_FUTURE (counted, never written);
  *   - rule 2: keys whose R < H - dedupWindowMs are released (`dedupEvicted`; the only release); a key still held is
  *     DUPLICATE_AUCTION if the whole parsed auction is identical, AUCTION_REPLAY_CHANGED if anything differs;

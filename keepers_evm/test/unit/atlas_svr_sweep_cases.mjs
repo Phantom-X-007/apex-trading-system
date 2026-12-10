@@ -26,11 +26,20 @@ export const ARB = NOTES.filter((c) => chainOf(c) === 42161);
 /** R7b: simulated wall clocks start at the capture's last receipt (every captured report is then minutes old, inside the
  * default 10-minute freshness bound); a 1970 or real-time clock would refuse the 2026-12-09 reports AUCTION_FUTURE / _STALE. */
 export const FIX_NOW = Math.max(...CAPTURE.map((c) => c.recvMs));
-/** A frame with word 0 of hints.rawReport (the report's observation timestamp, unix seconds) replaced by `sec`. */
+/** R9: replace the signed report in BOTH places it travels (hints.rawReport and the transmitSecondary report inside
+ * hints.forwardData), so the frame still decodes and stays self-consistent. `fn(reportHex)` -> new report hex (no 0x). */
+export function withReport(hints, fn) {
+  const old = hints.rawReport.slice(2).toLowerCase();
+  const next = fn(old);
+  const fd = hints.forwardData.toLowerCase();
+  assert.equal(fd.split(old).length, 2, "the report occurs exactly once inside forwardData");
+  hints.rawReport = `0x${next}`; hints.forwardData = fd.replace(old, next);
+  return hints;
+}
+/** A frame with word 0 of the report (the observation timestamp, unix seconds) replaced by `sec`, in rawReport and forwardData. */
 export function withReportTs(raw, sec) {
   const m = JSON.parse(raw);
-  const h = m.params.result.partial_user_operation.hints;
-  h.rawReport = `0x${BigInt(sec).toString(16).padStart(64, "0")}${h.rawReport.slice(66)}`;
+  withReport(m.params.result.partial_user_operation.hints, (r) => `${BigInt(sec).toString(16).padStart(64, "0")}${r.slice(64)}`);
   return JSON.stringify(m);
 }
 export const FOREIGN = NOTES.filter((c) => !ATLAS_PINS[chainOf(c)]);
@@ -369,7 +378,7 @@ const FRAMES = [
   ["method {toString:1}", env({ method: { toString: 1 } }), REFUSAL.UNKNOWN_METHOD],
   ["method array of {toString:1}", env({ method: [{ toString: 1 }] }), REFUSAL.UNKNOWN_METHOD],
   ["id {toString:1}", env({ id: { toString: 1 }, result: 5 }), REFUSAL.UNKNOWN_RESPONSE],
-  ["error.code / message {toString:1}", env({ id: 1, error: { code: { toString: 1 }, message: [{ toString: 1 }] } }), REFUSAL.RPC_ERROR],
+  ["error.code / message {toString:1}", env({ id: 1, error: { code: { toString: 1 }, message: [{ toString: 1 }] } }), REFUSAL.MALFORMED_ENVELOPE], // R9: not a JSON-RPC error object
   ["subscription {toString:1}", env({ method: "solver_subscription", params: { subscription: { toString: 1 }, result: {} } }), REFUSAL.MALFORMED_ENVELOPE],
   ["__proto__ in userOp", notif({ auction_id: uuid(5), partial_user_operation: JSON.parse(`{"__proto__":{"x":1},${JSON.stringify(uop()).slice(1)}`) }), REFUSAL.UNKNOWN_FIELD],
   ["__proto__ hint (open map)", notif({ auction_id: uuid(6), partial_user_operation: { ...uop(), hints: JSON.parse(`{"__proto__":{"aggregator":1},${JSON.stringify(uop().hints).slice(1)}`) } }), "ok"],
