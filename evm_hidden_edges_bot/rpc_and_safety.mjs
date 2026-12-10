@@ -568,7 +568,17 @@ export async function readBodyCapped(res, cap) {
 }
 /** readBodyCapped, plus `bytes`: the UTF-8 bytes read (the streamed byte count; for a fixture body, its UTF-8 length). */
 export async function readBodyCappedCounted(res, cap) {
-  const tooLarge = (what) => new SafetyError("RPC_RESPONSE_TOO_LARGE", `RPC response ${what} exceeds the ${cap}-byte cap`);
+  const r = await readBodyUpTo(res, cap);
+  if (r.text === null) throw new SafetyError("RPC_RESPONSE_TOO_LARGE", `RPC response ${r.declared ? `(content-length ${r.bytes})` : "body"} exceeds the ${cap}-byte cap`);
+  return r;
+}
+/**
+ * #842 r6: I/O only. The body of `res` read as a stream that stops once more than `cap` bytes arrived (cap: a positive
+ * integer, or Infinity for no cap). Returns { text, bytes }; past the cap (a content-length over it, or more streamed
+ * bytes) { text: null, bytes, declared }, with the rest cancelled: transient memory is bounded by the cap plus one
+ * network chunk. It never decides what the reply means: classifyHttpReply does.
+ */
+export async function readBodyUpTo(res, cap) {
   const declared = Number(res.headers?.get?.("content-length"));
   const body = res.body;
   if (Number.isFinite(declared) && declared > cap) {
@@ -577,14 +587,13 @@ export async function readBodyCappedCounted(res, cap) {
     } catch {
       /* best effort */
     }
-    throw tooLarge(`(content-length ${declared})`);
+    return { text: null, bytes: declared, declared: true };
   }
   if (!body || typeof body.getReader !== "function") {
-    // a fetch without a stream body (test fixtures): the size is still checked before the text is parsed
+    // a fetch without a stream body (test fixtures): the size is still counted before the text is parsed
     const text = await res.text();
     const bytes = Buffer.byteLength(text, "utf8");
-    if (bytes > cap) throw tooLarge("body");
-    return { text, bytes };
+    return bytes > cap ? { text: null, bytes, declared: false } : { text, bytes };
   }
   const reader = body.getReader();
   const dec = new TextDecoder("utf-8");
@@ -600,7 +609,7 @@ export async function readBodyCappedCounted(res, cap) {
       } catch {
         /* best effort */
       }
-      throw tooLarge("body");
+      return { text: null, bytes: n, declared: false };
     }
     text += dec.decode(value, { stream: true });
   }
@@ -645,7 +654,6 @@ const LOG_RANGE_LIMIT_RE = new RegExp(
 );
 const BEYOND_HEAD_RE = /beyond (?:the )?(?:current )?head/i;
 const ARCHIVE_RE = /archive requests? require|requires? a personal token/i;
-const ERROR_BODY_BYTES = 64 * 1024;
 /**
  * True when an eth_getLogs failure says the range or its reply is too large. That covers:
  * - RPC_RESPONSE_TOO_LARGE and RPC_LOG_PAGES_EXCEEDED;
@@ -809,6 +817,77 @@ export function jsonRpcResponseFor(parsed, id) {
   if (parsed.error != null && (parsed.id === id || parsed.id == null)) return { obj: parsed };
   return "result" in parsed && parsed.id === id ? { obj: parsed } : null;
 }
+const isPlainObject = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+/**
+ * #842 r6: the WELL-FORMED JSON-RPC 2.0 response for request `id` in a parsed body (one object, or the first batch entry
+ * with our id), else null: `jsonrpc` "2.0", an `id` member, exactly one of `result` / `error`; a result needs our id; an
+ * error needs our id (or null: the server could not read it, JSON-RPC 2.0 section 5, one request per HTTP call) and
+ * must be an object with an integer `code` and a string `message` (its `data` and any other member: kept untouched).
+ */
+export function wellFormedJsonRpcResponse(parsed, id) {
+  const obj = Array.isArray(parsed) ? parsed.find((x) => isPlainObject(x) && x.id === id) : parsed;
+  if (!isPlainObject(obj) || obj.jsonrpc !== "2.0" || !Object.hasOwn(obj, "id")) return null;
+  const hasResult = Object.hasOwn(obj, "result");
+  if (hasResult === Object.hasOwn(obj, "error")) return null;
+  if (hasResult) return obj.id === id ? { result: obj.result } : null;
+  const er = obj.error;
+  const forUs = obj.id === id || obj.id === null;
+  return forUs && isPlainObject(er) && Number.isInteger(er.code) && typeof er.message === "string" ? { error: er } : null;
+}
+/**
+ * #842 r6 (Codex REQUEST_CHANGES at aeef8f09): THE classification of one HTTP reply, for EVERY status. Rounds 4 and 5
+ * shared one assumption: that a non-2xx reply could take a second, lighter path next to the 2xx path. Round 4 dropped
+ * valid JSON-RPC errors on non-2xx; round 5 accepted them but skipped the 2xx path's byte cap, its byte count (the
+ * cumulative eth_getLogs page cap read 0 bytes for a non-2xx result) and any envelope validation (`error: {}`, a string
+ * error, a string code vetoed agreeing providers). Now makeRpc's transport only does I/O and asks this pure function,
+ * which never throws: `{ status, bodyBytes, byteCount, expectedId, maxBytes, method }` -> exactly one of
+ *   { kind: "TOO_LARGE", bytes }      byteCount (the bytes the transport saw, a declared content-length included) over
+ *                                     maxBytes (null: no cap). Checked first, before parsing, at every status.
+ *   { kind: "RESULT", result, bytes } a well-formed response (wellFormedJsonRpcResponse) carrying a result, any status.
+ *   { kind: "RPC_ERROR", error, bytes } a well-formed response carrying an error, any status, the error object kept
+ *                                     whole; except a closed-list refusal (noAnswerRpcShape: RATE_LIMIT / ARCHIVE /
+ *                                     LOG_RANGE, non-2xx only), which is NO_ANSWER with that `shape` and its `error`.
+ *   { kind: "NO_ANSWER", reason }     reason HTTP_<status> (NETWORK when the status is unknown) for a non-2xx reply
+ *                                     without a well-formed response for our id: no body / unreadable, HTML, broken
+ *                                     JSON, `{}`, another id, no `jsonrpc`, both or neither of result / error, an error
+ *                                     that is not { integer code, string message }, a batch without our entry.
+ *   2xx replies that are not well-formed keep their pre-r6 meaning exactly (the PR body documents it; changing it is
+ *   not behaviour-preserving for callers that read a lax 2xx error): non-JSON / no body -> NO_ANSWER NETWORK; a batch
+ *   without our entry -> NO_ANSWER BATCH_NO_ENTRY; an `error` of any shape for our id (or id null / absent) -> RPC_ERROR;
+ *   a `result` for our id -> RESULT; anything else -> { kind: "MALFORMED", reason, bytes } (a reply, so an answer:
+ *   RpcMalformedReplyError). MALFORMED never occurs on a non-2xx status.
+ * `bytes` is returned for every accepted reply and is what the cumulative eth_getLogs page cap adds up.
+ */
+export function classifyHttpReply({ status, bodyBytes, byteCount = null, expectedId, maxBytes = null, method = null }) {
+  const twoxx = Number.isInteger(status) && status >= 200 && status <= 299;
+  const known = Number.isInteger(status) && status >= 100 && status <= 599;
+  const silent = () => ({ kind: "NO_ANSWER", reason: twoxx || !known ? "NETWORK" : `HTTP_${status}` });
+  const none = bodyBytes === null || bodyBytes === undefined;
+  const bytes = byteCount ?? (none ? 0 : typeof bodyBytes === "string" ? Buffer.byteLength(bodyBytes, "utf8") : bodyBytes.byteLength);
+  // the cap first, at every status: the transport stops reading past it (no text, but the byte count it saw)
+  if (maxBytes !== null && bytes > maxBytes) return { kind: "TOO_LARGE", bytes };
+  if (none) return silent();
+  const text = typeof bodyBytes === "string" ? bodyBytes : new TextDecoder("utf-8").decode(bodyBytes);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return silent();
+  }
+  const w = wellFormedJsonRpcResponse(parsed, expectedId);
+  if (w && "error" in w) {
+    const shape = noAnswerRpcShape(status, method, w.error);
+    return shape ? { kind: "NO_ANSWER", reason: known ? `HTTP_${status}` : "NETWORK", shape, error: w.error } : { kind: "RPC_ERROR", error: w.error, bytes };
+  }
+  if (w) return { kind: "RESULT", result: w.result, bytes };
+  if (!twoxx) return silent();
+  // a 2xx reply that is not well-formed: its pre-r6 meaning (rule c)
+  const loc = jsonRpcResponseFor(parsed, expectedId);
+  if (loc?.missing) return { kind: "NO_ANSWER", reason: "BATCH_NO_ENTRY" };
+  if (loc?.obj) return loc.obj.error != null ? { kind: "RPC_ERROR", error: loc.obj.error, bytes } : { kind: "RESULT", result: loc.obj.result, bytes };
+  const reason = !parsed || typeof parsed !== "object" ? "malformed response" : parsed.id !== expectedId ? "response id mismatch" : "missing result";
+  return { kind: "MALFORMED", reason, bytes };
+}
 
 /**
  * W69 hardening. On HTTP 429, a read whose answer is fixed (isPinnedRead, or eth_getLogs over a hex range) is asked
@@ -852,15 +931,6 @@ export function makeRpc(url, {
   const providerKey = rpcProviderKey(url) ?? redacted; // the same key makeFailoverRpc groups this URL under
   let nextId = 1;
   let learned = null; // a smaller log page this endpoint proved it needs (kept only after such a page was answered)
-  const errorCap = Math.max(ERROR_BODY_BYTES, maxResponseBytes ?? 0);
-  /** A non-2xx body, read under errorCap and parsed; undefined when there is none, it is too large, or it is not JSON. */
-  async function errorBodyJson(res) {
-    try {
-      return JSON.parse(await readBodyCapped(res, errorCap));
-    } catch {
-      return undefined;
-    }
-  }
   /** The typed no-answer of a non-2xx reply that carries no JSON-RPC answer for us (`er`: a closed-list error, kept whole). */
   function noAnswerOf(status, shape, er) {
     const w = er != null ? ` (${shape === "ARCHIVE" ? "ARCHIVE_UNAVAILABLE " : ""}${er?.code} ${String(er?.message ?? "").slice(0, 200)})` : "";
@@ -884,10 +954,10 @@ export function makeRpc(url, {
   }
   /**
    * One JSON-RPC request under `scope` (DeadlineScope); `backoff`: an HTTP 429 that is not an answer is waited out and
-   * asked again. #842 r5: the body of EVERY reply is read (2xx under maxResponseBytes, any other status under errorCap)
-   * before its status decides anything. Returns { parsed, bytes, httpStatus } for a 2xx JSON body, or for a non-2xx
-   * body that holds a JSON-RPC response for our id that is not on the closed list (NO_ANSWER_RPC_SHAPES); throws a
-   * typed RpcNoAnswerError for everything else.
+   * asked again. #842 r6: I/O only. The body of EVERY reply is read under the one per-response cap (maxResponseBytes;
+   * null: none) and classifyHttpReply decides what it is, whatever the status. Returns { verdict, httpStatus } for a
+   * RESULT / RPC_ERROR / MALFORMED verdict (each with its byte count); throws RPC_RESPONSE_TOO_LARGE for TOO_LARGE and a
+   * typed RpcNoAnswerError for NO_ANSWER.
    */
   async function post(body, scope, backoff) {
     let last;
@@ -897,20 +967,21 @@ export function makeRpc(url, {
       try {
         const res = await send(scope, body, why);
         if (!res) throw new RpcNoAnswerError(`RPC request to ${redacted} failed: no response`, "NETWORK");
-        const status = Number.isInteger(res.status) ? res.status : null;
-        if (res.ok) {
-          // round 2: the reply's UTF-8 bytes (as streamed), which the cumulative eth_getLogs page cap adds up
-          const { text, bytes } = maxResponseBytes === null ? await res.text().then((t) => ({ text: t, bytes: Buffer.byteLength(t, "utf8") })) : await readBodyCappedCounted(res, maxResponseBytes);
-          try {
-            return { parsed: JSON.parse(text), bytes, httpStatus: status };
-          } catch {
-            throw new RpcNoAnswerError(`RPC non-JSON response from ${redacted}`, "NETWORK");
-          }
+        const status = Number.isInteger(res.status) ? res.status : res.ok === true ? 200 : null;
+        let read;
+        try {
+          read = await readBodyUpTo(res, maxResponseBytes ?? Infinity);
+        } catch (e) {
+          read = { text: null, failed: e }; // the status line came, the body did not
         }
-        const reply = jsonRpcResponseFor(await errorBodyJson(res), body.id);
-        const er = reply?.obj?.error ?? null;
-        const shape = reply?.obj && er !== null ? noAnswerRpcShape(status, body.method, er) : null;
-        if (reply?.obj && shape === null) return { parsed: reply.obj, bytes: 0, httpStatus: status }; // the provider's answer, on any status
+        const v = classifyHttpReply({ status, bodyBytes: read.text, byteCount: read.bytes ?? null, expectedId: body.id, maxBytes: maxResponseBytes, method: body.method });
+        if (v.kind === "TOO_LARGE") throw new SafetyError("RPC_RESPONSE_TOO_LARGE", `RPC response ${read.declared ? `(content-length ${v.bytes}) ` : ""}from ${redacted} (HTTP ${status ?? "?"}) exceeds the ${maxResponseBytes}-byte cap`);
+        if (v.kind !== "NO_ANSWER") return { verdict: v, httpStatus: status }; // the provider's answer, on any status
+        if (v.reason === "BATCH_NO_ENTRY") throw new RpcNoAnswerError(`RPC batch reply from ${redacted} has no entry for request ${body.id}`, "BATCH_NO_ENTRY", { network: false, httpStatus: status, final: true });
+        if (v.reason === "NETWORK" && read.failed) throw read.failed; // (a 2xx body that broke off: TIMEOUT / NETWORK below)
+        if (v.reason === "NETWORK" && status !== null && status >= 200 && status <= 299) throw new RpcNoAnswerError(`RPC non-JSON response from ${redacted}`, "NETWORK");
+        const shape = v.shape ?? null;
+        const er = v.error ?? null;
         if (status === 429 && backoff) {
           const expo = rateLimitBaseMs * 2 ** limited;
           const wait = Math.max(retryAfterMs(res.headers?.get?.("retry-after"), now()) ?? 0, Math.min(rateLimitMaxDelayMs, expo / 2 + random() * (expo / 2)));
@@ -939,26 +1010,20 @@ export function makeRpc(url, {
     throw last;
   }
   /**
-   * One request -> its result, or a typed outcome (#842 r5): RpcAnswerError (the JSON-RPC error for our id, whole, with
-   * httpStatus), RpcMalformedReplyError (a 2xx reply that is not a usable response: an answer), RpcNoAnswerError.
+   * One request -> { result, bytes }, or a typed outcome: RpcAnswerError (the JSON-RPC error for our id, whole, with
+   * httpStatus), RpcMalformedReplyError (a 2xx reply that is not a usable response: an answer), RpcNoAnswerError,
+   * RPC_RESPONSE_TOO_LARGE. The verdict is classifyHttpReply's; nothing here reads the body again.
    */
   async function rpcCall(method, params, scope, backoff) {
     const id = nextId++;
-    const { parsed, bytes, httpStatus } = await post({ jsonrpc: "2.0", id, method, params }, scope, backoff);
-    const reply = jsonRpcResponseFor(parsed, id);
-    if (reply?.missing) throw new RpcNoAnswerError(`RPC batch reply from ${redacted} has no entry for request ${id}`, "BATCH_NO_ENTRY", { network: false, httpStatus });
-    const out = reply?.obj;
-    if (!out) {
-      if (!parsed || typeof parsed !== "object") throw new RpcMalformedReplyError(`RPC malformed response from ${redacted}`);
-      if (parsed.id !== id) throw new RpcMalformedReplyError(`RPC response id mismatch from ${redacted}`);
-      throw new RpcMalformedReplyError(`RPC missing result from ${redacted}`);
-    }
-    if (out.error != null) {
-      const er = out.error;
+    const { verdict: v, httpStatus } = await post({ jsonrpc: "2.0", id, method, params }, scope, backoff);
+    if (v.kind === "MALFORMED") throw new RpcMalformedReplyError(`RPC ${v.reason} from ${redacted}`);
+    if (v.kind === "RPC_ERROR") {
+      const er = v.error;
       const obj = typeof er === "object" ? er : null;
       throw new RpcAnswerError(String((obj ? obj.message : er) || "rpc error"), obj?.code, obj?.data, { rpcError: er, httpStatus });
     }
-    return { result: out.result, bytes };
+    return { result: v.result, bytes: v.bytes };
   }
   // eth_getLogs over a fixed range is split into pages no wider than this endpoint's range (the measured default, the
   // URL fragment, or what it has learned). Pages go out one after another and are joined in order, so the caller gets

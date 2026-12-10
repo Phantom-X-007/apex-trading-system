@@ -406,6 +406,7 @@ describe("#842 r5 D: property — over HTTP, an error for our id is an ANSWER on
       let expectNo;
       if (env === "none") expectNo = true;
       else if (env === "otherId") expectNo = !twoxx; // (2xx: an id mismatch is a malformed reply, an answer)
+      else if (!twoxx && !Number.isInteger(err.code)) expectNo = true; // r6: off 2xx, an error needs an integer code (and a string message)
       else if (!twoxx && refClean(err) && refRate(err) && (status === 429 || status >= 500)) expectNo = true;
       else expectNo = refPinRefusal(err);
       const tag = `case ${i}: HTTP ${status} ${env} ${JSON.stringify(err)} -> ${c.kind} ${c.reason ?? ""}`;
