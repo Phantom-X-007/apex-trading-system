@@ -36,6 +36,11 @@
  *   (confirmPin, r2) after those logs landed (r3: once per range, before its cursor is saved), so every committed range
  *   rests on >= 2 providers on that branch; a reorg between providers is a disagreement, so a
  *   range is retried, never lost, and the reorg lookback above still re-reads the tail. Prune reads the pinned quorum.
+ *   W69 r3 (#830) reorg anchor: with quorum.headHash (the pin's hash) every committed chunk also stores
+ *   anchorBlock / anchorHash = the pin, in the same atomic save as the cursor (the committed range is an ancestor of
+ *   that block). `reconcile: true` (the caller saw reorg evidence) first saves `reconciling: true` on the stored market,
+ *   before any read; only a chunk committed on the pin's hash clears it, so a failed or interrupted re-read leaves it set
+ *   across restarts. Without headHash no anchor is written, and a file without these fields keeps its exact bytes.
  *   Cap: at most maxBorrowersPerMarket borrowers, most recent lastSeenBlock first, address ascending on ties.
  *   A configured startBlock that differs from the stored one rebuilds that market from the new start in a staged
  *   entry, which replaces the stored market only once its first chunk completes.
@@ -107,6 +112,7 @@ export const INDEX_FILE_MAX_BYTES = 64 * 1024 * 1024;
 const DEC_RE = /^(0|[1-9][0-9]{0,77})$/;
 const ADDR_LC_RE = /^0x[0-9a-f]{40}$/;
 const ID_LC_RE = /^0x[0-9a-f]{64}$/;
+const HASH_LC_RE = ID_LC_RE;
 const ONBEHALF_WORD_RE = /^0x0{24}[0-9a-fA-F]{40}$/;
 const RANGE_LIMIT_RE = new RegExp(
   [
@@ -246,7 +252,16 @@ export function parseIndexDoc(j, { chainId, morpho }) {
       const borrowShares = b.borrowShares === null || b.borrowShares === undefined ? null : decField("borrowShares", b.borrowShares);
       borrowers.set(b.address, { firstSeenBlock, lastSeenBlock, borrowShares });
     }
-    markets.set(id, { startBlock, lastIndexedBlock, borrowers });
+    // W69 r3 (#830): optional reorg anchor (the agreed pin the committed range was confirmed on) and reconciling flag
+    let anchor = null;
+    if (m.anchorBlock !== undefined || m.anchorHash !== undefined) {
+      const block = decField("anchorBlock", m.anchorBlock);
+      if (typeof m.anchorHash !== "string" || !HASH_LC_RE.test(m.anchorHash)) throw new SafetyError("INDEX_CORRUPT", "anchorHash must be lower-case 0x + 64 hex");
+      if (lastIndexedBlock === null || block < lastIndexedBlock) throw new SafetyError("INDEX_CORRUPT", "anchorBlock is below lastIndexedBlock");
+      anchor = { block, hash: m.anchorHash };
+    }
+    if (m.reconciling !== undefined && (m.reconciling !== true || lastIndexedBlock === null)) throw new SafetyError("INDEX_CORRUPT", "reconciling must be true on an indexed market, or absent");
+    markets.set(id, { startBlock, lastIndexedBlock, borrowers, anchor, reconciling: m.reconciling === true });
   }
   return { schema: INDEX_SCHEMA, chainId: cid, morpho: mo, markets };
 }
@@ -268,6 +283,9 @@ export function serializeIndex(index) {
           borrowShares: r.borrowShares === null ? null : r.borrowShares.toString(),
         };
       }),
+      // W69 r3: written only when set, so an index without them (every Morpho watcher file) keeps its exact bytes
+      ...(m.anchor ? { anchorBlock: m.anchor.block.toString(), anchorHash: m.anchor.hash } : {}),
+      ...(m.reconciling ? { reconciling: true } : {}),
     };
   }
   return `${JSON.stringify({ schema: INDEX_SCHEMA, chainId: index.chainId, morpho: index.morpho, markets })}\n`;
@@ -493,7 +511,14 @@ function normalizeRunConfig(o) {
     throw new SafetyError("INVALID_INPUT", "quorum needs openScanQuorum's { providers, callMany, confirmPin, head }");
   }
   if (qo !== null && o.headBlock != null && blockBig("headBlock", o.headBlock) > qo.head) throw new SafetyError("INVALID_INPUT", "headBlock is past the quorum's pin");
+  // W69 r3 (#830): the pin's hash (quorum.headHash) is stored with every committed range as its anchor; `reconcile`
+  // (reorg evidence seen by the caller) needs it, since only an agreed re-read confirmed on that pin may clear the flag
+  const headHash = qo?.headHash == null ? null : String(qo.headHash);
+  if (headHash !== null && (!HASH_LC_RE.test(headHash) || o.headBlock != null)) throw new SafetyError("INVALID_INPUT", "quorum.headHash must be the pin's lower-case 0x + 64 hex hash (and no headBlock override)");
+  if (o.reconcile === true && headHash === null) throw new SafetyError("INVALID_INPUT", "reconcile needs a quorum with the pin's headHash");
   return {
+    headHash,
+    reconcile: o.reconcile === true,
     event: normalizeEvent(o.event),
     quorum: qo,
     file: o.file,
@@ -570,6 +595,13 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
     sharesUpdated: 0, pruneUnreadable: 0, pruneError: null, borrowers: persisted.borrowers.size,
   };
   const prevLast = st.lastIndexedBlock;
+  // W69 r3 (#830): reorg evidence is made durable BEFORE any read: the flag is saved now and only a chunk committed on
+  // the pin's hash below clears it (a failed, short or never-finished re-read leaves it set, across restarts too).
+  // (A staged rebuild flags the stored entry, which it replaces only on its first committed chunk.)
+  if (cfg.reconcile && stored !== undefined && stored.lastIndexedBlock !== null && !stored.reconciling) {
+    stored.reconciling = true;
+    saveBorrowerIndex(cfg.file, index);
+  }
   if (head < st.startBlock) {
     res.status = "HEAD_BEFORE_START";
     return res;
@@ -655,6 +687,11 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
       if (p.blockNumber > winTo && mergeSighting(st, p.borrower, p.blockNumber)) res.newBorrowers += 1;
     }
     st.lastIndexedBlock = rewind ? to : max(to, prevLast ?? to);
+    // W69 r3: this chunk rests on >= 2 providers that confirmed the pin's hash after its logs landed, and a run's first
+    // chunk always holds the reorg re-read window, so the committed range is reconciled to the pin: anchor it there.
+    // Without the pin's hash the range is unanchored and an existing reconciling flag stays.
+    st.anchor = cfg.headHash === null ? null : { block: head, hash: cfg.headHash };
+    if (cfg.headHash !== null) st.reconciling = false;
     res.evicted += applyBorrowerCap(st, cfg.maxBorrowersPerMarket);
     res.chunks += 1;
     res.logs += parsed.length;
@@ -686,6 +723,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null) {
   res.lastIndexedBlock = live.lastIndexedBlock;
   res.complete = committed && st.lastIndexedBlock !== null && st.lastIndexedBlock >= head;
   res.borrowers = live.borrowers.size;
+  if (cfg.headHash !== null) res.reconciling = live.reconciling === true; // (quorum-anchored runs only)
   return res;
 }
 
