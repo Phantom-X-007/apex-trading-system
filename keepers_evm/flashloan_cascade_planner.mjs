@@ -44,6 +44,9 @@ export const AAVE_MAX_LIQUIDATION_CLOSE_FACTOR_BPS = 10_000n;
 export const AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD = 2_000n * 10n ** 8n; // $2,000
 export const AAVE_MIN_LEFTOVER_BASE = 1_000n * 10n ** 8n; // $1,000
 export const HEALTH_FACTOR_LIQUIDATION_THRESHOLD = WAD;
+/** `sizeEvmFlashloanLiquidation({ ruleset })`: AAVE_V3_3 (default, unchanged) or AAVE_V3_8 (exact; needs totalDebtBase). */
+export const AAVE_RULESET_V3_3 = "AAVE_V3_3";
+export const AAVE_RULESET_V3_8 = "AAVE_V3_8";
 
 /** Comet factor scale. */
 export const COMET_FACTOR_SCALE = WAD;
@@ -289,9 +292,11 @@ export function quoteSplitSwapValidated(pools, amountIn, opts = {}) {
  * Deterministic integer search. Round 0 probes a linear grid plus geometric points xmax >> k down to 1, so small
  * optima on a huge range are found. Later rounds refine linearly between the probes that bracket the best point,
  * until the bracket is exhausted (every integer probed) or MAX_REFINE_ROUNDS is hit.
- * `evaluate(x)` returns `{ x, net, ... }` or null (infeasible). Higher `net` wins; ties keep the smaller x.
+ * `evaluate(x)` returns `{ x, net, ... }` or null (infeasible). `beats(a, b)`: true when b ranks strictly before a
+ * (default: higher `net`, ties keep the smaller x; AAVE_V3_8 passes compareAaveChoices).
  */
-function maximizeOverRange(xmax, evaluate, grid, seeds = []) {
+const higherNetSmallerX = (a, b) => b.net > a.net || (b.net === a.net && b.x < a.x);
+function maximizeOverRange(xmax, evaluate, grid, seeds = [], beats = higherNetSmallerX) {
   if (xmax <= 0n) return null;
   let best = null;
   const seen = new Set();
@@ -302,7 +307,7 @@ function maximizeOverRange(xmax, evaluate, grid, seeds = []) {
     probes.push(x);
     const r = evaluate(x);
     if (r === null) return;
-    if (best === null || r.net > best.net || (r.net === best.net && r.x < best.x)) best = r;
+    if (best === null || beats(best, r)) best = r;
   };
   const steps0 = xmax < grid ? xmax : grid;
   for (let k = 1n; k <= steps0; k += 1n) consider((xmax * k) / steps0);
@@ -327,11 +332,29 @@ function maximizeOverRange(xmax, evaluate, grid, seeds = []) {
   return best;
 }
 
-/** Keep the better of two search results (higher net, then smaller x). */
-function better(a, b) {
+/** Keep the better of two search results (`beats`, as in maximizeOverRange). */
+function better(a, b, beats = higherNetSmallerX) {
   if (a === null) return b;
   if (b === null) return a;
-  return b.net > a.net || (b.net === a.net && b.x < a.x) ? b : a;
+  return beats(a, b) ? b : a;
+}
+
+/**
+ * THE AAVE_V3_8 choice order — the only place two Aave v3.8 choices (a pair search, a pair's best, the best across
+ * pairs, the planner's search) are compared. A TOTAL order over (net, actualDebtRepaid, request, debtIndex,
+ * collateralIndex); returns < 0 when `a` ranks before `b`, 0 only when every key is equal (the same pair and request,
+ * hence the same executed outcome):
+ *   1. higher net
+ *   2. smaller actual repayment (what LiquidationLogic.sol:445-449 pulls)
+ *   3. LARGER request (the same outcome: a request at the cap still seizes the whole balance if the collateral
+ *      accrues interest before inclusion, one at the boundary may not)
+ *   4. smaller debt reserve index, 5. smaller collateral reserve index — the index of the reserve in the Pool's
+ *      getReservesList() read at the pinned block (debt first, then collateral; one fixed pair: both 0)
+ * choice: { net, actualDebtRepaid, request, debtIndex, collateralIndex } (BigInt amounts, integer indices).
+ */
+export function compareAaveChoices(a, b) {
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  return cmp(b.net, a.net) || cmp(a.actualDebtRepaid, b.actualDebtRepaid) || cmp(b.request, a.request) || cmp(a.debtIndex, b.debtIndex) || cmp(a.collateralIndex, b.collateralIndex);
 }
 
 // -----------------------------------------------------------------------------
@@ -355,13 +378,196 @@ function parseAaveInput(input) {
     bonus,
     protocolFeeBps: optBig(c.protocolFeeBps, "collateral.protocolFeeBps", 0n, { max: BPS }),
   };
+  // AAVE_V3_8 only, optional: what the collateral reserve can pay out in underlying (aaveV38Executed step 6)
+  if (c.liquidity !== undefined) {
+    const l = obj(c.liquidity, "collateral.liquidity");
+    if (typeof l.sameReserve !== "boolean") fail("INVALID_INPUT", "collateral.liquidity.sameReserve must be a boolean");
+    collateral.liquidity = { virtualBalance: big(l.virtualBalance, "collateral.liquidity.virtualBalance"), underlyingBalance: big(l.underlyingBalance, "collateral.liquidity.underlyingBalance"), sameReserve: l.sameReserve };
+  }
   const hf = big(i.healthFactorE18, "healthFactorE18");
   if (hf >= HEALTH_FACTOR_LIQUIDATION_THRESHOLD) fail("NOT_LIQUIDATABLE", "health factor is at or above 1.0");
-  return { debt, collateral, hf };
+  const ruleset = i.ruleset ?? AAVE_RULESET_V3_3;
+  if (ruleset !== AAVE_RULESET_V3_3 && ruleset !== AAVE_RULESET_V3_8) fail("UNKNOWN_RULESET", "ruleset must be AAVE_V3_3 or AAVE_V3_8");
+  const totalDebtBase = ruleset === AAVE_RULESET_V3_8 ? big(i.totalDebtBase, "totalDebtBase", { min: 1n }) : null;
+  if (collateral.liquidity && ruleset !== AAVE_RULESET_V3_8) fail("INVALID_INPUT", "collateral.liquidity is an AAVE_V3_8 input");
+  return { debt, collateral, hf, ruleset, totalDebtBase };
 }
 
-/** Aave V3.3 max liquidatable debt for this reserve pair (close factor 50% or 100%). */
+/**
+ * Exact Aave v3.8 `Pool.liquidationCall(collateral, debt, user, debtToCoverRequested, false)` arithmetic — THE single
+ * step-1 model every AAVE_V3_8 caller uses (close factor, outcome, pair chooser, planner search and replay). Source:
+ * aave-dao/aave-v3-origin branch feat/V3.8 @ aedc9dd4 (POOL_REVISION 12), src/contracts/protocol/libraries/: "LL" =
+ * logic/LiquidationLogic.sol, "VL" = logic/ValidationLogic.sol, "PM" = math/PercentageMath.sol. In LL order:
+ *   0. VL:281-284 HF < 1e18 and VL:291 reserve debt != 0, else the call reverts
+ *   1. close-factor cap (LL:247-278): reserve debt in base mulDivCeil (:247-251), reserve collateral in base floor
+ *      (:254-256); 50 % applies only when both are >= $2,000 AND HF > 0.95e18 (strict), and then only when the reserve
+ *      debt exceeds 50 % (PM:25-39 percentMul, half-up) of the ACCOUNT's total debt: cap = that half * unit / price
+ *   2. actualDebtToLiquidate = min(debtToCoverRequested, cap)                                     (LL:280-282)
+ *   3. _calculateAvailableCollateralToLiquidate (LL:284-297 -> :583-625): baseCollateral floor (:599-601);
+ *      maxCollateral = percentMulFloor(base, bonus) (:603, PM:59-71); if that exceeds the balance the WHOLE balance is
+ *      seized and the debt repaid is REDUCED to percentDivCeil(value of the balance, bonus) (:605-608, PM:107-119) —
+ *      so a request ABOVE a funding limit can repay an amount WITHIN it; else the debt repaid is the request
+ *      (:609-612); protocol fee = percentMulCeil(collateral - percentDivFloor(collateral, bonus), fee) (:614-623)
+ *   4. MUST_NOT_LEAVE_DUST unless all reserve debt or all collateral goes: leftover debt mulDivCeil, leftover
+ *      collateral floor, each >= $1,000                                                            (LL:299-325)
+ *   5. the Pool pulls actualDebtRepaid from the liquidator                                         (LL:445-449)
+ *   6. (optional `collateral.liquidity`) receiveAToken = false: _burnCollateralATokens (LL:410 -> :469-492) first
+ *      subtracts collateralReceived from the collateral reserve's virtualUnderlyingBalance (LL:474-480 ->
+ *      ReserveLogic.sol:163-165, checked uint128: underflow reverts) and then the aToken burn transfers that much
+ *      underlying out of the aToken (LL:483-491 -> tokenization/AToken.sol:80-97 safeTransfer). The repayment is
+ *      flash-borrowed from the DEBT reserve (Pool.flashLoanSimple, the only funding the Aave sizer uses):
+ *      FlashLoanLogic.sol:180-182 (-> AToken.sol:156-158) takes it
+ *      from that reserve's virtual balance and underlying before the call, and LL:378-388 -> :546-552 adds it back to
+ *      the virtual balance BEFORE the burn while the underlying only arrives after it (LL:445-449). So:
+ *        distinct reserves:  collateralReceived <= virtualBalance and <= underlyingBalance
+ *        the same reserve:   collateralReceived <= virtualBalance (- A + A) and <= underlyingBalance - A
+ *      (A = actualDebtRepaid), else COLLATERAL_LIQUIDITY_SHORT. Checked after the dust rule, as in LL order.
+ *      Receiving aTokens instead (receiveAToken = true, LL:390-399) needs no liquidity; it is not modelled here.
+ * Balances are the pinned index-scaled balanceOf values. Not modelled (neither changes the amounts above): the 1-wei
+ * scaled-balance cap on the fee transfer (LL:419-427) and the deficit/bad-debt burn (LL:327-388, :437-442).
+ * Every limit a caller applies (flash capacity, profit) applies to what this RETURNS, never to the request.
+ * p: { totalDebtBase, hf, debt: { unit, price, userDebt }, collateral: { unit, price, userBalance, bonus, protocolFeeBps } }
+ * -> { closeFactorBps, maxLiquidatableDebt, debtBase, collateralBase, actualDebtRepaid, collateralReceived, protocolFee,
+ *      collateralLimited, reverts: null | HEALTH_FACTOR_NOT_BELOW_THRESHOLD | SPECIFIED_CURRENCY_NOT_BORROWED |
+ *      DIVISION_BY_ZERO | MUST_NOT_LEAVE_DUST | COLLATERAL_LIQUIDITY_SHORT }. A reverting call moves nothing: on
+ *      MUST_NOT_LEAVE_DUST and COLLATERAL_LIQUIDITY_SHORT the amounts are step 3's (for diagnostics), on the other
+ *      reverts 0n. Callers check `reverts` before using any amount.
+ * p.collateral.liquidity (optional; absent = not bounded): { virtualBalance, underlyingBalance, sameReserve } of the
+ *      collateral reserve at the pin — getVirtualUnderlyingBalance(asset), asset.balanceOf(aToken), debt reserve ==
+ *      collateral reserve.
+ */
+export function aaveV38Executed(p, debtToCoverRequested) {
+  const { debt, collateral } = p;
+  if (typeof debtToCoverRequested !== "bigint" || debtToCoverRequested < 0n) fail("INVALID_BIGINT", "debtToCoverRequested must be a non-negative BigInt");
+  const none = { actualDebtRepaid: 0n, collateralReceived: 0n, protocolFee: 0n, collateralLimited: false };
+  if (debt.price <= 0n || collateral.price <= 0n || debt.unit <= 0n || collateral.unit <= 0n || collateral.bonus <= 0n) {
+    return { closeFactorBps: AAVE_MAX_LIQUIDATION_CLOSE_FACTOR_BPS, maxLiquidatableDebt: 0n, debtBase: 0n, collateralBase: 0n, ...none, reverts: "DIVISION_BY_ZERO" };
+  }
+  // 1. LL:247-278
+  const debtBase = ceilDiv(debt.userDebt * debt.price, debt.unit);
+  const collateralBase = (collateral.userBalance * collateral.price) / collateral.unit;
+  let closeFactorBps = AAVE_MAX_LIQUIDATION_CLOSE_FACTOR_BPS;
+  let maxLiquidatableDebt = debt.userDebt;
+  if (collateralBase >= AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD && debtBase >= AAVE_MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD && p.hf > AAVE_CLOSE_FACTOR_HF_THRESHOLD) {
+    closeFactorBps = AAVE_DEFAULT_LIQUIDATION_CLOSE_FACTOR_BPS;
+    const halfTotal = percentMul(p.totalDebtBase, AAVE_DEFAULT_LIQUIDATION_CLOSE_FACTOR_BPS);
+    if (debtBase > halfTotal) maxLiquidatableDebt = (halfTotal * debt.unit) / debt.price;
+  }
+  const cap = { closeFactorBps, maxLiquidatableDebt, debtBase, collateralBase };
+  // 0. VL:281-284, VL:291
+  if (p.hf >= HEALTH_FACTOR_LIQUIDATION_THRESHOLD) return { ...cap, ...none, reverts: "HEALTH_FACTOR_NOT_BELOW_THRESHOLD" };
+  if (debt.userDebt === 0n) return { ...cap, ...none, reverts: "SPECIFIED_CURRENCY_NOT_BORROWED" };
+  // 2. LL:280-282
+  const requested = minBig(debtToCoverRequested, maxLiquidatableDebt);
+  // 3. LL:599-623
+  const baseCollateral = (debt.price * requested * collateral.unit) / (collateral.price * debt.unit);
+  const maxCollateral = (baseCollateral * collateral.bonus) / BPS; // percentMulFloor
+  const collateralLimited = maxCollateral > collateral.userBalance;
+  let collateralAmount = maxCollateral;
+  let actualDebtRepaid = requested;
+  if (collateralLimited) {
+    collateralAmount = collateral.userBalance;
+    actualDebtRepaid = ceilDiv(((collateral.price * collateralAmount * debt.unit) / (debt.price * collateral.unit)) * BPS, collateral.bonus); // percentDivCeil
+  }
+  let protocolFee = 0n;
+  if (collateral.protocolFeeBps !== 0n) {
+    const bonusCollateral = collateralAmount - (collateralAmount * BPS) / collateral.bonus; // percentDivFloor
+    protocolFee = ceilDiv(bonusCollateral * collateral.protocolFeeBps, BPS); // percentMulCeil
+    collateralAmount -= protocolFee;
+  }
+  // 4. LL:303-325
+  let reverts = null;
+  if (actualDebtRepaid < debt.userDebt && collateralAmount + protocolFee < collateral.userBalance) {
+    const leftDebtBase = ceilDiv((debt.userDebt - actualDebtRepaid) * debt.price, debt.unit);
+    const leftCollBase = ((collateral.userBalance - collateralAmount - protocolFee) * collateral.price) / collateral.unit;
+    reverts = leftDebtBase < AAVE_MIN_LEFTOVER_BASE || leftCollBase < AAVE_MIN_LEFTOVER_BASE ? "MUST_NOT_LEAVE_DUST" : null;
+  }
+  // 6. LL:469-492, ReserveLogic.sol:163-165, FlashLoanLogic.sol:180-182 (see above)
+  const liq = collateral.liquidity;
+  if (liq !== undefined && (typeof liq.virtualBalance !== "bigint" || typeof liq.underlyingBalance !== "bigint")) fail("INVALID_BIGINT", "collateral.liquidity balances must be BigInt");
+  if (reverts === null && liq) {
+    const underlying = liq.sameReserve ? liq.underlyingBalance - actualDebtRepaid : liq.underlyingBalance;
+    if (collateralAmount > liq.virtualBalance || collateralAmount > underlying) reverts = "COLLATERAL_LIQUIDITY_SHORT";
+  }
+  // 5. LL:445-449 (on MUST_NOT_LEAVE_DUST the amounts are what step 3 computed before the require; nothing moves)
+  return { ...cap, actualDebtRepaid, collateralReceived: collateralAmount, protocolFee, collateralLimited, reverts };
+}
+
+/** Smallest x in [lo, hi] with pred(x) true for a predicate that is false then true (hi + 1n if none). */
+function firstTrue(lo, hi, pred) {
+  if (lo > hi || !pred(hi)) return hi + 1n;
+  let bad = lo - 1n;
+  let good = hi;
+  while (good - bad > 1n) {
+    const mid = (bad + good) / 2n;
+    if (pred(mid)) good = mid;
+    else bad = mid;
+  }
+  return good;
+}
+
+/** Largest x in [lo, hi] with pred(x) true for a predicate that is true then false (lo - 1n if none). */
+function lastTrue(lo, hi, pred) {
+  if (lo > hi || !pred(lo)) return lo - 1n;
+  let good = lo;
+  let bad = hi + 1n;
+  while (bad - good > 1n) {
+    const mid = (good + bad) / 2n;
+    if (pred(mid)) good = mid;
+    else bad = mid;
+  }
+  return good;
+}
+
+/**
+ * The structure of aaveV38Executed over requests 1..cap, found from its OUTPUTS by binary search (each predicate is
+ * monotone in the request: maxCollateral and both leftovers are monotone, LL:599-603, :308-319):
+ *   fullSeizureFrom  smallest request whose collateral received + protocol fee is the whole balance; from there no dust
+ *                    check applies (LL:305), the repayment is the request until the balance binds, then the constant
+ *                    percentDivCeil amount (LL:605-608) — so `cap` represents that constant region
+ *   prefixTop        largest request below fullSeizureFrom and below the whole reserve debt that does not revert
+ *                    (MUST_NOT_LEAVE_DUST: both leftovers fall as the request grows; COLLATERAL_LIQUIDITY_SHORT: the
+ *                    collateral received and the repayment grow with it) AND whose actual repayment is <= `capacity`;
+ *                    on that prefix the repayment IS the request
+ *   userDebt         repaying the whole reserve debt skips the dust check (LL:304)
+ * -> { maxLiquidatableDebt, fullSeizureFrom (or null), prefixTop (0n if none), requests: the distinct candidates }
+ */
+export function aaveV38StructuralRequests(p, capacity) {
+  const ex = (r) => aaveV38Executed(p, r);
+  const e0 = ex(0n);
+  const maxLiq = e0.maxLiquidatableDebt;
+  if (maxLiq === 0n || (e0.reverts !== null && e0.reverts !== "MUST_NOT_LEAVE_DUST")) return { maxLiquidatableDebt: maxLiq, fullSeizureFrom: null, prefixTop: 0n, requests: [] };
+  const bal = p.collateral.userBalance;
+  // full seizure is a property of step 3 alone (the dust rule never applies there, LL:305); the collateral liquidity
+  // (step 6) is not part of it: a liquidity-short full seizure is still evaluated (and refused) at rFull and the cap
+  const rFull = firstTrue(1n, maxLiq, (r) => {
+    const e = ex(r);
+    return (e.reverts === null || e.reverts === "COLLATERAL_LIQUIDITY_SHORT") && e.collateralReceived + e.protocolFee >= bal;
+  });
+  const top = minBig(minBig(rFull - 1n, p.debt.userDebt - 1n), maxLiq);
+  const rDust = lastTrue(1n, top, (r) => ex(r).reverts !== "MUST_NOT_LEAVE_DUST");
+  // on 1..rDust the repayment IS the request and the collateral received never falls: the liquidity bound (step 6)
+  // and the capacity bound are both prefixes there
+  const prefixTop = rDust >= 1n ? maxBig(lastTrue(1n, rDust, (r) => {
+    const e = ex(r);
+    return e.reverts === null && e.actualDebtRepaid <= capacity;
+  }), 0n) : 0n;
+  const requests = [];
+  for (const r of [prefixTop, rFull <= maxLiq ? rFull : 0n, rFull <= maxLiq ? maxLiq : 0n, p.debt.userDebt <= maxLiq ? p.debt.userDebt : 0n]) {
+    if (r >= 1n && !requests.includes(r)) requests.push(r);
+  }
+  return { maxLiquidatableDebt: maxLiq, fullSeizureFrom: rFull <= maxLiq ? rFull : null, prefixTop, requests };
+}
+
+/**
+ * Aave max liquidatable debt for this reserve pair (close factor 50% or 100%). AAVE_V3_3 (default): 50% of this
+ * reserve's debt. AAVE_V3_8: exactly aaveV38Executed's step 1 (LiquidationLogic.sol:247-278, feat/V3.8 @ aedc9dd4).
+ */
 export function aaveCloseFactor(p) {
+  if (p.ruleset === AAVE_RULESET_V3_8) {
+    const { closeFactorBps, maxLiquidatableDebt, debtBase, collateralBase } = aaveV38Executed(p, 0n);
+    return { closeFactorBps, maxLiquidatableDebt, debtBase, collateralBase };
+  }
   const debtBase = (p.debt.userDebt * p.debt.price) / p.debt.unit;
   const collBase = (p.collateral.userBalance * p.collateral.price) / p.collateral.unit;
   const half =
@@ -377,10 +583,18 @@ export function aaveCloseFactor(p) {
   };
 }
 
-/** Exact Aave V3.3 outcome of `liquidationCall(debtToCover)`, including the MUST_NOT_LEAVE_DUST check. */
+/**
+ * Exact outcome of `liquidationCall(debtToCover)`, including the MUST_NOT_LEAVE_DUST check. AAVE_V3_3 (default): the
+ * V3.3 half-up arithmetic below. AAVE_V3_8: aaveV38Executed (any revert sets dustRevert; `reverts` names it).
+ * `debtToCover` in the result is the amount Aave actually pulls, which can be BELOW the request.
+ */
 export function aaveLiquidationOutcome(p, maxLiquidatableDebt, debtToCover) {
   const { debt, collateral } = p;
   const requested = minBig(debtToCover, maxLiquidatableDebt);
+  if (p.ruleset === AAVE_RULESET_V3_8) {
+    const e = aaveV38Executed(p, requested);
+    return { debtToCover: e.actualDebtRepaid, collateralToLiquidator: e.collateralReceived, protocolFee: e.protocolFee, dustRevert: e.reverts !== null, reverts: e.reverts };
+  }
   const baseCollateral = (debt.price * requested * collateral.unit) / (collateral.price * debt.unit);
   const maxCollateral = percentMul(baseCollateral, collateral.bonus);
   let collateralAmount;
@@ -437,7 +651,9 @@ export function sizeEvmFlashloanLiquidation(input) {
   const splitChunks = optBig(input.splitChunks, "splitChunks", 32n, { min: 1n, max: MAX_SPLIT_CHUNKS });
 
   const cf = aaveCloseFactor(p);
-  const gasCostDebt = gasCostInDebtUnits(gasUnits * gasPriceWei, debtUnitsPerEth);
+  // optional exact `gasCostDebt` (debt units, already rounded UP by the caller from its own exact price ratio): a
+  // caller whose debtUnitsPerEth would be a rounded integer passes the exact ceiling instead (absent: unchanged)
+  const gasCostDebt = input.gasCostDebt === undefined ? gasCostInDebtUnits(gasUnits * gasPriceWei, debtUnitsPerEth) : big(input.gasCostDebt, "gasCostDebt");
   const swapCache = new Map();
   const swap = (amount) => {
     let q = swapCache.get(amount);
@@ -448,8 +664,16 @@ export function sizeEvmFlashloanLiquidation(input) {
     return q;
   };
 
+  // AAVE_V3_8: every request in 1..cap is evaluated through aaveV38Executed as is (no pre-Aave shrink: the dust rule
+  // is not monotone in the request once the whole balance is seized), and the lender's capacity bounds the amount Aave
+  // actually pulls, never the request. Optional `seedDebtToCover` requests are tried for every lender.
+  const v38 = p.ruleset === AAVE_RULESET_V3_8;
+  const seeds = input.seedDebtToCover === undefined ? [] : arr(input.seedDebtToCover, "seedDebtToCover", { min: 0, max: 16 }).map((s, k) => big(s, `seedDebtToCover[${k}]`));
+  // AAVE_V3_8: compareAaveChoices on the planner's own net (one fixed pair: both reserve indices 0)
+  const choice = (r) => ({ net: r.net, actualDebtRepaid: r.outcome.debtToCover, request: r.x, debtIndex: 0, collateralIndex: 0 });
+  const prefer = v38 ? (a, b) => compareAaveChoices(choice(b), choice(a)) < 0 : higherNetSmallerX;
   const evaluateFor = (lender) => (x) => {
-    const safe = dustSafeDebt(p, cf.maxLiquidatableDebt, x);
+    const safe = v38 ? x : dustSafeDebt(p, cf.maxLiquidatableDebt, x);
     if (safe === 0n) return null;
     const o = aaveLiquidationOutcome(p, cf.maxLiquidatableDebt, safe);
     if (o.dustRevert || o.debtToCover === 0n || o.debtToCover > lender.capacity) return null;
@@ -460,8 +684,13 @@ export function sizeEvmFlashloanLiquidation(input) {
     return { x: safe, net, outcome: o, swap: q, fee };
   };
   const searched = lenders.map((lender) => {
-    const xmax = minBig(cf.maxLiquidatableDebt, lender.capacity);
-    return { lender, xmax, best: maximizeOverRange(xmax, evaluateFor(lender), grid) };
+    if (!v38) {
+      const xmax = minBig(cf.maxLiquidatableDebt, lender.capacity);
+      return { lender, xmax, best: maximizeOverRange(xmax, evaluateFor(lender), grid) };
+    }
+    const xmax = lender.capacity === 0n ? 0n : cf.maxLiquidatableDebt;
+    const structural = xmax === 0n ? [] : aaveV38StructuralRequests(p, lender.capacity).requests;
+    return { lender, xmax, best: maximizeOverRange(xmax, evaluateFor(lender), grid, [...structural, ...seeds], prefer) };
   });
   // Cross-seed: every lender also tries every other lender's best size, so a cheaper lender with at least the
   // same capacity can never lose to a costlier one because of search granularity.
@@ -469,7 +698,7 @@ export function sizeEvmFlashloanLiquidation(input) {
     const ev = evaluateFor(s1.lender);
     for (const s2 of searched) {
       if (s2 === s1 || s2.best === null || s2.best.x > s1.xmax) continue;
-      s1.best = better(s1.best, ev(s2.best.x));
+      s1.best = better(s1.best, ev(s2.best.x), prefer);
     }
   }
   const perLender = [];
@@ -482,6 +711,7 @@ export function sizeEvmFlashloanLiquidation(input) {
     const replay = aaveLiquidationOutcome(p, cf.maxLiquidatableDebt, best.x);
     if (
       replay.dustRevert ||
+      replay.debtToCover > lender.capacity ||
       replay.debtToCover !== best.outcome.debtToCover ||
       replay.collateralToLiquidator !== best.outcome.collateralToLiquidator ||
       replay.protocolFee !== best.outcome.protocolFee
