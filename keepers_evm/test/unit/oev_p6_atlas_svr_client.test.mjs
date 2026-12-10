@@ -240,34 +240,32 @@ test("stall => STREAM_STALE refusal, socket dropped and replaced; silence alone,
   c.close();
 });
 
-test("bounded (R7b rule D): at seenCap a chain evicts its OLDEST-BY-REPORT id early (counted) and never refuses a new auction", () => {
+test("bounded (R8 I1): at seenCap a chain DECLINES new ids (AUCTION_RATE_EXCEEDED) and never evicts a held id inside the window", () => {
   FakeWs.all = [];
   const got = []; const refused = [];
-  const c = createAtlasSvrClient({ now: () => FIX_NOW, WebSocketImpl: FakeWs, onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code), seenCap: 2 });
+  let t = FIX_NOW;
+  const c = createAtlasSvrClient({ now: () => t, WebSocketImpl: FakeWs, onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code), seenCap: 2 });
   const s = FakeWs.all[0];
   s.open(); s.msg(ACK.raw);
   const ids = ["a", "b", "c"].map((x) => `${x.repeat(8)}-0000-4000-8000-000000000000`);
   const nowSec = Math.floor(FIX_NOW / 1_000);
   const frame = (id, sec, src = BASE[0]) => withReportTs(edit(src, (r) => { r.auction_id = id; }), sec);
-  // Reports arrive out of order: b is the oldest report, so b (not a, the first to arrive) is the one evicted at the cap.
   s.msg(frame(ids[0], nowSec - 20)); s.msg(frame(ids[1], nowSec - 40)); s.msg(frame(ids[2], nowSec - 10));
-  assert.deepEqual(got, ids, "every new auction is accepted: memory never refuses one");
-  assert.equal(refused.length, 0);
-  assert.equal(c.stats().dedupEvictedEarly, 1);
+  assert.deepEqual(got, ids.slice(0, 2), "the third id is declined at the cap");
+  assert.equal(refused.at(-1), REFUSAL.AUCTION_RATE_EXCEEDED);
+  assert.deepEqual([c.stats().rateDeclined, c.stats().refusals.AUCTION_RATE_EXCEEDED, c.stats().dedupEvictedEarly], [1, 1, undefined]);
   assert.deepEqual(c.stats().dedupHeld, { 8453: 2 });
-  assert.equal(c.stats().refusals.DEDUP_FULL, undefined);
   assert.equal(REFUSAL.DEDUP_FULL, undefined, "the code is gone");
-  s.msg(frame(ids[0], nowSec - 20));
-  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION, "a (newer report) is still held");
-  s.msg(frame(ids[2], nowSec - 10));
-  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION);
-  // The documented cost of the last resort: the early-evicted id's still-fresh report is written again (counted above).
-  s.msg(frame(ids[1], nowSec - 40));
-  assert.equal(got.at(-1), ids[1]);
+  for (const [id, sec] of [[ids[0], nowSec - 20], [ids[1], nowSec - 40]]) { s.msg(frame(id, sec)); assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION, "held ids stay held"); }
   s.msg(frame(ids[2], nowSec - 5, ARB[0]));
-  assert.equal(refused.at(-1), REFUSAL.AUCTION_REPLAY_CHANGED, "one auction id is held across chains: another chain is a changed replay");
-  s.msg(frame(`${"d".repeat(8)}-0000-4000-8000-000000000000`, nowSec - 5, ARB[0]));
-  assert.deepEqual(c.stats().dedupHeld, { 8453: 2, 42161: 1 }, "the cap is per chain");
+  assert.equal(got.at(-1), ids[2], "the cap is per chain, and the key is (chain, auction_id): the same UUID on Arbitrum is its own row");
+  // Self-heal without a restart: once b's report leaves the window, Base has room again.
+  t = (nowSec - 40) * 1_000 + c.stats().dedupWindowMs + 1;
+  c.checkStale();
+  assert.deepEqual(c.stats().dedupHeld, { 8453: 1, 42161: 1 });
+  s.msg(frame(ids[2], Math.floor(t / 1_000) - 5));
+  assert.equal(got.at(-1), ids[2]);
+  assert.equal(got.length, 4);
   c.close();
 });
 
@@ -435,11 +433,11 @@ test("R7 rule D (Codex R6 P2 #3), R7b defaults: three Base ids then a reconnect 
   assert.deepEqual(got, [1, 2, 3].map(uuid), "each auction id once per window");
   assert.equal(c.stats().refusals.AUCTION_REPLAY_CHANGED, 2);
   assert.equal(c.stats().duplicates, 1, "only the identical replay counts as a duplicate");
-  assert.equal(c.stats().dedupEvictedEarly, 0);
+  assert.equal(c.stats().rateDeclined, 0);
   c.close();
 });
 
-test("R7b rule D: per-chain caps are independent, and a changed replay on the quiet chain is still refused", () => {
+test("R8 I1: per-chain caps are independent, and a changed replay on the quiet chain is still refused", () => {
   FakeWs.all = [];
   const got = []; const refused = [];
   const c = createAtlasSvrClient({ now: () => FIX_NOW, WebSocketImpl: FakeWs, seenCap: 2, onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
@@ -448,14 +446,14 @@ test("R7b rule D: per-chain caps are independent, and a changed replay on the qu
   const arbId = uuid(100);
   s.msg(edit(ARB[0], (r) => { r.auction_id = arbId; }));
   for (let i = 1; i <= 5; i++) s.msg(auctionFrame(uuid(i), SUB, BigInt(i)));
-  assert.equal(c.stats().dedupEvictedEarly, 3, "Base over its cap evicts its own oldest ids");
+  assert.equal(c.stats().refusals.AUCTION_RATE_EXCEEDED, 3, "Base over its cap declines its own new ids");
   assert.deepEqual(c.stats().dedupHeld, { 8453: 2, 42161: 1 });
   s.msg(edit(ARB[0], (r) => { r.auction_id = arbId; }));
-  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION, "a Base flood never evicts an Arbitrum id");
+  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION, "a Base flood never touches an Arbitrum id");
   s.msg(edit(ARB[0], (r, u) => { r.auction_id = arbId; u.deadline = `0x${(BigInt(u.deadline) + 1_000n).toString(16)}`; }));
   assert.equal(refused.at(-1), REFUSAL.AUCTION_REPLAY_CHANGED);
   s.msg(edit(ARB[0], (r) => { r.auction_id = uuid(101); }));
-  assert.deepEqual(got, [arbId, ...[1, 2, 3, 4, 5].map(uuid), uuid(101)], "no new auction is refused on either chain");
+  assert.deepEqual(got, [arbId, uuid(1), uuid(2), uuid(101)], "Arbitrum still has room");
   c.close();
 });
 
@@ -480,7 +478,7 @@ test("R7b rule D: the shadow JSONL holds each auction id once across reconnects,
   assert.equal(codes.filter((x) => x === REFUSAL.DUPLICATE_AUCTION).length, 3);
   const status = JSON.parse(fs.readFileSync(s.statusPath, "utf8"));
   assert.deepEqual(status.dedupHeld, { 8453: 3 });
-  assert.equal(status.dedupEvictedEarly, 0);
+  assert.equal(status.rateDeclined, 0);
   assert.equal(status.dedupWindowMs, 1_320_000, "default window: 2 x 10 min + 2 min");
   assert.equal(status.dedupFull, undefined);
   fs.rmSync(dir, { recursive: true, force: true });

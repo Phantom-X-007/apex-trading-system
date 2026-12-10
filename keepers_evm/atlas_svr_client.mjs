@@ -32,7 +32,8 @@
 //      high-water mark; a replay inside the window is DUPLICATE_AUCTION (identical) or AUCTION_REPLAY_CHANGED (anything
 //      differs). An id evicted after the window can only come back with the SAME report (refused by rule 1, because
 //      dedupWindowMs >= maxReportAgeMs and the high-water mark never decreases) or with a NEW report (new content, a new row).
-//      `seenCap` per chain is a last-resort memory cap: at it, the oldest-by-report id is evicted early (`dedupEvictedEarly`).
+//      R8: rows and liveness are decided by ONE function, classifyFrame (invariants I1 / I2 stated above it). A held
+//      (chain, auction_id) is never evicted inside the window; at `seenCap` per chain a new id is AUCTION_RATE_EXCEEDED.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -68,6 +69,8 @@ export const REFUSAL = Object.freeze(Object.fromEntries([
   // R7b (rule D): the report is outside [high-water - maxReportAgeMs, high-water + maxReportSkewMs], no usable wall clock,
   // or no observation timestamp in the report bytes.
   "AUCTION_STALE", "AUCTION_FUTURE", "AUCTION_CLOCK_UNAVAILABLE", "REPORT_TIMESTAMP_MISSING",
+  // R8 (I1): a chain already holds seenCap ids inside the de-dup window; a new id is declined until the window frees space.
+  "AUCTION_RATE_EXCEEDED",
 ].map((k) => [k, k])));
 /** Rule B: this many consecutive bad monotonic readings force a reconnect (CLOCK_FAULT). */
 export const CLOCK_FAULT_AFTER = 3;
@@ -151,7 +154,8 @@ function resolveHead(headBlock, chainId) {
 
 /** Pure, chain-independent: every field, hint and deadline check an SVR auction must pass on ANY Atlas chain. The ONE
  * validator for both pinned and foreign chains (so they cannot drift): parseAuctionResult only adds the per-chain pins on
- * top, and a frame is refused CHAIN_NOT_PINNED (which counts as stream liveness) only after this returned ok. The head
+ * top, and a frame is refused CHAIN_NOT_PINNED (liveness only if classifyFrame also finds its report fresh, I2) only after
+ * this returned ok. The head
  * provider is consulted last, only for a structurally valid frame; a bad reading is BAD_HEAD (never liveness). */
 function validateAuctionResult(result, headBlock) {
   if (!isObj(result)) return refuse(REFUSAL.MALFORMED_ENVELOPE, "result");
@@ -183,33 +187,52 @@ function validateAuctionResult(result, headBlock) {
   return { ok: true, u, qty, h };
 }
 
+/** Report struct word 0 = uint32 observationsTimestamp (docs "transmitSecondary"), read from the report BYTES only; anything
+ * missing, shorter than one word or wider than uint32 is not a timestamp (null). */
+function reportTimestampOf(h) {
+  const w0 = typeof h.rawReport === "string" && h.rawReport.length >= 66 ? BigInt(h.rawReport.slice(0, 66)) : null;
+  return w0 !== null && w0 < 2n ** 32n ? Number(w0) : null;
+}
+
+/** A validated `result` -> {r, other}: r is the typed auction or the named refusal (what parseAuctionResult returns); for a
+ * fully validated frame of an Atlas chain we do not pin, `other` carries {chainId, auctionId, reportTimestamp} so the
+ * classifier can judge its freshness and replay exactly as for a pinned one (I2). */
+function auctionOf(result, headBlock) {
+  const v = validateAuctionResult(result, headBlock);
+  if (!v.ok) return { r: v, other: null };
+  const { u, qty, h } = v;
+  const reportTimestamp = reportTimestampOf(h);
+  const pin = Object.hasOwn(ATLAS_PINS, String(qty.chainId)) ? ATLAS_PINS[String(qty.chainId)] : null;
+  if (!pin) return { r: refuse(REFUSAL.CHAIN_NOT_PINNED, String(qty.chainId)), other: { chainId: String(qty.chainId), auctionId: result.auction_id.toLowerCase(), reportTimestamp } };
+  if (u.to.toLowerCase() !== pin.atlas) return { r: refuse(REFUSAL.ATLAS_MISMATCH, u.to), other: null };
+  if (u.control.toLowerCase() !== pin.dAppControl) return { r: refuse(REFUSAL.CONTROL_MISMATCH, u.control), other: null };
+  if (u.dapp.toLowerCase() !== pin.dAppControl) return { r: refuse(REFUSAL.DAPP_MISMATCH, u.dapp), other: null };
+  return { other: null, r: Object.freeze({
+    ok: true, kind: "auction", auctionId: result.auction_id.toLowerCase(), chainId: pin.chainId, userOpHash: u.userOpHash.toLowerCase(),
+    atlas: pin.atlas, control: pin.dAppControl, gas: qty.gas, maxFeePerGas: qty.maxFeePerGas, deadline: qty.deadline,
+    from: Object.hasOwn(u, "from") ? u.from.toLowerCase() : null, aggregator: h.aggregator.toLowerCase(), medianPrice: BigInt(h.medianPrice),
+    reportTimestamp,
+    rawReportSha256: typeof h.rawReport === "string" ? crypto.createHash("sha256").update(h.rawReport.toLowerCase()).digest("hex") : null,
+    rawReportBytes: typeof h.rawReport === "string" ? (h.rawReport.length - 2) / 2 : 0,
+    forwardDataBytes: typeof h.forwardData === "string" ? (h.forwardData.length - 2) / 2 : 0,
+  }) };
+}
+
 /** Pure: a `result` object of a solver_subscription notification -> typed auction, or a named refusal. */
 export function parseAuctionResult(result, opts) {
   const o = optsOf(opts);
   if (o === null) return refuse(REFUSAL.MALFORMED_ENVELOPE, "options");
-  const v = validateAuctionResult(result, o.headBlock ?? null);
-  if (!v.ok) return v;
-  const { u, qty, h } = v;
-  const pin = Object.hasOwn(ATLAS_PINS, String(qty.chainId)) ? ATLAS_PINS[String(qty.chainId)] : null;
-  if (!pin) return refuse(REFUSAL.CHAIN_NOT_PINNED, String(qty.chainId));
-  if (u.to.toLowerCase() !== pin.atlas) return refuse(REFUSAL.ATLAS_MISMATCH, u.to);
-  if (u.control.toLowerCase() !== pin.dAppControl) return refuse(REFUSAL.CONTROL_MISMATCH, u.control);
-  if (u.dapp.toLowerCase() !== pin.dAppControl) return refuse(REFUSAL.DAPP_MISMATCH, u.dapp);
-  // Report struct word 0 = uint32 observationsTimestamp (docs "transmitSecondary"); anything wider is not a timestamp.
-  const w0 = typeof h.rawReport === "string" && h.rawReport.length >= 66 ? BigInt(h.rawReport.slice(0, 66)) : null;
-  return Object.freeze({
-    ok: true, kind: "auction", auctionId: result.auction_id.toLowerCase(), chainId: pin.chainId, userOpHash: u.userOpHash.toLowerCase(),
-    atlas: pin.atlas, control: pin.dAppControl, gas: qty.gas, maxFeePerGas: qty.maxFeePerGas, deadline: qty.deadline,
-    from: Object.hasOwn(u, "from") ? u.from.toLowerCase() : null, aggregator: h.aggregator.toLowerCase(), medianPrice: BigInt(h.medianPrice),
-    reportTimestamp: w0 !== null && w0 < 2n ** 32n ? Number(w0) : null,
-    rawReportSha256: typeof h.rawReport === "string" ? crypto.createHash("sha256").update(h.rawReport.toLowerCase()).digest("hex") : null,
-    rawReportBytes: typeof h.rawReport === "string" ? (h.rawReport.length - 2) / 2 : 0,
-    forwardDataBytes: typeof h.forwardData === "string" ? (h.forwardData.length - 2) / 2 : 0,
-  });
+  return auctionOf(result, o.headBlock ?? null).r;
 }
 
 /** Pure: one WebSocket frame -> {kind: subscribed | rpc_error | auction} or a named refusal. Never throws. */
-export function parseAtlasFrame(raw, opts) {
+export function parseAtlasFrame(raw, opts) { return frameOf(raw, opts).r; }
+/** parseAtlasFrame plus, for a validated other-chain auction, its {chainId, auctionId, reportTimestamp} (see auctionOf). */
+function frameOf(raw, opts) {
+  const r = frameCore(raw, opts);
+  return r.ok === undefined ? r : { r, other: null };
+}
+function frameCore(raw, opts) {
   const o = optsOf(opts);
   if (o === null) return refuse(REFUSAL.MALFORMED_ENVELOPE, "options");
   const { subscriptionId = null, headBlock = null, maxFrameBytes = 262_144 } = o;
@@ -226,7 +249,7 @@ export function parseAtlasFrame(raw, opts) {
     if (!isObj(m.params) || typeof m.params.subscription !== "string") return refuse(REFUSAL.MALFORMED_ENVELOPE, "params");
     if (subscriptionId === null) return refuse(REFUSAL.NOT_SUBSCRIBED);
     if (m.params.subscription !== subscriptionId) return refuse(REFUSAL.SUBSCRIPTION_MISMATCH, m.params.subscription);
-    return parseAuctionResult(m.params.result, { headBlock });
+    return auctionOf(m.params.result, headBlock); // {r, other}
   }
   if (Object.hasOwn(m, "id")) {
     if (isObj(m.error)) return refuse(REFUSAL.RPC_ERROR, `${safeDetail(m.error.code)}: ${safeDetail(m.error.message)}`);
@@ -259,6 +282,107 @@ export function parseResultResponse(json) {
   if (!isObj(r)) return refuse(REFUSAL.MISSING_FIELD, "result");
   for (const k of ["auctionId", "solverOperationFrom", "result"]) if (typeof r[k] !== "string" || r[k].length === 0 || r[k].length > 200) return refuse(REFUSAL.MISSING_FIELD, k);
   return Object.freeze({ ok: true, auctionId: r.auctionId, solverOperationFrom: r.solverOperationFrom, outcome: r.result, included: r.result === "included" });
+}
+
+// ---- I1 / I2: the ONE decision function for rows and liveness (R8) ---------------------------------------------------
+// I1 (rows): for ANY sequence of frames, the log holds at most one row per (chain, auction_id) per de-dup window. A held
+//   key is never evicted while its report time R is inside the window (R >= H - dedupWindowMs, H = the wall clock's
+//   high-water mark). When a chain already holds seenCap keys inside the window a NEW auction for that chain is declined
+//   AUCTION_RATE_EXCEEDED (counted, in status as refusals + rateDeclined + dedupHeld). Held keys expire as H advances, so the
+//   chain self-heals within dedupWindowMs + maxReportSkewMs of wall time, with no restart.
+// I2 (liveness): a frame is liveness only if it passes the ONE shared validator AND its signed report timestamp (word 0 of
+//   hints.rawReport) is inside [H - maxReportAgeMs, H + maxReportSkewMs] AND it is the first sighting of its
+//   (chain, auction_id) in the window with room to hold it: an accepted pinned auction, or the same for an Atlas chain we do
+//   not pin (held in one bounded OTHER pool, never written). The subscription ack is liveness once per connection. Every
+//   other frame (stale, future, missing timestamp, malformed, duplicate, changed replay, rate-declined, unknown, wrong
+//   subscription) is not. With the timer rule in createAtlasSvrClient (checkStale), a socket that receives no live frame
+//   for staleAfterMs is retired within staleAfterMs + one check interval, whatever else the peer sends.
+const OTHER_POOL = "other"; // every chain we do not pin shares one bounded pool (the peer chooses chain ids)
+const NOT_LIVE = Object.freeze({ liveness: false });
+const identityOf = (a) => crypto.createHash("sha256").update(jsonl(a)).digest("hex").slice(0, 32); // digest of the whole parsed auction
+const heapBefore = (x, y) => x.tsMs < y.tsMs || (x.tsMs === y.tsMs && x.seq < y.seq);
+function heapPush(h, e) {
+  h.push(e);
+  for (let i = h.length - 1; i > 0;) { const p = (i - 1) >> 1; if (!heapBefore(h[i], h[p])) break; [h[i], h[p]] = [h[p], h[i]]; i = p; }
+}
+function heapPop(h) {
+  const top = h[0]; const last = h.pop();
+  if (h.length > 0) {
+    h[0] = last;
+    for (let i = 0; ;) {
+      const l = 2 * i + 1; const r = l + 1; let m = i;
+      if (l < h.length && heapBefore(h[l], h[m])) m = l;
+      if (r < h.length && heapBefore(h[r], h[m])) m = r;
+      if (m === i) break;
+      [h[i], h[m]] = [h[m], h[i]]; i = m;
+    }
+  }
+  return top;
+}
+const CLASSIFIER_OPTS = Object.freeze(["wallHigh", "maxReportAgeMs", "maxReportSkewMs", "dedupWindowMs", "seenCap", "headBlock", "maxFrameBytes"]);
+/** The classifier's whole state. Config is checked by createAtlasSvrClient (clientConfig); this factory only rejects values
+ * that would break I1 (non-integers, a window shorter than the freshness bound). `subscriptionId` is per connection: the
+ * caller sets it to null whenever a socket stops being current. */
+export function createFrameClassifier(cfg) {
+  const { wallHigh, maxReportAgeMs = 600_000, maxReportSkewMs = 120_000, seenCap = 65_536, headBlock = null, maxFrameBytes = 262_144,
+    dedupWindowMs = 2 * maxReportAgeMs + maxReportSkewMs } = checkOptions(cfg, CLASSIFIER_OPTS, "createFrameClassifier");
+  if (!validMs(wallHigh)) throw new RangeError("createFrameClassifier: wallHigh must be finite, non-negative ms");
+  for (const [k, v] of Object.entries({ maxReportAgeMs, maxReportSkewMs, seenCap, maxFrameBytes, dedupWindowMs })) {
+    if (!Number.isSafeInteger(v) || v < 1) throw new RangeError(`createFrameClassifier: ${k} must be a positive integer`);
+  }
+  if (dedupWindowMs < maxReportAgeMs) throw new RangeError("dedupWindowMs must be >= maxReportAgeMs");
+  return { wallHigh, maxReportAgeMs, maxReportSkewMs, dedupWindowMs, seenCap, headBlock, maxFrameBytes, subscriptionId: null, seq: 0,
+    pools: new Map(), counts: { duplicates: 0, dedupEvicted: 0, rateDeclined: 0 } };
+}
+/** Drop the held keys of `pool` whose report left the window (R < H - dedupWindowMs). The ONLY place a key is ever released. */
+function expirePool(state, pool) {
+  const floor = state.wallHigh - state.dedupWindowMs;
+  while (pool.heap.length > 0 && pool.heap[0].tsMs < floor) { pool.held.delete(heapPop(pool.heap).key); state.counts.dedupEvicted++; }
+}
+/** Expire every pool (the client calls it from checkStale, so memory follows the window on a quiet stream). */
+export function expireFrameClassifier(state) { for (const pool of state.pools.values()) expirePool(state, pool); }
+
+/** I1 + I2: one frame (raw text / Buffer / ArrayBuffer from the untrusted peer) and the wall reading for it (ms, or null if
+ * unreadable) -> {liveness, row?, refusal?, subscribed?}. Deterministic: its only effects are on `state` (wall high-water
+ * mark, subscription, held keys, counters) and the call to state.headBlock that validation makes. `row` is the typed
+ * auction to write (only ever for a key not held in the window); `refusal` is a named reason (for an unpinned chain it is
+ * CHAIN_NOT_PINNED, with the window verdict in the detail). An unreadable wall clock never yields a row or liveness. */
+export function classifyFrame(state, frame, nowWall) {
+  const wall = validMs(nowWall) ? nowWall : null;
+  if (wall !== null && wall > state.wallHigh) state.wallHigh = wall;
+  const { r, other } = frameOf(frame, { subscriptionId: state.subscriptionId, headBlock: state.headBlock, maxFrameBytes: state.maxFrameBytes });
+  if (r.ok && r.kind === "subscribed") {
+    if (wall === null || state.subscriptionId !== null) return NOT_LIVE; // the ack is liveness once per connection
+    state.subscriptionId = r.subscriptionId;
+    return Object.freeze({ liveness: true, subscribed: true });
+  }
+  if (!r.ok && other === null) return wall === null ? NOT_LIVE : Object.freeze({ liveness: false, refusal: r }); // unstamped: not acted on
+  const pinned = r.ok; const a = pinned ? r : other;
+  const no = (code, detail) => Object.freeze({ liveness: false,
+    refusal: pinned ? refuse(code, detail) : refuse(REFUSAL.CHAIN_NOT_PINNED, `${other.chainId} not live: ${code}`) });
+  if (a.reportTimestamp === null) return no(REFUSAL.REPORT_TIMESTAMP_MISSING, a.auctionId);
+  if (wall === null) return no(REFUSAL.AUCTION_CLOCK_UNAVAILABLE, a.auctionId);
+  const tsMs = a.reportTimestamp * 1_000; const H = state.wallHigh;
+  if (H - tsMs > state.maxReportAgeMs) return no(REFUSAL.AUCTION_STALE, `${a.auctionId} report ${H - tsMs} ms old`);
+  if (tsMs - H > state.maxReportSkewMs) return no(REFUSAL.AUCTION_FUTURE, `${a.auctionId} report ${tsMs - H} ms ahead`);
+  const poolKey = pinned ? a.chainId : OTHER_POOL;
+  let pool = state.pools.get(poolKey);
+  if (pool === undefined) { pool = { heap: [], held: new Map() }; state.pools.set(poolKey, pool); }
+  expirePool(state, pool);
+  const key = `${a.chainId}:${a.auctionId}`; // I1 is per (chain, auction_id)
+  const identity = pinned ? identityOf(r) : null;
+  const held = pool.held.get(key);
+  if (held !== undefined) {
+    if (held.identity === identity) { if (pinned) state.counts.duplicates++; return no(REFUSAL.DUPLICATE_AUCTION, a.auctionId); }
+    return no(REFUSAL.AUCTION_REPLAY_CHANGED, `${a.auctionId} chain ${a.chainId}${pinned ? ` deadline ${r.deadline}` : ""}`);
+  }
+  if (pool.held.size >= state.seenCap) { // I1: never evict inside the window; decline until the window frees space
+    state.counts.rateDeclined++;
+    return no(REFUSAL.AUCTION_RATE_EXCEEDED, `${a.auctionId}: chain ${poolKey} holds ${state.seenCap} ids inside the window`);
+  }
+  pool.held.set(key, { identity, tsMs });
+  heapPush(pool.heap, { key, tsMs, seq: state.seq++ });
+  return Object.freeze(pinned ? { liveness: true, row: r } : { liveness: true, refusal: r });
 }
 
 /** Read-only HTTP POST of a validated result query to the pinned FastLane query API. Always resolves (never rejects) to a
@@ -379,14 +503,13 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * `closeGraceMs` the socket is hard-closed (terminate(), or the captured native TCP socket's destroy()); a socket with
  * neither path loses every listener and is counted `unreleased`. So at most one socket is open beyond those in grace.
  *
- * Liveness (the stall timer): only a frame proving the subscription delivers is live — the ack that opens it, an auction
- * that is accepted (new, pinned, above the dedup floor), or a fully validated auction for another Atlas chain on the same
- * subscription (CHAIN_NOT_PINNED is returned only after validateAuctionResult, the same validator a pinned auction passes:
- * every field, the SVR hints, a valid head reading and the deadline; only the pin comparisons differ. The shared stream is
- * mostly other chains). Every other refused frame (garbage, oversize, unknown, RPC error, wrong subscription, bad field,
- * address mismatch, BAD_HEAD, BAD_CLOCK, repeated ack, duplicate or changed replay, and every rule D window refusal:
- * AUCTION_STALE / AUCTION_FUTURE / AUCTION_CLOCK_UNAVAILABLE / REPORT_TIMESTAMP_MISSING) leaves the stall timer and all
- * other state untouched. A stale-but-valid frame is NOT liveness: a peer replaying old auctions must not mask a stall.
+ * Liveness (the stall timer, I2): the timer moves ONLY when classifyFrame returns liveness: the first ack of a connection,
+ * or a frame that passes the one shared validator with a FRESH signed report timestamp and is the first sighting of its
+ * (chain, auction_id) in the window (an accepted pinned auction, or the same for an unpinned Atlas chain, held in one
+ * bounded pool and never written; the shared stream is mostly other chains). Every other frame (garbage, oversize,
+ * unknown, RPC error, wrong subscription, bad field, address mismatch, BAD_HEAD, BAD_CLOCK, repeated ack, stale / future /
+ * missing report, duplicate or changed replay, rate-declined) leaves the timer untouched, so a socket with no live frame
+ * for staleAfterMs is retired within staleAfterMs + one check interval whatever else the peer sends.
  *
  * External inputs never end the process (R5 sweep): every socket event handler and timer callback is guarded; callbacks
  * (onAuction, onRefusal) that throw or return a rejecting promise are counted in `callbackErrors`; a head provider or clock
@@ -396,29 +519,28 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * setup or subscribe send throws counts in `errors` and is retired (backoff reconnect). Anything else caught by a guard
  * counts `internalErrors` (expected 0).
  *
- * Dedup (rule D, R7b bounded report-timestamp window). IDENTITY RULE: at most one accepted row per (chain, auction_id) per
- * de-dup window, across reconnects, for ANY order or replay of frames. Time reference H = the wall clock's high-water mark
- * (the largest readable now() so far; it never decreases, so a backward wall step, BAD_CLOCK, cannot reopen a window). The
- * report time R = the uint32 observation timestamp in word 0 of hints.rawReport (the report bytes the DON signs and the chain
- * verifies on transmit; this client does not verify signatures, so R is only as honest as the peer, but no other field is
- * ever read for it: a forged or added timestamp field outside the report changes nothing). For a valid pinned auction:
- *   - no rawReport timestamp: REPORT_TIMESTAMP_MISSING (it could not be windowed); unreadable now(): AUCTION_CLOCK_UNAVAILABLE;
+ * Dedup (rule D, I1): at most one row per (chain, auction_id) per de-dup window, across reconnects, for ANY order or replay
+ * of frames. Time reference H = the wall clock's high-water mark (the largest readable now() so far; it never decreases, so
+ * a backward wall step, BAD_CLOCK, cannot reopen a window). The report time R = the uint32 observation timestamp in word 0
+ * of hints.rawReport (the report bytes the DON signs and the chain verifies on transmit; this client does not verify
+ * signatures, so R is only as honest as the peer, but no other field is ever read for it). For a valid pinned auction:
+ *   - no rawReport timestamp: REPORT_TIMESTAMP_MISSING; unreadable now(): AUCTION_CLOCK_UNAVAILABLE;
  *   - rule 1: H - R > maxReportAgeMs: AUCTION_STALE; R - H > maxReportSkewMs: AUCTION_FUTURE (counted, never written);
- *   - rule 2: ids whose R < H - dedupWindowMs are evicted first (`dedupEvicted`); then an id still held is DUPLICATE_AUCTION
- *     if the whole parsed auction is identical and AUCTION_REPLAY_CHANGED if anything differs (deadline, hash, report,
- *     chain, ...). Neither reaches onAuction. Otherwise the id is accepted and held with its R.
- * Why eviction is safe: an evicted id has R < H_evict - dedupWindowMs <= H_now - maxReportAgeMs, so a replay with the same
- * report is AUCTION_STALE; only a NEW report can bring the id back, and that is new content (a new row, by the rule above).
- * Memory: at the measured ~8,200 auctions/day/chain the default 22-minute window holds ~125 ids per chain. `seenCap` ids
- * per chain (~250 bytes each) is a last-resort cap: if a chain reaches it INSIDE the window, the oldest-by-R id is evicted
- * early and counted `dedupEvictedEarly` (a replay of that id while its report is still fresh could then be written again;
- * a nonzero count voids the identity guarantee for that run and is visible in the status file). New auctions are never
- * refused for memory. (R7 refused new ids DEDUP_FULL at the cap until restart: ~8 days of live traffic. R2-R6 evicted the
- * lowest DEADLINE, which a replay could raise: Codex R6 P2. R is signed report content, and the window only moves forward.) */
+ *   - rule 2: keys whose R < H - dedupWindowMs are released (`dedupEvicted`; the only release); a key still held is
+ *     DUPLICATE_AUCTION if the whole parsed auction is identical, AUCTION_REPLAY_CHANGED if anything differs;
+ *   - cap: a chain already holding seenCap keys declines a new one AUCTION_RATE_EXCEEDED (`rateDeclined`, status), so
+ *     memory is bounded without ever releasing a key inside the window. Keys age out as H advances: a declining chain
+ *     recovers within dedupWindowMs + maxReportSkewMs of wall time, with no restart.
+ * Why release is safe: a released key has R < H_release - dedupWindowMs <= H_now - maxReportAgeMs, so a replay with the same
+ * report is AUCTION_STALE; only a NEW report can bring it back, and that is new content (a new row).
+ * Memory: at the measured ~8,200 auctions/day/chain the default 22-minute window holds ~125 ids per chain; seenCap (65,536,
+ * ~250 bytes each) is ~500x that. (R7b evicted the oldest key early at the cap, which let a replay inside the window write a
+ * second row: Codex R7 #1. R7 refused DEDUP_FULL until restart. R2-R6 evicted the lowest DEADLINE, which a replay could
+ * raise.) */
 export function createAtlasSvrClient(options) {
   const { url, WebSocketImpl, onAuction, onRefusal, headBlock, now, monotonicNow, t0, m0, reconnectDelayMs, maxReconnectDelayMs, staleAfterMs,
     maxFrameBytes, seenCap, latencyCap, closeGraceMs, checkIntervalMs, maxReportAgeMs, maxReportSkewMs, dedupWindowMs } = clientConfig(options);
-  let ws = null; let subscriptionId = null; let closed = false; let retries = 0; let timer = null;
+  let ws = null; let closed = false; let retries = 0; let timer = null;
   let lastFrameMs = null; let stale = false;
   // Time (R6, R7 rule B: fail toward stall). Elapsed time for the stall timer comes ONLY from monotonicNow (default
   // performance.now) and never decreases. A good reading adds its forward step. A BAD reading (unreadable: throw, NaN,
@@ -431,11 +553,19 @@ export function createAtlasSvrClient(options) {
   // check interval when checkStale runs every checkIntervalMs (the shadow status timer). The wall clock `now` only stamps
   // frames (recvMs, report lag); a backward wall step is BAD_CLOCK and changes no timer.
   let monoLast = m0; let monoOwed = 0; let clockBad = 0; let elapsed = 0; let aliveAt = 0; let checksSinceAlive = 0; let wallLast = t0;
-  let wallHigh = t0; // rule D time reference: the largest readable wall reading, never decreases
-  // Rule D: auctionId -> {identity, chainId, tsMs}; per chain, a min-heap of held ids by (report ms, arrival seq).
-  const seen = new Map(); const heaps = new Map(); let seq = 0; const parseUs = []; const lagMs = [];
-  const st = { frames: 0, auctions: 0, duplicates: 0, connects: 0, closes: 0, errors: 0, hardClosed: 0, unreleased: 0, internalErrors: 0,
-    dedupEvicted: 0, dedupEvictedEarly: 0, callbackErrors: { onAuction: 0, onRefusal: 0 }, refusals: {} };
+  // I1 / I2: the classifier state (wall high-water mark, the connection's subscription id, held keys). The head provider is
+  // wrapped so that a provider which closes the client or replaces the socket mid-frame abandons the frame (BAD_HEAD, not
+  // counted) before it can hold a key whose row would never be written.
+  const ABANDONED = new Error("frame abandoned: the socket changed inside headBlock");
+  const headProbe = typeof headBlock !== "function" ? headBlock : (chainId) => {
+    const s = ws; const v = headBlock(chainId);
+    if (closed || ws !== s) { settle(v, noop, noop); throw ABANDONED; }
+    return v;
+  };
+  const dq = createFrameClassifier({ wallHigh: t0, maxReportAgeMs, maxReportSkewMs, dedupWindowMs, seenCap, headBlock: headProbe, maxFrameBytes });
+  const parseUs = []; const lagMs = [];
+  const st = { frames: 0, auctions: 0, connects: 0, closes: 0, errors: 0, hardClosed: 0, unreleased: 0, internalErrors: 0,
+    callbackErrors: { onAuction: 0, onRefusal: 0 }, refusals: {} };
   const conns = new WeakMap(); // socket -> {transport, closeSeen, grace}
   const retiring = new Set(); // retired sockets inside their close grace window
   const OK = Object.freeze({ ok: true });
@@ -447,7 +577,7 @@ export function createAtlasSvrClient(options) {
     if (w === null) { countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: now() unreadable`)); return null; }
     if (w < wallLast) countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: wall clock stepped back ${wallLast - w} ms`));
     wallLast = w;
-    if (w > wallHigh) wallHigh = w;
+    if (w > dq.wallHigh) dq.wallHigh = w;
     return w;
   }
   /** Monotonic elapsed ms since the client started (never decreases), or null if monotonicNow() is unreadable. A bad
@@ -488,7 +618,7 @@ export function createAtlasSvrClient(options) {
   /** The only way a socket stops being current. Idempotent; a no-op for a socket that is not current. */
   function retire(sock, { reconnect = true } = {}) {
     if (sock === null || sock !== ws) return;
-    ws = null; subscriptionId = null;
+    ws = null; dq.subscriptionId = null;
     try { sock.close(); } catch { /* already closing, or a hostile socket: the grace timer still hard-closes it */ }
     const c = conns.get(sock);
     if (c && !c.closeSeen && !c.grace) {
@@ -509,7 +639,7 @@ export function createAtlasSvrClient(options) {
   }
   function connect() {
     if (closed || ws !== null) return;
-    subscriptionId = null; stale = false;
+    dq.subscriptionId = null; stale = false;
     elapsedNow("connect"); // a fresh stall window per connection (a bad reading has already added its check interval)
     aliveAt = elapsed; checksSinceAlive = 0;
     let sock;
@@ -530,62 +660,10 @@ export function createAtlasSvrClient(options) {
         st.closes++; c.closeSeen = true; c.transport = null;
         if (c.grace) { clearTimeout(c.grace); c.grace = null; retiring.delete(sock); }
         if (sock !== ws) return;
-        ws = null; subscriptionId = null; schedule();
+        ws = null; dq.subscriptionId = null; schedule();
       });
       sock.onmessage = guard((ev) => handleFrame(sock, ev));
     } catch { st.errors++; retire(sock); }
-  }
-  /** Rule D: an auction_id -> "<chainId>:<digest of the whole parsed auction>" (includes the report digest and R). */
-  const identityOf = (a) => `${a.chainId}:${crypto.createHash("sha256").update(jsonl(a)).digest("hex").slice(0, 32)}`;
-  const before = (x, y) => x.tsMs < y.tsMs || (x.tsMs === y.tsMs && x.seq < y.seq);
-  function heapPush(h, e) {
-    h.push(e);
-    for (let i = h.length - 1; i > 0;) { const p = (i - 1) >> 1; if (!before(h[i], h[p])) break; [h[i], h[p]] = [h[p], h[i]]; i = p; }
-  }
-  function heapPop(h) {
-    const top = h[0]; const last = h.pop();
-    if (h.length > 0) {
-      h[0] = last;
-      for (let i = 0; ;) {
-        const l = 2 * i + 1; const r = l + 1; let m = i;
-        if (l < h.length && before(h[l], h[m])) m = l;
-        if (r < h.length && before(h[r], h[m])) m = r;
-        if (m === i) break;
-        [h[i], h[m]] = [h[m], h[i]]; i = m;
-      }
-    }
-    seen.delete(top.id);
-    return top;
-  }
-  /** Rule 2: drop every held id of `chainId` (all chains if null) whose report is older than the window behind wallHigh. */
-  function evictExpired(chainId = null) {
-    const floor = wallHigh - dedupWindowMs;
-    for (const [c, h] of heaps) {
-      if (chainId !== null && c !== chainId) continue;
-      while (h.length > 0 && h[0].tsMs < floor) { heapPop(h); st.dedupEvicted++; }
-    }
-  }
-  /** Rule D, for a valid pinned auction: null if accepted (and now held), else the refusal. Never touches liveness. */
-  function admit(r, recvMs) {
-    if (r.reportTimestamp === null) return refuse(REFUSAL.REPORT_TIMESTAMP_MISSING, r.auctionId);
-    if (recvMs === null) return refuse(REFUSAL.AUCTION_CLOCK_UNAVAILABLE, r.auctionId);
-    const tsMs = r.reportTimestamp * 1_000;
-    if (wallHigh - tsMs > maxReportAgeMs) return refuse(REFUSAL.AUCTION_STALE, `${r.auctionId} report ${wallHigh - tsMs} ms old`);
-    if (tsMs - wallHigh > maxReportSkewMs) return refuse(REFUSAL.AUCTION_FUTURE, `${r.auctionId} report ${tsMs - wallHigh} ms ahead`);
-    evictExpired(r.chainId);
-    const id = identityOf(r);
-    const held = seen.get(r.auctionId);
-    if (held !== undefined) {
-      if (held.identity === id) { st.duplicates++; return refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId); }
-      return refuse(REFUSAL.AUCTION_REPLAY_CHANGED, `${r.auctionId} chain ${r.chainId} deadline ${r.deadline}`);
-    }
-    let h = heaps.get(r.chainId);
-    if (h === undefined) { h = []; heaps.set(r.chainId, h); }
-    const e = { id: r.auctionId, tsMs, seq: seq++ };
-    seen.set(r.auctionId, { identity: id, chainId: r.chainId, tsMs });
-    heapPush(h, e);
-    while (h.length > seenCap) { heapPop(h); st.dedupEvictedEarly++; } // last resort: oldest report first
-    return null;
   }
   function handleFrame(sock, ev) {
     if (closed) return;
@@ -598,18 +676,16 @@ export function createAtlasSvrClient(options) {
     if (recvElapsed === null) return; // BAD_CLOCK counted: the frame cannot prove liveness
     if (recvMs !== null) lastFrameMs = recvMs;
     const t0 = process.hrtime.bigint();
-    const r = parseAtlasFrame(raw, { subscriptionId, headBlock, maxFrameBytes });
+    const d = classifyFrame(dq, raw, recvMs); // I1 + I2: the one decision for row, liveness and refusal
     ring(parseUs, Number(process.hrtime.bigint() - t0) / 1_000, latencyCap);
-    if (closed || sock !== ws) return; // the head provider closed the client or replaced the socket mid-frame
-    if (recvMs === null && !(r.ok && r.kind === "auction")) return; // unstamped: as before R7b, nothing is acted on
-    if (!r.ok) { if (r.code === REFUSAL.CHAIN_NOT_PINNED) markAlive(recvElapsed); countRefusal(r); return; }
-    if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; markAlive(recvElapsed); } return; }
-    const no = admit(r, recvMs); // rule D: window, then de-dup (an unreadable clock is AUCTION_CLOCK_UNAVAILABLE, never accepted)
-    if (no !== null) { countRefusal(no); return; }
-    markAlive(recvElapsed);
+    if (closed || sock !== ws) return; // the head provider closed the client or replaced the socket mid-frame (abandoned)
+    if (d.subscribed) retries = 0;
+    if (d.liveness) markAlive(recvElapsed); // the timer rule: ONLY classifyFrame's liveness moves the stall timer
+    if (d.refusal) countRefusal(d.refusal);
+    if (!d.row) return;
     st.auctions++;
-    if (r.reportTimestamp !== null) ring(lagMs, recvMs - r.reportTimestamp * 1_000, latencyCap);
-    callUser("onAuction", onAuction, Object.freeze({ ...r, recvMs }));
+    ring(lagMs, recvMs - d.row.reportTimestamp * 1_000, latencyCap);
+    callUser("onAuction", onAuction, Object.freeze({ ...d.row, recvMs }));
   }
   /** No live-subscription frame for staleAfterMs (silence, garbage or no ack): STREAM_STALE once per stall, and the socket
    * is retired and replaced at once (not on its close event). Each new connection gets a fresh window. Silence is the larger
@@ -621,7 +697,7 @@ export function createAtlasSvrClient(options) {
     const before = st.refusals[REFUSAL.BAD_CLOCK] ?? 0;
     wallNow("checkStale"); // only to report a bad / stepped-back wall clock; it feeds no timer
     elapsedNow("checkStale"); // a bad reading has already added its check interval (and may have retired the socket)
-    evictExpired(); // rule 2 also runs on a quiet stream (memory falls back to the window without new frames)
+    expireFrameClassifier(dq); // rule 2 also runs on a quiet stream (memory falls back to the window without new frames)
     checksSinceAlive++; // rule B backstop: each check is at least one check interval of silence, whatever the clock says
     const silentMs = Math.max(elapsed - aliveAt, checksSinceAlive * checkIntervalMs);
     if (silentMs > staleAfterMs) {
@@ -634,11 +710,14 @@ export function createAtlasSvrClient(options) {
   return Object.freeze({
     checkStale,
     close: guard(() => { closed = true; if (timer) clearTimeout(timer); timer = null; retire(ws, { reconnect: false }); }),
-    stats: () => ({ ...st, callbackErrors: { ...st.callbackErrors }, refusals: { ...st.refusals }, subscribed: subscriptionId !== null, stale, lastFrameMs,
-      elapsedMs: elapsed, sinceAliveMs: elapsed - aliveAt, seen: seen.size, retiring: retiring.size, wallHighMs: wallHigh,
-      dedupHeld: Object.fromEntries([...heaps].map(([c, h]) => [c, h.length])), dedupWindowMs, maxReportAgeMs, maxReportSkewMs, seenCap,
+    stats: () => {
+      const pinnedPools = [...dq.pools].filter(([k]) => k !== OTHER_POOL);
+      return { ...st, ...dq.counts, callbackErrors: { ...st.callbackErrors }, refusals: { ...st.refusals }, subscribed: dq.subscriptionId !== null, stale, lastFrameMs,
+      elapsedMs: elapsed, sinceAliveMs: elapsed - aliveAt, seen: pinnedPools.reduce((n, [, p]) => n + p.held.size, 0), retiring: retiring.size, wallHighMs: dq.wallHigh,
+      dedupHeld: Object.fromEntries(pinnedPools.map(([c, p]) => [c, p.held.size])), otherHeld: dq.pools.get(OTHER_POOL)?.held.size ?? 0, dedupWindowMs, maxReportAgeMs, maxReportSkewMs, seenCap,
       checksSinceAlive, clockBad,
-      parseUsP50: pct(parseUs, 50), parseUsP99: pct(parseUs, 99), reportLagMsP50: pct(lagMs, 50), reportLagMsP99: pct(lagMs, 99) }),
+      parseUsP50: pct(parseUs, 50), parseUsP99: pct(parseUs, 99), reportLagMsP50: pct(lagMs, 50), reportLagMsP99: pct(lagMs, 99) };
+    },
   });
 }
 

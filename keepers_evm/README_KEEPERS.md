@@ -206,16 +206,113 @@ npm run watch:keepers
   never starve another chain's live plan. The registry holds only its listed keys (plain objects), unique lender names,
   the canonical WETH anchor (never `NATIVE`), and an optional pool `routerVersion` (`"01"` SwapRouter, `"02"` default).
 - **Not wired (owner asks, no feed exists):**
-  - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the signer would
-    still refuse them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`);
-  - cascade `aaveV3` / `compoundV3` candidates need a borrower-discovery feed (an indexer or event-log backfill of
-    positions near liquidation) and per-asset swap pools; the runner reads neither;
+  - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
+    accounts, but the per-reserve planner input (reserve balances, decimals, liquidation bonus, oracle prices), the
+    per-asset swap pools and an Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
+    `compoundV3` has no discovery feed;
+  - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the runner
+    still refuses them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`); the signer's MEV-Share path below is not routed yet (P5);
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
     capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
     EOA take without one needs DAI already in the Vat, i.e. capital);
   - V3 pools beyond one tick interval (tick-bitmap reads), Curve / Fluid pools and USD-stable anchors (an attested
     per-token price) for the multi-hop source.
+
+## W69 Aave v3 borrower discovery (Lane B, read-only)
+
+`aave_v3_borrower_scan.mjs`, behind `KEEPER_AAVE_V3_DISCOVERY=1` (default 0), for the verified Aave v3 Core Pools on
+Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and how each was checked are in the module).
+
+- **Discovery:** the W69 Morpho borrower index (`evm_hidden_edges_bot/morpho_borrower_indexer.mjs`) with an Aave event
+  profile: every Pool `Borrow` log (borrower = `onBehalfOf`, any reserve), each range read on >= 2 distinct providers
+  that must agree and confirm the pin, durable cursor, reorg re-read; zero-debt borrowers are pruned by a pinned,
+  quorum-agreed `getUserAccountData`. It runs in the background (at most one run per chain, at most one start per
+  `KEEPER_AAVE_V3_INDEX_EVERY_S`), never on the cycle's path.
+- **Health scan, per cycle:** `openScanQuorum` (one parallel head round on every provider) and then `getUserAccountData`
+  of every indexed borrower in ONE parallel Multicall3 round per provider (up to 9,344 borrowers; more take
+  ceil(n / 9,344) rounds), pinned to the agreed block hash and attested. Liquidatable iff `totalDebtBase > 0` and
+  `healthFactor < 1e18` (exact BigInt; 1e18 is not liquidatable). `closeFactorBpsMin` is the v3.3 close-factor rule at
+  account level (a lower bound per reserve pair).
+- **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement, an unattested batch
+  or an unreadable index file give that chain a status code and no candidates. One chain's failure never touches
+  another's: a chain configured with fewer than 2 distinct providers is refused alone (`RPC_PROVIDERS_INSUFFICIENT`
+  every cycle, no I/O; review r2), never an exit of the keeper.
+- **Reorg below the cursor (r2):** an agreed pin below the durable index cursor (`INDEX_AHEAD_OF_HEAD`), or a cursor
+  block whose hash changed (`REORG_BELOW_CURSOR`), publishes no candidates and starts the index run at once; it rewinds
+  through the reorg lookback (a drop of at most the lookback; deeper stays refused) and re-reads before candidates
+  return.
+- **Persisted reconciliation (r3):** the index file stores the agreed pin every committed range was confirmed on
+  (`anchorBlock` / `anchorHash`, same atomic save as the cursor). Any reorg evidence (a same-height hash change, a pin
+  below the anchor, the anchor block off the providers' chain) or a cursor with no anchor (`CURSOR_UNANCHORED`) starts
+  a reconciling index run, which first saves `reconciling: true`; while it is set the chain reports
+  `RECONCILING_INDEX` with no candidates, across restarts. Only a re-read agreed by >= 2 providers on the pin's hash
+  clears it; a failed one (`DISCOVERY_BEHIND`, `RANGE_LIMIT_AT_FLOOR`) leaves it set.
+- **Evidence written at once (r4):** the refusing scan itself saves `reconciling: true` (one synchronous atomic
+  write) before it returns, even while an ordinary index run is in flight, so a restart in that window still reports
+  `RECONCILING_INDEX`. A run that started before the evidence never writes the flag back off when it commits; only a
+  reconciling re-read started after it clears it. Ordinary index runs start only once the pin's ancestry holds the anchor.
+- **Memory (r2):** every RPC reply is stream-read under a 2 MiB cap (`AAVE_V3_MAX_RPC_RESPONSE_BYTES`); a larger reply
+  is `RPC_RESPONSE_TOO_LARGE`, and a Borrow-log range is halved down to the 500-block floor (`RANGE_LIMIT_AT_FLOOR`).
+- **Free providers (W69 hardening):** the shared client (`evm_hidden_edges_bot/rpc_and_safety.mjs` `makeRpc`) handles
+  free endpoints as follows:
+  - It pages `eth_getLogs` under each provider's own maximum range. The defaults come from measurement
+    (`LOG_RANGE_DEFAULTS`): Tenderly Base 1,000 blocks, drpc 100, blastapi 10, publicnode Ethereum 3,000, flashbots
+    2,000.
+  - A `#maxLogRange=N` URL fragment (N >= 10) overrides the default for that URL and is never sent. An endpoint that
+    answers with a range limit halves its own page.
+  - Pages are fetched one after another and joined. The quorum still compares the whole range, so a provider that
+    omits a page's logs is a disagreement.
+  - Bounds: at most 128 pages per range, and all pages together within the 2 MiB reply cap. Beyond either bound the
+    indexer halves the range.
+  - It reads the JSON-RPC body of 4xx replies. drpc's HTTP 400 range message counts as a range limit. publicnode's
+    HTTP 403 "Archive requests require a personal token" is `ARCHIVE_UNAVAILABLE`: no answer for that range.
+  - HTTP 429 on pinned reads gets exponential backoff with jitter, never sooner than `Retry-After`, up to 3 retries.
+    After that the provider gives no answer this round (`RPC_RATE_LIMITED`), never a disagreement. Each provider has
+    its own deadline per read (20 s pinned, 10 s scan head), covering all its URLs, chain-id checks, retries and pages:
+    no request starts after it, and an independent provider always gets its own full budget.
+  - Health rounds keep at most 3 pinned batches in flight per provider (`SCAN_QUORUM_CONCURRENCY`).
+
+  Recommended free pairs, measured 2026-12-09, with no keys in URLs:
+
+  | Chain | Use | Leave out |
+  |---|---|---|
+  | Arbitrum | `https://arb1.arbitrum.io/rpc` + `https://arbitrum.gateway.tenderly.co` | publicnode (HTTP 403 on every `eth_getLogs`) |
+  | Base | `https://base-rpc.publicnode.com` + `https://base.gateway.tenderly.co` | drpc (100-block cap) |
+  | Ethereum | `https://rpc.mevblocker.io` + `https://mainnet.gateway.tenderly.co` | |
+
+  Use exactly two providers per chain. A third provider that cannot serve logs can take one of the two log slots
+  whenever its head is high. On Base, publicnode's free archive reaches only about 30 days back, so set
+  `KEEPER_AAVE_V3_START_BLOCK_8453` within that window. A backfill from the deployment block needs a paid archive
+  provider.
+- **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
+  candidates, index status, timing). It is a disarmed target list: nothing is sized, planned or signed from it.
+  Next PRs: reserve / price reads into `sizeEvmFlashloanLiquidation` input, then an Aave liquidation livePlan.
+## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
+
+`createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,
+headBlock, coinbaseBidWei })` sends one
+`mev_sendBundle` v0.1 to the pinned `https://relay.flashbots.net`: `inclusion: { block, maxBlock }` (hex, at most 4
+blocks) and `body: [{ hash: target }, { tx: ours, canRevert: false }]`, our one tx strictly after the target, with no
+`privacy` field (Flashbots forbids it with `{hash}` bodies). `X-Flashbots-Signature` uses `<PREFIX>_RELAY_AUTH_KEY_FILE`;
+`signerAddresses` lists every funds/signing address of the bot, the reputation key may be none of them
+(`RELAY_AUTH_IS_FUNDS_KEY`) and the tx must be signed by one of them (`BACKRUN_TX_SIGNER_UNKNOWN`). Chain 1 only.
+- **Arming:** `<armedKey>=1` AND `<PREFIX>_BACKRUN_BUNDLE_ARMED=1` (ships 0), read at every call. Otherwise
+  `BACKRUN_BUNDLE_DISARMED` before anything is journaled or sent. HALT files refuse too. Flags and HALT are read again
+  after the journal write, immediately before the POST; a late refusal settles the never-sent record.
+- **Caps:** `<PREFIX>_BUNDLE_ONLY_MAX_BID_WEI_<chainId>` (ships 0, and 0 refuses) bounds `gasLimit x maxPriorityFee +
+  coinbaseBidWei`. `coinbaseBidWei` (the plan's direct fee-recipient payment) must be declared, `0n` when none
+  (`BACKRUN_COINBASE_UNDECLARED`), and must cover the tx's native value (`BACKRUN_COINBASE_UNBOUNDED`). The worst-case
+  fee `gasLimit x maxFeePerGas` must fit the chain's per-transaction cost cap.
+- **Idempotency:** bundle id = `keccak256(target || ourTxHash || uint256(block))`. Lookup first: the pending journal
+  record is written before the POST. After a restart the same bundle is `BACKRUN_ALREADY_SENT`, and any other
+  unresolved record blocks. An O_EXCL claim file `.backrun_claim_<chain>_<bundleId>.json` next to the journal lets
+  one process past (`BACKRUN_ALREADY_CLAIMED`) and outlives the record. The POST never follows a redirect: a 3xx is
+  `REDIRECT_REFUSED`. A failed send counts as spent and is never resent.
+- **`eth_sendBundle` never carries `{hash}`** (`BUNDLE_HASH_NEEDS_MEVSHARE`). This holds in the signer and in
+  `buildMultiBuilderFanoutPlan`, where only the `mev-share` builder gets a payload and the others are `REFUSED`.
+- **Not yet:** no runner source calls this path. `keeper_runner.mjs` still refuses 2-tx bundles until P5 routes
+  `svr_oracle_backrun`.
 
 ## Wave 58 PR-B8 — live signer (Lane B)
 
@@ -312,9 +409,21 @@ no solver-operation builder and no submit call (a test scans the source for them
     high-water mark, then evicted (`dedupEvicted`). A replay of an evicted id with the same report is stale by rule 1
     (startup refuses `dedupWindowMs < maxReportAgeMs`); with a new report it is new content and a new row.
   - *Memory:* at the measured rate (~57 Arbitrum + 43 Base per 10 min) the window holds ~125 / ~95 ids per chain (a 30-day
-    simulation peaked at 138 / 104). `seenCap` (65,536 per chain) is a last resort only: reached inside the window, the
-    oldest-by-report id is evicted early and counted `dedupEvictedEarly` (status); no new auction is ever refused for
-    memory and nothing waits for a restart. The status file shows `dedupHeld` per chain and the window settings.
+    simulation peaked at 138 / 104). `seenCap` (65,536 per chain) bounds memory; see round 8 for what happens at it.
+- **Round 8 (two invariants, one decision function; `oev_p6_atlas_svr_r8_invariants.test.mjs`).** `classifyFrame(state,
+  frame, nowWall) -> {row?, liveness, refusal?}` decides every row and every liveness tick; the client only applies it.
+  - *I1 (rows):* for any frame sequence, at most one row per (chain, auction_id) per de-dup window. A held key is released
+    only when its report leaves the window. At `seenCap` keys inside the window a chain declines new ids
+    `AUCTION_RATE_EXCEEDED` (counted as `rateDeclined`, visible with `dedupHeld` in status) and recovers on its own within
+    one window (+ skew); `dedupEvictedEarly` is gone. Keys are (chain, auction_id): the same UUID on another chain is its own row.
+  - *I2 (liveness):* only the first ack of a connection, or a frame that passes the shared validator with a fresh signed
+    report timestamp and is the first sighting of its key, moves the stall timer, for pinned and unpinned chains alike
+    (unpinned ids share one bounded pool, never written). Stale, future, malformed, duplicate, changed, rate-declined and
+    unknown frames do not, so a socket is retired within `staleAfterMs` + one check interval of its last live frame.
+  - *Test:* a reference model written from I1 / I2 is compared frame by frame with `classifyFrame` over 2,500 random
+    sequences (fresh / stale / future / boundary reports, pinned and other chains, malformed frames, exact and changed
+    replays, floods past a small cap, wall-clock back steps and unreadable readings, reconnects), and with the whole client
+    over 400 sequences (rows across reconnects, the stall timer, retirement by the first check past the threshold).
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.
 
