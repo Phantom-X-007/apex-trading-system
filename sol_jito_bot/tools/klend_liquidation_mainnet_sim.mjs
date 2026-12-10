@@ -32,11 +32,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 
-import { KLEND_NULL_PUBKEY, createKlendFeedRpcClient, createKlendLiquidationFeed, decodeKlendLendingMarket, decodeKlendObligation, decodeKlendReserve, evaluateKlendObligation, klendRefreshReserveIx } from "../kamino_liquidation_feed.mjs";
+import { KLEND_NULL_PUBKEY, decodeKlendLendingMarket, decodeKlendObligation, decodeKlendReserve, evaluateKlendObligation, klendRefreshReserveIx } from "../kamino_liquidation_feed.mjs";
 import { KLEND_LIQUIDATION_ENCODER_PROVENANCE, encodeVerifiedKlendLiquidation, klendSimulationVerdict, verifyKlendProgramAccount } from "../klend_liquidation_encoder.mjs";
 import { KAMINO_MAIN_MARKET } from "../lending_liq_scanner.mjs";
 import { SYSVAR_CLOCK_ADDRESS, decodeClock } from "../live_pool_snapshot_writer.mjs";
 import { READ_ONLY_SOL_RPC_METHODS } from "../sol_rpc_safety.mjs";
+import { createLiveSolanaRpcClient } from "../jito_bundle_broadcaster.mjs";
 import { DEFAULT_LIQUIDATION_COMPUTE_UNIT_LIMIT, KAMINO_MAIN_MARKET_LOOKUP_TABLE, assertKlendLiquidationTxFits, composeKlendLiquidationInstructions, createAtaIdempotentIx, createJupiterSwapClient, fetchLookupTables } from "../sol_live_executor.mjs";
 import { ANCHOR_DISCRIMINATORS, JITO_TIP_ACCOUNTS, KLEND_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, WSOL_MINT, base58Encode, decodePubkey, findProgramAddress, getAssociatedTokenAddress, kaminoFlashBorrowIx, kaminoFlashRepayIx, compileV0Message, encodeShortVec, serializeV0Message } from "../sol_live_tx_signer.mjs";
 
@@ -134,8 +135,9 @@ if (fullV0) {
   instructions = composeKlendLiquidationInstructions({ payer: liquidator, computeUnitLimit: DEFAULT_LIQUIDATION_COMPUTE_UNIT_LIMIT, computeUnitPriceMicroLamports: 0n, klend: flash,
     borrowLamports: 1_000n, collateral: coll, liquidationInstructions: enc.instructions, swap, tip: { account: JITO_TIP_ACCOUNTS[0], lamports: 1_000n } });
   liquidateIndex = instructions.findIndex((ix) => ix.programId === KLEND_PROGRAM_ID && Buffer.from(ix.data).subarray(0, 8).equals(ANCHOR_DISCRIMINATORS.klendLiquidateV2));
-  const feed = createKlendLiquidationFeed({ rpc: createKlendFeedRpcClient({ rpcUrls: urls, timeoutMs: 30_000 }) });
-  tables = await fetchLookupTables(null, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorumRead: feed.readAccounts });
+  // #850 round 3: the executor's own quorum table read over a live client built from these URLs (read-only methods only)
+  const live = createLiveSolanaRpcClient({ rpcUrls: urls, timeoutMs: 30_000 });
+  tables = await fetchLookupTables(live, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorum: {} });
   v0 = { route: quote.quoteResponse.routePlan.map((l) => l.swapInfo.label), withoutTablesBytes: 65 + serializeV0Message(compileV0Message({ payer: liquidator, instructions, recentBlockhash: ZERO_PK })).length,
     ...assertKlendLiquidationTxFits({ payer: liquidator, instructions, addressLookupTables: tables }), maxTxBytes: 1232 };
 }

@@ -13,7 +13,17 @@
  */
 import crypto from "node:crypto";
 
-import { errText, groupSolRpcProviders, isBlockedProtocol } from "./sol_rpc_safety.mjs";
+import {
+  MIN_QUORUM_PROVIDERS,
+  errText,
+  groupSolRpcProviders,
+  isBlockedProtocol,
+  quorumHeadFloor,
+  quorumProviderList,
+  readAnchoredQuorumAccounts,
+  readQuorumAccountsAtOneSlot,
+  validateQuorumAccountReplies,
+} from "./sol_rpc_safety.mjs";
 import { KAMINO_MAIN_MARKET } from "./lending_liq_scanner.mjs";
 import { base58Encode, SYSVAR_CLOCK_ADDRESS, decodeClock } from "./live_pool_snapshot_writer.mjs";
 import {
@@ -564,72 +574,54 @@ const ctxSlot = (res) => (Number.isSafeInteger(res?.context?.slot) && res.contex
 
 /** Same owner and bytes (null only equals null). */
 const sameAcc = (a, b) => (a === null || b === null ? a === b : a.owner === b.owner && a.data.equals(b.data));
-/** Discard codes a re-read may cure (a provider still catching up to the pin); every other code refuses at once. */
-const KLEND_REREAD_CURABLE = new Set(["RPC_QUORUM_UNMET", "REPLY_BELOW_MIN_SLOT"]);
-/** #850 round 2: the floor of every plan-feeding read: answers from at least this many DISTINCT providers. */
-export const KLEND_MIN_PROVIDERS = 2;
+/** #850 round 2/3: the floor of every plan-feeding read (sol_rpc_safety.MIN_QUORUM_PROVIDERS, `providerIdentity`-distinct). */
+export const KLEND_MIN_PROVIDERS = MIN_QUORUM_PROVIDERS;
+/** A shared quorum refusal (`SolQuorumReadRefusal`) re-thrown as this module's `KlendFeedRefusal`, code and detail kept. */
+const asFeedRefusal = (err) => {
+  if (err instanceof KlendFeedRefusal || typeof err?.code !== "string") throw err;
+  throw Object.assign(new KlendFeedRefusal(err.code), { message: err.message });
+};
 
 /**
- * #850 round 2: the providers a plan-feeding read is asked on, taken from the client at READ time. No list, an empty list,
- * one provider, an unnamed entry or the same provider twice is RPC_QUORUM_UNMET (PROVIDERS_INSUFFICIENT) before any request:
- * a client's wiring can never turn the quorum into "trust the single reply".
+ * #850 round 2/3: the providers a plan-feeding read is asked on, taken from the client at READ time and judged by
+ * `sol_rpc_safety.quorumProviderList` (distinct by `providerIdentity`): fewer than 2, an unidentifiable entry or two entries
+ * of one provider is RPC_QUORUM_UNMET (PROVIDERS_INSUFFICIENT) before any request.
  */
 export function klendQuorumProviders(rpc, label = "read") {
-  const given = rpc?.providers; // read once: the list this read is asked on is the one it is judged by
-  const list = Array.isArray(given) ? [...given] : [];
-  const names = list.map((p) => (typeof p?.provider === "string" ? p.provider.trim().toLowerCase() : ""));
-  const bad = list.some((p) => typeof p?.call !== "function") || names.some((n) => !n);
-  if (bad || new Set(names).size !== list.length || list.length < KLEND_MIN_PROVIDERS) {
-    refuse("RPC_QUORUM_UNMET", `${label}: PROVIDERS_INSUFFICIENT (${new Set(names.filter(Boolean)).size} distinct of ${list.length} provider entr${list.length === 1 ? "y" : "ies"}; ${KLEND_MIN_PROVIDERS} distinct required)`);
+  try {
+    return quorumProviderList(rpc?.providers, label);
+  } catch (err) {
+    return asFeedRefusal(err);
   }
-  return list.map((p, i) => ({ provider: names[i], call: p.call }));
+}
+
+/** #845 round 3 / #850 round 3: THE account-reply validator, shared with the executor (sol_rpc_safety.validateQuorumAccountReplies). */
+export const validateKlendAccountReplies = validateQuorumAccountReplies;
+
+/** The reserves an obligation account names (deposits, then borrows; distinct, in order). */
+export function klendPlanKeys(obligationAccount) {
+  const ob = decodeKlendObligation(obligationAccount ?? {});
+  return [KAMINO_MAIN_MARKET, SYSVAR_CLOCK_ADDRESS, ...new Set([...ob.deposits, ...ob.borrows].map((x) => x.reserve))];
 }
 
 /**
- * W69 #845 round 3: THE validator for every account-read reply a plan may rest on (the obligation read, the plan read,
- * every retry of either, every provider). Same rule as meme_jito_bot's R5 slot-gated reader (a missing / lagging / failing
- * answer is skipped, never trusted), applied to an all-provider quorum instead of a first-qualifying failover. A reply is
- * USED only if it carries a context slot >= `headFloor` (the cycle head - maxSlotLag) and >= `minContextSlot` (the pin this
- * read sent). Any other reply is a named no-answer, never compared, never returned: STALE_SLOT (below the head bound),
- * REPLY_BELOW_MIN_SLOT (a provider that ignored the pin or answered from an older state), or the provider's own error code.
- * The used replies must come from >= `quorum` DISTINCT providers (#850 round 2: never fewer than 2, whatever the caller
- * asks; a reply's `provider` name is its identity, its index when unnamed), sit at ONE context slot and be byte-equal.
- *   replies: [{ provider?, slot: bigint, accounts: [{ owner, data } | null] } | { provider?, err }]
- *   -> { ok: true, slot, accounts, used, providers (the distinct names of the used replies), discarded }
- *    | { ok: false, code, detail, retrySlot (a higher slot to pin a re-read to, else null), discarded }
- * Pure: no I/O, no clock.
+ * #850 round 3: the plan state from ONE quorum read `{ slot, keys: [obligation, market, Clock, ...reserves], accounts,
+ * providers }` (`readAnchoredQuorumAccounts` over `klendPlanKeys`). Pure: the feed and the executor decode the bytes they
+ * read themselves with it. Refuses OBLIGATION_CHANGED (reserves moved since the anchor read), MARKET_EMERGENCY_MODE and
+ * STALE_SLOT (Clock vs the read slot).
  */
-export function validateKlendAccountReplies(replies, { minContextSlot = null, headFloor = null, quorum = 2 } = {}) {
-  const need = Math.max(KLEND_MIN_PROVIDERS, Number(quorum) || 0);
-  const min = minContextSlot === null || minContextSlot === undefined ? null : BigInt(minContextSlot);
-  const floor = headFloor === null || headFloor === undefined ? null : BigInt(headFloor);
-  const used = [];
-  const discarded = [];
-  for (const [i, r] of (Array.isArray(replies) ? replies : []).entries()) {
-    const slot = typeof r?.slot === "bigint" && r.slot > 0n && Array.isArray(r.accounts) ? r.slot : null;
-    if (slot === null) discarded.push({ i, code: typeof r?.err?.code === "string" ? r.err.code : "RPC_FAILED", slot: null, detail: errText(r?.err ?? "no context slot", 80) });
-    else if (floor !== null && slot < floor) discarded.push({ i, code: "STALE_SLOT", slot, detail: `slot ${slot} is below the head bound ${floor}` });
-    else if (min !== null && slot < min) discarded.push({ i, code: "REPLY_BELOW_MIN_SLOT", slot, detail: `slot ${slot} is below the requested minContextSlot ${min}` });
-    else used.push({ i, ...r });
-  }
-  const no = (code, detail, retrySlot = null) => ({ ok: false, code, detail, retrySlot, discarded });
-  const hi = used.reduce((m, v) => (m === null || v.slot > m ? v.slot : m), null);
-  const answeredSlots = new Set([...used, ...discarded].filter((v) => v.slot !== null).map((v) => v.slot));
-  const nameOf = (v) => (typeof v.provider === "string" && v.provider ? v.provider : `#${v.i}`);
-  const distinct = new Set(used.map(nameOf)).size;
-  if (distinct < need) {
-    const stale = discarded.find((d) => d.code === "STALE_SLOT");
-    if (stale) return no("STALE_SLOT", stale.detail);
-    // a used reply plus a lower no-answer: the providers stand at different slots (re-read pinned to the used one)
-    if (hi !== null && answeredSlots.size > 1) return no("PROVIDER_SLOT_MISMATCH", `slots ${[...answeredSlots].sort((a, b) => (a < b ? -1 : 1)).join(" / ")}`, hi);
-    const named = discarded.find((d) => d.code !== "RPC_FAILED");
-    return named ? no(named.code, named.detail) : no("RPC_QUORUM_UNMET", `${distinct} distinct of ${discarded.length + used.length} provider(s) gave a usable answer (${need} required)`);
-  }
-  if (used.some((v) => v.slot !== hi)) return no("PROVIDER_SLOT_MISMATCH", `slots ${[...new Set(used.map((v) => v.slot))].join(" / ")}`, hi);
-  for (const v of used) {
-    if (v.accounts.length !== used[0].accounts.length || v.accounts.some((a, k) => !sameAcc(a, used[0].accounts[k]))) return no("PROVIDER_DISAGREEMENT", `different bytes at slot ${hi}`);
-  }
-  return { ok: true, slot: hi, accounts: used[0].accounts, used: used.map((v) => v.i), providers: [...new Set(used.map(nameOf))], discarded };
+export function decodeKlendPlanRead({ slot, keys, accounts, providers }, { maxSlotSpread = 10n } = {}) {
+  if (!Array.isArray(keys) || !Array.isArray(accounts) || keys.length !== accounts.length || keys.length < 3) refuse("RPC_MALFORMED", "plan read shape");
+  const reserveKeys = keys.slice(3);
+  const now = klendPlanKeys(accounts[0]).slice(2);
+  if (keys[1] !== KAMINO_MAIN_MARKET || keys[2] !== SYSVAR_CLOCK_ADDRESS || now.length !== reserveKeys.length || now.some((k, i) => k !== reserveKeys[i])) refuse("OBLIGATION_CHANGED", "reserves changed between the two reads");
+  const obligation = decodeKlendObligation(accounts[0] ?? {});
+  const market = decodeKlendLendingMarket(accounts[1] ?? {});
+  if (market.emergencyMode !== 0) refuse("MARKET_EMERGENCY_MODE");
+  const clock = decodeClock(accounts[2]);
+  if (clock.slot > slot || slot - clock.slot > BigInt(maxSlotSpread)) refuse("STALE_SLOT", "clock sysvar vs plan read");
+  const reserves = new Map(reserveKeys.map((k, i) => [k, decodeKlendReserve(accounts[i + 3] ?? {})]));
+  return { slot, obligationSlot: slot, obligation, market, clock, reserves, providers };
 }
 
 export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRefreshMs = 300_000, maxSlotSpread = 10n, sameSlotAttempts = 4, sameSlotRetryMs = 150, maxIndex = 250_000, nowFn = Date.now, swapVenue = "orca_whirlpool" }) {
@@ -641,27 +633,13 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
   const providers = Array.isArray(rpc.providers) ? rpc.providers : null;
   const views = async (method, params, project) => {
     if (!providers) return [project(await call(method, params))];
-    if (providers.length < 2) refuse("RPC_QUORUM_UNMET", `${providers.length} distinct provider(s) configured`);
-    const settled = await Promise.allSettled(providers.map(async (p) => project(await p.call(assertKlendFeedRpcMethod(method), params))));
+    const quorum = klendQuorumProviders(rpc, method);
+    const settled = await Promise.allSettled(quorum.map(async (p) => project(await p.call(assertKlendFeedRpcMethod(method), params))));
     const ok = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
     if (ok.length >= 2) return ok;
     const named = settled.find((r) => r.status === "rejected" && r.reason?.code !== "RPC_FAILED");
     if (named) throw named.reason;
-    return refuse("RPC_QUORUM_UNMET", `${ok.length} of ${providers.length} provider(s) answered ${method}`);
-  };
-  /**
-   * #845 round 3: every provider's getMultipleAccounts outcome, a failure kept as `{ err }` (judged by the validator, never
-   * thrown). #850 round 2: only on >= 2 distinct providers (`klendQuorumProviders`); there is no single-view branch.
-   */
-  const accountReplies = async (keys, pin, label) => {
-    const quorum = klendQuorumProviders(rpc, label);
-    const params = [keys, { encoding: "base64", commitment: "confirmed", ...(pin ? { minContextSlot: Number(pin) } : {}) }];
-    const project = (res) => {
-      if (!Array.isArray(res?.value) || res.value.length !== keys.length) refuse("RPC_MALFORMED", "getMultipleAccounts");
-      return { slot: ctxSlot(res), accounts: res.value.map(toAccount) };
-    };
-    const settled = await Promise.allSettled(quorum.map(async (p) => project(await p.call(assertKlendFeedRpcMethod("getMultipleAccounts"), params))));
-    return settled.map((r, i) => ({ provider: quorum[i].provider, ...(r.status === "fulfilled" ? r.value : { err: r.reason }) }));
+    return refuse("RPC_QUORUM_UNMET", `${ok.length} of ${quorum.length} provider(s) answered ${method}`);
   };
   let index = [];
   let indexAtMs = -Infinity;
@@ -755,66 +733,24 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
     return { ok: true, observedSlot, obligations, stats: { indexed: index.length, fetched: window.length, decoded: decoded.length, liquidatable: obligations.length, refused, fetchDecodeMs: Number(t1 - t0) / 1e6, evaluateMs: Number(t2 - t1) / 1e6 } };
   }
   /**
-   * W69 #845 round 2/3: one getMultipleAccounts answered by EVERY used provider at ONE context slot, byte for byte on every
-   * account (the Clock sysvar included: at one slot it has one value). Every read is pinned with `minContextSlot` (first
-   * max(headFloor, minSlot), then the highest used slot) and every reply of every read is judged by
-   * `validateKlendAccountReplies` against THAT read's pin and the head bound: a reply below either is a named no-answer, never
-   * compared, never returned. Providers at different slots are asked again at the highest one; a re-read the providers have
-   * not caught up to is asked again; at most `sameSlotAttempts` reads, then the last read's named refusal.
+   * #845 round 2/3, #850 round 3: every plan-feeding read is `sol_rpc_safety.readQuorumAccountsAtOneSlot` (the executor's
+   * read too): every used provider (`providerIdentity`-distinct, >= 2) at ONE context slot, byte-equal on every account
+   * (Clock included), every reply judged against its read's pin and the head bound; a KlendFeedRefusal otherwise.
    */
-  const multipleAtOneSlot = async (keys, { headFloor = null, minSlot = null, label }) => {
-    let pin = headFloor !== null && (minSlot === null || headFloor > minSlot) ? headFloor : minSlot;
-    let last = null;
-    for (let attempt = 0; attempt < sameSlotAttempts; attempt++) {
-      if (attempt > 0 && sameSlotRetryMs > 0) await new Promise((r) => setTimeout(r, sameSlotRetryMs));
-      const v = validateKlendAccountReplies(await accountReplies(keys, pin, label), { minContextSlot: pin, headFloor, quorum: KLEND_MIN_PROVIDERS });
-      if (v.ok) return v;
-      last = v;
-      if (v.retrySlot !== null) {
-        if (pin === null || v.retrySlot > pin) pin = v.retrySlot;
-        continue;
-      }
-      // the first read has no higher pin of ours to wait for; a re-read may still be waiting for a provider to catch up
-      if (attempt === 0 || !KLEND_REREAD_CURABLE.has(v.code)) refuse(v.code, `${label}: ${v.detail}`);
-    }
-    return refuse(last.code, `${label}: no usable answer at one slot in ${sameSlotAttempts} reads (${last.detail})`);
-  };
+  const quorumOpts = { attempts: sameSlotAttempts, retryMs: sameSlotRetryMs };
+  const quorumRead = async (fn) => fn(klendQuorumProviders(rpc, "klend quorum read")).catch(asFeedRefusal);
+  const headFloorOf = (headSlot, maxSlotLag) => quorumHeadFloor(headSlot, maxSlotLag === null || maxSlotLag === undefined ? maxSlotSpread : maxSlotLag);
   /**
-   * W69 execution slice: the obligation re-read at build time, then EVERY account the plan depends on (obligation, market,
-   * Clock, reserves) read together at ONE slot >= that read, byte-equal on every provider (`multipleAtOneSlot`). With
-   * `headSlot` (the cycle head), every read is pinned to >= headSlot - maxSlotLag and refused STALE_SLOT below it; the plan
-   * read is pinned to >= the obligation read, and every reply is judged by `validateKlendAccountReplies` (#845 round 3). The plan
-   * uses Clock (unix time: oracle age, interest accrual), so Clock is compared at the same slot, never excluded.
+   * W69 execution slice: the obligation re-read, then EVERY account the plan depends on (obligation, market, Clock, reserves)
+   * at ONE slot >= that read (`readAnchoredQuorumAccounts`), decoded by `decodeKlendPlanRead`. With `headSlot`, every read is
+   * pinned to >= headSlot - maxSlotLag and refused STALE_SLOT below it.
    */
-  /** The head bound of a read: `headSlot - maxSlotLag` (maxSlotSpread when no lag is given), at least slot 1; null without a head. */
-  const headFloorOf = (headSlot, maxSlotLag) => {
-    if (headSlot === null || headSlot === undefined) return null;
-    const lag = maxSlotLag === null || maxSlotLag === undefined ? maxSlotSpread : BigInt(maxSlotLag);
-    return BigInt(headSlot) - lag > 0n ? BigInt(headSlot) - lag : 1n;
-  };
   async function readObligation(address, { headSlot = null, maxSlotLag = null } = {}) {
-    const floor = headFloorOf(headSlot, maxSlotLag);
-    const reserveKeys = (ob) => [...new Set([...ob.deposits, ...ob.borrows].map((x) => x.reserve))];
-    const ob = await multipleAtOneSlot([address], { headFloor: floor, label: "obligation read" });
-    const keys = reserveKeys(decodeKlendObligation(ob.accounts[0] ?? {}));
-    const got = await multipleAtOneSlot([address, KAMINO_MAIN_MARKET, SYSVAR_CLOCK_ADDRESS, ...keys], { headFloor: floor, minSlot: ob.slot, label: "plan read" });
-    const obligation = decodeKlendObligation(got.accounts[0] ?? {});
-    const now = reserveKeys(obligation);
-    if (now.length !== keys.length || now.some((k, i) => k !== keys[i])) refuse("OBLIGATION_CHANGED", "reserves changed between the two reads");
-    const market = decodeKlendLendingMarket(got.accounts[1] ?? {});
-    if (market.emergencyMode !== 0) refuse("MARKET_EMERGENCY_MODE");
-    const clock = decodeClock(got.accounts[2]);
-    if (clock.slot > got.slot || got.slot - clock.slot > maxSlotSpread) refuse("STALE_SLOT", "clock sysvar vs plan read");
-    const reserves = new Map(keys.map((k, i) => [k, decodeKlendReserve(got.accounts[i + 3] ?? {})]));
-    // #850 round 2: the providers whose byte-equal answers the plan rests on (the executor refuses fewer than 2 distinct)
-    return { slot: got.slot, obligationSlot: got.slot, obligation, market, clock, reserves, providers: got.providers };
+    const got = await quorumRead((providers) => readAnchoredQuorumAccounts(providers, address, klendPlanKeys, { headFloor: headFloorOf(headSlot, maxSlotLag), label: "plan read", ...quorumOpts }));
+    return decodeKlendPlanRead(got, { maxSlotSpread });
   }
-  /**
-   * W69: any accounts (the liquidation's lookup tables) as `{ slot, accounts }`. #845 round 3: through the same validator
-   * as the plan (`multipleAtOneSlot`): every used provider at ONE slot, byte-equal, >= `minSlot` (the plan read's slot) and
-   * >= headSlot - maxSlotLag; never the scan's lowest-slot view compared across slots.
-   */
+  /** W69: any accounts (lookup tables) as `{ slot, accounts, providers }` through the same read: one slot, >= `minSlot`, >= the head bound. */
   const readAccounts = (keys, { headSlot = null, maxSlotLag = null, minSlot = null } = {}) =>
-    multipleAtOneSlot(keys, { headFloor: headFloorOf(headSlot, maxSlotLag), minSlot: minSlot === null || minSlot === undefined ? null : BigInt(minSlot), label: "lookup table read" });
+    quorumRead((providers) => readQuorumAccountsAtOneSlot(providers, keys, { headFloor: headFloorOf(headSlot, maxSlotLag), minSlot, label: "lookup table read", ...quorumOpts }));
   return Object.freeze({ scan, readObligation, readAccounts });
 }

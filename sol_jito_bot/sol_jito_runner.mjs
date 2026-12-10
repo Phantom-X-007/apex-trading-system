@@ -87,7 +87,7 @@ import {
   VERIFIED_LENDING_PROTOCOLS,
   scanLendingLiquidations,
 } from "./lending_liq_scanner.mjs";
-import { createKlendFeedRpcClient, createKlendLiquidationFeed, evaluateKlendObligation } from "./kamino_liquidation_feed.mjs";
+import { createKlendFeedRpcClient, createKlendLiquidationFeed, decodeKlendPlanRead, evaluateKlendObligation, klendPlanKeys } from "./kamino_liquidation_feed.mjs";
 import { encodeVerifiedKlendLiquidation } from "./klend_liquidation_encoder.mjs";
 import {
   DEFAULT_LST_SLIPPAGE_BUFFER_BP,
@@ -2304,11 +2304,9 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       requireMainnetGenesis: deps.requireMainnetGenesis ?? true,
       klendFlashFeeReader,
       // W69: the verified Kamino liquidation slice re-reads its obligation on every provider at build time.
-      // #845 round 2: the reader gets the cycle head bound ({ headSlot, maxSlotLag }) and reads every account at one slot.
-      klendLiquidationReader: liquidationFeed ? (address, opts) => liquidationFeed.readObligation(address, opts) : null,
-      klendLiquidationCodec: liquidationFeed ? Object.freeze({ evaluate: evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation }) : null,
-      // W69: Kamino's + Jupiter's lookup tables are read through the same quorum and reply validator as the plan (#845 round 3).
-      klendLookupTableReader: liquidationFeed ? (keys, opts) => liquidationFeed.readAccounts(keys, opts) : null,
+      // #850 round 3: pure functions only. The runtime reads the plan and its lookup tables itself (the shared two-provider
+      // quorum read over its own live RPC client); no reader is handed in.
+      klendLiquidationCodec: liquidationFeed ? Object.freeze({ evaluate: evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation, planKeys: klendPlanKeys, decodePlan: decodeKlendPlanRead }) : null,
       triangularLegBuilders: deps.triangularLegBuilders ?? null,
       onEvent: (type, payload) => {
         try {

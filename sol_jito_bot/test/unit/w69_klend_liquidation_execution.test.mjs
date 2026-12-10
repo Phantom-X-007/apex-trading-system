@@ -17,23 +17,22 @@ import * as S from "../../sol_live_tx_signer.mjs";
 import * as X from "../../sol_live_executor.mjs";
 import { simulateKlendLiquidationLeg } from "../../klend_liquidation_shadow.mjs";
 import { encodeVerifiedKlendLiquidation } from "../../klend_liquidation_encoder.mjs";
+import * as Q from "../../sol_rpc_safety.mjs";
+import { createLiveSolanaRpcClient } from "../../jito_bundle_broadcaster.mjs";
 import { createRunnerKlendLiquidationFeed, loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
-import { base58Encode, decodeClock } from "../../live_pool_snapshot_writer.mjs";
-import { FAKE_JUPITER_BASE, createFakeSolanaNetwork, pubkeyFor } from "../helpers/fake_solana_network.mjs";
+import { base58Encode } from "../../live_pool_snapshot_writer.mjs";
+import { FAKE_FALLBACK_RPC_URL, FAKE_JUPITER_BASE, FAKE_RPC_URL, createFakeSolanaNetwork, pubkeyFor } from "../helpers/fake_solana_network.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_mainnet_obligation_snapshot.json"), "utf8"));
 const SIM_FLASH = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_liquidation_mainnet_sim_flash.v1.json"), "utf8"));
-// W69 lookup tables: Kamino's published Main Market table (real mainnet bytes), served by the fake quorum reader.
+// W69 lookup tables: Kamino's published Main Market table (real mainnet bytes), served by the fake providers.
 const LUT = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/kamino_main_market_lut.v1.json"), "utf8"));
 const SIM_V0 = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_liquidation_mainnet_sim_full_v0.v1.json"), "utf8"));
 // v0 compile golden of the fixture plan (Kamino table + one fake Jupiter route table); any change to composition or compilation moves it.
 // #844 round 3 (klend U68F60 sizing) moved only amounts: flash borrow / repay +1 (ceil of klend's max), min_received 980,132 -> 980,171
 // and the swap legs that follow it; every account and length is unchanged (was 24273f2c...).
 const GOLDEN_V0 = { bytes: 989, sha256: "004e55044570c8ab55eb94d75479b725757d753079b1048cfd72e4b8fb967caa", static: 16, lookups: [[7, 6], [1, 1]] };
-// #850 round 2: a quorum read names the >= 2 distinct providers it rests on (the executor refuses a result that does not).
-const QUORUM = Object.freeze(["p0.invalid", "p1.invalid"]);
-const lutReader = async (keys) => ({ accounts: keys.map((k) => (k === LUT.address ? { owner: LUT.owner, data: Buffer.from(LUT.data, "base64") } : null)), providers: QUORUM });
 const MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
 const COLL = "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E";
@@ -45,7 +44,8 @@ const PAYER = SIGNER.publicKey;
 const WSOL_ATA = S.getAssociatedTokenAddress({ owner: PAYER, mint: S.WSOL_MINT });
 const COLL_MINT = "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs";
 const TIP = 20_000n;
-const CODEC = Object.freeze({ evaluate: K.evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation });
+// #850 round 3: pure functions only (the runner's codec); the executor reads every plan / table byte itself.
+const CODEC = Object.freeze({ evaluate: K.evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation, planKeys: K.klendPlanKeys, decodePlan: K.decodeKlendPlanRead });
 const ENV = {
   SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY: "9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo",
   SOL_JITO_KLEND_WSOL_RESERVE: DEBT,
@@ -70,12 +70,30 @@ function obligationBytes(num = 130n, den = 100n) {
   setU128(a.data, o, ((a.data.readBigUInt64LE(o) | (a.data.readBigUInt64LE(o + 8) << 64n)) * num) / den);
   return a;
 }
-/** Fresh quorum-read state as `feed.readObligation` returns it; the $1 debt reserve plays the WSOL flash reserve. */
-function state({ scale = [130n, 100n], clockShift = 0n, debtMint = S.WSOL_MINT } = {}) {
-  const reserves = new Map([COLL, DEBT].map((k) => [k, K.decodeKlendReserve(raw.get(k))]));
-  reserves.set(DEBT, { ...reserves.get(DEBT), mint: debtMint, tokenProgram: S.SPL_TOKEN_PROGRAM_ID });
-  const clock = decodeClock(raw.get(CLOCK));
-  return { slot: SLOT, obligationSlot: SLOT, obligation: K.decodeKlendObligation(obligationBytes(...scale)), market: K.decodeKlendLendingMarket(raw.get(MARKET)), clock: { ...clock, unixTimestamp: clock.unixTimestamp + clockShift }, reserves, providers: QUORUM };
+/**
+ * The plan's account BYTES at `at` (#850 round 3: the executor reads them itself, so the fixtures are bytes, never decoded
+ * state): the obligation's debt scaled by `scale`, the $1 debt reserve playing the WSOL flash reserve (mint + token program
+ * written into its bytes), the Clock at `at` (~1 s per slot past the fixture) shifted by `clockShift` seconds.
+ */
+function planAccounts({ scale = [130n, 100n], clockShift = 0n, debtMint = S.WSOL_MINT, at = SLOT } = {}) {
+  const m = new Map(raw);
+  m.set(OBL, obligationBytes(...scale));
+  const debt = Buffer.from(raw.get(DEBT).data);
+  debt.set(S.decodePubkey(debtMint), 128);
+  debt.set(S.decodePubkey(S.SPL_TOKEN_PROGRAM_ID), 408);
+  m.set(DEBT, { owner: raw.get(DEBT).owner, data: debt });
+  const clock = Buffer.from(raw.get(CLOCK).data);
+  const base = clock.readBigUInt64LE(0);
+  clock.writeBigUInt64LE(at, 0);
+  clock.writeBigInt64LE(clock.readBigInt64LE(32) + (at > base ? at - base : 0n) + clockShift, 32);
+  m.set(CLOCK, { owner: raw.get(CLOCK).owner, data: clock });
+  return m;
+}
+/** The plan state those bytes decode to (`decodeKlendPlanRead`, exactly what the executor builds from). */
+function state(opts = {}) {
+  const m = planAccounts(opts);
+  const keys = [OBL, ...K.klendPlanKeys(m.get(OBL))];
+  return K.decodeKlendPlanRead({ slot: opts.at ?? SLOT, keys, accounts: keys.map((k) => m.get(k)) });
 }
 const row = (st = state()) => K.evaluateKlendObligation({ address: OBL, ...st, clockUnixTs: st.clock.unixTimestamp, obligationSlot: SLOT, reserveSlot: SLOT });
 const candidate = (r = row(), extra = {}) => ({
@@ -109,12 +127,61 @@ function fakeJupiter(outOf, alts = []) {
 }
 const generous = (r) => () => r.kaminoLiquidation.liquidityAmount * 2n + 10_000_000n;
 
-function resolve({ cand = candidate(), reader = async () => state(), outOf = generous(row()), cfg = {}, withJupiter = true, alts = [] } = {}) {
+// ------------------------------------------------------------------------------------------ #850 round 3: transport-level fakes
+
+/**
+ * A fake RPC provider behind one https URL: `getMultipleAccounts` over `accounts` (plan bytes) and `tables` (key -> account,
+ * or (providerIndex) -> account), answered at `slot` (or max(slot, minContextSlot) with `honorPin`). `mutate(key, data)`
+ * edits one provider's bytes; `log` records every request's { keys, pin }.
+ */
+function chainProvider(url, { accounts = planAccounts(), tables = new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, null]]), slot = SLOT, honorPin = false, mutate = null, index = 0, log = [] } = {}) {
+  const lut = (k) => {
+    const t = tables.get(k);
+    if (k === X.KAMINO_MAIN_MARKET_LOOKUP_TABLE && t === null) return kaminoAlt();
+    return typeof t === "function" ? t(index) : t;
+  };
+  return {
+    url,
+    log,
+    async call(method, params) {
+      assert.equal(method, "getMultipleAccounts");
+      const pin = params[1]?.minContextSlot;
+      log.push({ keys: params[0], pin: pin ?? null });
+      const at = honorPin && pin !== undefined && BigInt(pin) > slot ? BigInt(pin) : slot;
+      const m = at === SLOT ? accounts : planAccounts({ at });
+      return { context: { slot: Number(at) }, value: params[0].map((k) => {
+        const a = tables.has(k) ? lut(k) : m.get(k);
+        if (!a) return null;
+        const data = mutate ? mutate(k, Buffer.from(a.data)) : a.data;
+        return { owner: a.owner, data: [data.toString("base64"), "base64"] };
+      }) };
+    },
+  };
+}
+/** The executor's OWN live RPC client (`createLiveSolanaRpcClient`) over fake providers; only `fetch` is faked. */
+function liveRpc(...providers) {
+  const byHref = new Map(providers.map((p) => [new URL(p.url.trim()).href, p]));
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    try {
+      const result = await byHref.get(new URL(url).href).call(body.method, body.params);
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) };
+    } catch {
+      return { ok: false, status: 503, headers: { get: () => null }, text: async () => "" };
+    }
+  };
+  return createLiveSolanaRpcClient({ rpcUrls: providers.map((p) => p.url), fetchImpl });
+}
+/** Two distinct providers serving the same plan bytes (`plan`: planAccounts options) and tables. */
+const quorumRpc = ({ plan = {}, tables, log = [], ...opts } = {}) =>
+  liveRpc(chainProvider("https://rpc.alpha-provider.com/", { accounts: planAccounts(plan), tables, log, index: 0, ...opts }), chainProvider("https://rpc.beta-provider.net/", { accounts: planAccounts(plan), tables, log, index: 1, ...opts }));
+
+function resolve({ cand = candidate(), rpc = quorumRpc(), outOf = generous(row()), cfg = {}, withJupiter = true, alts = [] } = {}) {
   const net = createFakeSolanaNetwork({ jupiter: fakeJupiter(outOf, alts) });
   const jupiter = withJupiter ? X.createJupiterSwapClient({ baseUrl: FAKE_JUPITER_BASE, fetchImpl: net.fetch }) : null;
   return X.resolveSolExecution(cand, {
-    rpc: null, jupiter, klendWsol: X.readKlendWsolReserveConfig(ENV),
-    cfg: { minProfitLamports: 50_000n, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, klendFlashFeeReader: async () => ({ flashLoanFeeSf: 0n }), klendLiquidationReader: reader, klendLookupTableReader: lutReader, klendLiquidationCodec: CODEC, currentSlot: SLOT, ...cfg },
+    rpc, jupiter, klendWsol: X.readKlendWsolReserveConfig(ENV),
+    cfg: { minProfitLamports: 50_000n, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, klendFlashFeeReader: async () => ({ flashLoanFeeSf: 0n }), klendLiquidationCodec: CODEC, currentSlot: SLOT, ...cfg },
   });
 }
 const build = (plan) => plan.build({ payer: PAYER, tipAccount: S.JITO_TIP_ACCOUNTS[0] });
@@ -161,8 +228,13 @@ test("build: [CU, CU price, ATAs, flash borrow, refresh x2, refresh_obligation, 
 
 // ------------------------------------------------------------------------------------------ fail closed
 
-test("plan-time refusals: no reader, no Jupiter, non-WSOL flash reserve, not klend", () => {
-  assert.equal(resolve({ cfg: { klendLiquidationReader: null } }).reason, "EXECUTION_UNRESOLVED: KLEND_LIQ_READER_NOT_CONFIGURED");
+test("plan-time refusals: not the executor's own live RPC client, an injected reader, no Jupiter, non-WSOL flash reserve, not klend", () => {
+  assert.equal(resolve({ rpc: null }).reason, "EXECUTION_UNRESOLVED: KLEND_QUORUM_RPC_NOT_CONFIGURED");
+  // a hand-built client that LOOKS like a quorum (two named providers) is not the executor's own client
+  const handBuilt = { providers: [{ provider: "a.com", call: async () => null }, { provider: "b.com", call: async () => null }], getMultipleAccounts: async () => null };
+  assert.equal(resolve({ rpc: handBuilt }).reason, "EXECUTION_UNRESOLVED: KLEND_QUORUM_RPC_NOT_CONFIGURED");
+  assert.equal(resolve({ cfg: { klendLiquidationReader: async () => state() } }).reason, "KLEND_READER_INJECTION_REFUSED");
+  assert.equal(resolve({ cfg: { klendLookupTableReader: async () => ({}) } }).reason, "KLEND_READER_INJECTION_REFUSED");
   assert.equal(resolve({ withJupiter: false }).reason, "EXECUTION_UNRESOLVED: SWAP_PROVIDER_NOT_CONFIGURED");
   const r = row();
   assert.equal(resolve({ cand: candidate(r, { kaminoLiquidation: { ...r.kaminoLiquidation, repayReserve: COLL } }) }).reason, "LIQ_DEBT_NOT_WSOL_FLASH_RESERVE");
@@ -176,11 +248,12 @@ test("build-time refusals: healthy now, provider disagreement, stale oracle, non
     assert.equal(plan.ok, true, plan.reason);
     return build(plan).then(() => "BUILT", (err) => err.code);
   };
-  assert.equal(await code({ reader: async () => state({ scale: [100n, 100n] }) }), "OBLIGATION_HEALTHY_AT_BUILD");
-  assert.equal(await code({ reader: async () => { throw new K.KlendFeedRefusal("PROVIDER_DISAGREEMENT", "getMultipleAccounts"); } }), "PROVIDER_DISAGREEMENT");
-  assert.equal(await code({ reader: async () => { throw new K.KlendFeedRefusal("STALE_SLOT", "reserve read"); } }), "STALE_SLOT");
-  assert.equal(await code({ reader: async () => state({ clockShift: 10_000n }) }), "ORACLE_PRICE_STALE");
-  assert.equal(await code({ reader: async () => state({ debtMint: pubkeyFor("not-wsol") }) }), "LIQ_DEBT_NOT_WSOL");
+  assert.equal(await code({ rpc: quorumRpc({ plan: { scale: [100n, 100n] } }) }), "OBLIGATION_HEALTHY_AT_BUILD");
+  const flip = (k, d) => (k === OBL ? ((d[200] ^= 1), d) : d);
+  assert.equal(await code({ rpc: liveRpc(chainProvider("https://rpc.alpha-provider.com/"), chainProvider("https://rpc.beta-provider.net/", { mutate: flip })) }), "PROVIDER_DISAGREEMENT");
+  assert.equal(await code({ cfg: { currentSlot: SLOT + 100n } }), "STALE_SLOT");
+  assert.equal(await code({ rpc: quorumRpc({ plan: { clockShift: 10_000n } }) }), "ORACLE_PRICE_STALE");
+  assert.equal(await code({ rpc: quorumRpc({ plan: { debtMint: pubkeyFor("not-wsol") } }) }), "LIQ_DEBT_NOT_WSOL");
   const r = row();
   assert.equal(await code({ cand: candidate(r, { kaminoLiquidation: { ...r.kaminoLiquidation, withdrawReserve: pubkeyFor("x") } }) }), "LIQ_RESERVES_CHANGED");
   // swap proceeds below repay + fees + tip + rent + min profit
@@ -323,21 +396,8 @@ function altBytes({ addresses = null, deactivate = null } = {}) {
   if (deactivate !== null) b.writeBigUInt64LE(deactivate, 4);
   return b;
 }
-/** The Kamino feed's quorum reader over fake providers (`tables`: key -> { owner, data } per provider index). */
-function quorumFeed(tables, nProviders = 2) {
-  const provider = (i) => ({
-    provider: `p${i}`,
-    async call(method, params) {
-      assert.equal(method, "getMultipleAccounts");
-      return { context: { slot: Number(SLOT) }, value: params[0].map((k) => {
-        const t = tables.get(k);
-        const a = typeof t === "function" ? t(i) : t;
-        return a ? { owner: a.owner, data: [a.data.toString("base64"), "base64"] } : null;
-      }) };
-    },
-  });
-  return K.createKlendLiquidationFeed({ rpc: { call: async () => null, providers: Array.from({ length: nProviders }, (_, i) => provider(i)) } });
-}
+/** The executor's live client over `n` fake providers serving `tables` (key -> account, or (providerIndex) -> account). */
+const tableRpc = (tables, n = 2) => liveRpc(...Array.from({ length: n }, (_, i) => chainProvider(`https://rpc.provider-${i}.com/`, { tables, index: i })));
 const kaminoAlt = (over = {}) => ({ owner: LUT.owner, data: altBytes(over) });
 const jupAlt = { owner: LUT.owner, data: altBytes({ addresses: [pubkeyFor("w69-pool"), pubkeyFor("w69-jup-event-authority")] }) };
 
@@ -357,7 +417,7 @@ test("lookup tables: Kamino's pinned Main Market table is the real published one
 });
 
 test("lookup tables: quorum validation refuses wrong owner, deactivated, missing, provider disagreement and a lone provider", async () => {
-  const read = (tables, n) => X.fetchLookupTables(null, [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE], { quorumRead: quorumFeed(tables, n).readAccounts });
+  const read = (tables, n) => X.fetchLookupTables(tableRpc(tables, n), [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE], { quorum: {} });
   const ok = await read(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()]]));
   assert.equal(ok[0].addresses.length, 254);
   const code = (tables, n) => read(tables, n).then(() => "OK", (e) => e.code);
@@ -369,9 +429,8 @@ test("lookup tables: quorum validation refuses wrong owner, deactivated, missing
   assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()]]), 1), "RPC_QUORUM_UNMET");
 });
 
-test("build: Kamino + Jupiter tables through the quorum reader; v0 compile golden resolves back to every account", async () => {
-  const feed = quorumFeed(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()], [JUP_ALT, jupAlt]]));
-  const built = await build(resolve({ alts: [JUP_ALT], cfg: { klendLookupTableReader: feed.readAccounts } }));
+test("build: Kamino + Jupiter tables through the executor's quorum read; v0 compile golden resolves back to every account", async () => {
+  const built = await build(resolve({ alts: [JUP_ALT], rpc: quorumRpc({ tables: new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()], [JUP_ALT, jupAlt]]) }) }));
   assert.deepEqual(built.addressLookupTables.map((t) => t.key), [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, JUP_ALT]);
   const msg = S.compileV0Message({ payer: PAYER, instructions: built.instructions, recentBlockhash: "11111111111111111111111111111111", addressLookupTables: built.addressLookupTables });
   const bytes = S.serializeV0Message(msg);
@@ -392,9 +451,8 @@ test("build: Kamino + Jupiter tables through the quorum reader; v0 compile golde
   assert.ok(msg.staticAccountKeys.includes(S.JITO_TIP_ACCOUNTS[0]), "the Jito tip account stays static");
 });
 
-test("build refuses: no table reader (plan time), deactivated / disagreeing table, and a plan that still exceeds 1,232 bytes", async () => {
-  assert.equal(resolve({ cfg: { klendLookupTableReader: null } }).reason, "EXECUTION_UNRESOLVED: KLEND_LUT_READER_NOT_CONFIGURED");
-  const code = (tables, alts = []) => build(resolve({ alts, cfg: { klendLookupTableReader: quorumFeed(tables).readAccounts } })).then(() => "BUILT", (e) => e.code);
+test("build refuses: deactivated / disagreeing / missing table, and a plan that still exceeds 1,232 bytes", async () => {
+  const code = (tables, alts = []) => build(resolve({ alts, rpc: quorumRpc({ tables }) })).then(() => "BUILT", (e) => e.code);
   assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt({ deactivate: SLOT })]])), "ALT_DEACTIVATED");
   assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()], [JUP_ALT, (i) => (i ? jupAlt : kaminoAlt())]]), [JUP_ALT]), "PROVIDER_DISAGREEMENT");
   assert.equal(await code(new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()]]), [JUP_ALT]), "ALT_MISSING");
@@ -455,18 +513,16 @@ const buildCode = async (opts) => {
 test("R2 #1 (Codex fixture): both providers agree 100 slots behind the cycle head -> STALE_SLOT, never a plan (fails on c43e883c)", async () => {
   const head = SLOT + 100n;
   // matching, consistent data at SLOT with the cycle head at SLOT + 100: the executor checks the returned slot itself
-  assert.equal(await buildCode({ reader: async () => state(), cfg: { currentSlot: head } }), "STALE_SLOT");
-  // the runner's reader forwards the executor's { headSlot, maxSlotLag } to the feed, which refuses before any decode
-  const feed = feedOf(slotProvider("a", { honorPin: false }), slotProvider("b", { honorPin: false }));
-  assert.equal(await buildCode({ reader: (a, o) => feed.readObligation(a, o), cfg: { currentSlot: head } }), "STALE_SLOT");
-  // within maxSlotLag (10) of the head, and a build that reads newer than the head, both build; the bound reaches the reader
-  const seen = [];
-  const ok = await buildCode({ reader: async (a, o) => (seen.push(o), state()), cfg: { currentSlot: SLOT + 10n } });
+  // #850 round 3: the executor reads the plan itself, pinned to >= head - maxSlotLag, and refuses before any decode
+  assert.equal(await buildCode({ cfg: { currentSlot: head } }), "STALE_SLOT");
+  // within maxSlotLag (10) of the head, and a build that reads newer than the head, both build; the bound is the read's pin
+  const log = [];
+  const ok = await buildCode({ rpc: quorumRpc({ log }), cfg: { currentSlot: SLOT + 10n } });
   assert.equal(ok.built.minContextSlot, SLOT);
-  assert.deepEqual(seen, [{ headSlot: SLOT + 10n, maxSlotLag: 10n }]);
-  assert.ok((await buildCode({ reader: async () => state(), cfg: { currentSlot: SLOT - 3n } })).built);
-  assert.equal(await buildCode({ reader: async () => state(), cfg: { currentSlot: SLOT + 11n } }), "STALE_SLOT");
-  assert.equal(await buildCode({ reader: async () => state(), cfg: { currentSlot: SLOT + 11n, maxSlotLag: 11n } }).then((r) => Boolean(r.built)), true);
+  assert.deepEqual(log.slice(0, 2).map((l) => l.pin), [Number(SLOT), Number(SLOT)], "obligation read pinned to head - lag on both providers");
+  assert.ok((await buildCode({ cfg: { currentSlot: SLOT - 3n } })).built);
+  assert.equal(await buildCode({ cfg: { currentSlot: SLOT + 11n } }), "STALE_SLOT");
+  assert.equal(await buildCode({ cfg: { currentSlot: SLOT + 11n, maxSlotLag: 11n } }).then((r) => Boolean(r.built)), true);
   // no cycle head at all: refused at plan time
   assert.equal(await buildCode({ cfg: { currentSlot: null } }), "HEAD_SLOT_UNAVAILABLE");
   // the feed pins its reads to >= head - maxSlotLag (minContextSlot); a provider that honours it is read there
@@ -481,7 +537,7 @@ test("R2 #2 (Codex fixture): providers at adjacent slots with different Clock by
   // Codex's fixture: provider B one slot ahead (its Clock one slot on), neither moves -> the reads never meet at one slot
   const fixed = feedOf(slotProvider("a", { honorPin: false }), slotProvider("b", { slot: SLOT + 1n, honorPin: false }));
   await assert.rejects(fixed.readObligation(OBL), { code: "PROVIDER_SLOT_MISMATCH" });
-  assert.equal(await buildCode({ reader: (x, o) => fixed.readObligation(x, o) }), "PROVIDER_SLOT_MISMATCH");
+  assert.equal(await buildCode({ rpc: liveRpc(chainProvider("https://rpc.alpha-provider.com/"), chainProvider("https://rpc.beta-provider.net/", { slot: SLOT + 1n })) }), "PROVIDER_SLOT_MISMATCH");
   // a provider that honours minContextSlot is re-read at the higher slot: both answer there and the Clock bytes are compared
   const a = slotProvider("a");
   const b = slotProvider("b", { slot: SLOT + 1n });
@@ -493,8 +549,8 @@ test("R2 #2 (Codex fixture): providers at adjacent slots with different Clock by
   // same slot, Clock bytes differ (unix time +1 s on B) -> PROVIDER_DISAGREEMENT
   const drift = feedOf(slotProvider("a"), slotProvider("b", { clockTweak: (d) => d.writeBigInt64LE(d.readBigInt64LE(32) + 1n, 32) }));
   await assert.rejects(drift.readObligation(OBL), { code: "PROVIDER_DISAGREEMENT" });
-  // the executor refuses a reader whose obligation and reserves come from different slots
-  assert.equal(await buildCode({ reader: async () => ({ ...state(), obligationSlot: SLOT - 1n }) }), "PLAN_READ_SLOTS_DIFFER");
+  // defence in depth: a decoded plan whose obligation and reserves name different slots is refused
+  assert.equal(await buildCode({ cfg: { klendLiquidationCodec: { ...CODEC, decodePlan: (got) => ({ ...K.decodeKlendPlanRead(got), obligationSlot: got.slot - 1n }) } } }), "PLAN_READ_SLOTS_DIFFER");
 });
 
 test("R2 sweep: the flash fee the floor charges is the plan-slot WSOL reserve's; a snapshot fee from another slot that differs refuses (fails on c43e883c)", async () => {
@@ -546,6 +602,8 @@ function prng(seed) {
   };
 }
 /** A provider whose answer slot is `slotOf(callIndex, pin)` (a number = its slot; an Error = it fails). */
+/** `scripted` providers behind the executor's own live client (`https://rpc.<name>-scripted.com/`: one registrable domain each). */
+const liveOf = (...ps) => liveRpc(...ps.map((p) => ({ url: `https://rpc.${p.provider}-scripted.com/`, call: p.call })));
 function scripted(name, slotOf, opts = {}) {
   const log = [];
   return {
@@ -567,8 +625,7 @@ test("R3 (Codex fixture): a re-read pinned to the higher slot answered below it 
   // A: obligation read at SLOT, plan read at SLOT + 1, then (ignoring the pin) the older SLOT again; B: SLOT, ignoring every pin
   const a = scripted("a", (i) => (i <= 0 ? SLOT : i === 1 ? SLOT + 1n : SLOT), { healthyAt });
   const b = scripted("b", () => SLOT, { healthyAt });
-  const feed = feedOf(a, b);
-  assert.equal(await buildCode({ reader: (x, o) => feed.readObligation(x, o), cfg: { currentSlot: SLOT } }), "REPLY_BELOW_MIN_SLOT");
+  assert.equal(await buildCode({ rpc: liveOf(a, b), cfg: { currentSlot: SLOT } }), "REPLY_BELOW_MIN_SLOT");
   // the plan read was retried pinned to SLOT + 1, and every answer below that pin was discarded (no fallback to SLOT)
   assert.deepEqual(a.log.map((l) => l.pin), [SLOT - 10n, SLOT, SLOT + 1n, SLOT + 1n, SLOT + 1n]);
   await assert.rejects(feedOf(scripted("a", (i) => (i === 1 ? SLOT + 1n : SLOT)), scripted("b", () => SLOT)).readObligation(OBL, { headSlot: SLOT }), (err) => {
@@ -578,8 +635,7 @@ test("R3 (Codex fixture): a re-read pinned to the higher slot answered below it 
   });
   // matched control: both providers honour the pin -> both read at SLOT + 1 -> the healthy state refuses at build
   const honour = (name) => scripted(name, (i, pin) => (i === 1 && name === "a" ? SLOT + 1n : pin !== null && pin > SLOT ? pin : SLOT), { healthyAt });
-  const ctl = feedOf(honour("a"), honour("b"));
-  assert.equal(await buildCode({ reader: (x, o) => ctl.readObligation(x, o), cfg: { currentSlot: SLOT } }), "OBLIGATION_HEALTHY_AT_BUILD");
+  assert.equal(await buildCode({ rpc: liveOf(honour("a"), honour("b")), cfg: { currentSlot: SLOT } }), "OBLIGATION_HEALTHY_AT_BUILD");
   // three providers, two honour the pin: the re-read meets at SLOT + 1 on those two; B's older answer is discarded, never used
   const up = (pin) => (pin !== null && pin > SLOT ? pin : SLOT);
   const three = feedOf(scripted("a", (i, pin) => (i === 1 ? SLOT + 1n : up(pin))), scripted("b", () => SLOT), scripted("c", (_i, pin) => up(pin)));
@@ -599,18 +655,21 @@ test("R3 validator: a reply is used only at >= minContextSlot and >= the head bo
     const quorum = 1 + rnd(2);
     const floor = rnd(3) === 0 ? null : 99n + BigInt(rnd(3));
     const min = rnd(3) === 0 ? null : 99n + BigInt(rnd(5));
+    // #850 round 3: a reply's provider is its `providerIdentity`; an alias of an earlier one is the same witness, none is none
+    const NAMES = ["rpc.a.com", " RPC.A.COM ", "https://b.com/x", "B.com", "c.com", undefined, ""];
     const replies = Array.from({ length: n }, () => {
       const k = rnd(6);
-      if (k === 0) return { err: Object.assign(new Error("down"), { code: rnd(2) ? "RPC_FAILED" : "RPC_MALFORMED" }) };
-      return { slot: 98n + BigInt(rnd(6)), accounts: [acct(k === 1 ? 9 : 1), null] }; // k === 1: a liar's bytes
+      const provider = NAMES[rnd(NAMES.length)];
+      if (k === 0) return { provider, err: Object.assign(new Error("down"), { code: rnd(2) ? "RPC_FAILED" : "RPC_MALFORMED" }) };
+      return { provider, slot: 98n + BigInt(rnd(6)), accounts: [acct(k === 1 ? 9 : 1), null] }; // k === 1: a liar's bytes
     });
     const v = K.validateKlendAccountReplies(replies, { minContextSlot: min, headFloor: floor, quorum });
-    const usable = replies.filter((r) => r.slot !== undefined && (floor === null || r.slot >= floor) && (min === null || r.slot >= min));
+    const usable = replies.filter((r) => r.slot !== undefined && Q.providerIdentity(r.provider) && (floor === null || r.slot >= floor) && (min === null || r.slot >= min));
     const oneSlot = usable.length > 0 && usable.every((r) => r.slot === usable[0].slot);
     const sameBytes = usable.every((r) => r.accounts[0].data.equals(usable[0].accounts[0].data));
-    // #850 round 2: a caller asking for quorum 1 still gets 2 (no path trusts a single reply)
+    // #850 round 2: a caller asking for quorum 1 still gets 2 (no path trusts a single reply); round 3: 2 IDENTITIES
     const need = Math.max(2, quorum);
-    const expectOk = usable.length >= need && oneSlot && sameBytes;
+    const expectOk = new Set(usable.map((r) => Q.providerIdentity(r.provider))).size >= need && oneSlot && sameBytes;
     assert.equal(v.ok, expectOk, JSON.stringify({ t, floor: String(floor), min: String(min), quorum, v: v.code, slots: replies.map((r) => String(r.slot ?? r.err.code)) }));
     if (v.ok) {
       for (const i of v.used) {
@@ -618,7 +677,8 @@ test("R3 validator: a reply is used only at >= minContextSlot and >= the head bo
         assert.ok(r.slot === v.slot && (floor === null || r.slot >= floor) && (min === null || r.slot >= min));
         assert.ok(r.accounts[0].data.equals(v.accounts[0].data));
       }
-      assert.ok(v.used.length >= need && v.providers.length >= need);
+      assert.ok(v.used.length >= need && v.providers.length >= need && new Set(v.providers).size === v.providers.length);
+      assert.deepEqual(v.providers, [...new Set(v.used.map((i) => Q.providerIdentity(replies[i].provider)))]);
       assert.ok(v.discarded.every((d) => !v.used.includes(d.i)));
     } else {
       assert.match(v.code, /^(STALE_SLOT|REPLY_BELOW_MIN_SLOT|PROVIDER_SLOT_MISMATCH|PROVIDER_DISAGREEMENT|RPC_QUORUM_UNMET|RPC_MALFORMED)$/);
@@ -709,100 +769,141 @@ test("R3 restack (#850): lookup-table reads pass the same reply validator: one s
   // bytes at two different slots are never compared as one view: re-read at the higher slot, or refused
   assert.equal(await code(lutFeed(at(SLOT), at(SLOT + 1n)).readAccounts([T])), "PROVIDER_SLOT_MISMATCH");
   assert.equal(await code(lutFeed(honour(SLOT), at(SLOT + 1n)).readAccounts([T], { headSlot: SLOT + 1n, minSlot: SLOT })), `OK@${SLOT + 1n}`);
-  // the executor hands the reader its cycle head, lag and the plan read's slot
-  const seen = [];
-  const feed = lutFeed(at(SLOT), at(SLOT));
-  const built = await build(resolve({ cfg: { klendLookupTableReader: (keys, o) => (seen.push(o), feed.readAccounts(keys, o)) } }));
+  // the executor's own table read is pinned to max(head - maxSlotLag, the plan read's slot) on every provider
+  const log = [];
+  const built = await build(resolve({ rpc: quorumRpc({ log }) }));
   assert.equal(built.addressLookupTables[0].key, T);
-  assert.deepEqual(seen, [{ headSlot: SLOT, maxSlotLag: 10n, minSlot: SLOT }]);
+  assert.deepEqual(log.filter((l) => l.keys.includes(T)).map((l) => l.pin), [Number(SLOT), Number(SLOT)]);
 });
 
 // ------------------------------------------------------------------------------------------ #850 round 2 (Codex at 7aaa5d52)
 
-/** One `getMultipleAccounts` provider serving the plan accounts (`slotProvider`) and Kamino's table; `log` records each read's keys. */
-function fullProvider(name, log = []) {
-  const plan = slotProvider(name);
-  const table = kaminoAlt();
-  return {
-    provider: name,
-    async call(method, params) {
-      log.push(params[0]);
-      if (!params[0].every((k) => k === X.KAMINO_MAIN_MARKET_LOOKUP_TABLE)) return plan.call(method, params);
-      return { context: { slot: Number(SLOT) }, value: params[0].map(() => ({ owner: table.owner, data: [table.data.toString("base64"), "base64"] })) };
-    },
-  };
-}
-/** Client shapes a caller can hand the feed; only the last is a quorum. `call` is the failover a plan read must never use. */
-const CLIENT_SHAPES = Object.freeze({
-  "no provider list": () => undefined,
-  "empty provider list": () => [],
-  "one provider": (log) => [fullProvider("p0.invalid", log)],
-  "the same provider twice": (log) => [fullProvider("p0.invalid", log), fullProvider("p0.invalid", log)],
-  "the same provider twice (case / space)": (log) => [fullProvider("p0.invalid", log), fullProvider(" P0.INVALID", log)],
-  "two distinct providers": (log) => [fullProvider("p0.invalid", log), fullProvider("p1.invalid", log)],
-});
-/** A client whose provider list is `good` for the first `goodReads` reads, then `shape` (the plan read is the 2nd read of readObligation). */
-function shapedClient(shape, { goodReads = 0, log = [] } = {}) {
-  let n = 0;
-  const good = [fullProvider("g0.invalid", log), fullProvider("g1.invalid", log)];
-  const bad = shape(log);
-  const single = fullProvider("single.invalid", log);
-  return { call: (method, params) => single.call(method, params), get providers() { return n++ < goodReads ? good : bad; } };
-}
-const feedFor = (rpc) => K.createKlendLiquidationFeed({ rpc, sameSlotRetryMs: 0 });
-/** The fixture's $1 debt reserve relabelled as the WSOL flash reserve AFTER the quorum read (as `state()` does). */
-const asWsolDebt = (st) => {
-  st.reserves.set(DEBT, { ...st.reserves.get(DEBT), mint: S.WSOL_MINT, tokenProgram: S.SPL_TOKEN_PROGRAM_ID });
-  return st;
-};
-const goodFeed = () => feedFor(shapedClient(CLIENT_SHAPES["two distinct providers"]));
-
-test("#850 R2 (Codex fixture): an injected client with no provider list never builds a transaction from one lookup table read (fails on 7aaa5d52)", async () => {
+test("#850 R2 (Codex fixture): an injected client with no provider list never builds a transaction from one account read (fails on 7aaa5d52)", async () => {
   const log = [];
-  const single = fullProvider("single.invalid", log);
+  const single = chainProvider("https://rpc.single-provider.com/", { log });
+  // the feed (scan / disarmed shadow) declines a bare `{ call }` client before any account read
   const feed = createRunnerKlendLiquidationFeed({ env: { SOL_JITO_KLEND_LIQ_SCAN: "1" }, rpc: { call: (m, p) => single.call(m, p) } });
-  const got = await buildCode({ cfg: { klendLookupTableReader: (keys, o) => feed.readAccounts(keys, o) } });
-  assert.equal(got, "RPC_QUORUM_UNMET");
+  await assert.rejects(feed.readAccounts([X.KAMINO_MAIN_MARKET_LOOKUP_TABLE]), { code: "RPC_QUORUM_UNMET" });
+  await assert.rejects(feed.readObligation(OBL), { code: "RPC_QUORUM_UNMET" });
+  // the executor never takes such a client (nor its reads) at all: it reads through its own live client only
+  assert.equal(await buildCode({ rpc: { call: (m, p) => single.call(m, p), getMultipleAccounts: (k, o) => single.call("getMultipleAccounts", [k, o]) } }), "EXECUTION_UNRESOLVED: KLEND_QUORUM_RPC_NOT_CONFIGURED");
+  assert.equal(await buildCode({ cfg: { klendLookupTableReader: (keys, o) => feed.readAccounts(keys, o) } }), "KLEND_READER_INJECTION_REFUSED");
   assert.deepEqual(log, [], "declined before any account read");
-  // and the obligation / plan reads of the same injected client
-  assert.equal(await buildCode({ reader: (a, o) => feed.readObligation(a, o) }), "RPC_QUORUM_UNMET");
-  assert.deepEqual(log, []);
 });
 
-test("#850 R2: every plan-feeding read x every client shape -> only two distinct providers build; the rest decline RPC_QUORUM_UNMET before any build", async () => {
-  const READS = {
-    // readObligation's first read (the obligation alone)
-    "obligation read": (shape) => ({ reader: (a, o) => feedFor(shapedClient(shape)).readObligation(a, o).then(asWsolDebt), cfg: { klendLookupTableReader: (k, o) => goodFeed().readAccounts(k, o) } }),
-    // readObligation's second read (obligation + market + Clock + reserves at one slot), after a good obligation read
-    "plan read": (shape) => ({ reader: (a, o) => feedFor(shapedClient(shape, { goodReads: 1 })).readObligation(a, o).then(asWsolDebt), cfg: { klendLookupTableReader: (k, o) => goodFeed().readAccounts(k, o) } }),
-    "lookup table read": (shape) => ({ reader: (a, o) => goodFeed().readObligation(a, o).then(asWsolDebt), cfg: { klendLookupTableReader: (k, o) => feedFor(shapedClient(shape)).readAccounts(k, o) } }),
+// ------------------------------------------------------------------------------------------ #850 round 3 (Codex at 85bd3002)
+
+test("#850 R3 (Codex fixture): a custom plan / table reader whose labels alias one provider never builds (fails on 85bd3002)", async () => {
+  // Codex's three alias shapes plus two more; each reader returns ONE response relabelled as two providers
+  const ALIASES = { case: ["Alpha", "alpha"], whitespace: ["alpha", " alpha "], blank: ["alpha", " "], path: ["https://a.x.com/1", "https://a.x.com/2"], subdomain: ["https://a.helius-rpc.com", "https://b.helius-rpc.com"] };
+  const lutOnce = async (keys) => ({ accounts: keys.map((k) => (k === LUT.address ? { owner: LUT.owner, data: Buffer.from(LUT.data, "base64") } : null)) });
+  const got = {};
+  for (const [name, providers] of Object.entries(ALIASES)) {
+    const plan = await buildCode({ cfg: { klendLiquidationReader: async () => ({ ...state(), providers }) } });
+    const lut = await buildCode({ cfg: { klendLookupTableReader: async (keys) => ({ ...(await lutOnce(keys)), providers }) } });
+    got[name] = [plan?.built ? "BUILT" : plan, lut?.built ? "BUILT" : lut];
+  }
+  assert.deepEqual(got, Object.fromEntries(Object.keys(ALIASES).map((n) => [n, ["KLEND_READER_INJECTION_REFUSED", "KLEND_READER_INJECTION_REFUSED"]])));
+  // the same aliases as CONFIGURED URLs: one provider identity -> declined before any account request
+  for (const [name, [a, b]] of Object.entries({ case: ["https://RPC.Alpha-Provider.com/", "https://rpc.alpha-provider.com/"], path: ["https://a.x.com/1", "https://a.x.com/2"], subdomain: ["https://a.helius-rpc.com/", "https://b.helius-rpc.com/"] })) {
+    const log = [];
+    assert.equal(await buildCode({ rpc: liveRpc(chainProvider(a, { log }), chainProvider(b, { log })) }), "RPC_QUORUM_UNMET", name);
+    assert.deepEqual(log, [], `${name}: no account request`);
+  }
+});
+
+test("#850 R3: label variants of ONE provider count as one everywhere: providerIdentity, armed preflight, endpoint grouping, feed, validator, executor", async () => {
+  const ONE = {
+    "case": ["https://RPC.Alpha-Provider.COM/", "https://rpc.alpha-provider.com/"],
+    "whitespace": ["  https://rpc.alpha-provider.com/ ", "https://rpc.alpha-provider.com/"],
+    "trailing slash": ["https://rpc.alpha-provider.com", "https://rpc.alpha-provider.com/"],
+    "same host, different path": ["https://rpc.alpha-provider.com/key-a", "https://rpc.alpha-provider.com/key-b"],
+    "same host, different port": ["https://rpc.alpha-provider.com:8443/", "https://rpc.alpha-provider.com/"],
+    "same registrable domain": ["https://mainnet.alpha-provider.com/", "https://eu.rpc.alpha-provider.com/"],
+    "same registrable domain (multi-label suffix)": ["https://a.provider.co.uk/", "https://b.provider.co.uk/"],
+    "bare label vs URL": [" RPC.ALPHA-PROVIDER.COM ", "https://rpc.alpha-provider.com/x"],
   };
-  const results = {};
-  for (const [read, opts] of Object.entries(READS)) {
-    for (const [name, shape] of Object.entries(CLIENT_SHAPES)) {
-      const got = await buildCode(opts(shape));
-      results[`${read} / ${name}`] = got?.built ? "BUILT" : got;
-      if (got?.built) assert.deepEqual(got.built.addressLookupTables.map((t) => t.key), [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE]);
+  const TWO = { "two registrable domains": ["https://rpc.alpha-provider.com/", "https://rpc.beta-provider.net/"], "same label, different suffix": ["https://alpha.com/", "https://alpha.net/"] };
+  const acct = { owner: "o", data: Buffer.from([1]) };
+  const rows = {};
+  for (const [name, [a, b]] of Object.entries({ ...ONE, ...TWO })) {
+    const fake = { call: async () => null };
+    let feed;
+    try {
+      K.klendQuorumProviders({ providers: [{ provider: a, ...fake }, { provider: b, ...fake }] });
+      feed = 2;
+    } catch (e) {
+      assert.equal(e.code, "RPC_QUORUM_UNMET");
+      feed = 1;
     }
+    const v = K.validateKlendAccountReplies([{ provider: a, slot: SLOT, accounts: [acct] }, { provider: b, slot: SLOT, accounts: [acct] }]);
+    const log = [];
+    const urls = [a, b].map((u) => (/^\s*https:/.test(u) ? u : `https://${u.trim()}/`));
+    const built = await buildCode({ rpc: liveRpc(chainProvider(urls[0], { log, index: 0 }), chainProvider(urls[1], { log, index: 1 })) });
+    rows[name] = {
+      identity: Q.providerIdentity(a) === Q.providerIdentity(b) ? 1 : 2,
+      preflight: Q.distinctSolRpcHosts(urls).size,
+      grouping: Q.groupSolRpcProviders(urls).length,
+      feed,
+      validator: v.ok ? v.providers.length : 1,
+      executor: built?.built ? 2 : (assert.equal(built, "RPC_QUORUM_UNMET", name), assert.deepEqual(log, [], name), 1),
+    };
   }
-  const expected = Object.fromEntries(Object.keys(READS).flatMap((read) => Object.keys(CLIENT_SHAPES).map((name) => [`${read} / ${name}`, name === "two distinct providers" ? "BUILT" : "RPC_QUORUM_UNMET"])));
-  assert.deepEqual(results, expected);
-  // the decline happens before any request on that read: a one-provider lookup table read sends nothing
-  const log = [];
-  await assert.rejects(feedFor(shapedClient(CLIENT_SHAPES["one provider"], { log })).readAccounts([X.KAMINO_MAIN_MARKET_LOOKUP_TABLE]), (e) => e.code === "RPC_QUORUM_UNMET" && /PROVIDERS_INSUFFICIENT/.test(e.message));
-  assert.deepEqual(log, []);
-  // the feed reports the providers a read rests on
-  assert.deepEqual((await goodFeed().readAccounts([X.KAMINO_MAIN_MARKET_LOOKUP_TABLE])).providers, ["p0.invalid", "p1.invalid"]);
-  assert.deepEqual((await goodFeed().readObligation(OBL)).providers, ["p0.invalid", "p1.invalid"]);
+  const want = (n) => ({ identity: n, preflight: n, grouping: n, feed: n, validator: n, executor: n });
+  assert.deepEqual(rows, Object.fromEntries([...Object.keys(ONE).map((k) => [k, want(1)]), ...Object.keys(TWO).map((k) => [k, want(2)])]));
+  // nothing that names no host is a provider
+  for (const x of [undefined, null, 7, "", "   ", "https://", "#0"]) assert.equal(Q.providerIdentity(x), null, String(x));
+  // idempotent: an identity is its own identity (the feed client's labels are identities already)
+  for (const [a] of Object.values({ ...ONE, ...TWO })) assert.equal(Q.providerIdentity(Q.providerIdentity(a)), Q.providerIdentity(a));
 });
 
-test("#850 R2: the executor refuses any injected reader result that does not name >= 2 distinct providers (obligation / plan read and lookup tables)", async () => {
-  const ATTESTED = { missing: undefined, empty: [], one: ["a"], duplicate: ["a", "a"], blank: ["a", ""], two: ["a", "b"] };
-  for (const [name, providers] of Object.entries(ATTESTED)) {
-    const want = name === "two" ? "BUILT" : "RPC_QUORUM_UNMET";
-    const plan = await buildCode({ reader: async () => ({ ...state(), providers }) });
-    assert.equal(plan?.built ? "BUILT" : plan, want, `plan read: ${name}`);
-    const lut = await buildCode({ cfg: { klendLookupTableReader: async (keys) => ({ ...(await lutReader(keys)), providers }) } });
-    assert.equal(lut?.built ? "BUILT" : lut, want, `lookup table read: ${name}`);
+test("#850 R3 follow-up: the reply validator counts identities, never indices or spellings", () => {
+  const acct = { owner: "o", data: Buffer.from([1]) };
+  const at = (provider) => ({ provider, slot: SLOT, accounts: [acct] });
+  const code = (replies) => {
+    const v = K.validateKlendAccountReplies(replies);
+    return v.ok ? `OK:${v.providers.join(",")}` : v.code;
+  };
+  assert.equal(code([at(undefined), at(undefined)]), "RPC_QUORUM_UNMET", "anonymous replies are no witnesses");
+  assert.equal(code([at("a.com"), at(undefined)]), "RPC_QUORUM_UNMET");
+  assert.equal(code([at("a.com"), at(" A.COM ")]), "RPC_QUORUM_UNMET", "a spelling alias is the same witness");
+  assert.equal(code([at("a.com"), at("https://x.a.com/rpc")]), "RPC_QUORUM_UNMET");
+  assert.equal(code([at("a.com"), at("b.com")]), "OK:a.com,b.com");
+  assert.equal(code([at("a.com"), at("A.com"), at("b.com")]), "OK:a.com,b.com", "aliases still compared byte for byte, counted once");
+  assert.equal(code([at("a.com"), { ...at("A.com"), accounts: [{ owner: "o", data: Buffer.from([2]) }] }, at("b.com")]), "PROVIDER_DISAGREEMENT");
+  assert.equal(K.validateKlendAccountReplies([at(""), at("b.com")]).discarded[0].code, "PROVIDER_UNIDENTIFIED");
+});
+
+test("#850 R3: no reader can be injected into the build path; with the arming flags on, constructing the runtime with one refuses before the key is read", async (t) => {
+  const dir = () => tmp(t);
+  const armed = { SOL_JITO_LIVE_ARMED: "1", APEX_SOL_PRIVATE_KEY: "never-read", SOL_RPC_PRIMARY_URL: FAKE_RPC_URL, SOL_RPC_FALLBACK_URL: FAKE_FALLBACK_RPC_URL, SOL_JITO_BLOCK_ENGINE_REGIONS: "frankfurt", ...ENV };
+  const cfg = loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: dir() });
+  const READERS = {
+    klendLiquidationReader: async () => state(),
+    klendLookupTableReader: async (keys) => ({ accounts: keys.map(() => null), providers: ["a.com", "b.com"] }),
+  };
+  for (const [name, reader] of Object.entries(READERS)) {
+    for (const env of [armed, { ...armed, SOL_JITO_LIVE_ARMED: "0" }]) {
+      let keyReads = 0;
+      const err = await X.createSolLiveRuntime({ env, cfg, signerLockDir: dir(), haltPaths: [], klendLiquidationCodec: CODEC, keyLoader: () => (keyReads++, null), fetchImpl: async () => assert.fail("no network"), [name]: reader }).then(() => null, (e) => e);
+      assert.equal(err?.code, "ARMED_PREFLIGHT_REFUSED", `${name} armed=${env.SOL_JITO_LIVE_ARMED}`);
+      assert.ok(err.problems.some((p) => p.startsWith("KLEND_READER_INJECTION_REFUSED")), err.problems.join(" | "));
+      assert.equal(keyReads, 0, "refused before the key loader");
+    }
+    // and resolveSolExecution (the per-candidate plan) refuses a cfg that still carries one
+    assert.equal(resolve({ cfg: { [name]: reader } }).reason, "KLEND_READER_INJECTION_REFUSED");
   }
+  // a codec that is not the four pure functions refuses construction too
+  const bad = await X.createSolLiveRuntime({ env: armed, cfg, signerLockDir: dir(), haltPaths: [], klendLiquidationCodec: { evaluate: CODEC.evaluate, encode: CODEC.encode }, keyLoader: () => null, fetchImpl: async () => assert.fail("no network") }).then(() => null, (e) => e);
+  assert.ok(bad.problems.some((p) => p.startsWith("KLEND_LIQ_CODEC_INVALID")), bad.problems.join(" | "));
+  // matched control: the armed runtime over the fake network, codec only -> the liquidation slice is enabled on its own client
+  const SEED = crypto.createHash("sha256").update("w69-klend-liq-exec-throwaway").digest();
+  const net = createFakeSolanaNetwork({ jupiter: fakeJupiter(generous(row())) });
+  net.setAccount(PAYER, { lamports: 5_000_000_000n });
+  const rt = await X.createSolLiveRuntime({ env: { ...armed, APEX_SOL_PRIVATE_KEY: JSON.stringify([...SEED, ...SIGNER.publicKeyBytes]), SOL_JITO_JUPITER_API_URL: FAKE_JUPITER_BASE }, cfg, fetchImpl: net.fetch, signerLockDir: dir(), haltPaths: [], klendLiquidationCodec: CODEC });
+  t.after(() => rt.release());
+  assert.equal(rt.klendLiquidationReserve, DEBT);
+  assert.ok(X.klendQuorumProvidersOf(rt.rpc, "control").length >= 2);
+  // the runtime's own client cannot be widened after the fact: its provider list is frozen and read from the brand
+  assert.throws(() => rt.rpc.providers.push({ provider: "evil.com", call: async () => null }), TypeError);
 });

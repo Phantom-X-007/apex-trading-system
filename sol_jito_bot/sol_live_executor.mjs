@@ -51,6 +51,9 @@ import {
   errText,
   isBlockedProtocol,
   isBlockedUnreferencedTableEntry,
+  quorumHeadFloor,
+  readAnchoredQuorumAccounts,
+  readQuorumAccountsAtOneSlot,
   redactUrl,
 } from "./sol_rpc_safety.mjs";
 import { KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
@@ -106,6 +109,7 @@ import {
   parseHttpsEndpoints,
   parseJsonExact,
   resolveBlockEngineUrls,
+  liveRpcQuorumProviders,
   runArmedNetworkPreflight,
   tokenAmountOf,
 } from "./jito_bundle_broadcaster.mjs";
@@ -378,18 +382,26 @@ export function createJupiterSwapClient({ baseUrl, apiKey = null, fetchImpl = gl
  * unreferenced entry that is exactly the dSOL mint string is served, because the plan gate refuses it the moment an
  * instruction references it. `strictDsol: true` (the 3-hop path) refuses any Drift / dSOL entry, referenced or not.
  */
-// W69: `quorumRead(keys) -> { accounts: [{ owner, data: Buffer } | null], providers }` (the Kamino feed's `readAccounts`) reads
-// every table on >= 2 providers byte-equal (else PROVIDER_DISAGREEMENT / RPC_QUORUM_UNMET) instead of the single `rpc`.
 /**
- * #850 round 2: a quorum read's result must NAME the >= 2 distinct providers whose byte-equal answers it returns (the Kamino
- * feed's validator reports them). A reader that names none, one, or one twice is RPC_QUORUM_UNMET: never a single reply trusted.
+ * #850 round 3: the providers every Kamino plan-feeding read is asked on: the per-provider calls the executor's OWN live RPC
+ * client (`createLiveSolanaRpcClient`) built from its configured URLs, never a list or a reader a caller hands in.
+ * RPC_QUORUM_UNMET for any other client (the >= 2 `providerIdentity`-distinct rule is applied at every read).
  */
-export function assertQuorumAttested(providers, label) {
-  const names = Array.isArray(providers) ? providers.filter((p) => typeof p === "string" && p.length > 0) : [];
-  const distinct = new Set(names).size;
-  if (distinct < 2) throw new LiveExecutionRefusal("RPC_QUORUM_UNMET", `${label}: PROVIDERS_INSUFFICIENT (${distinct} distinct provider(s) attested, 2 required)`);
+/** The runner-injected Kamino codec: pure functions only (evaluate, encode, planKeys, decodePlan: bytes -> plan state). */
+export function isKlendLiquidationCodec(codec) {
+  return ["evaluate", "encode", "planKeys", "decodePlan"].every((k) => typeof codec?.[k] === "function");
 }
-export async function fetchLookupTables(rpc, keys, { strictDsol = false, quorumRead = null } = {}) {
+export function klendQuorumProvidersOf(rpc, label) {
+  const providers = liveRpcQuorumProviders(rpc);
+  if (!providers) throw new LiveExecutionRefusal("RPC_QUORUM_UNMET", `${label}: PROVIDERS_INSUFFICIENT (not the executor's own live RPC client)`);
+  return providers;
+}
+/**
+ * `quorum: { headFloor, minSlot }` (#850 round 3): the tables are read by `readQuorumAccountsAtOneSlot` over
+ * `klendQuorumProvidersOf(rpc)`: >= 2 distinct providers at ONE slot, byte-equal, >= minSlot and the head bound. Without
+ * it, one `rpc.getMultipleAccounts` (the non-Kamino paths).
+ */
+export async function fetchLookupTables(rpc, keys, { strictDsol = false, quorum = null } = {}) {
   const unique = [...new Set(keys)];
   if (!unique.length) return [];
   if (unique.length > 32) throw new LiveExecutionRefusal("TOO_MANY_LOOKUP_TABLES");
@@ -398,11 +410,10 @@ export async function fetchLookupTables(rpc, keys, { strictDsol = false, quorumR
     if (!isValidPubkey(k)) throw new LiveExecutionRefusal("ALT_KEY_INVALID");
   }
   let values;
-  if (quorumRead) {
+  if (quorum) {
+    const providers = klendQuorumProvidersOf(rpc, "lookup table read");
     try {
-      const res = await quorumRead(unique);
-      assertQuorumAttested(res?.providers, "lookup table read");
-      values = res.accounts;
+      values = (await readQuorumAccountsAtOneSlot(providers, unique, { headFloor: quorum.headFloor ?? null, minSlot: quorum.minSlot ?? null, label: "lookup table read" })).accounts;
     } catch (err) {
       throw new LiveExecutionRefusal(err?.code ?? "ALT_FETCH_FAILED", errText(err, 120));
     }
@@ -2730,12 +2741,14 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
   // repay + flash fee + tip + tx fee + payer ATA rent + min profit -> flash repay -> Jito tip.
   if (klendLiq) {
     if (candidate.protocol !== "klend" || String(candidate.flashProvider ?? "klend") !== "klend") return { ok: false, reason: "EXECUTION_UNRESOLVED: NO_VERIFIED_ENCODER" };
-    if (typeof cfg.klendLiquidationReader !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LIQ_READER_NOT_CONFIGURED" };
-    // #845 round 2: the evaluator + verified encoder are injected by the runner (this module stays out of their import graph,
-    // which meme_jito_bot's deploy list pins); missing either refuses.
+    // #850 round 3: every account behind the plan is read HERE, by the shared quorum read over this executor's own live RPC
+    // client; there is no reader to inject (a cfg that still carries one is refused, never silently ignored).
+    if (cfg.klendLiquidationReader != null || cfg.klendLookupTableReader != null) return { ok: false, reason: "KLEND_READER_INJECTION_REFUSED" };
+    if (!liveRpcQuorumProviders(rpc)) return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_QUORUM_RPC_NOT_CONFIGURED" };
+    // #845 round 2: the evaluator, verified encoder and plan decoder (pure: bytes -> state) are injected by the runner (this
+    // module stays out of their import graph, which meme_jito_bot's deploy list pins); missing any refuses.
     const codec = cfg.klendLiquidationCodec;
-    if (typeof codec?.evaluate !== "function" || typeof codec?.encode !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LIQ_CODEC_NOT_CONFIGURED" };
-    if (typeof cfg.klendLookupTableReader !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LUT_READER_NOT_CONFIGURED" };
+    if (!isKlendLiquidationCodec(codec)) return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LIQ_CODEC_NOT_CONFIGURED" };
     if (!jupiter) return { ok: false, reason: "EXECUTION_UNRESOLVED: SWAP_PROVIDER_NOT_CONFIGURED" };
     if (!klendWsol?.ok) return { ok: false, reason: `EXECUTION_UNRESOLVED: ${klendWsol?.reason ?? "KLEND_WSOL_RESERVE_NOT_CONFIGURED"}` };
     if (klendLiq.repayReserve !== klendWsol.accounts.reserve) return { ok: false, reason: "LIQ_DEBT_NOT_WSOL_FLASH_RESERVE" };
@@ -2771,12 +2784,13 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         // changed reserves, permissioned market or a priority violation all refuse here.
         let st;
         let row;
+        const headFloor = quorumHeadFloor(headSlot, maxSlotLag);
         try {
-          st = await cfg.klendLiquidationReader(klendLiq.obligation, { headSlot, maxSlotLag });
+          const providers = klendQuorumProvidersOf(rpc, "klend plan read");
+          st = codec.decodePlan(await readAnchoredQuorumAccounts(providers, klendLiq.obligation, codec.planKeys, { headFloor, label: "klend plan read" }));
         } catch (err) {
           refuseLiq(err?.code ?? "KLEND_LIQ_READ_FAILED", errText(err, 120));
         }
-        assertQuorumAttested(st?.providers, "klend plan read");
         // #845 round 2: every account behind the plan was read at ONE slot (byte-equal on every provider at that slot), and
         // that slot is no more than maxSlotLag behind the cycle head (a build later than the head reads newer slots: allowed).
         if (st?.obligationSlot === undefined || st.obligationSlot !== st.slot) refuseLiq("PLAN_READ_SLOTS_DIFFER", `obligation ${st?.obligationSlot} vs reserves ${st?.slot}`);
@@ -2831,8 +2845,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         // Kamino's published Main Market table + this route's Jupiter tables, all read byte-equal on >= 2 providers; the
         // compiled v0 transaction must fit 1,232 bytes (KLEND_LIQ_TX_TOO_LARGE otherwise).
         // #845 round 3: the tables are judged by the plan's reply validator: one slot, >= the plan read, >= head - maxSlotLag.
-        const quorumRead = (keys) => cfg.klendLookupTableReader(keys, { headSlot, maxSlotLag, minSlot: st.slot });
-        const addressLookupTables = await fetchLookupTables(rpc, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorumRead });
+        const addressLookupTables = await fetchLookupTables(rpc, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorum: { headFloor, minSlot: st.slot } });
         const size = assertKlendLiquidationTxFits({ payer, instructions, addressLookupTables });
         return {
           instructions,
@@ -3661,13 +3674,19 @@ export async function createSolLiveRuntime({
   requireContextSlot = true,
   settlementReader = null,
   klendFlashFeeReader = null,
-  klendLiquidationReader = null,
-  klendLookupTableReader = null,
+  // #850 round 3: no longer inputs. Kamino plan / table reads are the runtime's own quorum read over its own live RPC client;
+  // passing either refuses construction (KLEND_READER_INJECTION_REFUSED), armed or not, before the key is loaded.
+  klendLiquidationReader = undefined,
+  klendLookupTableReader = undefined,
   klendLiquidationCodec = null,
   triangularLegBuilders = null,
   fsImpl = fs,
 } = {}) {
   const problems = [];
+  if (klendLiquidationReader !== undefined || klendLookupTableReader !== undefined) {
+    problems.push("KLEND_READER_INJECTION_REFUSED: the Kamino plan and lookup-table reads are the runtime's own two-provider quorum read; no reader can be injected");
+  }
+  if (klendLiquidationCodec !== null && !isKlendLiquidationCodec(klendLiquidationCodec)) problems.push("KLEND_LIQ_CODEC_INVALID: { evaluate, encode, planKeys, decodePlan } functions required");
   let liveTriangularFlag = false;
   try {
     liveTriangularFlag = readLiveTriangularFlag(env);
@@ -3899,12 +3918,10 @@ export async function createSolLiveRuntime({
     return {
       schema: SOL_LIVE_SCHEMA,
       liveTriangularEnabled,
-      // W69: the KLend WSOL flash reserve when the verified liquidation slice can run (reader + Jupiter + reserve), else null;
-      // the runner promotes only Kamino rows whose debt reserve is this one (others never take a live top-K slot).
+      // W69: the KLend WSOL flash reserve when the verified liquidation slice can run (codec + Jupiter + reserve + this runtime's
+      // own >= 2-provider live RPC client), else null; the runner promotes only Kamino rows whose debt reserve is this one.
       klendLiquidationReserve:
-        typeof klendLiquidationReader === "function" && typeof klendLookupTableReader === "function" && typeof klendLiquidationCodec?.evaluate === "function" && typeof klendLiquidationCodec?.encode === "function" && jupiter && klendWsol?.ok
-          ? klendWsol.accounts.reserve
-          : null,
+        isKlendLiquidationCodec(klendLiquidationCodec) && liveRpcQuorumProviders(rpc) && jupiter && klendWsol?.ok ? klendWsol.accounts.reserve : null,
       signer,
       lock,
       rpc,
@@ -3970,8 +3987,6 @@ export async function createSolLiveRuntime({
               maxTipShareBps: jitoConfig.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS,
               recalibrateTip: jitoConfig.recalibrateTip === true,
               klendFlashFeeReader,
-              klendLiquidationReader,
-              klendLookupTableReader,
               klendLiquidationCodec,
               liveTriangularEnabled,
               currentSlot: jitoConfig.currentSlot ?? cand?.currentSlot ?? null,
