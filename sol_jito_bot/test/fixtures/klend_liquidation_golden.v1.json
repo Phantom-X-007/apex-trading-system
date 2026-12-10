@@ -1,0 +1,738 @@
+{
+ "schema": "apex.sol_jito.klend_liquidation_golden.v1",
+ "source": "Official Kamino-Finance/klend libs/klend-interface at the pinned commit (helpers::liquidate refresh sequence + instructions::liquidate::liquidate_obligation_and_redeem_reserve_collateral_v2 with the reserves STORED vault fields, which the program constrains: handler_liquidate_obligation_and_redeem_reserve_collateral.rs:315-340), run on test/fixtures/klend_mainnet_obligation_snapshot.json; IDL section from @kamino-finance/klend-sdk 14.0.1 src/idl/klend.json",
+ "klendCommit": "c3258aaab68c1820fb0e34cab33d0d5e09ebf118",
+ "generator": {
+  "path": "sol_jito_bot/test/golden/klend_interface_golden/src/main.rs",
+  "sha256": "2b2945ef185efda65636fcc9ead2d4492693a007d689200ae544166ef306215e",
+  "args": [
+   "1234567",
+   "1000"
+  ]
+ },
+ "fixtureSha256": "d041a21c2fb8236eb61951ba44fab001fba0216cc2975ca5017c0d5c2ebf74e4",
+ "idl": {
+  "package": "@kamino-finance/klend-sdk@14.0.1",
+  "file": "src/idl/klend.json",
+  "version": "1.25.0",
+  "sha256": "8227dbd383940cb42f93cee9623f2127192b988f75aa5cb8dbc477b938930c62",
+  "instructions": [
+   {
+    "name": "refreshReserve",
+    "args": [],
+    "accounts": [
+     {
+      "name": "reserve",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "lendingMarket",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "pythOracle",
+      "writable": false,
+      "signer": false,
+      "optional": true
+     },
+     {
+      "name": "switchboardPriceOracle",
+      "writable": false,
+      "signer": false,
+      "optional": true
+     },
+     {
+      "name": "switchboardTwapOracle",
+      "writable": false,
+      "signer": false,
+      "optional": true
+     },
+     {
+      "name": "scopePrices",
+      "writable": false,
+      "signer": false,
+      "optional": true
+     }
+    ],
+    "snake": "refresh_reserve"
+   },
+   {
+    "name": "refreshObligation",
+    "args": [],
+    "accounts": [
+     {
+      "name": "lendingMarket",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "obligation",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     }
+    ],
+    "snake": "refresh_obligation"
+   },
+   {
+    "name": "liquidateObligationAndRedeemReserveCollateralV2",
+    "args": [
+     {
+      "name": "liquidityAmount",
+      "type": "u64"
+     },
+     {
+      "name": "minAcceptableReceivedLiquidityAmount",
+      "type": "u64"
+     },
+     {
+      "name": "maxAllowedLtvOverridePercent",
+      "type": "u64"
+     }
+    ],
+    "accounts": [
+     {
+      "name": "liquidationAccounts.liquidator",
+      "writable": false,
+      "signer": true,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.obligation",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.lendingMarket",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.lendingMarketAuthority",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.repayReserve",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.repayReserveLiquidityMint",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.repayReserveLiquiditySupply",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.withdrawReserve",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.withdrawReserveLiquidityMint",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.withdrawReserveCollateralMint",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.withdrawReserveCollateralSupply",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.withdrawReserveLiquiditySupply",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.withdrawReserveLiquidityFeeReceiver",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.userSourceLiquidity",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.userDestinationCollateral",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.userDestinationLiquidity",
+      "writable": true,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.collateralTokenProgram",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.repayLiquidityTokenProgram",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.withdrawLiquidityTokenProgram",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "liquidationAccounts.instructionSysvarAccount",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     },
+     {
+      "name": "collateralFarmsAccounts.obligationFarmUserState",
+      "writable": true,
+      "signer": false,
+      "optional": true
+     },
+     {
+      "name": "collateralFarmsAccounts.reserveFarmState",
+      "writable": true,
+      "signer": false,
+      "optional": true
+     },
+     {
+      "name": "debtFarmsAccounts.obligationFarmUserState",
+      "writable": true,
+      "signer": false,
+      "optional": true
+     },
+     {
+      "name": "debtFarmsAccounts.reserveFarmState",
+      "writable": true,
+      "signer": false,
+      "optional": true
+     },
+     {
+      "name": "farmsProgram",
+      "writable": false,
+      "signer": false,
+      "optional": false
+     }
+    ],
+    "snake": "liquidate_obligation_and_redeem_reserve_collateral_v2"
+   }
+  ]
+ },
+ "helperPdaDerivedLiquidate": {
+  "dataHex": "a2a1238f1ebbb96787d6120000000000e8030000000000000000000000000000",
+  "keys": [
+   {
+    "isSigner": true,
+    "isWritable": false,
+    "pubkey": "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "EPqC8LNMnYEpBCQksLFNSQTeCzRDUo2oHBLqciYURv7R"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "F4todfhwFWvDQUve3Vd3YPXAMrKQseVqKfVc1ibS31LH"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "ECWvFkRtERJpwJbM7ijtQiUuBbF6ciDjNK16b4y4sH7Y"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "EFrvQyixmccDgKgXk76Zxt1jWxjbCibULdyMjXSVqKMQ"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "AyrJcfX2gDM5LscK1vfDEPchqsYB6y5e8VLWxLjT4LBC"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "ALa8v62GvWEQLsqZAhUco7iQMeUNd3mFsVMj5La9dEPu"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "3J6SNz5eYJBCnXgtPDHuNF7T2AY386BxAPp2xq9Bqjae"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "CHevAwaaWVaA6ThEcp2a41yNPE8LKLvRz3SiuBnHy4pP"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "9pdAnHAbvfcE269fGEPktjG6aT3h6wAokikn9f16jfTc"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "Sysvar1nstructions1111111111111111111111111"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+   },
+   {
+    "isSigner": false,
+    "isWritable": false,
+    "pubkey": "FarmsPZpWu9i7Kky8tPN37rs2TpmMrAZrC7S7vJa91Hr"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E"
+   },
+   {
+    "isSigner": false,
+    "isWritable": true,
+    "pubkey": "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"
+   }
+  ],
+  "programId": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+ },
+ "instructions": [
+  {
+   "dataHex": "02da8aeb4fc91966",
+   "keys": [
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "3t4JZcueEzTbVP6kLxXrL3VpWx45jDer4eqysweBchNH"
+    }
+   ],
+   "programId": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+  },
+  {
+   "dataHex": "02da8aeb4fc91966",
+   "keys": [
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "3NJYftD5sjVfxSnUdZ1wVML8f3aC6mp1CXCL6L7TnU8C"
+    }
+   ],
+   "programId": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+  },
+  {
+   "dataHex": "218493e497c04859",
+   "keys": [
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "EPqC8LNMnYEpBCQksLFNSQTeCzRDUo2oHBLqciYURv7R"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"
+    }
+   ],
+   "programId": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+  },
+  {
+   "dataHex": "a2a1238f1ebbb96787d6120000000000e8030000000000000000000000000000",
+   "keys": [
+    {
+     "isSigner": true,
+     "isWritable": false,
+     "pubkey": "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "EPqC8LNMnYEpBCQksLFNSQTeCzRDUo2oHBLqciYURv7R"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "DGBo8HmL7pBWBZLGePjHQ73JKRE37HVZ7ZbjA2FYUZHZ"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "BE5LqGwfAPYHEGjqR48C8CUu1nCP9BbJwrDUhB141rnL"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "4hGzrrHWyddMwPedf8vdTW1vCPfWQrT3mu6r67kqEMjx"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "GRGmgWor2PX3sNkoA5wZuNBBYoCnZPoiAufAVvG3WDEi"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "7rGJZoL3FEFmH8YCyE329EN9Uq7a2q4gYHoEhVswofzg"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "3J6SNz5eYJBCnXgtPDHuNF7T2AY386BxAPp2xq9Bqjae"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "CHevAwaaWVaA6ThEcp2a41yNPE8LKLvRz3SiuBnHy4pP"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "9pdAnHAbvfcE269fGEPktjG6aT3h6wAokikn9f16jfTc"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "Sysvar1nstructions1111111111111111111111111"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+    },
+    {
+     "isSigner": false,
+     "isWritable": false,
+     "pubkey": "FarmsPZpWu9i7Kky8tPN37rs2TpmMrAZrC7S7vJa91Hr"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E"
+    },
+    {
+     "isSigner": false,
+     "isWritable": true,
+     "pubkey": "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"
+    }
+   ],
+   "programId": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+  }
+ ],
+ "liquidator": "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
+ "liquidityAmount": "1234567",
+ "market": {
+  "closeFactorPct": 10,
+  "minValueSkipBf": "18446744073709551615",
+  "minValueSkipLtv": "18446744073709551615",
+  "permissioningAuthority": "11111111111111111111111111111111"
+ },
+ "minReceivedLiquidityAmount": "1000",
+ "obligation": {
+  "address": "EPqC8LNMnYEpBCQksLFNSQTeCzRDUo2oHBLqciYURv7R",
+  "borrows": [
+   "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp"
+  ],
+  "deposits": [
+   "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E"
+  ],
+  "highestBorrowFactorPct": 100,
+  "lowestReserveDepositLiquidationLtv": 255
+ },
+ "offsets": {
+  "market": {
+   "closeFactorPct": 126,
+   "elevationGroups": 200,
+   "emergencyMode": 122,
+   "insolvencyLtvPct": 127,
+   "maxLiquidatableDebtMarketValueAtOnce": 136,
+   "minFullLiquidationValueThreshold": 128,
+   "minValueSkipLiquidationBfChecks": 3280,
+   "minValueSkipLiquidationLtvChecks": 3240,
+   "permissioningAuthority": 3400,
+   "priceTriggeredLiquidationDisabled": 3307,
+   "size": 4664
+  },
+  "obligation": {
+   "borrowStride": 200,
+   "borrowedAmountSfInBorrow": 88,
+   "borrows": 1208,
+   "cumulativeBorrowRateBsfInBorrow": 32,
+   "depositStride": 136,
+   "depositedAmountInDeposit": 32,
+   "deposits": 96,
+   "elevationGroup": 2285,
+   "hasDebt": 2287,
+   "highestBorrowFactorPct": 2328,
+   "lastUpdateSlot": 16,
+   "lendingMarket": 32,
+   "lowestReserveDepositLiquidationLtv": 1184,
+   "owner": 64,
+   "referrer": 2288,
+   "size": 3344
+  },
+  "reserve": {
+   "collateral": 2560,
+   "config": 4856,
+   "farmCollateral": 64,
+   "farmDebt": 96,
+   "lastUpdate": 16,
+   "lendingMarket": 32,
+   "liquidity": 128,
+   "size": 8624,
+   "version": 8
+  }
+ },
+ "reserves": [
+  {
+   "address": "febGYTnFX4GbSGoFHFeJXUHgNaK53fB23uDins9Jp1E",
+   "borrowFactorPct": 125,
+   "collateralMint": "BE5LqGwfAPYHEGjqR48C8CUu1nCP9BbJwrDUhB141rnL",
+   "collateralSupplyVault": "4hGzrrHWyddMwPedf8vdTW1vCPfWQrT3mu6r67kqEMjx",
+   "farmCollateral": "11111111111111111111111111111111",
+   "farmDebt": "11111111111111111111111111111111",
+   "feeVault": "7rGJZoL3FEFmH8YCyE329EN9Uq7a2q4gYHoEhVswofzg",
+   "liquidationThresholdPct": 80,
+   "mint": "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs",
+   "protocolTakeRatePct": 20,
+   "pyth": null,
+   "scope": "3NJYftD5sjVfxSnUdZ1wVML8f3aC6mp1CXCL6L7TnU8C",
+   "supplyVault": "GRGmgWor2PX3sNkoA5wZuNBBYoCnZPoiAufAVvG3WDEi",
+   "switchboardPrice": null,
+   "switchboardTwap": null,
+   "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+  },
+  {
+   "address": "ESCkPWKHmgNE7Msf77n9yzqJd5kQVWWGy3o5Mgxhvavp",
+   "borrowFactorPct": 100,
+   "collateralMint": "BG6gsv8goyoJguEbLquUZFNiZ8aGTXgo4DyH9h8z9qao",
+   "collateralSupplyVault": "BKGYpZxa2QpTSiRV7Jwc8P8cJaUQwq7maxREFFxboW6m",
+   "farmCollateral": "3W4tNzMoRXCBhirSSoHf5413Cx9P8kqXk4QpZtkjiLCG",
+   "farmDebt": "11111111111111111111111111111111",
+   "feeVault": "39M8hy7EUypjxsHqsZQmNQqXGpknCwoCXzF7r8WMBbAs",
+   "liquidationThresholdPct": 90,
+   "mint": "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH",
+   "protocolTakeRatePct": 10,
+   "pyth": null,
+   "scope": "3t4JZcueEzTbVP6kLxXrL3VpWx45jDer4eqysweBchNH",
+   "supplyVault": "DGBo8HmL7pBWBZLGePjHQ73JKRE37HVZ7ZbjA2FYUZHZ",
+   "switchboardPrice": null,
+   "switchboardTwap": null,
+   "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+  }
+ ]
+}

@@ -77,8 +77,8 @@ def test_node_check_sw_and_every_v2_script(path: Path):
 
 
 def test_shell_pin_is_left_for_wave_40f():
-    assert 'const SHELL = "apex-shell-v26-9";' in SW_JS.read_text(encoding="utf-8")
-    assert V.SHELL == "apex-shell-v26-9" and V.VERSION == "26.9.0"
+    assert 'const SHELL = "apex-shell-v26-10-2";' in SW_JS.read_text(encoding="utf-8")
+    assert V.SHELL == "apex-shell-v26-10-2" and V.VERSION == "26.10.2"
 
 
 @needs_node

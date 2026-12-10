@@ -44,6 +44,7 @@ import {
 } from "./hidden_edges_live_plans.mjs";
 import { isWrappedNativeToken, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { checkMorphoTargetsFile, createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
+import { morphoBlueLiqEnabled, scanMorphoBlueLiq } from "./morpho_blue_liq_scanner.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
 } from "./euler_evc_scanner.mjs";
@@ -744,6 +745,104 @@ export {
   verifyRevmSimulationGate,
 };
 
+/**
+ * W69 r3: the Morpho Blue liquidation scan is status-only and never on any scheduling path. runCycle starts it (at most
+ * one in flight per morphoState: one caller-owned state and index file) and never awaits it or a timeout for it, so a
+ * stalled read delays neither live.execute nor the next cycle (main's scheduler awaits runCycle). The status document
+ * carries, without waiting: this cycle's own result if it has already settled (the scan runs in parallel with the other
+ * scanners and live.execute); else PENDING (this cycle's scan is running) or BUSY (an earlier cycle's scan is still in
+ * flight: no second scan starts; overdue once it has run BLUE_LIQ_SCAN_OVERDUE_MS). Only a one-shot run (--once, no next
+ * cycle to delay) waits for its own scan, bounded by BLUE_LIQ_SCAN_TIMEOUT_MS (TIMEOUT).
+ * r4: every finished scan (success or failure) is reported exactly once, in completion order. A result that settled after
+ * its cycle's document was written waits in a FIFO (at most BLUE_LIQ_UNREPORTED_MAX per state) until the next document
+ * drains it: the newest drained result is the primary entry (late: true, scanCycle, unless it is this cycle's own), the
+ * older ones go in earlierResults (each late: true, scanCycle). A newer result never replaces an unreported older one;
+ * past the cap the oldest are dropped and counted in droppedUnreported (reported once), never silently.
+ * r5: "reported" means on disk. snapshot()/wait() only read the FIFO; runCycle calls ack(report) after the atomic
+ * status write succeeds, and only then are those results (and the drop count) taken out. A failed write leaves them
+ * queued (still capped, overflow still counted) for the next document that does reach disk.
+ */
+export const BLUE_LIQ_SCAN_TIMEOUT_MS = 30_000;
+export const BLUE_LIQ_SCAN_OVERDUE_MS = 30_000;
+export const BLUE_LIQ_UNREPORTED_MAX = 8;
+const blueLiqSlots = new WeakMap();
+const blueLiqStub = (status, error, detail = {}) => ({ scanner: "morpho_blue_liq", status, error, evaluated: 0, candidates: [], summary: detail });
+export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = Date.now(), overdueMs = BLUE_LIQ_SCAN_OVERDUE_MS } = {}) {
+  const key = holder && typeof holder === "object" ? holder : {};
+  let slot = blueLiqSlots.get(key);
+  if (!slot) blueLiqSlots.set(key, (slot = { inflight: null, unreported: [], dropped: 0, last: null }));
+  const pending = new WeakMap(); // report -> { items, dropped } it carries, consumed by ack() once on disk
+  const lastCompleted = () => (slot.last ? { scanCycle: slot.last.cycle, status: slot.last.result.status, error: slot.last.result.error ?? null, candidates: slot.last.result.candidates?.length ?? 0 } : null);
+  // Reads (never drains) every settled, unreported result (completion order) into one report: the newest is the primary
+  // entry (this run's own result unmarked, any other late), the rest earlierResults; `fallback` (a stub) when nothing
+  // settled. The queue changes only in ack(), after the report is durably on disk.
+  const report = (own, fallback) => {
+    const items = slot.unreported.slice();
+    const dropped = slot.dropped;
+    const view = (u) => (u.run === own ? u.run.result : { ...u.run.result, late: true, scanCycle: u.run.cycle });
+    const primary = items.length ? view(items[items.length - 1]) : fallback();
+    const earlier = items.slice(0, -1).map(view);
+    const r = { ...primary, ...(earlier.length ? { earlierResults: earlier } : {}), ...(dropped ? { droppedUnreported: dropped } : {}) };
+    pending.set(r, { items, dropped });
+    return r;
+  };
+  // Called once the document carrying `r` is on disk: removes exactly what it reported. An entry the cap evicted after
+  // the read was counted in `dropped` though it did reach disk, so it is uncounted again here. Idempotent.
+  const ack = (r) => {
+    const p = r && typeof r === "object" ? pending.get(r) : undefined;
+    if (!p) return false;
+    pending.delete(r);
+    slot.dropped = Math.max(0, slot.dropped - p.dropped);
+    for (const u of p.items) {
+      const i = slot.unreported.indexOf(u);
+      if (i >= 0) slot.unreported.splice(i, 1);
+      else if (u.evicted) slot.dropped = Math.max(0, slot.dropped - 1);
+      u.run.reported = true;
+    }
+    return true;
+  };
+  if (slot.inflight) {
+    const ageMs = Math.max(0, nowMs - slot.inflight.startedMs);
+    const busy = () => report(null, () => blueLiqStub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT", { startedCycle: slot.inflight?.cycle ?? null, ageMs, overdue: ageMs >= overdueMs, lastCompleted: lastCompleted() }));
+    return { started: false, snapshot: busy, wait: async () => busy(), ack };
+  }
+  const run = { cycle, startedMs: nowMs, settled: false, result: null, reported: false };
+  slot.inflight = run;
+  const promise = Promise.resolve().then(start).catch((e) => blueLiqStub("ERROR", e?.code ?? "SCAN_FAILED", { detail: errText(e, 200) })).then((result) => {
+    Object.assign(run, { settled: true, result });
+    slot.last = { cycle, result };
+    if (slot.inflight === run) slot.inflight = null;
+    slot.unreported.push({ run });
+    while (slot.unreported.length > BLUE_LIQ_UNREPORTED_MAX) {
+      slot.unreported.shift().evicted = true;
+      slot.dropped += 1;
+    }
+    return result;
+  });
+  // one report per cycle: once this run's own result is on disk (acked), a repeated snapshot returns that same report
+  let reported = null;
+  const snapshot = (fallback = () => blueLiqStub("PENDING", "SCAN_IN_FLIGHT", { startedCycle: cycle, lastCompleted: lastCompleted() })) => {
+    if (reported) return reported;
+    return report(run, fallback);
+  };
+  const ackRun = (r) => {
+    const items = pending.get(r)?.items ?? [];
+    const ok = ack(r);
+    if (ok && items.some((u) => u.run === run)) reported = r;
+    return ok;
+  };
+  const wait = async (timeoutMs) => {
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    });
+    await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    return snapshot(() => blueLiqStub("TIMEOUT", "SCAN_TIMEOUT", { detail: `no result within ${timeoutMs} ms; still running`, startedCycle: cycle }));
+  };
+  return { started: true, snapshot, wait, promise, ack: ackRun };
+}
+
 /** One cycle. Returns the status document that was (atomically) written. */
 export async function runCycle(ctx) {
   const {
@@ -763,6 +862,7 @@ export async function runCycle(ctx) {
     live = null,
     soakMetrics = HIDDEN_EDGES_SOAK_METRICS,
     morphoState = null,
+    blueLiqWaitMs = 0, // r3: 0 in the continuous loop (never waits); main passes BLUE_LIQ_SCAN_TIMEOUT_MS for --once
   } = ctx;
   const nowMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -829,6 +929,13 @@ export async function runCycle(ctx) {
     const onPin = quorum && typeof live.proveEarly === "function" ? (b) => live.proveEarly({ chainId: scfg.chainId, ...b }) : null;
     return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState, quorum, onPin });
   };
+  // W69: Morpho Blue standard-liquidation discovery on Base / Ethereum (MORPHO_CHAIN_ID 8453 or 1 + the index path).
+  // Status output only: it never reaches alerts, live.execute or the gate telemetry below.
+  // r3: started now, in parallel, and never awaited by the cycle (startBlueLiqScan): a hung RPC in this status-only scan
+  // delays neither live.execute nor the next cycle; the status document takes whatever has settled when it is written.
+  const blueLiqRun = !sample && morphoBlueLiqEnabled(cfg.morpho)
+    ? startBlueLiqScan(() => run("morpho_blue_liq", scanMorphoBlueLiq, cfg.morpho), { holder: morphoState, cycle, nowMs })
+    : null;
   const [firepit, morpho, euler] = await Promise.all([
     run("firepit", scanFirepit, cfg.firepit),
     run("morpho", scanMorpho, cfg.morpho),
@@ -864,6 +971,14 @@ export async function runCycle(ctx) {
   for (const scan of [firepit, morpho, euler]) {
     scanners[scan.scanner] = { status: scan.status, error: scan.error ?? null, evaluated: scan.results.length, plans: scan.plans.length, summary: scan.summary };
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
+  }
+  // after live.execute: bookkeeping only; the continuous loop never waits here (blueLiqWaitMs 0), --once waits bounded
+  const blueLiq = !blueLiqRun ? null : blueLiqWaitMs > 0 ? await blueLiqRun.wait(blueLiqWaitMs) : blueLiqRun.snapshot();
+  if (blueLiq) {
+    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, summary: blueLiq.summary,
+      ...(blueLiq.late ? { late: true, scanCycle: blueLiq.scanCycle } : {}),
+      ...(blueLiq.earlierResults ? { earlierResults: blueLiq.earlierResults.map((r) => ({ late: true, scanCycle: r.scanCycle, status: r.status, error: r.error ?? null, evaluated: r.evaluated, candidates: r.candidates, summary: r.summary })) } : {}),
+      ...(blueLiq.droppedUnreported ? { droppedUnreported: blueLiq.droppedUnreported } : {}) };
   }
   const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };
   const nextgenRevmMultiBuilder = hiddenEdgesRevmGateTelemetry({
@@ -931,6 +1046,7 @@ export async function runCycle(ctx) {
     soakMetrics: soakMetrics.snapshot(),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
+  if (blueLiq) blueLiqRun.ack(blueLiq); // r5: only now (on disk) do the reported Blue results leave the FIFO
   say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}${live ? ` live_broadcast=${liveExecution?.broadcast ?? 0}` : ""}`);
   return doc;
 }
@@ -2154,6 +2270,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         fsImpl: deps.fsImpl ?? fs,
         live,
         morphoState,
+        blueLiqWaitMs: args.once ? BLUE_LIQ_SCAN_TIMEOUT_MS : 0, // r3: only a one-shot run (no next cycle) waits
       });
     }, { onError: (e) => {
       failed = true;
