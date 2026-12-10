@@ -206,10 +206,12 @@ npm run watch:keepers
   never starve another chain's live plan. The registry holds only its listed keys (plain objects), unique lender names,
   the canonical WETH anchor (never `NATIVE`), and an optional pool `routerVersion` (`"01"` SwapRouter, `"02"` default).
 - **Not wired (owner asks, no feed exists):**
+  - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
+    accounts, but the per-reserve planner input (reserve balances, decimals, liquidation bonus, oracle prices), the
+    per-asset swap pools and an Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
+    `compoundV3` has no discovery feed;
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the runner
     still refuses them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`); the signer's MEV-Share path below is not routed yet (P5);
-  - cascade `aaveV3` / `compoundV3` candidates need a borrower-discovery feed (an indexer or event-log backfill of
-    positions near liquidation) and per-asset swap pools; the runner reads neither;
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
     capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
@@ -217,6 +219,44 @@ npm run watch:keepers
   - V3 pools beyond one tick interval (tick-bitmap reads), Curve / Fluid pools and USD-stable anchors (an attested
     per-token price) for the multi-hop source.
 
+## W69 Aave v3 borrower discovery (Lane B, read-only)
+
+`aave_v3_borrower_scan.mjs`, behind `KEEPER_AAVE_V3_DISCOVERY=1` (default 0), for the verified Aave v3 Core Pools on
+Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and how each was checked are in the module).
+
+- **Discovery:** the W69 Morpho borrower index (`evm_hidden_edges_bot/morpho_borrower_indexer.mjs`) with an Aave event
+  profile: every Pool `Borrow` log (borrower = `onBehalfOf`, any reserve), each range read on >= 2 distinct providers
+  that must agree and confirm the pin, durable cursor, reorg re-read; zero-debt borrowers are pruned by a pinned,
+  quorum-agreed `getUserAccountData`. It runs in the background (at most one run per chain, at most one start per
+  `KEEPER_AAVE_V3_INDEX_EVERY_S`), never on the cycle's path.
+- **Health scan, per cycle:** `openScanQuorum` (one parallel head round on every provider) and then `getUserAccountData`
+  of every indexed borrower in ONE parallel Multicall3 round per provider (up to 9,344 borrowers; more take
+  ceil(n / 9,344) rounds), pinned to the agreed block hash and attested. Liquidatable iff `totalDebtBase > 0` and
+  `healthFactor < 1e18` (exact BigInt; 1e18 is not liquidatable). `closeFactorBpsMin` is the v3.3 close-factor rule at
+  account level (a lower bound per reserve pair).
+- **Fail closed:** fewer than 2 fresh providers, a stale / future head, a hash or row disagreement, an unattested batch
+  or an unreadable index file give that chain a status code and no candidates. One chain's failure never touches
+  another's: a chain configured with fewer than 2 distinct providers is refused alone (`RPC_PROVIDERS_INSUFFICIENT`
+  every cycle, no I/O; review r2), never an exit of the keeper.
+- **Reorg below the cursor (r2):** an agreed pin below the durable index cursor (`INDEX_AHEAD_OF_HEAD`), or a cursor
+  block whose hash changed (`REORG_BELOW_CURSOR`), publishes no candidates and starts the index run at once; it rewinds
+  through the reorg lookback (a drop of at most the lookback; deeper stays refused) and re-reads before candidates
+  return.
+- **Persisted reconciliation (r3):** the index file stores the agreed pin every committed range was confirmed on
+  (`anchorBlock` / `anchorHash`, same atomic save as the cursor). Any reorg evidence (a same-height hash change, a pin
+  below the anchor, the anchor block off the providers' chain) or a cursor with no anchor (`CURSOR_UNANCHORED`) starts
+  a reconciling index run, which first saves `reconciling: true`; while it is set the chain reports
+  `RECONCILING_INDEX` with no candidates, across restarts. Only a re-read agreed by >= 2 providers on the pin's hash
+  clears it; a failed one (`DISCOVERY_BEHIND`, `RANGE_LIMIT_AT_FLOOR`) leaves it set.
+- **Evidence written at once (r4):** the refusing scan itself saves `reconciling: true` (one synchronous atomic
+  write) before it returns, even while an ordinary index run is in flight, so a restart in that window still reports
+  `RECONCILING_INDEX`. A run that started before the evidence never writes the flag back off when it commits; only a
+  reconciling re-read started after it clears it. Ordinary index runs start only once the pin's ancestry holds the anchor.
+- **Memory (r2):** every RPC reply is stream-read under a 2 MiB cap (`AAVE_V3_MAX_RPC_RESPONSE_BYTES`); a larger reply
+  is `RPC_RESPONSE_TOO_LARGE`, and a Borrow-log range is halved down to the 500-block floor (`RANGE_LIMIT_AT_FLOOR`).
+- **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
+  candidates, index status, timing). It is a disarmed target list: nothing is sized, planned or signed from it.
+  Next PRs: reserve / price reads into `sizeEvmFlashloanLiquidation` input, then an Aave liquidation livePlan.
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,
