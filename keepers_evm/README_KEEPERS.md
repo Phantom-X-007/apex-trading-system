@@ -312,6 +312,13 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   the reorg lookback (`rewindBelowCursor`; a deeper drop stays refused). Every RPC reply is stream-read under the Aave
   scan's 2 MiB cap (`aaveV3Rpc`): a larger log reply is `RPC_RESPONSE_TOO_LARGE`, its range is halved down to the
   500-block floor, then `RANGE_LIMIT_AT_FLOOR` with the cursor unchanged.
+- **Round 3 (same fix as the Aave scan's round 3, #830):** no reorg state in memory. Each Comet's index file stores its
+  anchor (the agreed pin its committed range was confirmed on) and, once reorg evidence is seen, `reconciling: true`,
+  through the shared indexer (`quorum.headHash`, `reconcile`). Over every Comet of the chain, in the Aave order:
+  `INDEX_AHEAD_OF_HEAD`, `RECONCILING_INDEX`, `CURSOR_UNANCHORED` (a pre-r3 file), `REORG_BELOW_CURSOR`; each publishes
+  no candidates on that chain and starts a reconciling run at once. A failed, short or interrupted re-read
+  (`DISCOVERY_BEHIND`, `RANGE_LIMIT_AT_FLOOR`, a restart) leaves the flag set; only an agreed re-read on the pin's hash
+  clears it.
 - **Settings:** `KEEPER_COMPOUND_V3_CHAINS` (default `1,8453,42161`), `KEEPER_COMPOUND_V3_RPC_URLS_<chainId>` (else the
   Aave scan's `KEEPER_AAVE_V3_RPC_URLS_<chainId>`; >= 2 distinct providers, else that chain alone is refused),
   `KEEPER_COMPOUND_V3_START_BLOCK_<chainId>` (only later than each Comet's creation) and
