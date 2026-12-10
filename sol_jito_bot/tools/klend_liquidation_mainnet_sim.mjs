@@ -14,7 +14,10 @@
  *    passed. The simulated fee payer / liquidator is the obligation's own owner wallet (a funded System account; a
  *    self-liquidation reaches the same health check); with sigVerify false nothing is signed. The evidence file stores
  *    neither address (obligation as a sha256 only).
- * 4. NULL-sentinel proof (Codex round 2): klend treats both the zero key and NULL_PUBKEY ("nu11111...") as a DISABLED oracle
+ * 4. `--with-flash` (execution slice): the same leg inside a KLend WSOL flash loan from the SOL reserve being repaid,
+ *    `[ATAs, flash_borrow, ...encoder, flash_repay]` (the executor's order): Custom(6016) at the liquidate ix proves the flash
+ *    borrow (which marks the reserve stale) followed by refresh_reserve passes klend's staleness checks.
+ * 5. NULL-sentinel proof (Codex round 2): klend treats both the zero key and NULL_PUBKEY ("nu11111...") as a DISABLED oracle
  *    slot (state/token_info.rs:234-236,271-277,309-311) and requires `None` there (:145-182). No Main Market reserve uses
  *    the sentinel, so up to 25 KLend reserves (any market) whose slots hold it are tried: `[refresh_reserve]` from the
  *    encoder (program-id placeholder) must succeed (err null) on both providers, and the control that passes the sentinel
@@ -31,7 +34,7 @@ import { KAMINO_MAIN_MARKET } from "../lending_liq_scanner.mjs";
 import { SYSVAR_CLOCK_ADDRESS, decodeClock } from "../live_pool_snapshot_writer.mjs";
 import { READ_ONLY_SOL_RPC_METHODS } from "../sol_rpc_safety.mjs";
 import { createAtaIdempotentIx } from "../sol_live_executor.mjs";
-import { KLEND_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, base58Encode, compileV0Message, encodeShortVec, serializeV0Message } from "../sol_live_tx_signer.mjs";
+import { KLEND_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, WSOL_MINT, base58Encode, decodePubkey, findProgramAddress, getAssociatedTokenAddress, kaminoFlashBorrowIx, kaminoFlashRepayIx, compileV0Message, encodeShortVec, serializeV0Message } from "../sol_live_tx_signer.mjs";
 
 const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const SOL_RESERVE = "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q";
@@ -109,8 +112,14 @@ const liquidator = obligation.owner;
 const [debt, coll] = [reserves.get(SOL_RESERVE), reserves.get(ob0.deposits[0].reserve)];
 const enc = encodeVerifiedKlendLiquidation({ market, simulationOnlyAllowUnverifiedFarms: true, liquidator, obligationAddress: chosen, obligation, reserves, repayReserve: SOL_RESERVE, withdrawReserve: ob0.deposits[0].reserve, liquidityAmount: 1_000n, minReceivedLiquidityAmount: 0n });
 const setup = [createAtaIdempotentIx({ payer: liquidator, mint: debt.mint, tokenProgram: debt.tokenProgram }), createAtaIdempotentIx({ payer: liquidator, mint: coll.collateralMint, tokenProgram: SPL_TOKEN_PROGRAM_ID }), createAtaIdempotentIx({ payer: liquidator, mint: coll.mint, tokenProgram: coll.tokenProgram })];
-const instructions = [...setup, ...enc.instructions];
-const liquidateIndex = setup.length + enc.liquidateIndex;
+const withFlash = process.argv.includes("--with-flash");
+const flash = { lendingMarketAuthority: findProgramAddress(["lma", decodePubkey(KAMINO_MAIN_MARKET)], KLEND_PROGRAM_ID).address, lendingMarket: KAMINO_MAIN_MARKET, reserve: SOL_RESERVE,
+  reserveLiquidityMint: WSOL_MINT, reserveLiquiditySupply: debt.supplyVault, reserveLiquidityFeeReceiver: debt.feeVault, userLiquidity: getAssociatedTokenAddress({ owner: liquidator, mint: WSOL_MINT }),
+  userTransferAuthority: liquidator, liquidityAmount: 1_000n };
+const instructions = withFlash
+  ? [...setup, kaminoFlashBorrowIx(flash), ...enc.instructions, kaminoFlashRepayIx({ ...flash, borrowInstructionIndex: setup.length })]
+  : [...setup, ...enc.instructions];
+const liquidateIndex = setup.length + (withFlash ? 1 : 0) + enc.liquidateIndex;
 const message = serializeV0Message(compileV0Message({ payer: liquidator, instructions, recentBlockhash: ZERO_PK }));
 const tx = Buffer.concat([encodeShortVec(1), Buffer.alloc(64), message]);
 const sims = await all("simulateTransaction", [tx.toString("base64"), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }]);
@@ -170,7 +179,7 @@ const evidence = {
     repayReserve: SOL_RESERVE, withdrawReserve: ob0.deposits[0].reserve, collateralFarm: coll.farmCollateral !== ZERO_PK, debtFarm: debt.farmDebt !== ZERO_PK,
     oracles: Object.fromEntries([...reserves].map(([k, r]) => [k, Object.entries(r.oracles).filter(([, v]) => v !== ZERO_PK).map(([n]) => n)])), liquidatable: health.liquidatable, reason: health.reason ?? null,
     bfDebtToUnhealthyBp: health.unhealthy > 0n ? ((health.bfDebt * 10_000n) / health.unhealthy).toString() : null },
-  tx: { instructions: instructions.length, liquidateIndex, bytes: tx.length, messageSha256: crypto.createHash("sha256").update(message).digest("hex"), liquidator: "obligation owner (sigVerify false, address not recorded)" },
+  tx: { withFlash, instructions: instructions.length, liquidateIndex, bytes: tx.length, messageSha256: crypto.createHash("sha256").update(message).digest("hex"), liquidator: "obligation owner (sigVerify false, address not recorded)" },
   results,
   farmPath: { verified: false, reason: "the V2 handler returns 6016 from process_impl before refresh_farms (handler_liquidate_obligation_and_redeem_reserve_collateral.rs:54-75); farm metas checked offline only; the executor refuses farmed reserves (FARM_PATH_UNVERIFIED)" },
   nullSentinelProof: nullProof,

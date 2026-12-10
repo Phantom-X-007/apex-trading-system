@@ -87,7 +87,8 @@ import {
   VERIFIED_LENDING_PROTOCOLS,
   scanLendingLiquidations,
 } from "./lending_liq_scanner.mjs";
-import { createKlendFeedRpcClient, createKlendLiquidationFeed } from "./kamino_liquidation_feed.mjs";
+import { createKlendFeedRpcClient, createKlendLiquidationFeed, evaluateKlendObligation } from "./kamino_liquidation_feed.mjs";
+import { encodeVerifiedKlendLiquidation } from "./klend_liquidation_encoder.mjs";
 import {
   DEFAULT_LST_SLIPPAGE_BUFFER_BP,
   SAMPLE_LST_CLMM_OPPORTUNITIES,
@@ -168,6 +169,7 @@ import {
   writeLivePoolSnapshotAtomic,
 } from "./live_pool_snapshot_writer.mjs";
 import { createLiveTipFloorFeed, fixedTipFloorStatus, readLiveTipFloorFlag } from "./jito_tip_floor_feed.mjs";
+import { simulateKlendLiquidationLeg } from "./klend_liquidation_shadow.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -1869,6 +1871,10 @@ export async function runScanOnce({
     effectiveJitoConfig.currentSlot = liqFeedCycle.observedSlot;
   }
   const liveObligations = Array.isArray(liqFeedCycle?.obligations) ? liqFeedCycle.obligations : [];
+  // W69: DISARMED only, one per cycle: shadow-simulate the verified liquidation leg of the first live Kamino row (status only).
+  const kaminoShadowSim = !live && liquidationFeed && liveObligations.length && typeof activeRpc?.simulateTransaction === "function"
+    ? await simulateKlendLiquidationLeg({ feed: liquidationFeed, rpc: activeRpc, row: liveObligations[0], headSlot: liqFeedCycle?.observedSlot ?? null })
+    : null;
   const baseIds = new Set(baseLendingInputs.map((o) => String(o?.obligationId ?? "")));
   const lendingInputs = [...baseLendingInputs, ...liveObligations.filter((o) => !baseIds.has(String(o?.obligationId ?? "")))];
   const dynamicTip = opportunityProducer?.config?.dynamicTip === true;
@@ -1987,6 +1993,10 @@ export async function runScanOnce({
         ...executableCandidates.flatMap((c) => {
           const src = inputById.get(String(c.obligationId ?? c.opportunityId ?? ""));
           if (src?.execution) return [{ ...c, execution: src.execution }];
+          // W69: a live-feed Kamino row goes to the verified encoder (sol_live_executor re-reads and re-checks it at build).
+          if (c.kind === "SOL_LENDING_LIQUIDATION" && src?.protocol === "klend" && src?.kaminoLiquidation && live.klendLiquidationReserve && src.kaminoLiquidation.repayReserve === live.klendLiquidationReserve) {
+            return [{ ...c, kaminoLiquidation: src.kaminoLiquidation }];
+          }
           if (c.kind === "SOL_LENDING_LIQUIDATION") {
             lendingShadowOnlyCount += 1;
             return [];
@@ -2071,7 +2081,8 @@ export async function runScanOnce({
         bestNetProfitUsd: lendingSummary.best?.netProfitUsd || "0",
         ...(live ? { liveExcludedNoEncoderCount: lendingShadowOnlyCount } : {}),
         ...(liquidationFeed
-          ? { kaminoLiveFeed: liqFeedCycle ? { ok: liqFeedCycle.ok === true, ...(liqFeedCycle.ok ? { stats: liqFeedCycle.stats } : { reason: liqFeedCycle.reason, detail: liqFeedCycle.detail }) } : { ok: false, reason: "NOT_RUN" } }
+          ? { kaminoLiveFeed: liqFeedCycle ? { ok: liqFeedCycle.ok === true, ...(liqFeedCycle.ok ? { stats: liqFeedCycle.stats } : { reason: liqFeedCycle.reason, detail: liqFeedCycle.detail }) } : { ok: false, reason: "NOT_RUN" },
+              ...(kaminoShadowSim ? { kaminoShadowSimulation: kaminoShadowSim } : {}) }
           : {}),
       },
       sanctumLstClmm: {
@@ -2292,6 +2303,10 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       breaker,
       requireMainnetGenesis: deps.requireMainnetGenesis ?? true,
       klendFlashFeeReader,
+      // W69: the verified Kamino liquidation slice re-reads its obligation on every provider at build time.
+      // #845 round 2: the reader gets the cycle head bound ({ headSlot, maxSlotLag }) and reads every account at one slot.
+      klendLiquidationReader: liquidationFeed ? (address, opts) => liquidationFeed.readObligation(address, opts) : null,
+      klendLiquidationCodec: liquidationFeed ? Object.freeze({ evaluate: evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation }) : null,
       triangularLegBuilders: deps.triangularLegBuilders ?? null,
       onEvent: (type, payload) => {
         try {

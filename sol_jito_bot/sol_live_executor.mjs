@@ -117,6 +117,10 @@ export const BASE_SIGNATURE_FEE_LAMPORTS = 5_000n;
 export const DEFAULT_LIVE_COMPUTE_UNIT_LIMIT = 600_000n;
 export const DEFAULT_TRIANGULAR_COMPUTE_UNIT_LIMIT = 900_000n;
 export const DEFAULT_LIVE_SLIPPAGE_BPS = 30n;
+// W69 Kamino liquidation slice: refresh_reserve x N + refresh_obligation + liquidate v2 (~146k CU measured on mainnet) + one
+// Jupiter route; min_received = the evaluator's seized-collateral estimate minus this haircut (klend enforces it on chain).
+export const DEFAULT_LIQUIDATION_COMPUTE_UNIT_LIMIT = 1_000_000n;
+export const DEFAULT_LIQ_MIN_RECEIVED_HAIRCUT_BPS = 50n;
 /** Classic SPL token account size, and its rent-exempt minimum: (128 + 165) bytes * 3,480 lamports/byte-year * 2 years. */
 export const TOKEN_ACCOUNT_BYTES = 165;
 export const TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS = 2_039_280n;
@@ -2428,7 +2432,8 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
     };
   }
 
-  const cuLimit = big(candidate?.execution?.computeUnitLimit ?? cfg.computeUnitLimit ?? DEFAULT_LIVE_COMPUTE_UNIT_LIMIT, "computeUnitLimit", { min: 1n });
+  const klendLiq = candidate?.kind === "SOL_LENDING_LIQUIDATION" && !candidate?.execution && candidate?.kaminoLiquidation ? candidate.kaminoLiquidation : null;
+  const cuLimit = big(candidate?.execution?.computeUnitLimit ?? (klendLiq ? DEFAULT_LIQUIDATION_COMPUTE_UNIT_LIMIT : cfg.computeUnitLimit) ?? DEFAULT_LIVE_COMPUTE_UNIT_LIMIT, "computeUnitLimit", { min: 1n });
   const cuPrice = big(cfg.microLamportsPerCu ?? 0n, "microLamportsPerCu");
   const txFeeLamports = BASE_SIGNATURE_FEE_LAMPORTS + (cuLimit * cuPrice + 999_999n) / 1_000_000n;
   let tipLamports = typeof candidate?.jito?.optimalTipLamports === "bigint" && cfg.recalibrateTip !== true ? candidate.jito.optimalTipLamports : null;
@@ -2648,6 +2653,137 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
           addressLookupTables: await fetchLookupTables(rpc, ex.addressLookupTableAddresses ?? []),
           expectedTip: { account: tipAccount, lamports: tipLamports },
           labels: [candidate.protocol, candidate.dexVenue, candidate.swapVenue].filter(Boolean),
+        };
+      },
+    };
+  }
+
+  // W69: Kamino Main Market liquidation through the VERIFIED encoder. WSOL debt only (the flash loan, the on-chain floor and the
+  // net-balance guard are all lamport-denominated): KLend WSOL flash borrow -> refresh x N + refresh_obligation + liquidate v2
+  // (repays the borrowed WSOL, receives >= min_received collateral) -> Jupiter route collateral -> WSOL floored at
+  // repay + flash fee + tip + tx fee + payer ATA rent + min profit -> flash repay -> Jito tip.
+  if (klendLiq) {
+    if (candidate.protocol !== "klend" || String(candidate.flashProvider ?? "klend") !== "klend") return { ok: false, reason: "EXECUTION_UNRESOLVED: NO_VERIFIED_ENCODER" };
+    if (typeof cfg.klendLiquidationReader !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LIQ_READER_NOT_CONFIGURED" };
+    // #845 round 2: the evaluator + verified encoder are injected by the runner (this module stays out of their import graph,
+    // which meme_jito_bot's deploy list pins); missing either refuses.
+    const codec = cfg.klendLiquidationCodec;
+    if (typeof codec?.evaluate !== "function" || typeof codec?.encode !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LIQ_CODEC_NOT_CONFIGURED" };
+    if (!jupiter) return { ok: false, reason: "EXECUTION_UNRESOLVED: SWAP_PROVIDER_NOT_CONFIGURED" };
+    if (!klendWsol?.ok) return { ok: false, reason: `EXECUTION_UNRESOLVED: ${klendWsol?.reason ?? "KLEND_WSOL_RESERVE_NOT_CONFIGURED"}` };
+    if (klendLiq.repayReserve !== klendWsol.accounts.reserve) return { ok: false, reason: "LIQ_DEBT_NOT_WSOL_FLASH_RESERVE" };
+    let maxShareBps;
+    let haircutBps;
+    let slippageBps;
+    let headSlot;
+    let maxSlotLag;
+    // #845 round 2: the build-time read must sit within maxSlotLag of this cycle's head (the triangular path's rule).
+    const rawHead = cfg.currentSlot ?? candidate?.currentSlot ?? null;
+    if (rawHead === null || rawHead === undefined || rawHead === "") return { ok: false, reason: "HEAD_SLOT_UNAVAILABLE" };
+    try {
+      headSlot = big(rawHead, "currentSlot", { min: 1n });
+      maxSlotLag = big(cfg.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG, "maxSlotLag", { min: 0n });
+      maxShareBps = big(cfg.maxTipShareBps ?? cfg.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS, "maxTipShareBps", { min: 1n, max: 10_000n });
+      haircutBps = big(cfg.liqMinReceivedHaircutBps ?? DEFAULT_LIQ_MIN_RECEIVED_HAIRCUT_BPS, "liqMinReceivedHaircutBps", { min: 0n, max: 5_000n });
+      slippageBps = big(cfg.slippageBps ?? DEFAULT_LIVE_SLIPPAGE_BPS, "slippageBps", { max: 10_000n });
+    } catch (err) {
+      return { ok: false, reason: `INVALID_LIQ_CONFIG: ${errText(err, 80)}` };
+    }
+    return {
+      ok: true,
+      source: "klend_verified_liquidation",
+      intentKey: makeIntentKey("sol_jito_bot", candidate.kind, id),
+      tipLamports,
+      ...(tipCalibration ? { tipCalibration } : {}),
+      ...(tipClampedFromLamports !== null ? { tipClampedFromLamports } : {}),
+      async build({ payer, tipAccount }) {
+        const refuseLiq = (code, detail) => {
+          throw new LiveExecutionRefusal(code, detail);
+        };
+        // Fresh quorum read + re-evaluation at build time: provider disagreement, stale / invalid oracle, stale slot, healthy,
+        // changed reserves, permissioned market or a priority violation all refuse here.
+        let st;
+        let row;
+        try {
+          st = await cfg.klendLiquidationReader(klendLiq.obligation, { headSlot, maxSlotLag });
+        } catch (err) {
+          refuseLiq(err?.code ?? "KLEND_LIQ_READ_FAILED", errText(err, 120));
+        }
+        // #845 round 2: every account behind the plan was read at ONE slot (byte-equal on every provider at that slot), and
+        // that slot is no more than maxSlotLag behind the cycle head (a build later than the head reads newer slots: allowed).
+        if (st?.obligationSlot === undefined || st.obligationSlot !== st.slot) refuseLiq("PLAN_READ_SLOTS_DIFFER", `obligation ${st?.obligationSlot} vs reserves ${st?.slot}`);
+        const fresh = checkSlotFreshness({ dataSlot: st.slot, currentSlot: headSlot, maxSlotLag, label: "klend plan read slot" });
+        if (!fresh.ok && fresh.reason !== "FUTURE_SLOT_SKEW") refuseLiq(fresh.reason, fresh.detail);
+        try {
+          row = codec.evaluate({ address: klendLiq.obligation, obligation: st.obligation, reserves: st.reserves, market: st.market, clockUnixTs: st.clock.unixTimestamp, obligationSlot: st.obligationSlot, reserveSlot: st.slot });
+        } catch (err) {
+          refuseLiq(err?.code ?? "KLEND_LIQ_READ_FAILED", errText(err, 120));
+        }
+        if (!row.liquidatable) refuseLiq("OBLIGATION_HEALTHY_AT_BUILD", row.reason);
+        const k = row.kaminoLiquidation;
+        if (k.repayReserve !== klendLiq.repayReserve || k.withdrawReserve !== klendLiq.withdrawReserve) refuseLiq("LIQ_RESERVES_CHANGED");
+        const coll = st.reserves.get(k.withdrawReserve);
+        if (st.reserves.get(k.repayReserve).mint !== WSOL_MINT) refuseLiq("LIQ_DEBT_NOT_WSOL");
+        if (coll.mint === WSOL_MINT) refuseLiq("LIQ_COLLATERAL_IS_WSOL", "no swap leg to floor");
+        const borrowLamports = k.liquidityAmount;
+        // #845 round 2: the flash fee the floor charges is the WSOL reserve's own, read at the plan slot; a fee snapshot from
+        // another slot that disagrees refuses (never a floor computed from one slot and repaid at another).
+        const snapFee = await resolveFeeOverrides(klendWsol.accounts.reserve);
+        const planFeeSf = st.reserves.get(k.repayReserve).flashLoanFeeSf;
+        if (snapFee.onchainFlashLoanFeeSf !== null && snapFee.onchainFlashLoanFeeSf !== undefined && String(snapFee.onchainFlashLoanFeeSf) !== String(planFeeSf)) {
+          refuseLiq("KLEND_FLASH_FEE_MISMATCH", `snapshot ${snapFee.onchainFlashLoanFeeSf} vs plan-slot reserve ${planFeeSf}`);
+        }
+        const feeOverrides = { ...snapFee, onchainFlashLoanFeeSf: planFeeSf };
+        assertBorrowCeiling(borrowLamports, feeOverrides);
+        const minReceived = (k.expectedWithdrawLiquidity * (10_000n - haircutBps)) / 10_000n;
+        if (minReceived < 1n) refuseLiq("LIQUIDATION_TOO_SMALL", "min_received rounds to 0");
+        const quote = await jupiter.quote({ inputMint: coll.mint, outputMint: WSOL_MINT, amount: minReceived, slippageBps, maxAccounts: 20 });
+        // Payer WSOL / cToken / collateral ATAs: created idempotently, their rent counted as a cost (conservative when they exist).
+        const rentLamports = 3n * TOKEN_ACCOUNT_RENT_EXEMPT_LAMPORTS;
+        const econ = economicsAt(borrowLamports, { leg2: { ...quote, outAmount: typeof quote?.outAmount === "bigint" ? quote.outAmount - rentLamports : quote?.outAmount } }, feeOverrides, maxShareBps);
+        if (!econ.ok) refuseLiq(econ.code, econ.detail);
+        const required = econ.required + rentLamports;
+        const swap = await jupiter.swapInstructions({ quote: flooredQuote(quote, required), userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false });
+        let liq;
+        try {
+          liq = codec.encode({ market: st.market, liquidator: payer, obligationAddress: klendLiq.obligation, obligation: st.obligation, reserves: st.reserves,
+            repayReserve: k.repayReserve, withdrawReserve: k.withdrawReserve, liquidityAmount: borrowLamports, minReceivedLiquidityAmount: minReceived });
+        } catch (err) {
+          refuseLiq(err?.code ?? "KLEND_ENCODER_REFUSED", errText(err, 120));
+        }
+        const setup = dedupeInstructions([
+          createAtaIdempotentIx({ payer, mint: WSOL_MINT }),
+          createAtaIdempotentIx({ payer, mint: coll.collateralMint }),
+          createAtaIdempotentIx({ payer, mint: coll.mint, tokenProgram: coll.tokenProgram }),
+          ...swap.setupInstructions,
+        ]);
+        const instructions = composeFlashArbInstructions({
+          payer,
+          computeUnitLimit: cuLimit,
+          computeUnitPriceMicroLamports: cuPrice,
+          flashProvider: "klend",
+          borrowLamports,
+          klend: { ...klendWsol.accounts, userLiquidity: getAssociatedTokenAddress({ owner: payer, mint: WSOL_MINT }) },
+          setupInstructions: setup,
+          middleInstructions: [...liq.instructions, swap.swapInstruction, ...swap.cleanupInstructions],
+          tip: { account: tipAccount, lamports: tipLamports },
+        });
+        assertFlashArbProfitFloor(instructions, {
+          payer,
+          requiredOutLamports: required,
+          flashFeeBps: cfg.flashFeeBps,
+          expectedFlashFeeBps: feeOverrides.expectedFlashFeeBps ?? baseExpectedFlashFeeBps,
+          onchainFlashLoanFeeSf: feeOverrides.onchainFlashLoanFeeSf ?? baseOnchainFlashLoanFeeSf,
+        });
+        return {
+          instructions,
+          // Jupiter's tables plus optional injected KLend tables (code / deps only; no env): without one, a plan whose packed size
+          // exceeds 1,232 bytes is refused TX_TOO_LARGE by the signer before anything is sent.
+          addressLookupTables: await fetchLookupTables(rpc, [...swap.addressLookupTableAddresses, ...(Array.isArray(cfg.klendLiquidationLookupTables) ? cfg.klendLiquidationLookupTables : [])]),
+          expectedTip: { account: tipAccount, lamports: tipLamports },
+          labels: ["klend", candidate.swapVenue].filter(Boolean),
+          minContextSlot: st.slot,
+          liquidation: { obligationSlot: st.obligationSlot, reserveSlot: st.slot, liquidityAmount: borrowLamports, minReceivedLiquidityAmount: minReceived, quotedOutLamports: quote.outAmount, requiredOutLamports: required },
         };
       },
     };
@@ -3468,6 +3604,8 @@ export async function createSolLiveRuntime({
   requireContextSlot = true,
   settlementReader = null,
   klendFlashFeeReader = null,
+  klendLiquidationReader = null,
+  klendLiquidationCodec = null,
   triangularLegBuilders = null,
   fsImpl = fs,
 } = {}) {
@@ -3703,6 +3841,12 @@ export async function createSolLiveRuntime({
     return {
       schema: SOL_LIVE_SCHEMA,
       liveTriangularEnabled,
+      // W69: the KLend WSOL flash reserve when the verified liquidation slice can run (reader + Jupiter + reserve), else null;
+      // the runner promotes only Kamino rows whose debt reserve is this one (others never take a live top-K slot).
+      klendLiquidationReserve:
+        typeof klendLiquidationReader === "function" && typeof klendLiquidationCodec?.evaluate === "function" && typeof klendLiquidationCodec?.encode === "function" && jupiter && klendWsol?.ok
+          ? klendWsol.accounts.reserve
+          : null,
       signer,
       lock,
       rpc,
@@ -3768,6 +3912,8 @@ export async function createSolLiveRuntime({
               maxTipShareBps: jitoConfig.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS,
               recalibrateTip: jitoConfig.recalibrateTip === true,
               klendFlashFeeReader,
+              klendLiquidationReader,
+              klendLiquidationCodec,
               liveTriangularEnabled,
               currentSlot: jitoConfig.currentSlot ?? cand?.currentSlot ?? null,
               maxSlotLag: jitoConfig.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,
