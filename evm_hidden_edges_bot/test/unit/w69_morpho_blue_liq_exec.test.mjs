@@ -241,4 +241,54 @@ describe("W69 Morpho Blue exec in the runner: flags at 0 => no sends; armed forw
     assert.ok(blueCalls[0].blueLiq.candidates.length > 0);
     assert.ok(third.scanners.morpho_blue_liq.candidates.length > 0);
   });
+  // #834 r5 restacked: the Blue FIFO is acked only after keeper_status.json is on disk, so a failed status write
+  // re-reports a result next cycle. Reporting is retried; execution never is: its plans reach the signer exactly once.
+  it("r5: cycle 2 executes its own plans, then its status rename fails (EBUSY); cycle 3 re-reports scan 2 (late) on disk but makes no second Blue call", async () => {
+    const stateDir = tmpDir();
+    const cfg = R.buildConfig(envFor(stateDir), { stateDir });
+    const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
+    const rpc = rpcOver([node(), node()]);
+    let release;
+    let hold = false;
+    const held = new Promise((r) => { release = r; });
+    const blue = { ...rpc, providers: rpc.providers.map((p) => ({ ...p, async call(method, params) {
+      if (hold && method === "eth_getBlockByNumber") await held;
+      return p.call(method, params);
+    } })) };
+    const seen = [];
+    const live = { chains: [], execute: async (x) => (seen.push(x), { planned: 0, broadcast: 0, results: [] }), statusFields: () => ({}) };
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, rpcFor: (name) => (name === "morpho_blue_liq" ? blue : rpc), lastAlerts: new Map(), say: () => {}, morphoState: {}, live };
+    await R.runCycle({ ...ctx, cycle: 1, blueLiqWaitMs: 5000 }); // market found; its borrowers are indexed next cycle
+    const real = fs.renameSync;
+    let failNext = true;
+    fs.renameSync = function renameSync(from, to) {
+      if (failNext && String(to).endsWith("keeper_status.json")) {
+        failNext = false;
+        throw Object.assign(new Error("EBUSY: resource busy or locked, rename (injected)"), { code: "EBUSY" });
+      }
+      return real.call(fs, from, to);
+    };
+    let third;
+    const safety = setTimeout(() => release(), 3000);
+    try {
+      await assert.rejects(R.runCycle({ ...ctx, cycle: 2, blueLiqWaitMs: 5000 }), /EBUSY/);
+      const afterTwo = seen.filter((x) => x.blueLiqOnly);
+      assert.equal(afterTwo.length, 1, "cycle 2's own plans went to the signer before its status write failed");
+      assert.ok(afterTwo[0].blueLiq.candidates.some((c) => c?.execution?.livePlan));
+      hold = true; // cycle 3's own scan stays in flight: the only settled result is scan 2's
+      third = await R.runCycle({ ...ctx, cycle: 3 });
+    } finally {
+      fs.renameSync = real;
+      release();
+      clearTimeout(safety);
+    }
+    assert.equal(seen.filter((x) => x.blueLiqOnly).length, 1, "scan 2's plans are not executed a second time");
+    const onDisk = JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8"));
+    assert.equal(onDisk.cycle, 3);
+    const b = onDisk.scanners.morpho_blue_liq;
+    assert.equal(b.late, true, "scan 2 still reaches disk, late");
+    assert.equal(b.scanCycle, 2);
+    assert.ok(b.candidates.length > 0);
+    assert.equal(third.scanners.morpho_blue_liq.scanCycle, 2);
+  });
 });

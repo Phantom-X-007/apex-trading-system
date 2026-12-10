@@ -804,10 +804,18 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
     }
     return true;
   };
+  // #842 r5: reporting (on disk) and execution are separate. A result re-reported after a failed status write must never
+  // reach the signer twice: the primary result's run is claimed for execution once, whether or not its document landed.
+  const claimExecution = (r) => {
+    const run = (r && typeof r === "object" ? pending.get(r) : undefined)?.items.at(-1)?.run;
+    if (!run || run.executionClaimed) return false;
+    run.executionClaimed = true;
+    return true;
+  };
   if (slot.inflight) {
     const ageMs = Math.max(0, nowMs - slot.inflight.startedMs);
     const busy = () => report(null, () => blueLiqStub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT", { startedCycle: slot.inflight?.cycle ?? null, ageMs, overdue: ageMs >= overdueMs, lastCompleted: lastCompleted() }));
-    return { started: false, snapshot: busy, wait: async () => busy(), ack };
+    return { started: false, snapshot: busy, wait: async () => busy(), ack, claimExecution };
   }
   const run = { cycle, startedMs: nowMs, settled: false, result: null, reported: false };
   slot.inflight = run;
@@ -843,7 +851,7 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
     await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
     return snapshot(() => blueLiqStub("TIMEOUT", "SCAN_TIMEOUT", { detail: `no result within ${timeoutMs} ms; still running`, startedCycle: cycle }));
   };
-  return { started: true, snapshot, wait, promise, ack: ackRun };
+  return { started: true, snapshot, wait, promise, ack: ackRun, claimExecution };
 }
 
 /** r2: one cycle's live outcome from the main call and the Blue-liq-only call (null when either is absent). */
@@ -970,7 +978,7 @@ export async function runCycle(ctx) {
   }
   // the continuous loop never waits here (blueLiqWaitMs 0); only --once waits, bounded (TIMEOUT: no plan)
   const blueLiq = !blueLiqRun ? null : blueLiqWaitMs > 0 ? await blueLiqRun.wait(blueLiqWaitMs) : blueLiqRun.snapshot();
-  if (live && (blueLiq?.candidates ?? []).some((c) => c?.execution?.livePlan)) {
+  if (live && (blueLiq?.candidates ?? []).some((c) => c?.execution?.livePlan) && blueLiqRun.claimExecution(blueLiq)) {
     let blueExec;
     try {
       blueExec = await live.execute({ morpho: null, euler: null, blueLiq, nowMs, blueLiqOnly: true });
