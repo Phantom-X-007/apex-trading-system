@@ -22,12 +22,20 @@
  *            INDEX_ERROR)
  *   PIN      openScanQuorum: every provider's head in ONE parallel round; < 2 fresh answers, a stale or future head, a
  *            hash disagreement or a stale pin -> that code, no candidates (fail closed for the whole chain)
- *   CURSOR   (r2, the Aave scan's check per Comet) the agreed pin must contain every Comet's durable index cursor: a pin
- *            below one -> INDEX_AHEAD_OF_HEAD; a cursor block whose hash (known once that Comet's index run ended at its
- *            own pin) differs at the pin, or on both scan providers' canonical chain when the pin is past it (one
- *            eth_getBlockByNumber per provider per distinct cursor, in the same round as the health batch) ->
- *            REORG_BELOW_CURSOR. Either: no candidates on the chain, and the index run starts at once, which rewinds
- *            each Comet through the reorg lookback (rewindBelowCursor) and re-reads; candidates return once it lands
+ *   CURSOR   (r2, r3: the Aave scan's checks (#830 r3), over every Comet) each Comet's index file stores, in the same
+ *            atomic save as its cursor, its anchor: the agreed pin { block, hash } its committed range was confirmed on.
+ *            Checked in order over all Comets, each -> no candidates on the chain and a reconciling index run at once:
+ *              pin below a cursor                                       -> INDEX_AHEAD_OF_HEAD
+ *              a file says `reconciling` (reorg evidence persisted)     -> RECONCILING_INDEX
+ *              a cursor with no anchor (unknown ancestry, pre-r3 file)  -> CURSOR_UNANCHORED
+ *              pin at an anchor's height with another hash, or below an anchor, or past it while the scan providers
+ *              name another hash for the anchor block (one eth_getBlockByNumber per provider per distinct anchor, in
+ *              the same round as the health batch)                       -> REORG_BELOW_CURSOR
+ *            A reconciling run (indexer `reconcile`) first saves `reconciling: true` into each indexed Comet's file,
+ *            then re-reads its reorg window (rewinding through the lookback when the pin is below the cursor); only a
+ *            chunk agreed by >= 2 providers confirming the pin's hash clears it, in the save that moves cursor and
+ *            anchor. A failed, short or interrupted re-read (DISCOVERY_BEHIND, RANGE_LIMIT_AT_FLOOR, a crash, a
+ *            restart) leaves it set: candidates return only after an agreed re-read past the fork point
  *   HEALTH   ONE pinned callMany: per Comet baseToken() (must equal the verified one, else COMET_WIRING_CHANGED for that
  *            Comet), baseTokenPriceFeed(), numAssets() and getAssetInfo(0..23) (MAX_ASSETS_FOR_ASSET_LIST, CWEAL:109; i >= numAssets reverts
  *            BadAsset, AssetList.sol:175); per borrower isLiquidatable (CWEAL:418) + borrowBalanceOf. Any row that
@@ -44,8 +52,8 @@
  * Memory (r2): every RPC reply is stream-read under COMPOUND_V3_MAX_RPC_RESPONSE_BYTES (the Aave scan's capped client,
  * aaveV3Rpc); a larger Withdraw / Supply / AbsorbDebt log reply is refused (RPC_RESPONSE_TOO_LARGE) and its range halved
  * down to the indexer's floor (RANGE_LIMIT_AT_FLOOR, cursor unchanged), so transient memory is bounded by the cap x
- * in-flight replies, never by the reply size. After a restart a cursor hash is unknown until that Comet's first index
- * run lands (the number check still applies).
+ * in-flight replies, never by the reply size. Restart (r3): every anchor and reconciling flag is on disk, so a fresh
+ * process applies the same refusals before its first index run lands; nothing reorg-related lives only in memory.
  */
 import path from "node:path";
 
@@ -293,39 +301,44 @@ export function compoundV3DiscoveryConfig(env = {}, { stateDir, rpcFactory = com
  * for one chain's trouble (that chain reports its code and no candidates); chains run in parallel.
  */
 export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now() } = {}) {
-  // cursors (r2): Comet -> { block, hash } of its index cursor when its last index run ended exactly at its own pin
-  const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null, cursors: new Map() }]));
-  const kickIndex = (c, q, nowMs, now = false) => {
+  // r3 (#830 r3's fix, per Comet): no reorg state in memory (each Comet's anchor and reconciling flag live in its index
+  // file); `reconcileNext` only queues a reconciling run for evidence seen while another run was in flight
+  const st = new Map(cfg.chains.map((c) => [c.chainId, { running: null, lastStartMs: null, last: null, reconcileNext: null }]));
+  const kickIndex = (c, q, nowMs, now = false, reconcile = false) => {
     const s = st.get(c.chainId);
-    if (s.running || (!now && s.lastStartMs !== null && nowMs - s.lastStartMs < cfg.indexEveryMs)) return;
+    if (s.running) {
+      if (reconcile) s.reconcileNext = { q, nowMs };
+      return;
+    }
+    if (!now && s.lastStartMs !== null && nowMs - s.lastStartMs < cfg.indexEveryMs) return;
     s.lastStartMs = nowMs;
-    const pin = { block: q.head.number, hash: q.head.hash };
     s.running = (async () => {
       const last = {};
       for (const mk of c.markets) { // one Comet after another: a chain's index never holds more than one log range in flight
         try {
+          // reorg evidence is about the chain, not one Comet: a reconciling run flags (and re-reads) every indexed Comet
           const r = await runBorrowerIndexer({
             rpc: c.rpc, file: mk.file, chainId: c.chainId, morpho: mk.comet, event: COMET_EVENT,
             markets: [{ marketId: ALL_ACCOUNTS_MARKET, startBlock: mk.startBlock }],
-            quorum: { providers: q.scanProviders, callMany: q.callMany, confirmPin: q.confirmPin, head: q.head.number },
+            quorum: { providers: q.scanProviders, callMany: q.callMany, confirmPin: q.confirmPin, head: q.head.number, headHash: q.head.hash },
             reorgLookbackBlocks: reorgLookbackBlocksFor(c.blockTimeMs), maxChunksPerMarket: cfg.chunksPerRun,
-            maxBorrowersPerMarket: MAX_BORROWERS_PER_COMET, pruneZeroBorrowShares: true, rewindBelowCursor: true,
+            maxBorrowersPerMarket: MAX_BORROWERS_PER_COMET, pruneZeroBorrowShares: true, rewindBelowCursor: true, reconcile,
           });
           const x = r.markets[ALL_ACCOUNTS_MARKET];
-          if (x.lastIndexedBlock === pin.block) s.cursors.set(mk.comet, pin);
-          else s.cursors.delete(mk.comet);
           last[mk.name] = {
             status: x.status, error: x.error, lastIndexedBlock: x.lastIndexedBlock, complete: x.complete, borrowers: x.borrowers, newBorrowers: x.newBorrowers, pruned: x.pruned,
-            ...(x.rewoundFrom !== undefined ? { rewoundFrom: x.rewoundFrom } : {}),
+            reconciling: x.reconciling === true, ...(x.rewoundFrom !== undefined ? { rewoundFrom: x.rewoundFrom } : {}),
           };
         } catch (e) {
-          s.cursors.delete(mk.comet);
           last[mk.name] = { status: e?.code ?? "INDEX_ERROR", error: errText(e, 160) };
         }
       }
       s.last = last;
     })().finally(() => {
       s.running = null;
+      const next = s.reconcileNext;
+      s.reconcileNext = null;
+      if (next) kickIndex(c, next.q, next.nowMs, true, true); // persist the evidence now, not on the next cycle
     });
   };
   const scanChain = async (c, nowMs) => {
@@ -333,12 +346,13 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
     const out = { chainId: c.chainId, status: "OK", error: null, candidates: [], index: s?.last ?? null, indexRunning: s ? s.running !== null : false };
     if (c.refused) return { ...out, ...c.refused }; // r2: this chain alone, no I/O
     const borrowers = new Map();
-    const cursorOf = new Map(); // Comet -> its durable index cursor (null before its first range)
+    const stored = []; // [{ mk, cursor, anchor, reconciling }]: each Comet's durable cursor and r3 anchor / flag
     try {
       for (const mk of c.markets) {
         const index = loadBorrowerIndex(mk.file, { chainId: c.chainId, morpho: mk.comet });
         borrowers.set(mk.comet, borrowersForMarket(index, ALL_ACCOUNTS_MARKET));
-        cursorOf.set(mk.comet, index.markets.get(ALL_ACCOUNTS_MARKET)?.lastIndexedBlock ?? null);
+        const m = index.markets.get(ALL_ACCOUNTS_MARKET) ?? null;
+        stored.push({ mk, cursor: m?.lastIndexedBlock ?? null, anchor: m?.anchor ?? null, reconciling: m?.reconciling === true });
       }
     } catch (e) {
       return { ...out, status: "INDEX_ERROR", error: errText(e, 160) };
@@ -348,30 +362,33 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
       const q = await openScanQuorum(c.rpc, { chainId: c.chainId, nowMs, maxHeadLagS: MAX_HEAD_LAG_S, concurrency: MAX_SCAN_CONCURRENCY });
       const t1 = clock();
       const pinned = { block: q.head.number, blockHash: q.head.hash };
-      const ahead = c.markets.find((mk) => cursorOf.get(mk.comet) !== null && q.head.number < cursorOf.get(mk.comet));
-      if (ahead) {
-        kickIndex(c, q, nowMs, true); // rewind now (through the reorg lookback), not on the interval
-        return { ...out, ...pinned, status: "INDEX_AHEAD_OF_HEAD", error: `the agreed pin ${q.head.number} is below the ${ahead.name} Comet's index cursor ${cursorOf.get(ahead.comet)}` };
-      }
-      // a cursor hash counts only while it still describes the stored cursor (same block)
-      const known = c.markets.map((mk) => ({ mk, k: s.cursors.get(mk.comet) ?? null })).filter(({ mk, k }) => k !== null && k.block === cursorOf.get(mk.comet));
-      const changed = known.find(({ k }) => q.head.number === k.block && q.head.hash !== k.hash);
-      if (changed) {
-        kickIndex(c, q, nowMs, true);
-        return { ...out, ...pinned, status: "REORG_BELOW_CURSOR", error: `block ${changed.k.block} changed hash under the ${changed.mk.name} Comet's index cursor` };
-      }
+      // r3: the Aave scan's refusals (#830 r3), in its order, over every Comet of the chain. Each is reorg evidence (or
+      // unknown ancestry): no candidates on the chain, and a reconciling index run starts at once (not on the interval),
+      // which first persists `reconciling` into each indexed Comet's file
+      const refuse = (status, error) => {
+        kickIndex(c, q, nowMs, true, true);
+        return { ...out, ...pinned, status, error };
+      };
+      const head = q.head.number;
+      const ahead = stored.find((x) => x.cursor !== null && head < x.cursor);
+      if (ahead) return refuse("INDEX_AHEAD_OF_HEAD", `the agreed pin ${head} is below the ${ahead.mk.name} Comet's index cursor ${ahead.cursor}`);
+      const pending = stored.find((x) => x.reconciling);
+      if (pending) return refuse("RECONCILING_INDEX", `reorg evidence at the ${pending.mk.name} Comet's index cursor ${pending.cursor}: no candidates until an agreed re-read lands`);
+      const loose = stored.find((x) => x.cursor !== null && x.anchor === null);
+      if (loose) return refuse("CURSOR_UNANCHORED", `the ${loose.mk.name} Comet's index cursor ${loose.cursor} has no anchor hash: its ancestry is unproven`);
+      const forked = stored.find((x) => x.anchor && head === x.anchor.block && q.head.hash !== x.anchor.hash);
+      if (forked) return refuse("REORG_BELOW_CURSOR", `block ${forked.anchor.block} changed hash under the ${forked.mk.name} Comet's index anchor`);
+      const behind = stored.find((x) => x.anchor && head < x.anchor.block);
+      if (behind) return refuse("REORG_BELOW_CURSOR", `the agreed pin ${head} is below the ${behind.mk.name} Comet's index anchor ${behind.anchor.block}`);
       kickIndex(c, q, nowMs);
-      // the cursors behind the pin, one ancestry read per distinct { block, hash } (Comets indexed together share one)
-      const past = [...new Map(known.filter(({ k }) => q.head.number > k.block).map(({ k }) => [`${k.block}:${k.hash}`, k])).values()];
+      // the anchors behind the pin, one ancestry read per distinct { block, hash } (Comets indexed together share one)
+      const past = [...new Map(stored.filter((x) => x.anchor && head > x.anchor.block).map(({ anchor: k }) => [`${k.block}:${k.hash}`, k])).values()];
       const [h, onChain] = await Promise.all([
         scanCompoundV3Health({ quorum: q, markets: c.markets, borrowers }),
         Promise.all(past.map(async (k) => ((await cursorOnChain(q.scanProviders, k)) ? null : k))),
       ]);
       const gone = onChain.find((k) => k !== null);
-      if (gone) {
-        kickIndex(c, q, nowMs, true);
-        return { ...out, ...pinned, status: "REORG_BELOW_CURSOR", error: `block ${gone.block} is not an index cursor's block on the scan providers' chain` };
-      }
+      if (gone) return refuse("REORG_BELOW_CURSOR", `block ${gone.block} is not an index anchor's block on the scan providers' chain`);
       return { ...out, ...h, providers: q.providers, timing: { headMs: t1 - t0, healthMs: clock() - t1, healthRounds: 1 + h.collateralRounds } };
     } catch (e) {
       return { ...out, status: e?.code ?? "SCAN_ERROR", error: errText(e, 160) };
@@ -381,6 +398,8 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
     schema: COMPOUND_V3_SCAN_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE,
     chains: await Promise.all(cfg.chains.map((c) => scanChain(c, nowMs))),
   });
-  source.indexing = () => Promise.all([...st.values()].map((s) => s.running)); // tests / shutdown: wait for the index
+  source.indexing = async () => { // tests / shutdown: wait for the index (and any reconciling run queued behind it)
+    while ([...st.values()].some((s) => s.running)) await Promise.all([...st.values()].map((s) => s.running));
+  };
   return source;
 }
