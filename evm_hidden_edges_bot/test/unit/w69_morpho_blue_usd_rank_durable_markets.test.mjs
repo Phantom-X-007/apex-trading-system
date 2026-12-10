@@ -163,9 +163,10 @@ describe("W69 Morpho Blue round 2 (Codex REQUEST_CHANGES at f38ba4ea)", () => {
   });
 });
 
-describe("W69 Morpho Blue round 3 (Codex REQUEST_CHANGES at 306fdf88): the writer's check is the loader", () => {
+describe("W69 Morpho Blue rounds 3-4 (Codex at 306fdf88, f86fc61d): the writer's check is the loader; over the limit nothing is written or dropped", () => {
   const OPTS = { chainId: CID, morpho: MORPHO, deployBlock: S.MORPHO_BLUE_LIQ_CHAINS[CID].deployBlock };
   const D = OPTS.deployBlock;
+  const LOOKBACK = 72n; // reorgLookbackBlocksFor(2000n), the fixture's block time
   const rng = (seed) => () => { // mulberry32: reproducible random market sets
     seed = (seed + 0x6d2b79f5) | 0;
     let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
@@ -182,41 +183,43 @@ describe("W69 Morpho Blue round 3 (Codex REQUEST_CHANGES at 306fdf88): the write
     S.persistMarketList(file, st, OPTS);
     return fs.readFileSync(file);
   };
-  /** The property: whatever persist does, the file on disk loads; a refusal leaves the old bytes; a write holds the list. */
-  const check = (file, st, before, label) => {
+  /**
+   * The property: whatever persist does, the file on disk loads; the in-memory list never changes (no market is ever
+   * dropped from memory); a refusal leaves the old bytes; a written file holds every in-memory market as discovered.
+   */
+  const check = (file, st, before, label, maxBytes = S.MARKETS_FILE_MAX_BYTES) => {
     const want = new Map(st.markets);
-    let w = null;
+    const cursor = st.cursor;
     let code = null;
     try {
-      w = S.persistMarketList(file, st, OPTS);
+      S.persistMarketList(file, st, { ...OPTS, maxBytes });
     } catch (e) {
       code = e.code;
     }
+    assert.deepEqual(st.markets, want, `${label}: no market leaves memory`);
+    assert.equal(st.cursor, cursor, label);
     const bytes = fs.readFileSync(file);
-    assert.ok(bytes.length <= S.MARKETS_FILE_MAX_BYTES, `${label}: ${bytes.length} bytes`);
-    const back = S.loadMarketList(file, OPTS); // throws MARKETS_CORRUPT if the writer produced something unloadable
+    assert.ok(bytes.length <= maxBytes, `${label}: ${bytes.length} bytes`);
+    const back = S.loadMarketList(file, { ...OPTS, maxBytes }); // throws MARKETS_CORRUPT if the writer produced something unloadable
     if (code !== null) {
-      assert.equal(code, "MARKETS_SELF_CHECK_FAILED", label);
+      assert.ok(code === "MARKETS_SELF_CHECK_FAILED" || code === "MARKETS_FILE_TOO_LARGE", `${label}: ${code}`);
       assert.deepEqual(bytes, before, `${label}: refused, old bytes kept`);
-      return { refused: true, back };
+      return code;
     }
     assert.equal(back.cursor, st.cursor, label);
-    assert.equal(st.markets.size, back.markets.size, `${label}: the in-memory list matches the file`);
+    assert.equal(back.markets.size, want.size, `${label}: every market is written`);
     for (const [id, m] of back.markets) assert.deepEqual(m, want.get(id), `${label}: ${id} written as discovered`);
-    assert.equal(back.markets.size + (w?.dropped ?? 0), want.size, label);
-    return { refused: false, back, w };
+    return "WRITTEN";
   };
 
-  it("property, small random sets (valid and invalid): every file written loads, a refused one keeps the old bytes", () => {
+  it("property, small random sets (valid, invalid, over a random limit): every file loads, nothing is dropped, a refusal keeps the old bytes", () => {
     const r = rng(8413);
-    let refused = 0;
-    let written = 0;
-    for (let trial = 0; trial < 150; trial++) {
+    const seen = { WRITTEN: 0, MARKETS_SELF_CHECK_FAILED: 0, MARKETS_FILE_TOO_LARGE: 0 };
+    for (let trial = 0; trial < 200; trial++) {
       const file = S.marketsFileFor(cfgFor());
       const before = validFile(file);
       const st = S.createMorphoBlueLiqState();
       st.cursor = r() < 0.1 ? null : D + BigInt(Math.floor(r() * 50)) - (r() < 0.1 ? 1n : 0n);
-      st.droppedMarkets = BigInt(Math.floor(r() * 3));
       const n = Math.floor(r() * 25);
       for (let i = 0; i < n; i++) {
         const p = params(r, trial * 100 + i);
@@ -225,79 +228,83 @@ describe("W69 Morpho Blue round 3 (Codex REQUEST_CHANGES at 306fdf88): the write
         const [id, m] = entry(p, D + BigInt(Math.floor(r() * 55)) - (r() < 0.05 ? 1n : 0n));
         st.markets.set(r() < 0.03 ? `0x${"ab".repeat(32)}` : id, m); // an id that does not hash its params
       }
-      check(file, st, before, `trial ${trial}`).refused ? refused++ : written++;
+      // a random limit around the list's own size (never below the old file, which must stay loadable)
+      const size = Buffer.byteLength(S.serializeMarketList(st, OPTS));
+      const maxBytes = r() < 0.3 ? Math.max(before.length, Math.floor(size * (0.5 + r()))) : S.MARKETS_FILE_MAX_BYTES;
+      seen[check(file, st, before, `trial ${trial}`, maxBytes)]++;
     }
-    assert.ok(refused > 10 && written > 10, `both outcomes exercised: ${refused} refused, ${written} written`);
+    for (const [k, v] of Object.entries(seen)) assert.ok(v > 5, `${k} exercised: ${JSON.stringify(seen)}`);
   });
 
-  it("property, sets up to and past the 16 MiB cap (Codex's 47,935 among them): bounded by marketKeepOrder, every file loads", { timeout: 600_000 }, () => {
-    const r = rng(0x306fdf88);
-    const base = [];
-    // Codex's entry shape (an 18-digit lltv, ~350 bytes): 47,935 of them serialize past the cap
-    for (let i = 0; i < 48_100; i++) base.push(entry({ ...params(r, i), lltv: 860_000_000_000_000_000n - BigInt(i) }, D + BigInt(i)));
-    // the three oldest markets borrow (priced, ranked by USD): they are kept even though they are the oldest
-    const borrowing = base.slice(0, 3).map(([id]) => id);
-    const byId = new Map(base);
-    const seen = { under: 0, over: 0 };
-    for (const count of [47_000, 47_935, 48_100]) {
-      const file = S.marketsFileFor(cfgFor());
-      const before = validFile(file);
-      const st = S.createMorphoBlueLiqState();
-      st.cursor = D + 60_000n;
-      for (const [id, m] of base.slice(0, count)) st.markets.set(id, m);
-      for (const [i, id] of borrowing.entries()) {
-        const tok = st.markets.get(id).params.loanToken;
-        st.decimals.set(tok, 6);
-        st.usdPx.set(tok, SCALE);
-        st.totals.set(id, BigInt(1_000 + i));
-      }
-      const orig = { ...st, markets: new Map(st.markets) };
-      const fullBytes = Buffer.byteLength(S.serializeMarketList(st, OPTS));
-      // first: the write itself (on 306fdf88 the 47,935 set wrote 16,777,392 bytes and the reload was MARKETS_CORRUPT)
-      const { refused, back, w } = check(file, st, before, `count ${count}`);
-      assert.equal(refused, false, `count ${count} is written (bounded if needed), never refused`);
-      seen[fullBytes <= S.MARKETS_FILE_MAX_BYTES ? "under" : "over"]++;
-      if (fullBytes <= S.MARKETS_FILE_MAX_BYTES) {
-        assert.equal(back.markets.size, count, "under the cap nothing is dropped");
-        continue;
-      }
-      assert.ok(w.dropped > 0, `count ${count}: ${fullBytes} bytes, over the cap`);
-      const order = S.marketKeepOrder(orig);
-      assert.deepEqual(order.slice(0, 3), [...borrowing].reverse(), "borrowing markets first, largest USD first");
-      assert.equal(back.droppedMarkets, BigInt(w.dropped));
-      assert.equal(st.droppedMarkets, BigInt(w.dropped), "in-memory state matches the file");
-      assert.equal(st.markets.size, back.markets.size);
-      assert.deepEqual([...back.markets.keys()].sort(), order.slice(0, back.markets.size).sort(), "the kept set is a marketKeepOrder prefix");
-      for (const id of borrowing) assert.ok(back.markets.has(id), "a borrowing market is never dropped before a non-borrowing one");
-      // the bound is tight: one more market would not have fit
-      const plusOne = S.serializeMarketList({ ...back, markets: new Map(order.slice(0, back.markets.size + 1).map((id) => [id, byId.get(id)])) }, OPTS);
-      assert.ok(Buffer.byteLength(plusOne) > S.MARKETS_FILE_MAX_BYTES, "the longest prefix that fits");
-    }
-    assert.deepEqual(seen, { under: 1, over: 2 }, "one set under the cap, two over it");
+  it("exactly at the limit the list is written and reloads byte for byte; one market more keeps the old file and every market in memory", () => {
+    const r = rng(0xf86fc61d);
+    const file = S.marketsFileFor(cfgFor());
+    const st = S.createMorphoBlueLiqState();
+    st.cursor = D + 1_000n;
+    for (let i = 0; i < 500; i++) st.markets.set(...entry(params(r, i), D + BigInt(i)));
+    const text = S.serializeMarketList(st, OPTS);
+    const limit = Buffer.byteLength(text);
+    assert.equal(check(file, st, null, "at the limit", limit), "WRITTEN");
+    assert.equal(fs.readFileSync(file, "utf8"), text);
+    assert.equal(S.serializeMarketList(S.loadMarketList(file, { ...OPTS, maxBytes: limit }), OPTS), text, "reloads to the same bytes");
+    assert.throws(() => S.loadMarketList(file, { ...OPTS, maxBytes: limit - 1 }), (e) => e.code === "MARKETS_CORRUPT", "the loader applies the same limit");
+    const before = fs.readFileSync(file);
+    st.markets.set(...entry(params(r, 500), D + 500n));
+    st.cursor = D + 1_001n;
+    assert.equal(check(file, st, before, "one market over", limit), "MARKETS_FILE_TOO_LARGE");
+    assert.equal(st.markets.size, 501);
+    assert.throws(() => S.persistMarketList(file, st, { ...OPTS, maxBytes: limit }), (e) => e.code === "MARKETS_FILE_TOO_LARGE" && e.maxBytes === limit && e.bytes > limit);
+    assert.equal(check(file, st, before, "limit raised", limit * 2), "WRITTEN", "written in full once the limit is raised");
+    assert.equal(S.loadMarketList(file, OPTS).markets.size, 501);
   });
 
-  it("a bounded list keeps the chain DEGRADED with MARKETS_FILE_TOO_LARGE, also after a restart", async () => {
+  it("scan over the limit: DEGRADED / MARKETS_FILE_TOO_LARGE every cycle, file kept, candidates still produced; a restart resumes from the old cursor", async () => {
     const cfg = cfgFor();
-    await twoCycles([node(), node()], cfg);
     const file = S.marketsFileFor(cfg);
-    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-    fs.writeFileSync(file, `${JSON.stringify({ ...doc, droppedMarkets: "3" })}\n`);
-    const r = await S.scanMorphoBlueLiq({ cfg, rpc: rpcOver([node(), node()]), nowMs: NOW_MS, cycle: 1, morphoState: {} });
-    assert.equal(r.summary.discovery.status, "MARKETS_FILE_TOO_LARGE");
-    assert.equal(r.summary.discovery.droppedMarkets, 3n);
-    assert.equal(r.summary.coverage.completeThroughPin, false);
-    assert.equal(r.status, "DEGRADED");
-    assert.equal(S.loadMarketList(file, OPTS).droppedMarkets, 3n, "the counter survives the rewrite");
-    // a file without the counter, or with a non-decimal one, is not loadable
-    for (const droppedMarkets of [undefined, 3, "-1"]) {
-      fs.writeFileSync(file, `${JSON.stringify({ ...doc, droppedMarkets })}\n`);
-      assert.throws(() => S.loadMarketList(file, OPTS), (e) => e.code === "MARKETS_CORRUPT");
-    }
+    const old = S.createMorphoBlueLiqState();
+    old.cursor = CREATED - 1n; // the last good file: written before the three markets were created
+    S.persistMarketList(file, old, OPTS);
+    const before = fs.readFileSync(file);
+    const limit = before.length + 10; // the three-market list does not fit
+    const scan = (morphoState, cycle, marketsFileMaxBytes = limit) => S.scanMorphoBlueLiq({ cfg, rpc: rpcOver([node(), node()]), nowMs: NOW_MS, cycle, morphoState, marketsFileMaxBytes });
+    const tooLarge = (r, label) => {
+      assert.equal(r.summary.discovery.status, "MARKETS_FILE_TOO_LARGE", label);
+      assert.equal(r.status, "DEGRADED", label);
+      assert.equal(r.summary.discovery.marketsFileTooLarge.maxBytes, limit, label);
+      assert.ok(r.summary.discovery.marketsFileTooLarge.bytes > limit, label);
+      assert.deepEqual(fs.readFileSync(file), before, `${label}: the last good file is kept byte for byte`);
+    };
+    const morphoState = {};
+    const first = await scan(morphoState, 1);
+    tooLarge(first, "cycle 1");
+    const second = await scan(morphoState, 2);
+    tooLarge(second, "cycle 2");
+    const st = morphoState.blueLiq.get(CID);
+    assert.deepEqual([...st.markets.keys()].sort(), MKTS.map((m) => m.id).sort(), "every discovered market stays in memory");
+    assert.equal(st.cursor, HEAD, "discovery itself is complete through the pin");
+    assert.deepEqual(second.candidates.map((c) => c.borrower), [BW, BU], "candidates are still produced");
+    // restart: the old file loads and discovery resumes from ITS cursor (re-reads, loses nothing)
+    LOGS_FROM.length = 0;
+    const restarted = {};
+    const again = await scan(restarted, 1);
+    assert.equal(LOGS_FROM[0], CREATED - 1n + 1n - LOOKBACK, `resumed from ${LOGS_FROM[0]}`);
+    assert.equal(again.summary.discovery.newMarkets, 3);
+    assert.equal(restarted.blueLiq.get(CID).markets.size, 3);
+    tooLarge(again, "after restart");
+    // the owner raises the limit: the next cycle writes the full list even with no new chunk, and the chain recovers
+    const raised = await scan(restarted, 2, S.MARKETS_FILE_MAX_BYTES);
+    assert.equal(raised.summary.discovery.marketsFileTooLarge, undefined);
+    assert.notEqual(raised.summary.discovery.status, "MARKETS_FILE_TOO_LARGE");
+    assert.notEqual(raised.status, "DEGRADED");
+    const back = S.loadMarketList(file, OPTS);
+    assert.equal(back.cursor, HEAD);
+    assert.equal(back.markets.size, 3);
   });
 
   it("the loader and the writer share one size check: bytes one over the cap are refused by both", () => {
     const over = Buffer.alloc(S.MARKETS_FILE_MAX_BYTES + 1, 0x20);
     assert.throws(() => S.marketListFromBytes(over, OPTS), (e) => e.code === "MARKETS_CORRUPT" && /size cap/.test(e.message));
+    assert.throws(() => S.marketListFromBytes(Buffer.alloc(11, 0x20), { ...OPTS, maxBytes: 10 }), (e) => e.code === "MARKETS_CORRUPT" && /10-byte/.test(e.message));
     assert.throws(() => S.marketListFromBytes("{}", OPTS), (e) => e.code === "MARKETS_CORRUPT", "a string is not bytes");
   });
 });
