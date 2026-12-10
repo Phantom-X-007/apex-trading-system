@@ -21,7 +21,8 @@ export const CENSUS_ANCHORS = Object.freeze([
 ].map(Object.freeze));
 
 export function parseCensusCsv(text) {
-  const [head, ...lines] = String(text).trim().split(/\r?\n/);
+  if (typeof text !== "string") throw new Error("CSV_INVALID: text expected"); // R8: the type first, never String()
+  const [head, ...lines] = text.trim().split(/\r?\n/);
   const cols = head.split(",").map((c) => c.trim().toLowerCase());
   const [iv, ig, ip] = ["venue", "gross_usd", "paid_usd"].map((c) => cols.indexOf(c));
   if (Math.min(iv, ig, ip) < 0) throw new Error("CSV_HEADER: need venue,gross_usd,paid_usd");

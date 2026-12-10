@@ -13,7 +13,7 @@ import * as R from "../../oev_result_reconciler.mjs";
 import * as C from "../../oev_shade_calibration.mjs";
 import * as O from "../../oev_opportunity_eval.mjs";
 import { keeperCascadeSettings } from "../../keeper_runner.mjs";
-import { D1, E6, E8, EXEC, USDC, WAD, WETH, addr, oevChain, oevNode, quorumOf, trigger } from "./oev_eval_fixture.mjs";
+import { D1, E6, E8, EXEC, USDC, WAD, WETH, addr, forwardOf, oevChain, oevNode, quorumOf, trigger } from "./oev_eval_fixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ETH = WAD;
@@ -21,8 +21,16 @@ const GWEI = 10n ** 9n;
 const H = (n) => `0x${BigInt(n).toString(16).padStart(64, "0")}`;
 const TABLE = Object.freeze([{ upToNetWei: ETH / 10n, bidShareBps: 9_000n }, { upToNetWei: ETH, bidShareBps: 8_000n }, { upToNetWei: 10n * ETH, bidShareBps: 6_000n }, { upToNetWei: null, bidShareBps: 3_000n }].map(Object.freeze));
 const CFG = Object.freeze({ perTxCapWei: 100n * ETH, dailyCapWei: 1_000n * ETH, spentTodayWei: 0n, minNetWei: ETH / 1_000n, shadeTable: TABLE });
-const opt = (net, over = {}) => ({ kind: "SINGLE", borrowers: [addr(0xb1)], expectedNetBeforeBidWei: net, gasUnits: 400_000n, gasCostWei: 400_000n * 7n, calldataHash: H(0xc0de), ...over });
-const plan = (net, cfg = CFG, over = {}) => B.planOevBid({ option: opt(net), evalStatus: "OK", flags: [], ...over }, cfg);
+const opt = (net, over = {}) => ({ kind: "SINGLE", borrowers: [addr(0xb1)], expectedNetBeforeBidWei: net, gasUnits: 400_000n, gasCostWei: 400_000n * 7n, calldataKeccak: H(0xc0de), calldataBytes: 900, ...over });
+const HB = 1_000n; // the caller's head: inside the evaluated window (pin 999, maxBlock 1003)
+/** A P2 evaluation record (oevStatusRecord shape) holding `options`: confirmed report digest + pin, window open. */
+const evalOf = (options, over = {}) => ({ status: "OK", report: { calldataKeccak: H(0x4e9), calldataBytes: 420 }, pin: { number: 999n, hash: H(0x919) }, trigger: { maxBlock: 1_003n }, options, ...over });
+/** planOevBid input for option `o`; over.evalStatus sets the evaluation's status, other keys override the input. */
+const input = (o, over = {}) => {
+  const { evalStatus, ...rest } = over;
+  return { evaluation: evalOf([o], "evalStatus" in over ? { status: evalStatus } : {}), option: o, flags: [], headBlock: HB, ...rest };
+};
+const plan = (net, cfg = CFG, over = {}) => B.planOevBid(input(opt(net), over), cfg);
 let seed = 0x5eed;
 const rnd = (max) => { // deterministic LCG for the property sweeps
   seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
@@ -31,7 +39,7 @@ const rnd = (max) => { // deterministic LCG for the property sweeps
 
 describe("OEV P3 bid optimizer: owner caps bind first, named refusals", () => {
   it("caps default 0: the default config and any zero cap always refuse BID_CAP_ZERO, even for a huge certain net", () => {
-    assert.equal(B.planOevBid({ option: opt(1_000n * ETH), evalStatus: "OK" }).reason, "BID_CAP_ZERO");
+    assert.equal(B.planOevBid(input(opt(1_000n * ETH))).reason, "BID_CAP_ZERO");
     assert.deepEqual([B.DEFAULT_OEV_BID_CONFIG.perTxCapWei, B.DEFAULT_OEV_BID_CONFIG.dailyCapWei], [0n, 0n]);
     for (const cfg of [{ ...CFG, perTxCapWei: 0n }, { ...CFG, dailyCapWei: 0n }, { ...CFG, perTxCapWei: 0n, dailyCapWei: 0n }]) {
       const r = plan(50n * ETH, cfg);
@@ -112,15 +120,48 @@ describe("OEV P3 bid optimizer: owner caps bind first, named refusals", () => {
     assert.equal(plan(ETH, CFG, { evalStatus: undefined }).reason, "NET_UNCERTAIN");
     assert.equal(plan(ETH, CFG, { flags: ["PREFILTER_TRUNCATED"] }).reason, "NET_UNCERTAIN");
     assert.equal(plan(ETH, CFG, { flags: "x" }).reason, "NET_UNCERTAIN");
-    for (const o of [opt(1e18), opt(ETH, { gasUnits: 0n }), opt(ETH, { gasCostWei: -1n }), opt(ETH, { calldataHash: "0x12" }), opt(ETH, { kind: "OTHER" }), null]) {
-      assert.equal(B.planOevBid({ option: o, evalStatus: "OK" }, CFG).reason, "OPTION_INVALID");
+    for (const o of [opt(1e18), opt(ETH, { gasUnits: 0n }), opt(ETH, { gasCostWei: -1n }), opt(ETH, { calldataKeccak: "0x12" }), opt(ETH, { kind: "OTHER" }), opt(ETH, { calldataBytes: 3 }), null]) {
+      assert.equal(B.planOevBid(input(o), CFG).reason, "OPTION_INVALID");
     }
   });
+  it("restack OEV rule: a bid only from a confirmed, current report and one of that evaluation's own options", () => {
+    const o = opt(ETH);
+    // a DEGRADED evaluation (an unreadable borrower) is not a certain net
+    assert.equal(B.planOevBid(input(o, { evalStatus: "DEGRADED" }), CFG).reason, "NET_UNCERTAIN");
+    // no report digest / no pin / pin at or past the window: unconfirmed
+    for (const over of [{ report: null }, { report: { calldataKeccak: "0x12" } }, { pin: { number: 999n } }, { pin: { number: 1_003n, hash: H(0x919) } }, { trigger: {} }]) {
+      assert.equal(B.planOevBid({ ...input(o), evaluation: evalOf([o], over) }, CFG).reason, "REPORT_UNCONFIRMED", Object.keys(over)[0]);
+    }
+    // the caller's head at or past the bundle window, or unknown: stale
+    for (const headBlock of [1_003n, 1_010n, undefined, 1_000]) assert.equal(B.planOevBid(input(o, { headBlock }), CFG).reason, "REPORT_STALE", String(headBlock));
+    // an option not taken from this evaluation (a copy, or another evaluation's) is refused
+    assert.equal(B.planOevBid({ ...input(o), option: { ...o } }, CFG).reason, "OPTION_NOT_IN_EVALUATION");
+    const p = B.planOevBid(input(o), CFG);
+    assert.deepEqual([p.status, p.reportKeccak, p.pinHash, p.pinNumber, p.windowMaxBlock, p.calldataKeccak, p.calldataBytes], ["BID", H(0x4e9), H(0x919), 999n, 1_003n, H(0xc0de), 900]);
+  });
+  it("restack R4 / R8: no free-text field; types before patterns; never throws", () => {
+    // R8: an array / object that String()s into a valid hash is not a hash
+    assert.equal(B.planOevBid(input(opt(ETH, { calldataKeccak: [H(0xc0de)] })), CFG).reason, "OPTION_INVALID");
+    const arrEval = evalOf([], { report: { calldataKeccak: [H(0x4e9)] } });
+    assert.equal(B.planOevBid({ ...input(opt(ETH)), evaluation: arrEval }, CFG).reason, "REPORT_UNCONFIRMED");
+    // R4: a status string or flags from the caller never reach the record
+    for (const r of [B.planOevBid(input(opt(ETH), { evalStatus: "provider said SECRET" }), CFG), B.planOevBid(input(opt(ETH), { flags: ["SECRET-FLAG"] }), CFG)]) {
+      assert.equal(r.reason, "NET_UNCERTAIN");
+      assert.doesNotMatch(JSON.stringify(r, (_k, v) => (typeof v === "bigint" ? `${v}` : v)), /SECRET|detail/);
+      assert.ok(!("detail" in r));
+    }
+    for (const r of [plan(ETH), plan(ETH / 1_000n), plan(ETH, { ...CFG, perTxCapWei: 0n })]) assert.ok(r.status === "BID" || B.OEV_BID_REASONS.has(r.reason));
+    // never throws: hostile getters and garbage
+    const hostile = { get status() { throw new Error("x"); } };
+    assert.equal(B.planOevBid({ ...input(opt(ETH)), evaluation: hostile }, CFG).reason, "OPTIMIZER_ERROR");
+    for (const x of [undefined, null, 5, "x"]) assert.equal(B.planOevBid(x, CFG).status, "NO_BID");
+  });
   it("deterministic, exact BigInt, input untouched; the module is pure (no imports, no I/O, no env)", () => {
-    const input = Object.freeze({ option: Object.freeze(opt(3n * ETH + 7n)), evalStatus: "OK", flags: Object.freeze([]) });
-    const a = B.planOevBid(input, CFG);
-    assert.deepEqual(a, B.planOevBid(input, CFG));
-    assert.deepEqual([a.bidWei, a.expectedNetAfterBidWei, a.calldataHash], [((3n * ETH + 7n) * 6_000n) / 10_000n, 3n * ETH + 7n - ((3n * ETH + 7n) * 6_000n) / 10_000n, H(0xc0de)]);
+    const o = Object.freeze(opt(3n * ETH + 7n));
+    const frozen = Object.freeze({ evaluation: Object.freeze(evalOf(Object.freeze([o]))), option: o, flags: Object.freeze([]), headBlock: HB });
+    const a = B.planOevBid(frozen, CFG);
+    assert.deepEqual(a, B.planOevBid(frozen, CFG));
+    assert.deepEqual([a.bidWei, a.expectedNetAfterBidWei, a.calldataKeccak], [((3n * ETH + 7n) * 6_000n) / 10_000n, 3n * ETH + 7n - ((3n * ETH + 7n) * 6_000n) / 10_000n, H(0xc0de)]);
     const src = fs.readFileSync(path.join(HERE, "../../oev_bid_optimizer.mjs"), "utf8");
     assert.doesNotMatch(src, /^\s*import\s/m);
     assert.doesNotMatch(src, /process\.env|fetch\(|evm_live_signer|sendRaw|eth_send/);
@@ -131,16 +172,20 @@ describe("OEV P3 bid optimizer: owner caps bind first, named refusals", () => {
     st.profit = { [B1]: 300n * E6, [B2]: 250n * E6 };
     const nodes = [oevNode(st), oevNode(st)];
     const ev = O.createOevOpportunityEvaluator({ executors: new Map([[1, EXEC]]), settings: keeperCascadeSettings({}) });
-    const out = await ev({ trigger: trigger(2_850n * E8), quorum: await quorumOf(nodes), deployment: D1, borrowers: [B1, B2] });
+    const trig = trigger(2_850n * E8);
+    const out = await ev({ trigger: trig, forwardData: forwardOf(trig), quorum: await quorumOf(nodes), deployment: D1, borrowers: [B1, B2] });
     assert.equal(out.status, "OK");
     assert.ok(out.options.length >= 2);
     const cfg = { ...CFG, minNetWei: 1n, perTxCapWei: out.options[0].expectedNetBeforeBidWei / 4n };
+    const headBlock = out.pin.number + 1n;
     for (const o of out.options) {
-      const p = B.planOevBid({ option: o, evalStatus: out.status, flags: [] }, cfg);
+      const p = B.planOevBid({ evaluation: out, option: o, flags: [], headBlock }, cfg);
       assert.equal(p.status, "BID");
-      assert.ok(p.bidWei <= cfg.perTxCapWei && p.expectedNetAfterBidWei >= 1n && p.calldataHash === o.calldataHash);
+      assert.ok(p.bidWei <= cfg.perTxCapWei && p.expectedNetAfterBidWei >= 1n && p.calldataKeccak === o.calldataKeccak);
+      assert.deepEqual([p.reportKeccak, p.pinHash], [out.report.calldataKeccak, out.pin.hash], "the bid names the report and the pin it was derived from");
     }
-    assert.equal(B.planOevBid({ option: out.options[0], evalStatus: out.status }).reason, "BID_CAP_ZERO", "default config");
+    assert.equal(B.planOevBid({ evaluation: out, option: out.options[0], headBlock }).reason, "BID_CAP_ZERO", "default config");
+    assert.equal(B.planOevBid({ evaluation: out, option: out.options[0], headBlock: out.trigger.maxBlock }, cfg).reason, "REPORT_STALE", "the bundle window closed");
   });
 });
 
@@ -250,6 +295,36 @@ describe("OEV P3 result reconciler: >= 2 providers, WON / LOST / NOT_LANDED / UN
     const src = fs.readFileSync(path.join(HERE, "../../oev_result_reconciler.mjs"), "utf8");
     assert.doesNotMatch(src, /evm_live_signer|keeper_runner|process\.env|eth_send/);
   });
+  it("restack R8: provider values are type-checked before any pattern (an array that String()s into the pool / a hash is malformed)", async () => {
+    // a log whose address is [pool]: String([pool]) === pool, but it is not an address -> that provider gives no view
+    const arr = chain({ logs: [log(RIVAL, 101, 7, BR2, { address: [D1.pool] })] });
+    const r1 = await recon([arr, arr]);
+    assert.deepEqual([r1.status, r1.reason, r1.providersAnswered], ["UNKNOWN", "RECON_QUORUM_UNMET", 0]);
+    const txArr = chain({ logs: [log([RIVAL], 101, 7, BR2)] });
+    assert.equal((await recon([txArr, txArr])).reason, "RECON_QUORUM_UNMET");
+    const qty = chain({ head: 110, logs: [] }); // eth_blockNumber as a JSON number, not a hex quantity
+    const numHead = { ...node(qty), call: async (m, p) => (m === "eth_blockNumber" ? 110 : node(qty).call(m, p)) };
+    assert.equal((await recon([numHead, numHead])).reason, "RECON_QUORUM_UNMET");
+    // a winner whose `from` is an object, or a block whose miner is not an address: malformed, never String()-ed
+    const badFrom = chain({ logs: [log(RIVAL, 101, 7, BR2)] });
+    badFrom.receipts[RIVAL] = { ...badFrom.receipts[RIVAL], from: { toString: () => addr(0xbad) } };
+    assert.equal((await recon([badFrom, badFrom])).reason, "RECON_QUORUM_UNMET");
+    const badMiner = chain({ logs: [log(RIVAL, 101, 7, BR2)], blocks: { 101: { number: q(101), miner: 5, baseFeePerGas: q(10n * GWEI) } } });
+    assert.equal((await recon([badMiner, badMiner])).reason, "RECON_QUORUM_UNMET");
+  });
+  it("restack R4: the result holds validated hashes / addresses and closed codes only; nothing throws out", async () => {
+    const r = await recon([chain({ logs: [log(RIVAL, 101, 7, BR2)] }), chain({ logs: [log(RIVAL, 101, 7, BR2)] })]);
+    assert.equal(r.status, "LOST");
+    assert.match(r.winner.txHash, /^0x[0-9a-f]{64}$/);
+    assert.match(r.winner.from, /^0x[0-9a-f]{40}$/);
+    // an invalid record never echoes its own (unvalidated) fields
+    const bad = await R.reconcileOevResult({ record: { ...REC, ownTxHash: "provider said SECRET" }, providers: [node(chain()), node(chain())] });
+    assert.deepEqual([bad.status, bad.reason, bad.record], ["UNKNOWN", "RECORD_INVALID", null]);
+    // hostile input resolves to UNKNOWN
+    const hostile = { get record() { throw new Error("x"); } };
+    assert.deepEqual([(await R.reconcileOevResult(hostile)).reason, (await R.reconcileOevResult(null)).reason, (await R.reconcileOevResult({ record: REC, providers: "x" })).reason], ["RECON_ERROR", "RECORD_INVALID", "RECORD_INVALID"]);
+    assert.throws(() => C.parseCensusCsv(["venue,gross_usd,paid_usd"]), /CSV_INVALID/);
+  });
 });
 
 describe("OEV P3 rolling winning-bid table + offline shade proposal (never applied)", () => {
@@ -284,7 +359,7 @@ describe("OEV P3 rolling winning-bid table + offline shade proposal (never appli
     const t = R.updateWinningBidTable(null, { netBeforeBidWei: 2n * ETH, winningBidWei: ETH, won: false }, { shadeTable: svr });
     const fromRows = C.proposeShadeTable({ samples: t.rows.flatMap((r, k) => r.map((x) => ({ bucket: k, shareBps: x.shareBps }))), ethUsd: 3_000 });
     assert.deepEqual(fromRows.map((b) => b.bidShareBps), [0n, 5_000n, 0n, 0n], "2 ETH at $3,000 sits in the $1-15k bucket");
-    const p = B.planOevBid({ option: opt(50n * ETH), evalStatus: "OK" }, { ...CFG, shadeTable: svr });
+    const p = B.planOevBid(input(opt(50n * ETH)), { ...CFG, shadeTable: svr });
     assert.deepEqual([p.status, p.bidWei], ["BID", (50n * ETH * 4_832n) / 10_000n]);
   });
   it("CLI: offline, prints PROPOSAL_ONLY_NOT_APPLIED (no caps), reads an optional CSV by basename only; refuses without --eth-usd", () => {

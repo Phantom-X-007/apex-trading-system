@@ -11,35 +11,43 @@
  *               did not liquidate (a named reason each: nothing is ever guessed)
  * Observations feed a bounded rolling table of winning-bid shares per size bucket (pure). It is input to an owner-reviewed
  * shade proposal (oev_shade_calibration.mjs) only: no cap and no shade table is ever changed automatically.
+ * Restack hardening (#846 OEV_EVAL_RULES): R8 every provider value has its JSON type checked before any pattern and is
+ * never String()-ed (a non-string address / hash / quantity is RPC_MALFORMED: that provider gives no view); R4 the
+ * result holds closed-list codes, bigints and validated lower-case hashes / addresses only (a winner's `to` is null for a
+ * contract creation); nothing throws out of reconcileOevResult (RECON_ERROR).
  */
 import { eventTopic } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { shadeBucketOf, validateShadeTable } from "./oev_bid_optimizer.mjs";
 
 export const LIVE_BROADCAST_CAPABLE = false;
-export const OEV_RECON_SCHEMA = "apex.keepers_evm.oev_result_reconciler.v1";
+export const OEV_RECON_SCHEMA = "apex.keepers_evm.oev_result_reconciler.v2";
 export const RECON_METHODS = Object.freeze(new Set(["eth_blockNumber", "eth_getTransactionReceipt", "eth_getLogs", "eth_getBlockByNumber", "debug_traceTransaction"]));
 export const LIQUIDATION_CALL_TOPIC = eventTopic("LiquidationCall(address,address,address,uint256,uint256,address,bool)");
 export const MAX_RECORD_BORROWERS = 16;
 export const MAX_TABLE_ROWS = 1_024;
 const [ADDR, H32] = [/^0x[0-9a-f]{40}$/, /^0x[0-9a-f]{64}$/];
-const lc = (s) => String(s ?? "").toLowerCase();
+const malformed = (what) => Object.assign(new Error(`RPC_MALFORMED: ${what}`), { code: "RPC_MALFORMED" });
+/** R8: a string matching `re`, lower-cased; anything else (any other JSON type included) is null. Never String()s. */
+const lcIf = (v, re) => (typeof v === "string" && re.test(v.toLowerCase()) ? v.toLowerCase() : null);
+const addrOf = (v, what) => lcIf(v, ADDR) ?? (() => { throw malformed(what); })();
 const big = (h) => {
-  if (!/^0x[0-9a-fA-F]{1,64}$/.test(String(h))) throw Object.assign(new Error("RPC_MALFORMED: not a hex quantity"), { code: "RPC_MALFORMED" });
+  if (typeof h !== "string" || !/^0x[0-9a-fA-F]{1,64}$/.test(h)) throw malformed("not a hex quantity");
   return BigInt(h);
 };
 const hx = (n) => `0x${n.toString(16)}`;
 const bigStr = (o) => JSON.stringify(o, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
 
 function validRecord(r) {
-  return r && Number.isSafeInteger(r.chainId) && ADDR.test(r.pool) && Array.isArray(r.borrowers) && r.borrowers.length >= 1 && r.borrowers.length <= MAX_RECORD_BORROWERS
-    && r.borrowers.every((b) => ADDR.test(b)) && H32.test(r.ownTxHash) && [r.bidWei, r.netBeforeBidWei].every((v) => typeof v === "bigint" && v >= 0n)
+  return r && Number.isSafeInteger(r.chainId) && typeof r.pool === "string" && ADDR.test(r.pool) && Array.isArray(r.borrowers) && r.borrowers.length >= 1 && r.borrowers.length <= MAX_RECORD_BORROWERS
+    && r.borrowers.every((b) => typeof b === "string" && ADDR.test(b)) && typeof r.ownTxHash === "string" && H32.test(r.ownTxHash) && [r.bidWei, r.netBeforeBidWei].every((v) => typeof v === "bigint" && v >= 0n)
     && typeof r.block === "bigint" && typeof r.maxBlock === "bigint" && r.block > 0n && r.block <= r.maxBlock;
 }
 
 /** Sum of value moved to `miner` by non-reverted CALL / CREATE / SELFDESTRUCT frames of a callTracer trace. */
 export function coinbaseTransferWei(frame, miner) {
   if (!frame || frame.error) return 0n;
-  const own = ["CALL", "CREATE", "CREATE2", "SELFDESTRUCT"].includes(frame.type) && lc(frame.to) === miner && frame.value ? big(frame.value) : 0n;
+  const own = ["CALL", "CREATE", "CREATE2", "SELFDESTRUCT"].includes(frame.type) && lcIf(frame.to, ADDR) === miner && frame.value ? big(frame.value) : 0n;
+  if (frame.calls !== undefined && frame.calls !== null && !Array.isArray(frame.calls)) throw malformed("trace calls");
   return (frame.calls ?? []).reduce((s, c) => s + coinbaseTransferWei(c, miner), own);
 }
 
@@ -54,16 +62,21 @@ async function readView(p, rec, confirmations) {
     call("eth_getTransactionReceipt", [rec.ownTxHash]),
     call("eth_getLogs", [{ address: rec.pool, fromBlock: hx(rec.block), toBlock: hx(rec.maxBlock), topics: [LIQUIDATION_CALL_TOPIC, null, null, rec.borrowers.map((b) => `0x${b.slice(2).padStart(64, "0")}`)] }]),
   ]);
-  if (!Array.isArray(logs)) throw Object.assign(new Error("RPC_MALFORMED: eth_getLogs"), { code: "RPC_MALFORMED" });
-  const liquidations = logs.filter((l) => !l.removed && lc(l.address) === rec.pool).map((l) => ({ txHash: lc(l.transactionHash), blockNumber: big(l.blockNumber), logIndex: big(l.logIndex) }))
+  if (!Array.isArray(logs)) throw malformed("eth_getLogs");
+  if (own !== null && (typeof own !== "object" || Array.isArray(own))) throw malformed("own receipt");
+  if (logs.some((l) => l === null || typeof l !== "object" || Array.isArray(l) || (l.removed !== undefined && typeof l.removed !== "boolean") || lcIf(l.address, ADDR) === null)) {
+    throw malformed("log entry"); // (a log is never silently dropped: a hidden rival would read as NOT_LANDED)
+  }
+  const liquidations = logs.filter((l) => l.removed !== true && lcIf(l.address, ADDR) === rec.pool).map((l) => ({ txHash: lcIf(l.transactionHash, H32) ?? (() => { throw malformed("log transactionHash"); })(), blockNumber: big(l.blockNumber), logIndex: big(l.logIndex) }))
     .sort((a, b) => (a.blockNumber !== b.blockNumber ? (a.blockNumber < b.blockNumber ? -1 : 1) : a.logIndex < b.logIndex ? -1 : 1));
   const view = { final: true, own: own ? { blockNumber: big(own.blockNumber), status: big(own.status) } : null, liquidations, winner: null };
   const first = liquidations.find((l) => l.txHash !== rec.ownTxHash);
   if (!first) return { view, coinbase: null };
   const [rc, blk] = await Promise.all([call("eth_getTransactionReceipt", [first.txHash]), call("eth_getBlockByNumber", [hx(first.blockNumber), false])]);
-  if (!rc || !blk || big(blk.number) !== first.blockNumber) throw Object.assign(new Error("RPC_MALFORMED: winner receipt / block"), { code: "RPC_MALFORMED" });
-  const miner = lc(blk.miner);
-  view.winner = { txHash: first.txHash, from: lc(rc.from), to: lc(rc.to), blockNumber: first.blockNumber, gasUsed: big(rc.gasUsed), effectiveGasPrice: big(rc.effectiveGasPrice), baseFeePerGas: big(blk.baseFeePerGas), miner };
+  if (!rc || typeof rc !== "object" || !blk || typeof blk !== "object" || big(blk.number) !== first.blockNumber) throw malformed("winner receipt / block");
+  const miner = addrOf(blk.miner, "block miner");
+  const to = rc.to === null ? null : addrOf(rc.to, "winner to"); // (null: a contract creation)
+  view.winner = { txHash: first.txHash, from: addrOf(rc.from, "winner from"), to, blockNumber: first.blockNumber, gasUsed: big(rc.gasUsed), effectiveGasPrice: big(rc.effectiveGasPrice), baseFeePerGas: big(blk.baseFeePerGas), miner };
   let coinbase = null;
   try {
     coinbase = coinbaseTransferWei(await call("debug_traceTransaction", [first.txHash, { tracer: "callTracer" }]), miner);
@@ -90,10 +103,17 @@ export function classifyOevResult(rec, view, coinbase = null) {
 }
 
 /** reconcileOevResult({ record, providers: [{ provider, call }], confirmations }) -> classification (never throws). */
-export async function reconcileOevResult({ record, providers = [], confirmations = 3n }) {
-  const out = (r) => ({ schema: OEV_RECON_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, record: record?.ownTxHash ?? null, ...r });
-  const rec = record && { ...record, pool: lc(record.pool), ownTxHash: lc(record.ownTxHash), borrowers: Array.isArray(record.borrowers) ? record.borrowers.map(lc) : record.borrowers };
-  if (!validRecord(rec) || typeof confirmations !== "bigint" || confirmations < 0n) return out({ status: "UNKNOWN", reason: "RECORD_INVALID" });
+export async function reconcileOevResult(input = {}) {
+  try {
+    return await reconcileChecked(input ?? {});
+  } catch {
+    return { schema: OEV_RECON_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, record: null, status: "UNKNOWN", reason: "RECON_ERROR" };
+  }
+}
+async function reconcileChecked({ record, providers = [], confirmations = 3n }) {
+  const rec = record && typeof record === "object" && { ...record, pool: lcIf(record.pool, ADDR), ownTxHash: lcIf(record.ownTxHash, H32), borrowers: Array.isArray(record.borrowers) ? record.borrowers.map((b) => lcIf(b, ADDR)) : null };
+  const out = (r) => ({ schema: OEV_RECON_SCHEMA, liveBroadcastCapable: LIVE_BROADCAST_CAPABLE, record: rec?.ownTxHash ?? null, ...r }); // (R4: validated only)
+  if (!validRecord(rec) || typeof confirmations !== "bigint" || confirmations < 0n || !Array.isArray(providers)) return out({ status: "UNKNOWN", reason: "RECORD_INVALID" });
   const got = (await Promise.allSettled(providers.map((p) => readView(p, rec, confirmations)))).filter((s) => s.status === "fulfilled").map((s) => s.value);
   if (got.length < 2) return out({ status: "UNKNOWN", reason: "RECON_QUORUM_UNMET", providersAnswered: got.length });
   if (got.some((g) => !g.view)) return out({ status: "UNKNOWN", reason: "WINDOW_OPEN" });
