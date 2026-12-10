@@ -969,6 +969,99 @@ describe("W69 Aave v3 execution: round 2 (Codex F3 / F4 / F5 at bd52d1e3)", () =
     assert.equal(after.admit([synthPlan(100n, 0, { chainId: 8453 })]).forward.length, 1);
   });
 
+  it("round 3 (Codex): a record field of the wrong JSON type is a corrupt journal: nothing handed over, status written, no throw", async () => {
+    const seed = synthPlan(HEAD, 9);
+    const rec = { k: "fwd", id: seed.id, chainId: 1, pin: String(HEAD), pinHash: seed.pricedAtBlockHash, calldataKeccak: seed.calldataKeccak };
+    const floor = { k: "floor", schema: J.AAVE_HANDOFF_JOURNAL_SCHEMA, floors: { 1: "5" } };
+    const wrong = (v) => [[v], { 0: v }, Number.isNaN(Number(v)) ? 7 : Number(v), null, true, [[v]]];
+    const bodies = [];
+    for (const field of ["id", "pin", "pinHash", "calldataKeccak"]) for (const w of wrong(rec[field])) bodies.push([`fwd.${field}=${JSON.stringify(w).slice(0, 24)}`, `${JSON.stringify({ ...rec, [field]: w })}\n`]);
+    for (const w of ["1", [1], 1.5, null, 0, -1]) bodies.push([`fwd.chainId=${JSON.stringify(w)}`, `${JSON.stringify({ ...rec, chainId: w })}\n`]);
+    for (const w of [["5"], 5, null, { v: "5" }]) bodies.push([`floor.floors[1]=${JSON.stringify(w)}`, `${JSON.stringify({ ...floor, floors: { 1: w } })}\n`]);
+    for (const w of [null, [], "x", 3]) bodies.push([`floor.floors=${JSON.stringify(w)}`, `${JSON.stringify({ ...floor, floors: w })}\n`]);
+    for (const w of [[J.AAVE_HANDOFF_JOURNAL_SCHEMA], null]) bodies.push([`floor.schema=${JSON.stringify(w).slice(0, 12)}`, `${JSON.stringify({ ...floor, schema: w })}\n`]);
+    for (const w of ["null\n", "[]\n", "7\n", '"fwd"\n', `${JSON.stringify([rec])}\n`]) bodies.push([`line=${w.trim().slice(0, 12)}`, w]);
+    const p = synthPlan(HEAD, 3); // another, valid plan: it must not be admitted past a corrupt file
+    for (const [tag, body] of bodies) {
+      const dir = mk("types");
+      fs.writeFileSync(path.join(dir, J.AAVE_HANDOFF_JOURNAL_FILE), body);
+      let out;
+      assert.doesNotThrow(() => { out = J.openAaveV3HandoffJournal({ dir }).admit([p, seed]); }, tag);
+      assert.deepEqual([out.forward.length, ...out.refused.map((x) => x.reason)], [0, "AAVE_HANDOFF_JOURNAL_CORRUPT", "AAVE_HANDOFF_JOURNAL_CORRUPT"], tag);
+      assert.equal(fs.readFileSync(path.join(dir, J.AAVE_HANDOFF_JOURNAL_FILE), "utf8"), body, `${tag}: nothing appended`);
+    }
+    // Codex's two fixtures through the runner: the existing call runs, no Aave handoff, the cycle completes and writes status
+    for (const field of ["calldataKeccak", "id"]) {
+      const dir = mk(`types-run-${field}`);
+      const config = cycleConfig(dir);
+      fs.mkdirSync(config.stateDir, { recursive: true });
+      fs.writeFileSync(path.join(config.stateDir, J.AAVE_HANDOFF_JOURNAL_FILE), `${JSON.stringify({ ...rec, [field]: [rec[field]] })}\n`);
+      const calls = [];
+      await runKeeperCycle({ config, live: recordingLive(calls), aaveV3Discovery: discoveryOf(readyRecord(p)), now: () => NOW_MS });
+      assert.deepEqual([calls.length, calls.flatMap((c) => c.cascadePlans ?? []).length], [1, 0], field);
+      const h = readStatus(config).aaveV3Handoff;
+      assert.deepEqual([h.handedOver, h.results[0].reason], [0, "AAVE_HANDOFF_JOURNAL_CORRUPT"], field);
+    }
+    // a plan whose fields are not strings is unbound (nothing is converted to text), not a throw
+    const j = J.openAaveV3HandoffJournal({ dir: mk("types-plan") });
+    for (const bad of [{ ...p, pricedAtBlockHash: [p.pricedAtBlockHash] }, { ...p, borrower: [p.borrower] }, { ...p, calldataKeccak: [p.calldataKeccak] }, { ...p, id: [p.id] }]) {
+      assert.deepEqual(j.admit([bad]).refused.map((x) => x.reason), ["AAVE_PLAN_ID_UNBOUND"]);
+    }
+  });
+
+  it("round 3 (Codex): the per-chain cap holds when records share the cut height, and every recorded plan id stays refused", () => {
+    const countOf = (file, chainId = 1) => fs.readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.k === "fwd" && r.chainId === chainId).length;
+    // Codex's fixture 1: 10,001 distinct ids at one pin height under the production cap, in one admission
+    const dir = mk("cap-prod");
+    const file = path.join(dir, J.AAVE_HANDOFF_JOURNAL_FILE);
+    const many = Array.from({ length: J.AAVE_HANDOFF_MAX_ENTRIES_PER_CHAIN + 1 }, (_, i) => synthPlan(500n, i));
+    const first = J.openAaveV3HandoffJournal({ dir }).admit(many);
+    assert.deepEqual([first.forward.length, first.compactionFailed], [many.length, false]);
+    assert.ok(countOf(file) <= J.AAVE_HANDOFF_MAX_ENTRIES_PER_CHAIN, `kept ${countOf(file)}`);
+    const again = J.openAaveV3HandoffJournal({ dir }).admit(many);
+    assert.equal(again.forward.length, 0, "none of the 10,001 is ever handed over again");
+    assert.ok(again.refused.every((x) => ["AAVE_PLAN_ALREADY_FORWARDED", "AAVE_PLAN_PIN_BELOW_JOURNAL_FLOOR"].includes(x.reason)));
+    // Codex's fixture 2: four, then one, at one height with a cap of four
+    const dir2 = mk("cap-4");
+    const file2 = path.join(dir2, J.AAVE_HANDOFF_JOURNAL_FILE);
+    const open2 = () => J.openAaveV3HandoffJournal({ dir: dir2, retainBlocks: 50n, maxEntriesPerChain: 4 });
+    const five = Array.from({ length: 5 }, (_, i) => synthPlan(700n, i));
+    assert.equal(open2().admit(five.slice(0, 4)).forward.length, 4);
+    assert.equal(open2().admit(five.slice(4)).forward.length, 1);
+    assert.ok(countOf(file2) <= 4, `kept ${countOf(file2)}`);
+    assert.equal(open2().admit(five).forward.length, 0);
+    // model: random admissions (shared heights, two chains, restarts) with a tiny cap. After every call the file holds at most
+    // `cap` records per chain, and no plan id is ever returned in `forward` twice.
+    for (const seed of [11, 12, 13, 14]) {
+      const rnd = prng(0x833 + seed);
+      const d = mk(`cap-model${seed}`);
+      const f = path.join(d, J.AAVE_HANDOFF_JOURNAL_FILE);
+      const cap = 3 + (seed % 3);
+      const open = () => J.openAaveV3HandoffJournal({ dir: d, retainBlocks: 4n, maxEntriesPerChain: cap });
+      let j = open();
+      let pin = 100n;
+      const pool = [];
+      const forwarded = new Set();
+      for (let step = 0; step < 300; step++) {
+        if (rnd() < 0.2) pin += BigInt(Math.floor(rnd() * 3));
+        if (rnd() < 0.1) j = open();
+        const chainId = rnd() < 0.7 ? 1 : 8453;
+        const offer = Array.from({ length: 1 + Math.floor(rnd() * (cap + 3)) }, () => (rnd() < 0.7 || !pool.length ? synthPlan(pin, step * 100 + Math.floor(rnd() * 90), { chainId }) : pool[Math.floor(rnd() * pool.length)]));
+        const uniq = [...new Map(offer.map((x) => [x.id, x])).values()];
+        pool.push(...uniq);
+        const out = j.admit(uniq);
+        assert.equal(out.compactionFailed, false);
+        for (const x of out.forward) {
+          assert.ok(!forwarded.has(x.id), `seed ${seed} step ${step}: ${x.id} forwarded twice`);
+          forwarded.add(x.id);
+        }
+        for (const c of [1, 8453]) assert.ok(countOf(f, c) <= cap, `seed ${seed} step ${step}: chain ${c} holds ${countOf(f, c)} > cap ${cap}`);
+      }
+      assert.ok(forwarded.size > 50, `seed ${seed}: the model forwarded ${forwarded.size}`);
+      assert.equal(open().admit([...new Map(pool.filter((x) => forwarded.has(x.id)).map((x) => [x.id, x])).values()]).forward.length, 0, `seed ${seed}: after a restart`);
+    }
+  });
+
   it("F4 model: random interleavings of cycles, restarts, receipts and crashes hand every plan id over at most once", async () => {
     for (const seed of [1, 2, 3]) {
       const rnd = prng(0x4b1d + seed);

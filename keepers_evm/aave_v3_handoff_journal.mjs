@@ -52,9 +52,10 @@ const MAX_FILE_BYTES = 64 * 1024 * 1024;
 /** The bound plan id (see the module comment). Every field must already be canonical (lower-case hex). */
 export function aaveV3PlanId({ chainId, borrower, debtAsset, collateralAsset, pinHash, calldataKeccak }) {
   if (!Number.isSafeInteger(chainId) || chainId <= 0) return null;
-  const parts = [borrower, debtAsset, collateralAsset].map((a) => String(a ?? "").toLowerCase());
-  const pin = String(pinHash ?? "").toLowerCase();
-  const cdk = String(calldataKeccak ?? "").toLowerCase();
+  if (![borrower, debtAsset, collateralAsset, pinHash, calldataKeccak].every((x) => typeof x === "string")) return null; // strings only: nothing is converted
+  const parts = [borrower, debtAsset, collateralAsset].map((a) => a.toLowerCase());
+  const pin = pinHash.toLowerCase();
+  const cdk = calldataKeccak.toLowerCase();
   if (!parts.every((a) => ADDR_RE.test(a)) || !HASH_RE.test(pin) || !HASH_RE.test(cdk)) return null;
   const digest = keccak256(Buffer.from([String(chainId), ...parts, pin, cdk].join("|"), "utf8"));
   return `${AAVE_PLAN_SOURCE}:${chainId}:${digest.toLowerCase()}`;
@@ -69,15 +70,19 @@ function recordOf(plan) {
   return { k: "fwd", id, chainId: plan.chainId, pin: plan.pricedAtBlock.toString(), pinHash: plan.pricedAtBlockHash.toLowerCase(), calldataKeccak: cdk };
 }
 
+/** `x` is a string that matches `re`. The type is checked BEFORE the pattern: a regex test converts its argument, so
+ *  `["0xab.."]` (a one-element array) or a number would otherwise pass as the string it converts to. */
+const str = (x, re) => typeof x === "string" && re.test(x);
+/** A journal line's JSON value is exactly one record: every field has its JSON type and its canonical form; no extra keys. */
 function validRecord(r) {
-  if (!r || typeof r !== "object" || Array.isArray(r)) return false;
+  if (r === null || typeof r !== "object" || Array.isArray(r)) return false;
   if (r.k === "fwd") {
-    return ID_RE.test(r.id) && Number.isSafeInteger(r.chainId) && r.chainId > 0 && r.id.startsWith(`${AAVE_PLAN_SOURCE}:${r.chainId}:`)
-      && DEC_RE.test(r.pin) && HASH_RE.test(r.pinHash) && HASH_RE.test(r.calldataKeccak) && Object.keys(r).length === 6;
+    return Object.keys(r).length === 6 && str(r.id, ID_RE) && Number.isSafeInteger(r.chainId) && r.chainId > 0
+      && r.id.startsWith(`${AAVE_PLAN_SOURCE}:${r.chainId}:`) && str(r.pin, DEC_RE) && str(r.pinHash, HASH_RE) && str(r.calldataKeccak, HASH_RE);
   }
   if (r.k === "floor") {
-    return r.schema === AAVE_HANDOFF_JOURNAL_SCHEMA && r.floors && typeof r.floors === "object" && !Array.isArray(r.floors)
-      && Object.entries(r.floors).every(([c, b]) => /^[1-9][0-9]{0,15}$/.test(c) && DEC_RE.test(b)) && Object.keys(r).length === 3;
+    return Object.keys(r).length === 3 && r.schema === AAVE_HANDOFF_JOURNAL_SCHEMA && r.floors !== null && typeof r.floors === "object"
+      && !Array.isArray(r.floors) && Object.entries(r.floors).every(([c, b]) => /^[1-9][0-9]{0,15}$/.test(c) && str(b, DEC_RE));
   }
   return false;
 }
@@ -148,14 +153,20 @@ function compacted(records, floors, { retain, maxPerChain }) {
     needed = true;
     const sorted = rs.slice().sort((a, b) => (BigInt(b.pin) > BigInt(a.pin) ? 1 : BigInt(b.pin) < BigInt(a.pin) ? -1 : 0));
     let floor = max > retain ? max - retain : 0n;
-    if (sorted.length > maxPerChain) {
-      const cut = BigInt(sorted[Math.floor(maxPerChain / 2) - 1].pin);
-      if (cut > floor) floor = cut;
-    }
     const prev = nextFloors.get(cid) ?? 0n;
     if (floor < prev) floor = prev;
+    let keep = sorted.filter((r) => BigInt(r.pin) >= floor);
+    if (keep.length > maxPerChain) {
+      // Over the cap: keep the newest half-cap heights' worth. `cut` is the pin of the (cap / 2)-th newest record.
+      // Records sharing the cut height are kept only if the cap still holds; otherwise the floor goes ONE ABOVE the cut
+      // and the whole cut height is dropped (fewer than cap / 2 records are above it). Every dropped record is below
+      // the new floor, so its plan id stays refused; a new plan pinned at a dropped height is refused too (fail closed).
+      const cut = BigInt(keep[Math.max(1, Math.floor(maxPerChain / 2)) - 1].pin);
+      floor = keep.filter((r) => BigInt(r.pin) >= cut).length <= maxPerChain ? cut : cut + 1n;
+      keep = keep.filter((r) => BigInt(r.pin) >= floor);
+    }
     nextFloors.set(cid, floor);
-    kept.push(...sorted.filter((r) => BigInt(r.pin) >= floor).reverse());
+    kept.push(...keep.reverse());
   }
   if (!needed) return null;
   const head = { k: "floor", schema: AAVE_HANDOFF_JOURNAL_SCHEMA, floors: Object.fromEntries([...nextFloors].map(([c, b]) => [String(c), b.toString()])) };
@@ -180,6 +191,17 @@ export function openAaveV3HandoffJournal({ dir, fsImpl = fs, retainBlocks = AAVE
       const list = (Array.isArray(plans) ? plans : []).filter(Boolean);
       if (!list.length) return { forward: [], refused: [], compactionFailed: false };
       const all = (code) => ({ forward: [], refused: list.map((p) => refusal(p, code)), compactionFailed: false });
+      try {
+        return admitChecked(list, all);
+      } catch {
+        // "never throws" is enforced here, not assumed: anything unexpected forwards nothing (a record that was already
+        // appended stays recorded and is never handed over: at-most-once)
+        return all("AAVE_HANDOFF_JOURNAL_CORRUPT");
+      }
+    },
+  };
+  function admitChecked(list, all) {
+    {
       if (file === null) return all("AAVE_HANDOFF_JOURNAL_UNREADABLE");
       const j = load(file, fsImpl);
       if (!j.ok) return all(j.code); // LOOKUP FIRST: an unreadable / corrupt journal forwards nothing
@@ -212,8 +234,8 @@ export function openAaveV3HandoffJournal({ dir, fsImpl = fs, retainBlocks = AAVE
         }
       }
       return { forward: fresh.map(({ p }) => p), refused, compactionFailed };
-    },
-  };
+    }
+  }
 }
 
 const CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
