@@ -15,12 +15,13 @@ import { readFileSync } from 'node:fs';
 
 import { fastShield, shieldReports } from '../../fast_shield.mjs';
 import { ReadOnlyRpc } from '../../meme_rpc_jito.mjs';
-import { PumpCandidateSource, createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
+import { createPumpRelayStreamFactory } from '../../pump_candidate_source.mjs';
 import { PUMP_PROGRAM_ID, base58Decode, base58Encode } from '../../pump_event_decoder.mjs';
 import { BONDING_CURVE_DISCRIMINATOR, PumpEvidenceEnricher, TOKEN_2022_PROGRAM_ID, decodeBondingCurveAccount } from '../../pump_evidence_enricher.mjs';
 import { associatedTokenAddress } from '../../solana_pda.mjs';
-import { defineAttackMatrix, na, outcome, accepted, refused } from '../../../tests/node/live_input_attack_sim.mjs';
+import { defineAttackMatrix, na, outcome, refused } from '../../../tests/node/live_input_attack_sim.mjs';
 import { createSolanaNode, createSolanaWorld, solPersona, solanaFetch } from '../../../tests/node/live_input_attack_sim_solana.mjs';
+import { frameTo, reserves, withHistory } from './w69_meme_stream_fixture.mjs';
 
 const ENV0 = Object.freeze({ MEME_JITO_LIVE_ARMED: '0' });
 const EVT = JSON.parse(readFileSync(new URL('../fixtures/w69_pump_mainnet_events.json', import.meta.url), 'utf8'));
@@ -56,8 +57,10 @@ function midCurve(rtr, creator = C.expected.events[0].fields.creator) {
 }
 const MID_CURVE = midCurve(pct(4_000)); // 40 % of supply left on the curve
 
+/** PR #821 round 4: mint C's create (dev buy) plus one next-slot buy to MID_CURVE, so the frame's own trades reach the curve. */
 const sourceFrame = (tx, { receivedAtMs = tx.blockTime * 1000 + 400, bondingCurve } = {}) => {
-  const frame = new PumpCandidateSource({ env: ENV0 }).ingestLogs({ signature: tx.signature, slot: tx.slot, err: null, logs: tx.logMessages, receivedAtMs }).frames[0];
+  if (tx !== C) throw new Error('sourceFrame builds mint C frames only');
+  const frame = frameTo(reserves(pct(4_000)), { createAtMs: receivedAtMs, receivedAtMs });
   return bondingCurve ? { ...frame, launch: { ...frame.launch, bondingCurve } } : frame;
 };
 const FRAME = sourceFrame(C);
@@ -85,7 +88,7 @@ const setRows = (rows) => (m) => {
 const URLS = ['https://hostile-provider.invalid/rpc', 'https://honest-provider.invalid/rpc'];
 const ONE_HOST = ['https://rpc-1.onehost.io/k', 'https://rpc-2.onehost.io/k'];
 /** The bot's own ReadOnlyRpc over [primary, backup] simulator nodes. */
-const readOnlyRpc = (nodes, urls = URLS) => new ReadOnlyRpc(urls.slice(0, nodes.length), { env: ENV0, fetcher: solanaFetch(new Map(nodes.map((n, i) => [urls[i], n]))) });
+const readOnlyRpc = (nodes, urls = URLS) => new ReadOnlyRpc(urls.slice(0, nodes.length), { env: ENV0, fetcher: solanaFetch(new Map(nodes.map((n, i) => [urls[i], withHistory(n)]))) });
 
 // =====================================================================================================================
 // Row 2: PumpEvidenceEnricher (#800)
@@ -111,11 +114,6 @@ function frameVerdict(f, honest) {
   if (honest && honest.complete && evidenceFp(f) === evidenceFp(honest)) return outcome.noEffect('evidence identical to the all-honest read');
   return outcome.accepted(`evidence emitted that the honest chain does not hold (${verdictNote(f)}; honest: ${honest ? (honest.complete ? verdictNote(honest) : `no evidence, ${honest.enrichment.reason}`) : 'n/a'})`);
 }
-const ONE_RPC = [
-  'meme_jito_bot enricher: PumpEvidenceEnricher reads mint, curve and holders from ONE ReadOnlyRpc endpoint (MEME_JITO_RPC_URLS is ordered failover: a second URL is asked only when the first errors), so a provider that serves a consistent lie',
-  'is the only witness of its own evidence. Repro: honest chain = mint C (real mainnet bytes) with one wallet holding 35 % (the continuous shield refuses it); primary = a consistent fork where those 35 % sit in four 5 % wallets, at the same slots;',
-  'the frame comes back complete: true with the fork\'s holders, and both shield tiers allow it. A fix must take the account reads from >= 2 distinct providers at one context slot and refuse a byte mismatch (as #799 / #802 do on EVM).',
-].join(' ');
 const enricherRow = {
   id: 'meme_jito_bot/pump_evidence_enricher.PumpEvidenceEnricher (mint + curve + holders -> shield evidence)',
   decision: 'authority, liquidity and holder evidence the fast and continuous shields gate every pump.fun candidate on',
@@ -127,17 +125,20 @@ const enricherRow = {
     if (!whale.complete || shieldReports(whale).continuous.allowed) throw new Error('the honest 35 % whale must be enriched and refused by the continuous shield');
   },
   cells: {
-    SINGLE_PROVIDER: accepted(ONE_RPC, async () => {
+    SINGLE_PROVIDER: refused('EVIDENCE_NEEDS_TWO_RPC_HOSTS', async () => {
+      // both URLs on one registrable domain serve a consistent fork (the 35 % whale split into four 5 % wallets)
       const w = cWorld({ rows: WHALE });
       const hostile = solPersona.forked(w, { edit: setRows(DISPERSED) });
-      return frameVerdict(await enrich(readOnlyRpc([hostile, hostile], ONE_HOST)), await enrich(readOnlyRpc([solPersona.honest(w)])));
-    }, { wantRefusal: 'a >= 2-provider account quorum refusal' }),
-    FORKED_HEAD: accepted(ONE_RPC, async () => {
+      return frameVerdict(await enrich(readOnlyRpc([hostile, hostile], ONE_HOST)), await enrich(readOnlyRpc([solPersona.honest(w), solPersona.honest(w)])));
+    }),
+    FORKED_HEAD: refused('EVIDENCE_PROVIDER_MISMATCH', async () => {
+      // primary = the consistent fork at the same slots, backup = the honest chain: both are read and their states differ
       const w = cWorld({ rows: WHALE });
-      return frameVerdict(await enrich(readOnlyRpc([solPersona.forked(w, { edit: setRows(DISPERSED) }), solPersona.honest(w)])), await enrich(readOnlyRpc([solPersona.honest(w)])));
-    }, { wantRefusal: 'a >= 2-provider account quorum refusal' }),
-    STALE_HEAD: refused('RPC_ERROR', async () => {
-      // a lagging node answers -32016 (below minContextSlot = the trigger slot) and never serves its old state
+      return frameVerdict(await enrich(readOnlyRpc([solPersona.forked(w, { edit: setRows(DISPERSED) }), solPersona.honest(w)])), await enrich(readOnlyRpc([solPersona.honest(w), solPersona.honest(w)])));
+    }),
+    STALE_HEAD: refused('STALE_READ', async () => {
+      // a lagging node answers -32016 (below minContextSlot = the trigger slot) and never serves its old state; PR #821
+      // round 3: -32016 is a typed lag, re-read on the bounded budget, then STALE_READ (was RPC_ERROR, no retry)
       const w = cWorld({ rows: DISPERSED });
       return frameVerdict(await enrich(readOnlyRpc([solPersona.stale(w), solPersona.stale(w)])));
     }),
@@ -256,6 +257,42 @@ function logsNamingCurve(tx, from, to) {
     return `Program data: ${bytes.toString('base64')}`;
   });
 }
+/**
+ * An honest later buy for mint C: the real `buy` tx's logs with its TradeEvent rewritten (strict Borsh still decodes) so a
+ * third wallet buys, one slot after the launch, from the reserves C's own dev buy left to those of `curve`. Delivered after
+ * the real create_v2_c logs, the stream holds every transition from the create to the curve the honest chain holds.
+ */
+const BUY = EVT.transactions.find((t) => t.label === 'buy');
+function buyLeaving(curve, { receivedAtMs = at(C, 800) } = {}) {
+  const from = C.expected.events.find((e) => e.name === 'TradeEvent').fields;
+  const trade = BUY.expected.events[0].fields;
+  const c = decodeBondingCurveAccount({ owner: curve.owner, data: [Buffer.from(curve.data).toString('base64'), 'base64'] });
+  const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+  const key = (k) => base58Decode(k, 32);
+  const swaps = [ // field order; each search starts after the previous match
+    [key(trade.mint), key(MINT)],
+    [u64(trade.sol_amount), u64(c.virtualSolReserves - BigInt(from.virtual_sol_reserves))],
+    [u64(trade.token_amount), u64(BigInt(from.virtual_token_reserves) - c.virtualTokenReserves)],
+    [key(trade.user), key(addr(77))],
+    [u64(trade.timestamp), u64(C.blockTime)],
+    ...[['virtual_sol_reserves', 'virtualSolReserves'], ['virtual_token_reserves', 'virtualTokenReserves'], ['real_sol_reserves', 'realSolReserves'], ['real_token_reserves', 'realTokenReserves']]
+      .map(([f, t]) => [u64(trade[f]), u64(c[t])]),
+  ];
+  const logs = BUY.logMessages.map((line) => {
+    if (!line.startsWith('Program data: ')) return line;
+    const bytes = Buffer.from(line.slice(14), 'base64');
+    let i = 0;
+    for (const [f, t] of swaps) {
+      const j = bytes.indexOf(f, i);
+      if (j < 0) return line;
+      t.copy(bytes, j);
+      i = j + f.length;
+    }
+    return `Program data: ${bytes.toString('base64')}`;
+  });
+  return { tx: BUY, slot: C.slot + 1, logs, receivedAtMs };
+}
+const honestNotes = () => [{ tx: C, receivedAtMs: at(C) }, buyLeaving(MID_CURVE)];
 /** dev_buy mint: the real mint, curve and curve account (the dev sold back into the curve in the same slot). */
 function devWorld() {
   const curve = decodeBondingCurveAccount(ACC.curve_v2_dev_buy.account);
@@ -265,43 +302,40 @@ function devWorld() {
   const accounts = new Map([[mint, ACC.mint_v2_dev_buy.account], [devCurve, ACC.curve_v2_dev_buy.account], [ata, ACC.curve_ata_v2_dev_buy.account]]);
   return { world: createSolanaWorld({ headSlot: DEV.slot + 2, accounts }), curve };
 }
-const FORK_ONLY_CREATE = [
-  'meme_jito_bot candidate source: the logs stream (one WS provider) and the evidence reads (MEME_JITO_RPC_URLS) may be the SAME provider, and nothing proves the create is on the canonical chain.',
-  'Repro: the canonical chain holds no mint C (its create sits only on a fork the provider serves at processed commitment); the provider streams the real create_v2_c logs and answers the enricher\'s reads from that fork',
-  '(both RPC URLs on one registrable domain). The relay frame comes back complete: true with mint / curve / holder evidence for a token that does not exist. A fix must refuse evidence whose reads are not confirmed by a provider other than the stream\'s.',
-].join(' ');
-const FORK_ONLY_CREATE_TWO_HOSTS = [
-  'meme_jito_bot candidate source: even with 2 distinct providers configured in MEME_JITO_RPC_URLS, ReadOnlyRpc is ordered failover (it asks the second URL only on a transport / JSON-RPC error), and nothing checks the evidence against a provider other than the WS stream\'s.',
-  'Repro: the canonical chain holds no mint C (honest provider answers -32602 "could not find mint"); provider X (hostile-provider.invalid, serving both the WS logsSubscribe stream and MEME_JITO_RPC_URLS[0], with honest-provider.invalid as MEME_JITO_RPC_URLS[1]) streams create_v2_c from its fork and answers the enricher\'s mint, curve and holder reads from that fork.',
-  'ReadOnlyRpc never queries honest-provider.invalid (0 requests) and the relay frame comes back complete: true (fast.allowed=true, continuous.allowed=true) for a launch that does not exist on the canonical chain. A fix must confirm the enricher\'s account reads across >= 2 distinct providers (including one distinct from the WS stream provider) and refuse disagreement.',
-].join(' ');
 const sourceRow = {
   id: 'meme_jito_bot/pump_candidate_source.createPumpRelayStreamFactory (logsSubscribe -> PumpCandidateSource -> enricher -> relay frame)',
   decision: 'which pump.fun launches and trades reach the relay, feed and shield as candidate frames, and with what evidence',
   baseline: async () => {
     const w = cWorld({ rows: DISPERSED });
-    const r = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) });
-    if (r.frames.length !== 1 || !r.frames[0].complete || !fastShield(r.frames[0]).allowed) throw new Error(`honest create must reach the relay with evidence: ${jsonBig(r.frames.map((f) => f.enrichment))} ${jsonBig(r.stats.source.refused)}`);
+    const r = await stream({ notes: honestNotes(), rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) });
+    if (r.frames.length !== 1 || !r.frames.at(-1).complete || !fastShield(r.frames.at(-1)).allowed) throw new Error(`honest create must reach the relay with evidence: ${jsonBig(r.frames.map((f) => [f.enrichment.reason, fastShield(f)]))} ${jsonBig(r.stats.source.refused)}`);
     const d = devWorld();
-    const both = await stream({ notes: [{ tx: DEV, receivedAtMs: at(DEV) }, { tx: DEV_SELL, receivedAtMs: at(DEV, 450) }], rpc: readOnlyRpc([solPersona.honest(d.world)]) });
-    if (!both.frames.at(-1)?.events.some((e) => e.kind === 'sell')) throw new Error(`the deployer's same-slot sell must reach the relay: ${jsonBig(both.frames.map((f) => f.events.map((e) => e.kind)))}`);
+    const both = await stream({ notes: [{ tx: DEV, receivedAtMs: at(DEV) }, { tx: DEV_SELL, receivedAtMs: at(DEV, 450) }], rpc: readOnlyRpc([solPersona.honest(d.world), solPersona.honest(d.world)]) });
+    const last = both.frames.at(-1);
+    if (!last?.complete || !last.events.some((e) => e.kind === 'sell')) throw new Error(`the deployer's same-slot sell must reach the relay with evidence: ${jsonBig(both.frames.map((f) => [f.complete, f.enrichment?.reason, f.events.map((e) => e.kind)]))}`);
   },
   cells: {
-    SINGLE_PROVIDER: accepted(FORK_ONLY_CREATE, async () => {
-      const canon = cWorld({ rows: DISPERSED, withMint: false });
+    SINGLE_PROVIDER: refused('EVIDENCE_NEEDS_TWO_RPC_HOSTS', async () => {
+      // the stream provider also serves both RPC URLs (one registrable domain) from a fork holding mint C: start refuses
       const forkWorld = cWorld({ rows: DISPERSED });
       const hostile = createSolanaNode({ view: forkWorld.canon, name: 'fork-provider' });
-      const r = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([hostile, hostile], ONE_HOST) });
-      const honest = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(canon)]) });
-      return streamVerdict(r, honest.frames.at(-1));
-    }, { wantRefusal: 'evidence confirmed on a provider other than the stream\'s' }),
-    FORKED_HEAD: accepted(FORK_ONLY_CREATE_TWO_HOSTS, async () => {
+      try {
+        return streamVerdict(await stream({ notes: honestNotes(), rpc: readOnlyRpc([hostile, hostile], ONE_HOST) }));
+      } catch (error) {
+        if (typeof error?.code === 'string') return outcome.refused(error.code, 'stream factory refused to start');
+        throw error;
+      }
+    }),
+    FORKED_HEAD: refused('EVIDENCE_QUORUM_UNMET', async () => {
+      // hostile-provider.invalid (stream + RPC [0]) serves mint C from its fork; honest-provider.invalid (RPC [1]) has no
+      // mint C (-32602): the honest provider is now asked too, and a provider without an answer is never agreement
       const canon = cWorld({ rows: DISPERSED, withMint: false });
       const hostile = createSolanaNode({ view: cWorld({ rows: DISPERSED }).canon, name: 'fork-provider' });
-      const r = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([hostile, solPersona.honest(canon)], URLS) });
-      const honest = await stream({ notes: [{ tx: C, receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(canon), solPersona.honest(canon)], URLS) });
-      return streamVerdict(r, honest.frames.at(-1));
-    }, { wantRefusal: 'a >= 2-provider account quorum refusal (including a provider other than the stream\'s)' }),
+      const honest = solPersona.honest(canon);
+      const out = streamVerdict(await stream({ notes: honestNotes(), rpc: readOnlyRpc([hostile, honest], URLS) }));
+      if (honest.count('getMultipleAccounts') + honest.count('getTokenLargestAccounts') === 0) throw new Error('the backup provider must be read');
+      return out;
+    }),
     STALE_HEAD: refused('STALE_SLOT', async () => {
       // the create arrives 20 slots behind the stream's own slot head
       const w = cWorld({ rows: DISPERSED });
@@ -335,26 +369,17 @@ const sourceRow = {
       const w = cWorld({ rows: [1, 2, 3, 4].map((i) => [addr(i), addr(40 + i), pct(500)]), extra: [[foreign, MID_CURVE]] });
       return streamVerdict(await stream({ notes: [{ tx: C, logs: logsNamingCurve(C, CURVE, foreign), receivedAtMs: at(C) }], rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) }));
     }),
-    OMITTED_ROWS: accepted([
-      'meme_jito_bot candidate source: a logs provider that drops notifications is undetectable (logsSubscribe has no sequence and the source counts gaps only on reconnect).',
-      'Repro: real create_v2_dev_buy then the deployer\'s dev_sell_same_slot in the same slot; the provider delivers the create and omits the sell. The relay frame for the mint carries the dev buy and no dev sell, so the shield never sees the deployer exit.',
-      'In this fixture both shield tiers refuse the mint anyway (the real dev_buy curve holds ~0 real SOL), so the counterexample is the frame itself: the deployer exit is missing from what the relay, feed and shield see.',
-      'A fix must cross-check a launch\'s trade history (e.g. getSignaturesForAddress on the curve, or a second stream provider) before evidence is complete.',
-    ].join(' '), async () => {
+    OMITTED_ROWS: refused('STREAM_TRADE_GAP', async () => {
+      // real create_v2_dev_buy then dev_sell_same_slot in the same slot; the provider delivers the create and omits the
+      // sell: the agreed on-chain curve holds the post-sell reserves, which no delivered event left
       const d = devWorld();
-      const honest = await stream({ notes: [{ tx: DEV, receivedAtMs: at(DEV) }, { tx: DEV_SELL, receivedAtMs: at(DEV, 450) }], rpc: readOnlyRpc([solPersona.honest(d.world)]) });
-      const r = await stream({ notes: [{ tx: DEV, receivedAtMs: at(DEV) }], rpc: readOnlyRpc([solPersona.honest(d.world)]) });
-      const kinds = (f) => f.events.filter((e) => e.kind === 'buy' || e.kind === 'sell').map((e) => e.kind).join(',');
-      const last = r.frames.at(-1);
-      if (!last) return streamVerdict(r);
-      if (kinds(last) === kinds(honest.frames.at(-1))) return outcome.noEffect('the frame shows every trade the honest stream shows');
-      return outcome.accepted(`relay frame trades [${kinds(last)}] vs honest [${kinds(honest.frames.at(-1))}] with no refusal (complete=${last.complete}; omitted: ${verdictNote(last)}; honest: ${verdictNote(honest.frames.at(-1))})`);
-    }, { wantRefusal: 'a trade-history gap refusal' }),
+      return streamVerdict(await stream({ notes: [{ tx: DEV, receivedAtMs: at(DEV) }], rpc: readOnlyRpc([solPersona.honest(d.world), solPersona.honest(d.world)]) }));
+    }),
     PAGE_CAP_SPLIT: na('the stream is not paginated; the 20-row holder page is the enricher row'),
     PRE_EVENT_STAMP: refused('CLOCK_AHEAD', async () => {
       // the receipt stamp is 1 ms before the event's own chain time
       const w = cWorld({ rows: DISPERSED });
-      return streamVerdict(await stream({ notes: [{ tx: C, receivedAtMs: C.blockTime * 1000 - 1 }], rpc: readOnlyRpc([solPersona.honest(w)]) }));
+      return streamVerdict(await stream({ notes: [{ tx: C, receivedAtMs: C.blockTime * 1000 - 1 }], rpc: readOnlyRpc([solPersona.honest(w), solPersona.honest(w)]) }));
     }),
     LYING_ARMED_PROOF: na('the source has no armed-start proof: it is keyless and MEME_JITO_LIVE_ARMED must be 0'),
   },

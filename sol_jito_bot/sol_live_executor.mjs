@@ -54,8 +54,6 @@ import {
   redactUrl,
 } from "./sol_rpc_safety.mjs";
 import { KAMINO_U64_MAX } from "./lending_liq_scanner.mjs";
-import { evaluateKlendObligation } from "./kamino_liquidation_feed.mjs";
-import { encodeVerifiedKlendLiquidation } from "./klend_liquidation_encoder.mjs";
 import { DRIFT_DSOL_MINT, isDriftLst } from "./live_pool_snapshot_writer.mjs";
 import {
   DEFAULT_PRODUCER_MAX_BORROW_LAMPORTS,
@@ -2722,6 +2720,10 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
   if (klendLiq) {
     if (candidate.protocol !== "klend" || String(candidate.flashProvider ?? "klend") !== "klend") return { ok: false, reason: "EXECUTION_UNRESOLVED: NO_VERIFIED_ENCODER" };
     if (typeof cfg.klendLiquidationReader !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LIQ_READER_NOT_CONFIGURED" };
+    // #845 round 2: the evaluator + verified encoder are injected by the runner (this module stays out of their import graph,
+    // which meme_jito_bot's deploy list pins); missing either refuses.
+    const codec = cfg.klendLiquidationCodec;
+    if (typeof codec?.evaluate !== "function" || typeof codec?.encode !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LIQ_CODEC_NOT_CONFIGURED" };
     if (typeof cfg.klendLookupTableReader !== "function") return { ok: false, reason: "EXECUTION_UNRESOLVED: KLEND_LUT_READER_NOT_CONFIGURED" };
     if (!jupiter) return { ok: false, reason: "EXECUTION_UNRESOLVED: SWAP_PROVIDER_NOT_CONFIGURED" };
     if (!klendWsol?.ok) return { ok: false, reason: `EXECUTION_UNRESOLVED: ${klendWsol?.reason ?? "KLEND_WSOL_RESERVE_NOT_CONFIGURED"}` };
@@ -2729,7 +2731,14 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
     let maxShareBps;
     let haircutBps;
     let slippageBps;
+    let headSlot;
+    let maxSlotLag;
+    // #845 round 2: the build-time read must sit within maxSlotLag of this cycle's head (the triangular path's rule).
+    const rawHead = cfg.currentSlot ?? candidate?.currentSlot ?? null;
+    if (rawHead === null || rawHead === undefined || rawHead === "") return { ok: false, reason: "HEAD_SLOT_UNAVAILABLE" };
     try {
+      headSlot = big(rawHead, "currentSlot", { min: 1n });
+      maxSlotLag = big(cfg.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG, "maxSlotLag", { min: 0n });
       maxShareBps = big(cfg.maxTipShareBps ?? cfg.maxTipShareBp ?? DEFAULT_FLASH_MAX_TIP_SHARE_BPS, "maxTipShareBps", { min: 1n, max: 10_000n });
       haircutBps = big(cfg.liqMinReceivedHaircutBps ?? DEFAULT_LIQ_MIN_RECEIVED_HAIRCUT_BPS, "liqMinReceivedHaircutBps", { min: 0n, max: 5_000n });
       slippageBps = big(cfg.slippageBps ?? DEFAULT_LIVE_SLIPPAGE_BPS, "slippageBps", { max: 10_000n });
@@ -2752,8 +2761,17 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         let st;
         let row;
         try {
-          st = await cfg.klendLiquidationReader(klendLiq.obligation);
-          row = evaluateKlendObligation({ address: klendLiq.obligation, obligation: st.obligation, reserves: st.reserves, market: st.market, clockUnixTs: st.clock.unixTimestamp, obligationSlot: st.obligationSlot, reserveSlot: st.slot });
+          st = await cfg.klendLiquidationReader(klendLiq.obligation, { headSlot, maxSlotLag });
+        } catch (err) {
+          refuseLiq(err?.code ?? "KLEND_LIQ_READ_FAILED", errText(err, 120));
+        }
+        // #845 round 2: every account behind the plan was read at ONE slot (byte-equal on every provider at that slot), and
+        // that slot is no more than maxSlotLag behind the cycle head (a build later than the head reads newer slots: allowed).
+        if (st?.obligationSlot === undefined || st.obligationSlot !== st.slot) refuseLiq("PLAN_READ_SLOTS_DIFFER", `obligation ${st?.obligationSlot} vs reserves ${st?.slot}`);
+        const fresh = checkSlotFreshness({ dataSlot: st.slot, currentSlot: headSlot, maxSlotLag, label: "klend plan read slot" });
+        if (!fresh.ok && fresh.reason !== "FUTURE_SLOT_SKEW") refuseLiq(fresh.reason, fresh.detail);
+        try {
+          row = codec.evaluate({ address: klendLiq.obligation, obligation: st.obligation, reserves: st.reserves, market: st.market, clockUnixTs: st.clock.unixTimestamp, obligationSlot: st.obligationSlot, reserveSlot: st.slot });
         } catch (err) {
           refuseLiq(err?.code ?? "KLEND_LIQ_READ_FAILED", errText(err, 120));
         }
@@ -2764,7 +2782,14 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         if (st.reserves.get(k.repayReserve).mint !== WSOL_MINT) refuseLiq("LIQ_DEBT_NOT_WSOL");
         if (coll.mint === WSOL_MINT) refuseLiq("LIQ_COLLATERAL_IS_WSOL", "no swap leg to floor");
         const borrowLamports = k.liquidityAmount;
-        const feeOverrides = await resolveFeeOverrides(klendWsol.accounts.reserve);
+        // #845 round 2: the flash fee the floor charges is the WSOL reserve's own, read at the plan slot; a fee snapshot from
+        // another slot that disagrees refuses (never a floor computed from one slot and repaid at another).
+        const snapFee = await resolveFeeOverrides(klendWsol.accounts.reserve);
+        const planFeeSf = st.reserves.get(k.repayReserve).flashLoanFeeSf;
+        if (snapFee.onchainFlashLoanFeeSf !== null && snapFee.onchainFlashLoanFeeSf !== undefined && String(snapFee.onchainFlashLoanFeeSf) !== String(planFeeSf)) {
+          refuseLiq("KLEND_FLASH_FEE_MISMATCH", `snapshot ${snapFee.onchainFlashLoanFeeSf} vs plan-slot reserve ${planFeeSf}`);
+        }
+        const feeOverrides = { ...snapFee, onchainFlashLoanFeeSf: planFeeSf };
         assertBorrowCeiling(borrowLamports, feeOverrides);
         const minReceived = (k.expectedWithdrawLiquidity * (10_000n - haircutBps)) / 10_000n;
         if (minReceived < 1n) refuseLiq("LIQUIDATION_TOO_SMALL", "min_received rounds to 0");
@@ -2777,7 +2802,7 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         const swap = await jupiter.swapInstructions({ quote: flooredQuote(quote, required), userPublicKey: payer, wrapAndUnwrapSol: false, useSharedAccounts: false });
         let liq;
         try {
-          liq = encodeVerifiedKlendLiquidation({ market: st.market, liquidator: payer, obligationAddress: klendLiq.obligation, obligation: st.obligation, reserves: st.reserves,
+          liq = codec.encode({ market: st.market, liquidator: payer, obligationAddress: klendLiq.obligation, obligation: st.obligation, reserves: st.reserves,
             repayReserve: k.repayReserve, withdrawReserve: k.withdrawReserve, liquidityAmount: borrowLamports, minReceivedLiquidityAmount: minReceived });
         } catch (err) {
           refuseLiq(err?.code ?? "KLEND_ENCODER_REFUSED", errText(err, 120));
@@ -3624,6 +3649,7 @@ export async function createSolLiveRuntime({
   klendFlashFeeReader = null,
   klendLiquidationReader = null,
   klendLookupTableReader = null,
+  klendLiquidationCodec = null,
   triangularLegBuilders = null,
   fsImpl = fs,
 } = {}) {
@@ -3861,7 +3887,10 @@ export async function createSolLiveRuntime({
       liveTriangularEnabled,
       // W69: the KLend WSOL flash reserve when the verified liquidation slice can run (reader + Jupiter + reserve), else null;
       // the runner promotes only Kamino rows whose debt reserve is this one (others never take a live top-K slot).
-      klendLiquidationReserve: typeof klendLiquidationReader === "function" && typeof klendLookupTableReader === "function" && jupiter && klendWsol?.ok ? klendWsol.accounts.reserve : null,
+      klendLiquidationReserve:
+        typeof klendLiquidationReader === "function" && typeof klendLookupTableReader === "function" && typeof klendLiquidationCodec?.evaluate === "function" && typeof klendLiquidationCodec?.encode === "function" && jupiter && klendWsol?.ok
+          ? klendWsol.accounts.reserve
+          : null,
       signer,
       lock,
       rpc,
@@ -3929,6 +3958,7 @@ export async function createSolLiveRuntime({
               klendFlashFeeReader,
               klendLiquidationReader,
               klendLookupTableReader,
+              klendLiquidationCodec,
               liveTriangularEnabled,
               currentSlot: jitoConfig.currentSlot ?? cand?.currentSlot ?? null,
               maxSlotLag: jitoConfig.maxSlotLag ?? DEFAULT_MAX_SLOT_LAG,

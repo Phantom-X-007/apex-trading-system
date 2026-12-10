@@ -14,11 +14,11 @@ import { errText } from "./sol_rpc_safety.mjs";
 export const LIVE_ORDER_CAPABLE = false;
 const ZERO_PK = "11111111111111111111111111111111";
 
-export async function simulateKlendLiquidationLeg({ feed, rpc, row }) {
+export async function simulateKlendLiquidationLeg({ feed, rpc, row, headSlot = null }) {
   const L = row?.kaminoLiquidation;
   if (!L || typeof feed?.readObligation !== "function" || typeof rpc?.simulateTransaction !== "function") return { verdict: "NOT_CONFIGURED" };
   try {
-    const st = await feed.readObligation(L.obligation);
+    const st = await feed.readObligation(L.obligation, { headSlot });
     const payer = st.obligation.owner;
     const debt = st.reserves.get(L.repayReserve);
     const coll = st.reserves.get(L.withdrawReserve);
