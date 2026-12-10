@@ -252,6 +252,49 @@ test("round 2 #2 (Codex): signing takes only a loader handle; a funds / reputati
   assert.notEqual(forbidden.signer, atlas.signer, "each load mints its own handle");
 });
 
+test("round 3 (Codex): a loaded handle stops signing once its key file is rewritten, replaced or removed", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-p7-life-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const keyFile = putKey(dir, "atlas.key", "p7r3-a");
+  const env = { ...ARMED, KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: keyFile };
+  const fresh = () => { const r = loadAtlasSolverSigner(env); assert.equal(r.ok, true, r.code); return r.signer; };
+  const unsigned = (r, code, label) => assert.deepEqual([r.ok, r.code, r.op, r.authSignature], [false, code, undefined, undefined], label);
+  const a = fresh();
+  const ba = base({ from: a.address });
+  assert.equal(sign(ba, { signer: a, env }).ok, true, "unchanged key file: signs");
+  // 1. the same file (same inode) now holds another key: the loaded key must not outlive it
+  fs.writeFileSync(keyFile, `${keyOf("p7r3-b")}\n`);
+  unsigned(sign(ba, { signer: a, env }), R.ATLAS_SIGNER_UNVERIFIED, "rewritten in place");
+  const b = fresh();
+  assert.notEqual(b.address, a.address, "a fresh load reads the new key");
+  const bb = base({ from: b.address });
+  assert.equal(sign(bb, { signer: b, env }).ok, true);
+  unsigned(sign(ba, { signer: a, env }), R.ATLAS_SIGNER_UNVERIFIED, "the old handle stays refused after a reload");
+  // 2. another file moved onto the same path, holding the SAME key: not the file that was loaded
+  fs.renameSync(putKey(dir, "twin.key", "p7r3-b"), keyFile);
+  unsigned(sign(bb, { signer: b, env }), R.ATLAS_SIGNER_UNVERIFIED, "replaced by another file");
+  // 3. the key file is removed (the owner pulling the key): nothing signs
+  const c = fresh();
+  const bc = base({ from: c.address });
+  assert.equal(sign(bc, { signer: c, env }).ok, true);
+  fs.rmSync(keyFile);
+  unsigned(sign(bc, { signer: c, env }), R.ATLAS_SIGNER_UNVERIFIED, "removed");
+  // 4. a filesystem that cannot identify the file at signing time: unproven, nothing signs
+  fs.writeFileSync(keyFile, `${keyOf("p7r3-b")}\n`, { mode: 0o600 });
+  const noId = { ...fs, statSync: (...args) => { const s = fs.statSync(...args); return new Proxy(s, { get: (o, k) => (k === "ino" ? undefined : Reflect.get(o, k)) }); } };
+  const blind = loadAtlasSolverSigner(env, { fsImpl: noId });
+  assert.equal(blind.ok, true, blind.code);
+  unsigned(sign(base({ from: blind.signer.address }), { signer: blind.signer, env }), R.ATLAS_SIGNER_UNVERIFIED, "no file identity: no signature");
+});
+
+test("round 3 (Codex, follow-up): a build refused for a zero deadline never consumes a validUntil", () => {
+  const issuer = createValidUntilIssuer();
+  for (let i = 0; i < 200; i += 1) assert.equal(base({ validUntilIssuer: issuer, deadline: 0n }).code, R.BAD_FIELD);
+  assert.equal(base({ validUntilIssuer: issuer }).auth.validUntil, NOW + AUTH_TTL_SEC, "the first valid build still gets now + ttl");
+  const never = () => { throw new Error("the issuer was consumed by a refused build"); };
+  assert.equal(base({ validUntilIssuer: never, deadline: 0n }).code, R.BAD_FIELD);
+});
+
 test("SolverAuth: bid within the caller's max, short bounded validUntil, fresh per build, expiry refused at signing", () => {
   const b = base({ maxBid: BID.bidAmount * 3n });
   assert.equal(b.auth.maxBid, BID.bidAmount, "the auth signs maxBid = the bid (least privilege), not the caller's cap");

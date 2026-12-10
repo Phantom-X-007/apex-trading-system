@@ -246,14 +246,23 @@ export function buildSolverOperation({ auction, plan, bid, from, solver, executi
   if (dom.ok === false) return dom;
   if (!isU256(nowSec)) return refuse(R.BAD_FIELD, "nowSec");
   if (!isU256(authTtlSec) || authTtlSec === 0n || authTtlSec > AUTH_TTL_MAX_SEC) return refuse(R.AUTH_TTL_TOO_LONG, authTtlSec);
+  const make = (validUntil) => {
+    const auth = Object.freeze({ executionEnvironment: toChecksumAddress(executionEnvironment), bidToken: toChecksumAddress(bid.bidToken),
+      maxBid: bid.bidAmount, execData: ex.toLowerCase(), minNetProfit: plan.minNetProfit, validUntil });
+    const op = Object.freeze({ from: toChecksumAddress(from), to: toChecksumAddress(pin.atlas), value: 0n, gas: plan.gas, maxFeePerGas: fee,
+      deadline: dl, solver: toChecksumAddress(solver), control: toChecksumAddress(pin.dAppControl), userOpHash: auction.userOpHash.toLowerCase(),
+      bidToken: auth.bidToken, bidAmount: bid.bidAmount, data: encodeSolverOpData(auth) });
+    return { auth, op };
+  };
+  // Every rule that does not depend on the issued value runs on a probe first (same fields, a placeholder validUntil), so the
+  // issuer is only consumed by a build that passes them: no refused build (zero deadline, bad field) can use up a validUntil.
+  const probe = make(nowSec + 1n);
+  const probeBad = signedFieldsRefusal(probe.op, probe.auth, pin);
+  if (probeBad) return probeBad;
   const validUntil = validUntilIssuer(nowSec, authTtlSec);
   if (!isU256(validUntil) || validUntil <= nowSec) return refuse(R.AUTH_EXPIRED, `${validUntil} <= now ${nowSec}`);
   if (validUntil > nowSec + AUTH_TTL_MAX_SEC) return refuse(R.AUTH_TTL_TOO_LONG, `${validUntil} > now ${nowSec} + ${AUTH_TTL_MAX_SEC}`);
-  const auth = Object.freeze({ executionEnvironment: toChecksumAddress(executionEnvironment), bidToken: toChecksumAddress(bid.bidToken),
-    maxBid: bid.bidAmount, execData: ex.toLowerCase(), minNetProfit: plan.minNetProfit, validUntil });
-  const op = Object.freeze({ from: toChecksumAddress(from), to: toChecksumAddress(pin.atlas), value: 0n, gas: plan.gas, maxFeePerGas: fee,
-    deadline: dl, solver: toChecksumAddress(solver), control: toChecksumAddress(pin.dAppControl), userOpHash: auction.userOpHash.toLowerCase(),
-    bidToken: auth.bidToken, bidAmount: bid.bidAmount, data: encodeSolverOpData(auth) });
+  const { auth, op } = make(validUntil);
   const bad = signedFieldsRefusal(op, auth, pin);
   if (bad) return bad;
   const h = solverOpDigest(op, { chainId: pin.chainId, domain });
@@ -282,6 +291,13 @@ export function atlasSigningGate(env = process.env) {
 // Signers the dedicated-key loader produced and verified: handle -> { inner, address, file, io, forbidden }. Module-private, so
 // no caller can mint or forge an entry; the handle the loader returns exposes only `address` (no signDigest to borrow or swap).
 const ATLAS_SIGNERS = new WeakMap();
+/** "dev:ino" of a key file, or null when it cannot be stat'ed (missing, unreadable, or a filesystem that reports no identity). */
+const keyFileId = (fsImpl, f) => {
+  try {
+    const s = fsImpl.statSync(f);
+    return s && s.dev !== undefined && s.ino !== undefined ? `${s.dev}:${s.ino}` : null;
+  } catch { return null; }
+};
 const SIBLING_KEY_VARS = Object.freeze([...keySourceCandidates("KEEPER"), ...relayAuthKeyCandidates("KEEPER"), ...SHARED_OPERATOR_KEY_VARS,
   ...SHARED_RELAY_AUTH_KEY_VARS]);
 
@@ -331,7 +347,7 @@ export function loadAtlasSolverSigner(env = process.env, { fsImpl = fs, platform
   const sep = separationRefusal(env, { address: inner.address, file, io, forbidden });
   if (sep) return sep;
   const handle = Object.freeze({ address: inner.address });
-  ATLAS_SIGNERS.set(handle, Object.freeze({ inner, address: inner.address, file: path.resolve(file), io, forbidden }));
+  ATLAS_SIGNERS.set(handle, Object.freeze({ inner, address: inner.address, file: path.resolve(file), fileId: keyFileId(fsImpl, file), io, forbidden }));
   return Object.freeze({ ok: true, signer: handle });
 }
 
@@ -348,6 +364,15 @@ function signerRefusal(signer, env, from) {
   const file = String(env?.[ENV_SOLVER_KEY_FILE] ?? "").trim();
   if (file === "") return refuse(R.NO_ATLAS_KEY, ENV_SOLVER_KEY_FILE);
   if (path.resolve(file) !== rec.file) return refuse(R.ATLAS_SIGNER_UNVERIFIED, `${ENV_SOLVER_KEY_FILE} changed since the key was loaded`);
+  // The file at that path must still be the file that was loaded and still hold the loaded key: a key file that was removed,
+  // replaced (another file at the same path) or rewritten (same file, another key) stops this handle from signing. The key in
+  // memory is only used while the file proves it; when that cannot be established, nothing is signed (reload to sign again).
+  if (keyFileId(rec.io.fsImpl ?? fs, rec.file) !== rec.fileId || rec.fileId === null) {
+    return refuse(R.ATLAS_SIGNER_UNVERIFIED, "key file removed or replaced since the key was loaded");
+  }
+  let current;
+  try { current = loadSignerFromSource(env, { name: ENV_SOLVER_KEY_FILE, kind: "file" }, rec.io).address; } catch (e) { return refuse(R.ATLAS_KEY_REFUSED, e?.code); }
+  if (current.toLowerCase() !== rec.address.toLowerCase()) return refuse(R.ATLAS_SIGNER_UNVERIFIED, "key file holds another key than the one loaded");
   const sep = separationRefusal(env, rec);
   if (sep) return sep;
   return rec.address.toLowerCase() === String(from).toLowerCase() ? null : refuse(R.FROM_NOT_SIGNER);
@@ -371,7 +396,8 @@ const recovers = (digest, sigHex, want) => {
  *   - the caller's bid cap `maxBid` (required); when given, a lower on-chain `solverGasLimit`, `headBlock` (deadline > head) and
  *     the P6 `auction` (userOpHash, maxFeePerGas, deadline <= the auction's)
  *   - first of all, the signer: only a loadAtlasSolverSigner handle (ATLAS_SIGNER_UNVERIFIED otherwise; ATLAS_KEY_REUSED when its address is
- *     a configured sibling key), its key file unchanged in `env`, separation re-proven against `env`, and op.from == its address.
+ *     a configured sibling key), its key file still the same path, same file and same key as when it was loaded (a removed, replaced
+ *     or rewritten key file stops signing), separation re-proven against `env`, and op.from == its address.
  */
 export function signSolverOperation(built, { signer, chainId, nowSec, maxBid, env = process.env, domain = null, solverGasLimit = null,
   headBlock = null, auction = null } = {}) {
