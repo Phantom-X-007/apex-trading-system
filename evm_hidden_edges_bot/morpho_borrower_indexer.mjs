@@ -72,7 +72,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
-  BROADCAST_CAPABLE, RpcAnswerError, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic,
+  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic, isLogRangeLimitError,
   quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
 } from "./rpc_and_safety.mjs";
 
@@ -119,15 +119,6 @@ const ADDR_LC_RE = /^0x[0-9a-f]{40}$/;
 const ID_LC_RE = /^0x[0-9a-f]{64}$/;
 const HASH_LC_RE = ID_LC_RE;
 const ONBEHALF_WORD_RE = /^0x0{24}[0-9a-fA-F]{40}$/;
-const RANGE_LIMIT_RE = new RegExp(
-  [
-    "block range", "range (?:is )?too (?:large|wide|big)", "too (?:large|wide) (?:a )?(?:block )?range",
-    "too many (?:blocks|results|logs)", "more than \\d[\\d,]* (?:results|logs|blocks)", "response size",
-    "(?:limit|limited) (?:to|exceeded)", "exceed(?:s|ed)? (?:the )?(?:max|maximum|limit)", "max(?:imum)? (?:block )?range",
-    "query timeout", "logs? limit",
-  ].join("|"),
-  "i",
-);
 
 const max = (a, b) => (a > b ? a : b);
 const min = (a, b) => (a < b ? a : b);
@@ -195,20 +186,11 @@ export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit 
 }
 
 /**
- * True when an RPC answer says the eth_getLogs range (or its result) is too large. A JSON-RPC answer with
- * EIP-1474 code -32005 ("limit exceeded") or a known range-limit message counts; so does an HTTP 413 reply.
- * Any other transport failure is an outage, not a range limit.
+ * True when an eth_getLogs answer says the range (or its result) is too large: the indexer then halves its span. W69
+ * hardening: one shared classifier (rpc_and_safety isLogRangeLimitError), which also reads the measured 4xx JSON-RPC
+ * bodies and Tenderly's eth_getLogs-only -32602; makeRpc already pages each provider under its own range.
  */
-export function isRangeLimitError(err) {
-  if (!err || typeof err !== "object") return false;
-  // W69 r2 (#830): a reply over the transport's byte cap (makeRpc maxResponseBytes) is a range too large: halve it
-  if (err.code === "RPC_RESPONSE_TOO_LARGE") return true;
-  const msg = String(err.message || "");
-  const answered = err instanceof RpcAnswerError || (typeof err.code === "number" && !err.transport);
-  if (answered) return err.code === -32005 || RANGE_LIMIT_RE.test(msg);
-  if (err.transport || err.code === "RPC_ALL_ENDPOINTS_FAILED") return /\bHTTP 413\b/.test(msg);
-  return false;
-}
+export const isRangeLimitError = isLogRangeLimitError;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Index document: in memory BigInt + Map, on disk decimal strings
