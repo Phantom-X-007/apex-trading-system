@@ -733,9 +733,10 @@ export function createCometIndexLoader({ inlineMaxBytes = INDEX_INLINE_MAX_BYTES
 /**
  * The runner's per-cycle source: ({ nowMs }) -> compoundV3StatusDoc. Never throws (R8: one chain's trouble is that
  * chain's closed-list code and no candidates; anything unexpected is SCAN_ERROR); chains run in parallel. Every record
- * comes from compoundV3ChainStatus.
+ * comes from compoundV3ChainStatus. `exec` (PR 2, compound_v3_liquidation_exec.mjs) plans the live candidates on the
+ * same quorum and pin, only after every CURSOR check passed: `candidate.execution` (closed-form records, R4).
  */
-export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now(), loadIndex = createCometIndexLoader() } = {}) {
+export function createCompoundV3DiscoverySource(cfg, { clock = () => performance.now(), loadIndex = createCometIndexLoader(), exec = null } = {}) {
   // r3 (#830 r3's fix, per Comet): no reorg state in memory (each Comet's anchor and reconciling flag live in its index
   // file); `reconcileNext` only queues a reconciling run for evidence seen while another run was in flight (r4: that
   // evidence is already on disk)
@@ -870,7 +871,19 @@ export function createCompoundV3DiscoverySource(cfg, { clock = () => performance
       const coverage = coverageOf(c, s, stored, head);
       const degraded = h.refused > 0 || h.markets.some((x) => x.status !== "OK") || coverage.failedComets.length > 0;
       const status = coverage.incompleteComets.length > 0 ? "BACKFILL_IN_PROGRESS" : degraded ? "DEGRADED" : "OK";
-      return rec(status, null, { ...h, coverage, providers: q.providers, timing: { headMs: t1 - t0, healthMs: clock() - t1, healthRounds: 1 + h.collateralRounds } });
+      const t2 = clock();
+      // EXECUTE (PR 2): only live (cross-checked) candidates, on the same quorum and pin; a planner failure is that
+      // chain's EXEC_ERROR on every candidate, never a scan failure
+      let x = null;
+      if (exec && h.candidates.length) {
+        try {
+          x = await exec({ quorum: q, chainId: c.chainId, candidates: h.candidates });
+        } catch {
+          x = { results: h.candidates.map(() => ({ status: "EXEC_ERROR" })) };
+        }
+        h.candidates.forEach((y, i) => (y.execution = x.results?.[i] ?? { status: "EXEC_ERROR" }));
+      }
+      return rec(status, null, { ...h, coverage, providers: q.providers, timing: { headMs: t1 - t0, healthMs: t2 - t1, healthRounds: 1 + h.collateralRounds, ...(x?.timing ?? {}) } });
     } catch (e) {
       return rec(codeOf(e, "SCAN_ERROR"));
     }

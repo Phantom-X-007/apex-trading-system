@@ -209,7 +209,7 @@ npm run watch:keepers
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
     accounts and sizes them (planner input + an oracle-marked plan, status only), but the per-asset swap pools and an
     Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
-    `compoundV3`: the discovery feed exists (W69 Compound v3 below, status only); no plan is built from it yet;
+    `compoundV3`: discovery and an absorb + buyCollateral execution plan exist (W69 Compound v3 below);
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the runner
     still refuses them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`); the signer's MEV-Share path below is not routed yet (P5);
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
@@ -468,7 +468,39 @@ block by `eth_getCode` on two archive providers. The base token is re-checked ev
   `classifyLogReadOutcome`, decides each provider's log read from its endpoints' outcomes and its pin confirmation (the
   pin first; `LOG_RANGE_REFUSED` is a typed closed-list no-answer that survives the failover wrapper): a range limit or
   a no-answer never vetoes two confirmed, agreeing log lists; the range is halved only when the rest cannot agree.
-- **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list; nothing is planned or signed.
+- **Output:** `compoundV3Discovery` in `keeper_status.json`: a disarmed target list (PR 1).
+- **Execution plan (PR 2, `compound_v3_liquidation_exec.mjs`, no new env var):** per Comet with candidates, one sealed
+  `ApexAtomicFlashExecutorV3.executeFlashSteps` call with `FLASH_MORPHO` (Morpho Blue, 0 fee): step 0
+  `Comet.absorb(executor, accounts)` (up to 8 liquidatable accounts; the absorber earns nothing), step 1
+  `Comet.buyCollateral(asset, out, baseAmount, executor)` at the storefront price, step 2 SwapRouter02
+  `exactInputSingle` back to the base token at the live amount; profit token = the base token. Neither selector is on
+  the executor's forbidden list. On the scan's quorum and pin, three parallel rounds:
+  - STOREFRONT: `storeFrontPriceFactor`, `targetReserves`, `getReserves`, `baseScale`, `getPrice` (base and every
+    asset), `getCollateralReserves`, Morpho's base balance, and `quoteCollateral(asset, 1e30)`, which must equal the
+    exact model (comet `CometWithExtendedAssetList.sol`:1149-1161, else `MODEL_MISMATCH`). Reserves after the absorb
+    (:1056-1112, `reserves - max(debt, deltaBalance)` per account) at or above `targetReserves` -> `NOT_FOR_SALE`
+    (:1126): nothing is quoted. An asset whose views revert is not bought (live: deUSD, sdeUSD and pumpBTC on Ethereum
+    revert `quoteCollateral`); a Comet that prices no WETH (and whose base is not WETH) is `NO_NATIVE_PRICE`.
+  - QUOTE: QuoterV2 of all / half / a quarter of each asset's buyable collateral (the Comet's inventory plus the absorbed
+    amount, capped by the flash capacity; a leg worth under the minimum net profit is skipped), one batch per leg at fee
+    tiers 100 / 500 / 3000 / 10000 plus the Comet's own `quoteCollateral(asset, baseAmount)` at the pin (must equal the
+    model: it is the buy's `minAmount`); best leg must return >= baseAmount + 1, else `QUOTE_SHORTFALL`.
+  - SIMULATE: the Aave plan's 2-provider `simulateOnQuorum` (minProfit = MAX -> `InsufficientProfit(actual)`,
+    `eth_estimateGas`, and the R5 pull probe: buyCollateral approving baseAmount - 1 must fail at that step), then
+    the Aave plan's `planEconomics`: net = profit (wei at the Comet's own WETH / base prices, rounded down) -
+    ceil(gas x 1.2) x pinned base fee, and the cascade bid rule. Executor: `KEEPER_EXECUTOR_V3_ADDRESS_<chainId>` (else
+    `APEX_EXECUTOR_V3_ADDRESS_<chainId>`).
+  - **Restack + pre-review hardening (`EXEC_PLAN_RULES` R1-R6 of the Aave plan, in the module):** every batch
+    strict, the shared reader's only mode since #847 r3 (`WIRING_STATE_MISMATCH` / `QUOTE_STATE_MISMATCH`; a failed leg batch refuses its Comet); costs
+    round up, proceeds down, `minNetProfitWei` > 0; one status builder (`compoundExecStatusRecord`: closed codes,
+    whitelisted numbers, `calldataKeccak` + `calldataBytes`, never calldata or provider text); flash = approval =
+    baseAmount = what Comet pulls, measured; the plan id (`compoundV3PlanId`: chain, Comet, base token, asset, pin hash,
+    calldata keccak) goes through the SAME durable handoff journal as Aave (its source tag generalised).
+  Only with `KEEPER_LIVE_ARMED=1` AND `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer:
+  through the handoff journal (lookup, record + fsync, then hand over: at most once across cycles and restarts), in its
+  OWN `live.execute` call after the existing one and the Aave one (`compoundV3Handoff` in keeper_status.json), never
+  inside the existing call; the signer re-simulates, caps and journals it before send. The executor's owner must allowlist Morpho Blue as a flash provider and
+  each Comet plus SwapRouter02 as targets; until then the simulation reverts `ProviderNotAllowed` / `TargetNotAllowed`.
 
 ## OEV P2: SVR oracle-update opportunity evaluator (Lane B, read-only, library only)
 
