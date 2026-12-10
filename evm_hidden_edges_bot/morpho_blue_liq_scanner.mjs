@@ -1,6 +1,7 @@
 /**
  * APEX W69 — Morpho Blue standard-liquidation discovery + sizing on Base (8453) and Ethereum (1). READ-ONLY: nothing
- * here signs or sends, and its candidates reach keeper_status.json only (never alerts, never live.execute).
+ * here signs or sends, and its candidates reach keeper_status.json (never alerts). Only a SIMULATED_READY execution's
+ * non-enumerable livePlan reaches live.execute, and only in an armed session (HIDDEN_EDGES_LIVE_ARMED=1, default 0).
  *
  * Singleton: 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb on both chains, per Morpho's official address list
  * (docs.morpho.org/get-started/resources/addresses, read 2026-12-09). Checked on-chain 2026-12-09: eth_getCode at
@@ -29,7 +30,7 @@
  *             SCAN_STATE_MISMATCH, chain ERROR.
  *   5. plan   per selected market fail closed on NOT_CREATED, PARAMS_MISMATCH (pinned params != the log's), ORACLE_REVERTED,
  *             ORACLE_ZERO; per borrower exact Morpho math below; liquidatable rows are sized as liquidate() would and
- *             ranked by USD incentive (pinned oracle usdPx; unpriced rows last).
+ *             ranked by USD incentive; the top ones get an execution plan (morpho_blue_liq_exec.mjs, same quorum).
  *
  * Math (morpho-blue src/Morpho.sol, SharesMathLib VIRTUAL_SHARES 1e6 / VIRTUAL_ASSETS 1, ConstantsLib):
  *   borrowed  = toAssetsUp(borrowShares);   maxBorrow = wMulDown(mulDivDown(collateral, price, 1e36), lltv)
@@ -55,8 +56,9 @@ import {
 } from "./rpc_and_safety.mjs";
 import { borrowersForMarket, isRangeLimitError, quorumBorrowLogs, readOnlyRpc, reorgLookbackBlocksFor, runBorrowerIndexer, writeFileAtomic0600 } from "./morpho_borrower_indexer.mjs";
 import { morphoBlueLiquidationIncentiveFactorWad } from "./flashloan_optimal_sizer.mjs";
-import { ABI, ORACLE_PRICE_SCALE, toAssetsDown, toAssetsUp, toSharesUp } from "./morpho_preliq_watcher.mjs";
+import { ABI, ORACLE_PRICE_SCALE, morphoSizingConfigFromEnv, toAssetsDown, toAssetsUp, toSharesUp } from "./morpho_preliq_watcher.mjs";
 import { WRAPPED_NATIVE_BY_CHAIN } from "../keepers_evm/executor_v3_encoder.mjs";
+import { planMorphoBlueExecutions } from "./morpho_blue_liq_exec.mjs";
 
 export const SCANNER = "morpho_blue_liq";
 export const MORPHO_BLUE_SINGLETON = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
@@ -111,6 +113,21 @@ export function usdReferences(st, chainId) {
   return refs;
 }
 const usdOf = (st, tok, amount) => (st.usdPx?.has(tok) ? (amount * st.usdPx.get(tok)) / ORACLE_PRICE_SCALE : null);
+/**
+ * raw loan units -> native wei: 1:1 for the wrapped native token, else pinned oracle USD over native USD (null if
+ * unpriced). #842 r2 ROUNDING: a proceed, so rounded DOWN exactly once (one floor of the exact rational, no floor of a
+ * floor); callers pass raw >= 0.
+ */
+export function toWeiOf(st, chainId, tok, nativePriceUsdWad = null) {
+  const wn = WRAPPED_NATIVE_BY_CHAIN[chainId];
+  if (tok === wn) return (raw) => raw;
+  const px = st.usdPx.get(tok);
+  const pxN = st.usdPx.get(wn);
+  if (px === undefined) return () => null;
+  if (pxN !== undefined) return (raw) => (raw * px) / pxN;
+  return nativePriceUsdWad ? (raw) => (raw * px * 10n ** 30n) / (ORACLE_PRICE_SCALE * nativePriceUsdWad) : () => null;
+}
+
 /**
  * Durable discovery (W69 exec PR): the CreateMarket cursor and market list, one file per chain next to the index
  * (morpho_blue_markets_<chainId>.json), written atomically (0600 temp, fsync, rename) after each discovery advance. On
@@ -461,7 +478,7 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
         const h = morphoBlueHealth(pos);
         if (!h.liquidatable) continue;
         liquidatable++;
-        cands.push({ marketId: id, borrower, loanToken: p.loanToken, collateralToken: p.collateralToken, loanDecimals: st.decimals.get(p.loanToken) ?? null,
+        cands.push({ marketId: id, borrower, loanToken: p.loanToken, collateralToken: p.collateralToken, oracle: p.oracle, irm: p.irm, loanDecimals: st.decimals.get(p.loanToken) ?? null,
           oraclePrice: price, lltvWad: p.lltv, borrowedAssets: h.borrowed, maxBorrowAssets: h.maxBorrow, hfWad: h.hfWad,
           plan: sizeMorphoBlueLiquidation(pos), pricedAtBlock: q.head.number, pricedAtBlockHash: q.head.hash, executable: false, broadcast: false });
       }
@@ -476,6 +493,13 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     const norm = (c) => scale18(c.plan.repaidAssets ?? 0n, c.loanDecimals ?? 18);
     cands.sort((a, b) => cmpDesc(a.incentiveUsdMicro, b.incentiveUsdMicro) || cmpDesc(a.valueUsdMicro, b.valueUsdMicro) || cmpDesc(norm(a), norm(b)) || (`${a.marketId}${a.borrower}` < `${b.marketId}${b.borrower}` ? -1 : 1));
     out.candidates = cands.slice(0, maxCandidates);
+    if (cfg.blueLiqExec && out.candidates.length) {
+      const nativePx = cfg.nativePriceUsdWad ?? null;
+      s.execution = await planMorphoBlueExecutions({
+        q, chainId: cfg.chainId, morpho, executor: cfg.blueLiqExec.executor ?? null, candidates: out.candidates, sizing: cfg.sizing ?? morphoSizingConfigFromEnv({}),
+        toWeiFor: (c) => toWeiOf(st, cfg.chainId, c.loanToken, nativePx), maxExec: cfg.blueLiqExec.maxExec ?? 8,
+      });
+    }
     Object.assign(s, { selectedMarkets: selected.length, markets, candidates: cands.length, positionsSkippedByCap: capped });
     // r2 coverage: OK only when discovery and every selected market's index are complete through the pin and no market
     // this read found borrowing is still waiting for its first index run; a budget-limited backfill is

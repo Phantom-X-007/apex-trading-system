@@ -45,6 +45,7 @@ import {
 import { isWrappedNativeToken, usdMicroToWei } from "../keepers_evm/executor_v3_encoder.mjs";
 import { checkMorphoTargetsFile, createMorphoScanState, morphoConfigFromEnv, scanMorpho } from "./morpho_preliq_watcher.mjs";
 import { morphoBlueLiqEnabled, scanMorphoBlueLiq } from "./morpho_blue_liq_scanner.mjs";
+import { morphoBlueExecutorFromEnv, morphoBlueLiqLivePlans } from "./morpho_blue_liq_exec.mjs";
 import {
   EVC_MIN_SUB_ACCOUNT_ID, EVC_MAX_SUB_ACCOUNT_ID, deriveEvcSubAccount, eulerConfigFromEnv, scanEuler,
 } from "./euler_evc_scanner.mjs";
@@ -631,7 +632,9 @@ export function buildConfig(env, args) {
     min: 1_000,
     max: 86_400_000,
   });
-  const morpho = morphoConfigFromEnv(env);
+  // W69: the Morpho Blue liquidation execution plan simulates against the signer's own V3 executor variable
+  const morpho = { ...morphoConfigFromEnv(env), blueLiqExec: null };
+  morpho.blueLiqExec = { executor: morphoBlueExecutorFromEnv(env, morpho.chainId), maxExec: 8 };
   // W69: an enabled Morpho scanner's MORPHO_TARGETS_FILE is loaded and validated once here, before any I/O (a missing,
   // symlinked, oversized or malformed file, or one for another chain / MORPHO_BLUE, is a SafetyError: exit 2). Each
   // cycle still re-reads it, so an edited file takes effect without a restart (and an edit that breaks it fails that
@@ -801,10 +804,18 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
     }
     return true;
   };
+  // #842 r5: reporting (on disk) and execution are separate. A result re-reported after a failed status write must never
+  // reach the signer twice: the primary result's run is claimed for execution once, whether or not its document landed.
+  const claimExecution = (r) => {
+    const run = (r && typeof r === "object" ? pending.get(r) : undefined)?.items.at(-1)?.run;
+    if (!run || run.executionClaimed) return false;
+    run.executionClaimed = true;
+    return true;
+  };
   if (slot.inflight) {
     const ageMs = Math.max(0, nowMs - slot.inflight.startedMs);
     const busy = () => report(null, () => blueLiqStub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT", { startedCycle: slot.inflight?.cycle ?? null, ageMs, overdue: ageMs >= overdueMs, lastCompleted: lastCompleted() }));
-    return { started: false, snapshot: busy, wait: async () => busy(), ack };
+    return { started: false, snapshot: busy, wait: async () => busy(), ack, claimExecution };
   }
   const run = { cycle, startedMs: nowMs, settled: false, result: null, reported: false };
   slot.inflight = run;
@@ -840,7 +851,17 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
     await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
     return snapshot(() => blueLiqStub("TIMEOUT", "SCAN_TIMEOUT", { detail: `no result within ${timeoutMs} ms; still running`, startedCycle: cycle }));
   };
-  return { started: true, snapshot, wait, promise, ack: ackRun };
+  return { started: true, snapshot, wait, promise, ack: ackRun, claimExecution };
+}
+
+/** r2: one cycle's live outcome from the main call and the Blue-liq-only call (null when either is absent). */
+export function mergeLiveExecutions(a, b) {
+  if (!a || !b) return a ?? b ?? null;
+  const n = (x) => (Number.isSafeInteger(x) ? x : 0);
+  return {
+    ...a, planned: n(a.planned) + n(b.planned), broadcast: n(a.broadcast) + n(b.broadcast), results: [...(a.results ?? []), ...(b.results ?? [])],
+    planSkips: [...(a.planSkips ?? []), ...(b.planSkips ?? [])], ...(b.error ? { blueLiqError: b.error } : {}),
+  };
 }
 
 /** One cycle. Returns the status document that was (atomically) written. */
@@ -930,9 +951,11 @@ export async function runCycle(ctx) {
     return fn({ cfg: scfg, rpc, nowMs, sample, staticCache: contextCache?.staticMeta ?? null, cycle, morphoState, quorum, onPin });
   };
   // W69: Morpho Blue standard-liquidation discovery on Base / Ethereum (MORPHO_CHAIN_ID 8453 or 1 + the index path).
-  // Status output only: it never reaches alerts, live.execute or the gate telemetry below.
-  // r3: started now, in parallel, and never awaited by the cycle (startBlueLiqScan): a hung RPC in this status-only scan
-  // delays neither live.execute nor the next cycle; the status document takes whatever has settled when it is written.
+  // Never alerts or gate telemetry; only an armed session (live) forwards its SIMULATED_READY plans to the signer.
+  // r3: started now, in parallel, and never awaited by the cycle (startBlueLiqScan): a hung RPC here delays neither the
+  // Morpho pre-liq / Euler live.execute nor the next cycle. After that call the cycle takes whatever has settled (its
+  // own result, or an unreported late one; never a wait) and its plans (if any) go to the signer in a second,
+  // Blue-liq-only live.execute call, where a late result's pin still passes the signer-head drift and canonical gates.
   const blueLiqRun = !sample && morphoBlueLiqEnabled(cfg.morpho)
     ? startBlueLiqScan(() => run("morpho_blue_liq", scanMorphoBlueLiq, cfg.morpho), { holder: morphoState, cycle, nowMs })
     : null;
@@ -947,11 +970,23 @@ export async function runCycle(ctx) {
   let liveExecution = null;
   if (live) {
     try {
-      liveExecution = await live.execute({ morpho, euler, nowMs });
+      liveExecution = await live.execute({ morpho, euler, blueLiq: null, nowMs });
     } catch (e) {
       liveExecution = { error: errText(e), planned: 0, broadcast: 0, results: [] };
       appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, error: errText(e) });
     }
+  }
+  // the continuous loop never waits here (blueLiqWaitMs 0); only --once waits, bounded (TIMEOUT: no plan)
+  const blueLiq = !blueLiqRun ? null : blueLiqWaitMs > 0 ? await blueLiqRun.wait(blueLiqWaitMs) : blueLiqRun.snapshot();
+  if (live && (blueLiq?.candidates ?? []).some((c) => c?.execution?.livePlan) && blueLiqRun.claimExecution(blueLiq)) {
+    let blueExec;
+    try {
+      blueExec = await live.execute({ morpho: null, euler: null, blueLiq, nowMs, blueLiqOnly: true });
+    } catch (e) {
+      blueExec = { error: errText(e), planned: 0, broadcast: 0, results: [] };
+      appendEvent(eventsFile, { ts: nowMs, type: "LIVE_EXECUTION_ERROR", cycle, scanner: "morpho_blue_liq", error: errText(e) });
+    }
+    liveExecution = mergeLiveExecutions(liveExecution, blueExec);
   }
 
   let alerts = 0;
@@ -972,8 +1007,6 @@ export async function runCycle(ctx) {
     scanners[scan.scanner] = { status: scan.status, error: scan.error ?? null, evaluated: scan.results.length, plans: scan.plans.length, summary: scan.summary };
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
   }
-  // after live.execute: bookkeeping only; the continuous loop never waits here (blueLiqWaitMs 0), --once waits bounded
-  const blueLiq = !blueLiqRun ? null : blueLiqWaitMs > 0 ? await blueLiqRun.wait(blueLiqWaitMs) : blueLiqRun.snapshot();
   if (blueLiq) {
     scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, summary: blueLiq.summary,
       ...(blueLiq.late ? { late: true, scanCycle: blueLiq.scanCycle } : {}),
@@ -2116,8 +2149,10 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
     scanOnlyChains,
     session,
     eulerCooldown,
-    async execute({ morpho, euler, nowMs }) {
-      executeCycle += 1;
+    async execute({ morpho, euler, blueLiq = null, nowMs, blueLiqOnly = false }) {
+      // r2: the Blue-liq-only call that follows the detached scan is part of the same runner cycle (Euler cooldowns
+      // count runner cycles, so it never advances them, and it builds no Morpho pre-liq or Euler plan)
+      if (!blueLiqOnly) executeCycle += 1;
       const cycle = executeCycle;
       // Each builder is given the chain its scan ran on (the scan RPC must answer that chain id before any read) and
       // refuses every plan when that chain is scan-only, before any route is bound or any RPC is read.
@@ -2128,8 +2163,11 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       // parallel with the Euler build (0 added round trips there); the scan read every price on >= 2 providers itself.
       // r2: each targets the scan's newest head (the plan's minBlockNumber; Euler: the summary's freshBlock)
       const eulerFresh = euler?.summary?.freshBlock;
+      // W69: Morpho Blue standard liquidations (simulated on the scan quorum; executor must be this chain's armed one)
+      const b = morphoBlueLiqLivePlans(blueLiq, executorByChain);
       const scanBlocks = [
         ...m.plans.map(planBlock),
+        ...b.plans.map(planBlock),
         ...(cfg.euler?.enabled && (euler?.plans ?? []).length ? [{ chainId: cfg.euler.chainId, number: euler.summary?.block, hash: euler.summary?.blockHash, target: eulerFresh }] : []),
       ];
       // (a block whose hashes a scan already started reading with proveEarly this cycle is not read again)
@@ -2144,7 +2182,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       };
       const provenP = proveScanBlocks({ blocks: scanBlocks, probesFor, hashesFor });
       provenP.catch(() => {});
-      const e = cfg.euler?.enabled
+      const e = cfg.euler?.enabled && !blueLiqOnly
         ? await buildEulerEvcPlans({
           eulerPlans: euler?.plans ?? [], routes: routes.euler, evc: cfg.euler.evc, chainId: cfg.euler.chainId, signerAddress: session.signerAddress,
           liquidatorSubAccountId: cfg.euler.liquidatorSubAccountId, nowMs, nativeUsdMicro: nativeUsdFor,
@@ -2160,7 +2198,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       // plain integer the signer has an L1 fee model for never leaves this function.
       const forward = [];
       const refused = [];
-      for (const plan of [...m.plans, ...e.plans]) {
+      for (const plan of [...m.plans, ...b.plans, ...e.plans]) {
         const reason = (plan.source === "euler_evc" ? eulerChainRefusal(plan.chainId) : armedChainRefusal(plan.chainId))
           ?? scanBlockRefusal(proven, plan);
         if (reason) refused.push({ id: plan.id, reason });
@@ -2169,7 +2207,7 @@ export async function openHiddenEdgesLive({ env, cfg, armedConfig, breaker, deps
       }
       const res = await session.executePlans(forward);
       eulerCooldown.record(res?.results, cycle, e.cooldownKeys);
-      return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...e.skipped, ...refused] };
+      return { ...res, scanOnlyChains, planSkips: [...m.skipped, ...b.skipped, ...e.skipped, ...refused] };
     },
     statusFields: () => session.statusFields(),
     close: () => session.close(),
