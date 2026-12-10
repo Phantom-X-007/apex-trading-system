@@ -207,8 +207,8 @@ npm run watch:keepers
   the canonical WETH anchor (never `NATIVE`), and an optional pool `routerVersion` (`"01"` SwapRouter, `"02"` default).
 - **Not wired (owner asks, no feed exists):**
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
-    accounts, but the per-reserve planner input (reserve balances, decimals, liquidation bonus, oracle prices), the
-    per-asset swap pools and an Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
+    accounts and sizes them (planner input + an oracle-marked plan, status only), but the per-asset swap pools and an
+    Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
     `compoundV3` has no discovery feed;
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the runner
     still refuses them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`); the signer's MEV-Share path below is not routed yet (P5);
@@ -286,8 +286,36 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   `KEEPER_AAVE_V3_START_BLOCK_8453` within that window. A backfill from the deployment block needs a paid archive
   provider.
 - **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
-  candidates, index status, timing). It is a disarmed target list: nothing is sized, planned or signed from it.
-  Next PRs: reserve / price reads into `sizeEvmFlashloanLiquidation` input, then an Aave liquidation livePlan.
+  candidates, index status, timing). It is a disarmed target list: nothing is signed or sent from it.
+- **Sizing (W69 PR 2, `aave_v3_liquidation_inputs.mjs`, no new env var):** the top 16 candidates, through the SAME
+  quorum and pinned block, in ONE more parallel Multicall3 round per provider (a shared batch plus one batch per
+  candidate, all in flight together; the first cycle also reads a reserve / eMode catalog in 2 rounds). It reads the
+  wiring (`POOL_REVISION() == 12` = aave-v3-origin v3.8, PoolAddressesProvider `getPool` / `getPriceOracle` /
+  `getPoolDataProvider` == the address-book values), every reserve's configuration bitmap (decoded exactly), grace
+  period, virtual balance, aToken `totalSupply()`, underlying `decimals()` and underlying `balanceOf(aToken)`, AaveOracle `BASE_CURRENCY_UNIT` (1e8)
+  and `getAssetsPrices`, eMode bonus + collateral bitmap, and each user's configuration bitmap, eMode and aToken /
+  variable-debt balances. No sized value comes from the catalog cache (round 2): each cached field is re-read in the
+  pinned round and compared (`AAVE_CATALOG_CHANGED`) or used from that round. It picks the (debt, collateral) pair
+  and request with the largest oracle-valued net (collateral received - actual repayment - flash fee) of what v3.8
+  EXECUTES: `aaveV38Executed` (planner) is the one step-1 model (close factor: 50 % of the ACCOUNT's total debt when
+  HF > 0.95e18 and both reserve positions are >= $2,000; the collateral limit, which can REDUCE the repayment below the
+  request; protocol fee; MUST_NOT_LEAVE_DUST; round 4: the underlying collateral must not exceed what the collateral
+  reserve can pay out at the pin — its virtual balance and the aToken's underlying cash, less the repayment when it is
+  flash-borrowed from that same reserve — else `COLLATERAL_LIQUIDITY_SHORT`), and the flash capacity bounds the ACTUAL
+  repayment, never the request (round 3: a request above the capacity that seizes the whole balance can repay within
+  it). Every comparison is `compareAaveChoices`, one total order: higher net, smaller actual repayment, LARGER
+  request, then the debt and the collateral reserve's index in `getReservesList()` at the pin. The search is exact
+  (`bestAaveV38Request`; property-tested against a brute-force reference), then `sizeEvmFlashloanLiquidation` runs
+  with the exact `AAVE_V3_8` ruleset (searching requests up to the close-factor cap, seeded with the chooser's), the Pool's own
+  flash loan (FLASHLOAN_ENABLED bit 63, active, not paused; capacity = min(virtual balance, aToken totalSupply,
+  underlying cash); fee =
+  `FLASHLOAN_PREMIUM_TOTAL`) and an ORACLE_MARK valuation: `candidate.sizing.plan.swapLeg.breakevenOut` is what a real
+  swap must return. Costs round up and proceeds down (gas once over the exact WETH / debt price ratio). A shared-read
+  failure or disagreement refuses every candidate of that chain with its code (`WETH_PRICE_ZERO` included); a
+  candidate's own refuses only it (`FLASHLOAN_DISABLED`, `FLASHLOAN_NO_CAPACITY`, `FLASHLOAN_CAPACITY_SHORT`,
+  `COLLATERAL_LIQUIDITY_SHORT`, `MUST_NOT_LEAVE_DUST`, `ORACLE_NET_NOT_POSITIVE`, `SIZING_SEARCH_BUDGET`, ...).
+  Receiving aTokens instead of underlying (`receiveAToken = true`, no payout limit) is not modelled (follow-up).
+  Next PR: swap pools and an Aave liquidation livePlan.
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,
