@@ -47,8 +47,11 @@ const BORROWS = [[MKTS[1], BW, S0 + 50n], [MKTS[2], BU, S0 + 60n]];
 export const SEL = (fn) => fn.selector.toLowerCase();
 const MC3 = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [defineFn(sig, [], ["uint256"]).selector.toLowerCase(), sig]));
 export const FEED = S.USD_FEEDS[CID][WETH].feed;
-export const FEED_ANSWER = { value: 3_000n * 10n ** 8n }; // a test may move it (restore it after)
+export const FEED_ANSWER = { value: 3_000n * 10n ** 8n, ageS: 60n }; // a test may move them (restore them after)
 const FN_LRD = defineFn("latestRoundData()", [], ["uint80", "int256", "uint256", "uint256", "uint80"]);
+const FN_TS = defineFn("totalSupply()", [], ["uint256"]);
+// loan-token totalSupply() at the pin (round 2: an unreadable supply refuses the row, LOAN_SUPPLY_UNREADABLE)
+export const SUPPLY = new Map([[USDC, 10n ** 9n * 10n ** 6n], [WETH, 10n ** 6n * E18]]);
 export const SENDS = [];
 export const LOGS_FROM = [];
 
@@ -94,7 +97,8 @@ export function node({ row = null, raw = null, baseFee = 1n } = {}) {
             const [id, who] = abiDecode(["bytes32", "address"], args);
             return [true, abiEncode(ABI.position.outTypes, byId.get(String(id).toLowerCase()).pos.get(String(who).toLowerCase()) ?? [0n, 0n, 0n])];
           }
-          if (t === FEED && sel === SEL(FN_LRD)) return [true, abiEncode(FN_LRD.outTypes, [7n, FEED_ANSWER.value, tsOf(HEAD) - 60n, tsOf(HEAD) - 60n, 7n])];
+          if (t === FEED && sel === SEL(FN_LRD)) return [true, abiEncode(FN_LRD.outTypes, [7n, FEED_ANSWER.value, tsOf(HEAD) - FEED_ANSWER.ageS, tsOf(HEAD) - FEED_ANSWER.ageS, 7n])];
+          if (SUPPLY.has(t) && sel === SEL(FN_TS)) return [true, abiEncode(["uint256"], [SUPPLY.get(t)])];
           if (t === FEED && sel === SEL(ABI.decimals)) return [true, abiEncode(["uint8"], [8n])];
           const orc = MKTS.find((m) => m.params[2] === t);
           if (orc && sel === SEL(ABI.oraclePrice)) return [true, abiEncode(["uint256"], [orc.price])];

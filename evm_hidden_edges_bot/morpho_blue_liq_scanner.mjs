@@ -24,16 +24,27 @@
  *   3. index  runBorrowerIndexer (durable 2-provider Borrow-log index, one file per chain) over the selected markets:
  *             those whose previous pinned read showed totalBorrowAssets > 0, ranked by USD borrow (pinned oracle
  *             usdPx, see USD_STABLES), at most maxMarkets. Each market's startBlock is its CreateMarket block.
- *   4. health ONE pinned q.callMany (one parallel Multicall3 round per provider): market() of every known market,
- *             idToMarketParams + oracle price() of selected markets, decimals() of uncached loan tokens, every
- *             qualifying USD reference oracle and the chain's pinned Chainlink feeds (USD_FEEDS), totalSupply() of the
- *             selected loan tokens, position() of every indexed borrower. Any row two providers answer differently:
- *             SCAN_STATE_MISMATCH, chain ERROR.
- *   5. plan   per selected market fail closed on NOT_CREATED, PARAMS_MISMATCH (pinned params != the log's), ORACLE_REVERTED,
- *             ORACLE_ZERO (their open positions go to `unliquidatable`); per borrower exact Morpho math below; an
- *             unhealthy row that is BAD_DEBT_UNREPAYABLE or DUST_BELOW_GAS goes to `unliquidatable` (deadPositionReason),
- *             the rest are candidates, sized as liquidate() would and ranked by USD incentive at TRUSTED prices only
- *             (resolveUsdPrices); the top ones get an execution plan (morpho_blue_liq_exec.mjs, same quorum).
+ *   4. health ONE pinned q.callMany in STRICT mode (strictAnswers, #842 r4: a JSON-RPC error from any provider on the
+ *             batch is an answer and never agrees with a result: SCAN_STATE_MISMATCH, chain ERROR, no candidates):
+ *             market() of every known market, idToMarketParams + oracle price() of selected markets, decimals() of
+ *             uncached loan tokens, the chain's pinned Chainlink feeds (USD_FEEDS), totalSupply() of the selected loan
+ *             tokens, position() of every indexed borrower (up to maxPositions), and as a read-ahead hint the oracles of
+ *             the references that qualified at the previous pin. Reference eligibility is then decided on THIS pin's
+ *             market() totals (usdReferences after the batch); a reference that qualifies now and was not read ahead
+ *             is read in a second strict batch at the same pin. Nothing carried across pins can make a reference
+ *             trusted. Any row two providers answer differently: SCAN_STATE_MISMATCH, chain ERROR.
+ *   5. plan   every indexed borrower of a selected market goes through ONE pure decision, classifyBluePosition, into
+ *             exactly one bucket (BUCKET: CLOSED, HEALTHY, LIVE, DEAD, REFUSED; closed code lists UNLIQUIDATABLE and
+ *             POSITION_REFUSED). Per market: borrowers = closed + healthy + flagged and flagged = live + dead + refused,
+ *             checked in code (STATUS_ACCOUNTING_BROKEN: chain ERROR). Any refused row makes the scan DEGRADED. LIVE
+ *             rows are the candidates, sized as liquidate() would and ordered by rankBlueCandidates; the top ones get
+ *             an execution plan (morpho_blue_liq_exec.mjs, same quorum).
+ *
+ * Design rule for unpriced positions: "A USD price is used for valuation and ranking only. A position without a trusted
+ * USD price carries USD_PRICE_UNTRUSTED and null USD values and is listed AFTER every priced candidate, never
+ * interleaved with them by raw token size (raw sizes of different tokens are not comparable). Admission to execution
+ * does not depend on USD: it requires a trusted conversion of the profit to native wei, which is the identity for the
+ * chain's wrapped native token and otherwise needs the pinned feed (PROFIT_UNPRICED when that is refused)."
  *
  * Math (morpho-blue src/Morpho.sol, SharesMathLib VIRTUAL_SHARES 1e6 / VIRTUAL_ASSETS 1, ConstantsLib):
  *   borrowed  = toAssetsUp(borrowShares);   maxBorrow = wMulDown(mulDivDown(collateral, price, 1e36), lltv)
@@ -87,8 +98,9 @@ export function morphoBlueLiqEnabled(cfg) {
   return Boolean(cfg?.enabled && MORPHO_BLUE_LIQ_CHAINS[cfg.chainId] && cfg.rpcUrls?.length && cfg.index?.path);
 }
 
+/** lastSim: { gasUnits, block } of the immediately previous scan's successful simulation, consumed by the next scan. */
 export function createMorphoBlueLiqState() {
-  return { cursor: null, chunkBlocks: 10_000n, markets: new Map(), totals: new Map(), decimals: new Map(), usdPx: new Map(), usdTrust: new Map(), lastSimGas: null, marketsFileTooLarge: null, loaded: false };
+  return { cursor: null, chunkBlocks: 10_000n, markets: new Map(), totals: new Map(), decimals: new Map(), usdPx: new Map(), usdTrust: new Map(), lastSim: null, marketsFileTooLarge: null, loaded: false };
 }
 
 /**
@@ -105,15 +117,21 @@ export function createMorphoBlueLiqState() {
  * now needs a second, independent word that it is not shaped (resolveUsdPrices, exact integer ratios):
  *   CHAINLINK_BOUND  T has a pinned Chainlink USD feed (USD_FEEDS; read in the same pinned 2-provider batch, answer > 0,
  *                    complete round, updatedAt <= the pinned block and >= block - maxAgeS, decimals as pinned): T's
- *                    price is the largest-borrow qualifying market whose oracle is within REF_MAX_DEVIATION_BPS of the
- *                    feed. Markets outside the bound are rejected (reported); no market inside, or the feed unusable:
+ *                    price is the largest-borrow qualifying market whose oracle is within the tolerance (withinRatio) of
+ *                    the feed. Markets outside the bound are rejected (reported); no market inside, or the feed unusable:
  *                    USD_PRICE_UNTRUSTED. A feed token never falls back to market-vs-market agreement.
  *   CROSS_MARKET     no pinned feed: >= 2 qualifying markets with distinct oracle addresses and EVERY qualifying market
- *                    within REF_MAX_DEVIATION_BPS of every other, else USD_PRICE_UNTRUSTED (one hostile market can only
- *                    make the price refused, never wrong). An attacker who creates every qualifying market of a token
- *                    can still agree with itself, so this tier ranks only: toWeiOf never converts it (PROFIT_UNPRICED).
- * An untrusted token has no usdPx: its markets and candidates rank after every priced one by raw 18-decimal size, and
- * each such candidate carries usdPrice = USD_PRICE_UNTRUSTED.
+ *                    within the tolerance of every other, else USD_PRICE_UNTRUSTED (one hostile market can only make the
+ *                    price refused, never wrong). An attacker who creates every qualifying market of a token can still
+ *                    agree with itself, so this tier ranks only: toWeiOf never converts it (PROFIT_UNPRICED).
+ * Tolerance, exactly: withinRatio(price, ref, bps) <=> price * 10,000 <= ref * (10,000 + bps) AND ref * 10,000 <=
+ * price * (10,000 + bps). At REF_MAX_DEVIATION_BPS = 500 that accepts price / ref in [10,000 / 10,500, 10,500 / 10,000]
+ * = [about 95.2381 %, 105 %] (symmetric in the ratio, not in percent: a reference at 95 % of the feed is refused).
+ * Agreement bounds the selected price, it does not prove it unbiased: CHAINLINK_BOUND takes the largest-borrow market
+ * inside the band (anywhere in it), CROSS_MARKET the largest-borrow one of a set whose members are pairwise in the band.
+ * Eligibility (REF_MIN_BORROW_USD_MICRO borrowed) is read on the current pin's market() totals, never a previous pin's.
+ * An untrusted token has no usdPx and each of its candidates carries usdPrice = USD_PRICE_UNTRUSTED (see the design rule
+ * in the header and rankBlueCandidates).
  */
 export const USD_STABLES = Object.freeze({
   1: Object.freeze(["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "0xdac17f958d2ee523a2206206994597c13d831ec7"]), // USDC, USDT
@@ -136,18 +154,20 @@ export const USD_PRICE_UNTRUSTED = "USD_PRICE_UNTRUSTED";
 export const TRUST = Object.freeze({ STABLE: "STABLE", CHAINLINK_BOUND: "CHAINLINK_BOUND", CROSS_MARKET: "CROSS_MARKET" });
 const BPS = 10_000n;
 const isStable = (cid, tok) => (USD_STABLES[cid] ?? []).includes(tok);
-/** a/b within +-bps of each other (both > 0), exact: a*BPS <= b*(BPS+bps) and b*BPS <= a*(BPS+bps). */
+/** Exact: a*BPS <= b*(BPS+bps) and b*BPS <= a*(BPS+bps), both > 0, i.e. a/b in [BPS/(BPS+bps), (BPS+bps)/BPS]. */
 export const withinRatio = (a, b, bps = REF_MAX_DEVIATION_BPS) => a > 0n && b > 0n && a * BPS <= b * (BPS + bps) && b * BPS <= a * (BPS + bps);
 /**
  * token -> every qualifying reference market id (largest totalBorrowAssets first, id ascending on ties), for every
  * borrowed loan token and the wrapped native token (stables excluded). Qualifying: a 6-decimal stable loan, collateral
- * T, >= REF_MIN_BORROW_USD_MICRO borrowed. Qualifying is necessary, not sufficient: resolveUsdPrices decides trust.
+ * T, >= REF_MIN_BORROW_USD_MICRO borrowed in `totals`. Qualifying is necessary, not sufficient: resolveUsdPrices
+ * decides trust. The scan passes the CURRENT pin's totals (st.totals once the health batch has replaced them); before
+ * the batch the previous pin's totals only choose which oracles to read ahead.
  */
-export function usdReferences(st, chainId) {
-  const want = new Set([...st.totals].filter(([id, t]) => t > 0n && st.markets.has(id)).map(([id]) => st.markets.get(id).params.loanToken));
+export function usdReferences(st, chainId, totals = st.totals) {
+  const want = new Set([...totals].filter(([id, t]) => t > 0n && st.markets.has(id)).map(([id]) => st.markets.get(id).params.loanToken));
   if (WRAPPED_NATIVE_BY_CHAIN[chainId]) want.add(WRAPPED_NATIVE_BY_CHAIN[chainId]);
   const refs = new Map();
-  for (const [id, tba] of [...st.totals].sort(([a, x], [b, y]) => (x !== y ? (x > y ? -1 : 1) : a < b ? -1 : 1))) {
+  for (const [id, tba] of [...totals].sort(([a, x], [b, y]) => (x !== y ? (x > y ? -1 : 1) : a < b ? -1 : 1))) {
     const p = st.markets.get(id)?.params;
     if (!p || !want.has(p.collateralToken) || isStable(chainId, p.collateralToken) || !isStable(chainId, p.loanToken) || st.decimals.get(p.loanToken) !== 6 || tba < REF_MIN_BORROW_USD_MICRO) continue;
     (refs.get(p.collateralToken) ?? refs.set(p.collateralToken, []).get(p.collateralToken)).push(id);
@@ -220,44 +240,107 @@ export function resolveUsdPrices({ chainId, refs, feeds = new Map(), decimals, m
 
 const usdOf = (st, tok, amount) => (st.usdPx?.has(tok) ? (amount * st.usdPx.get(tok)) / ORACLE_PRICE_SCALE : null);
 /**
- * raw loan units -> native wei: 1:1 for the wrapped native token, else pinned oracle USD over native USD (null if
- * unpriced). A CROSS_MARKET price ranks only and never converts (an attacker can make every qualifying market agree).
- * #842 r2 ROUNDING: a proceed, so rounded DOWN exactly once (one floor of the exact rational, no floor of a floor);
- * callers pass raw >= 0.
+ * raw loan units -> native wei: 1:1 for the wrapped native token, else the token's pinned-oracle USD price over the
+ * wrapped native token's pinned-oracle USD price, both CHAINLINK_BOUND or STABLE (null otherwise). A CROSS_MARKET price
+ * ranks only and never converts (an attacker can make every qualifying market agree). Round 2 (Codex at c62747ea): the
+ * configured native USD price (MORPHO_NATIVE_PRICE_USD, the pre-liquidation watcher's) is never read here: when the
+ * pinned feed refuses the native token's price, every conversion that needs it is null (PROFIT_UNPRICED).
+ * #842 r2 ROUNDING: a proceed, so rounded DOWN exactly once (one floor of the exact rational); callers pass raw >= 0.
  */
-export function toWeiOf(st, chainId, tok, nativePriceUsdWad = null) {
+export function toWeiOf(st, chainId, tok) {
   const wn = WRAPPED_NATIVE_BY_CHAIN[chainId];
   if (tok === wn) return (raw) => raw;
   const px = st.usdTrust?.get(tok) === TRUST.CROSS_MARKET ? undefined : st.usdPx.get(tok);
   const pxN = st.usdTrust?.get(wn) === TRUST.CROSS_MARKET ? undefined : st.usdPx.get(wn);
-  if (px === undefined) return () => null;
-  if (pxN !== undefined) return (raw) => (raw * px) / pxN;
-  return nativePriceUsdWad ? (raw) => (raw * px * 10n ** 30n) / (ORACLE_PRICE_SCALE * nativePriceUsdWad) : () => null;
+  if (px === undefined || pxN === undefined) return () => null;
+  return (raw) => (raw * px) / pxN;
 }
 
 /**
- * Not-an-opportunity classes (lane-b fix on #842): an unhealthy position nobody can profitably liquidate is reported in
- * `unliquidatable` with its reason and is never a candidate, never counted as liquidatable and never planned:
- *   ORACLE_REVERTED       the market oracle reverts at the pin (Morpho.liquidate() calls oracle.price(): no one can)
- *   ORACLE_ZERO           the oracle returns 0 (liquidate() divides by the price: it reverts)
- *   BAD_DEBT_UNREPAYABLE  the debt, or the repayment liquidate() needs, exceeds the loan token's totalSupply() at the pin
- *                         (e.g. 34.7 B USR owed against a 6.09 M USR supply: broken accrual, no one can repay it)
- *   DUST_BELOW_GAS        the seizable collateral's value (pinned oracle, in native wei) is below gasUnits x the pinned
- *                         base fee, gasUnits = the last simulated estimate on this chain, else the planning bound
- *                         (MORPHO_GAS_UNITS, default 600,000). A loan token with no wei value is never called dust.
- * All exact integers. A position the checks cannot decide (unpriced, totalSupply unreadable) stays a candidate.
+ * Round 2 (Codex at c62747ea): ONE pure decision per indexed borrower of a selected market, over the agreed pinned
+ * state, into exactly one bucket with a code from a closed list. In order:
+ *   REFUSED  POSITION_CAP_REACHED    position() not read (the maxPositions budget ran out)
+ *            MARKET_NOT_CREATED      market() shows no market at the pin
+ *            MARKET_PARAMS_MISMATCH  idToMarketParams at the pin is not the CreateMarket log's
+ *            POSITION_UNREADABLE     position() reverted (agreed) or did not decode
+ *   CLOSED                           borrowShares == 0
+ *   DEAD     ORACLE_REVERTED         the oracle reverts (liquidate() calls oracle.price(): no one can liquidate)
+ *            ORACLE_ZERO             the oracle returns 0 (liquidate() divides by the price)
+ *   HEALTHY                          Morpho._isHealthy at the pin
+ *   DEAD     NOTHING_TO_SEIZE        collateral == 0: whatever the base fee, before and apart from any gas test
+ *   REFUSED  SIZING_ROUNDING_EDGE    the largest liquidate() would underflow borrowShares (repaidShares > borrowShares)
+ *            LOAN_SUPPLY_UNREADABLE  the loan token's totalSupply() did not read (fail closed, never a silent pass)
+ *   DEAD     BAD_DEBT_UNREPAYABLE    the sized repayment (repaidAssets: what liquidate() pulls from the liquidator for
+ *                                    the collateral it seizes) exceeds the loan token's totalSupply(). Never the total
+ *                                    debt: when all collateral is seized Morpho realises the residual as bad debt
+ *                                    against the market (plan.badDebtAssets); the liquidator does not pay it.
+ *            DUST_BELOW_GAS          the seized collateral's value in native wei < gasCostWei (> 0). A loan token with
+ *                                    no trusted wei conversion is never called dust (its execution is PROFIT_UNPRICED).
+ *   LIVE                             a candidate, with its sized plan
+ * Flagged = LIVE + DEAD + REFUSED. All exact integers.
  */
-export const UNLIQUIDATABLE = Object.freeze({ ORACLE_REVERTED: "ORACLE_REVERTED", ORACLE_ZERO: "ORACLE_ZERO", BAD_DEBT_UNREPAYABLE: "BAD_DEBT_UNREPAYABLE", DUST_BELOW_GAS: "DUST_BELOW_GAS" });
+export const BUCKET = Object.freeze({ CLOSED: "CLOSED", HEALTHY: "HEALTHY", LIVE: "LIVE", DEAD: "DEAD", REFUSED: "REFUSED" });
+export const UNLIQUIDATABLE = Object.freeze({ ORACLE_REVERTED: "ORACLE_REVERTED", ORACLE_ZERO: "ORACLE_ZERO", NOTHING_TO_SEIZE: "NOTHING_TO_SEIZE", BAD_DEBT_UNREPAYABLE: "BAD_DEBT_UNREPAYABLE", DUST_BELOW_GAS: "DUST_BELOW_GAS" });
+export const POSITION_REFUSED = Object.freeze({
+  POSITION_CAP_REACHED: "POSITION_CAP_REACHED", MARKET_NOT_CREATED: "MARKET_NOT_CREATED", MARKET_PARAMS_MISMATCH: "MARKET_PARAMS_MISMATCH",
+  POSITION_UNREADABLE: "POSITION_UNREADABLE", SIZING_ROUNDING_EDGE: "SIZING_ROUNDING_EDGE", LOAN_SUPPLY_UNREADABLE: "LOAN_SUPPLY_UNREADABLE",
+});
 export const PLANNING_GAS_UNITS_DEFAULT = 600_000n;
-/** The reason an unhealthy, oracle-priced position is not an opportunity, or null (it stays a candidate). */
-export function deadPositionReason({ borrowedAssets, plan, loanTotalSupply = null, toWei, gasCostWei = null }) {
-  const repaid = plan?.status === "SIZED" ? plan.repaidAssets : 0n;
-  if (typeof loanTotalSupply === "bigint" && (borrowedAssets > loanTotalSupply || repaid > loanTotalSupply)) return { reason: UNLIQUIDATABLE.BAD_DEBT_UNREPAYABLE, loanTotalSupply };
-  if (typeof gasCostWei !== "bigint" || !(gasCostWei > 0n)) return null;
-  if (plan?.status !== "SIZED" && plan?.status !== "NOTHING_TO_SEIZE") return null;
-  const seizedValueWei = plan.status === "SIZED" ? toWei(plan.seizedValueLoanAssets) : 0n;
-  if (typeof seizedValueWei !== "bigint") return null;
-  return seizedValueWei < gasCostWei ? { reason: UNLIQUIDATABLE.DUST_BELOW_GAS, seizedValueWei, gasCostWei } : null;
+/**
+ * market: { status: "OK" | "NOT_CREATED" | "PARAMS_MISMATCH", totalBorrowAssets, totalBorrowShares, lltv };
+ * position: null (not read) | { ok: false } | { ok: true, borrowShares, collateral }; oracle: { ok, price };
+ * loanTotalSupply: bigint | null; toWei: raw loan units -> wei | null; gasCostWei: bigint >= 0.
+ * Returns { bucket, code (null for CLOSED / HEALTHY / LIVE), health?, plan?, seizedValueWei? }.
+ */
+export function classifyBluePosition({ market, position, oracle, loanTotalSupply, toWei, gasCostWei }) {
+  const R = (code) => ({ bucket: BUCKET.REFUSED, code });
+  if (position == null) return R(POSITION_REFUSED.POSITION_CAP_REACHED);
+  if (market.status === "NOT_CREATED") return R(POSITION_REFUSED.MARKET_NOT_CREATED);
+  if (market.status !== "OK") return R(POSITION_REFUSED.MARKET_PARAMS_MISMATCH);
+  if (!position.ok) return R(POSITION_REFUSED.POSITION_UNREADABLE);
+  const { borrowShares, collateral } = position;
+  if (borrowShares === 0n) return { bucket: BUCKET.CLOSED, code: null };
+  if (!oracle.ok) return { bucket: BUCKET.DEAD, code: UNLIQUIDATABLE.ORACLE_REVERTED };
+  if (!(oracle.price > 0n)) return { bucket: BUCKET.DEAD, code: UNLIQUIDATABLE.ORACLE_ZERO };
+  const pos = { collateral, borrowShares, totalBorrowAssets: market.totalBorrowAssets, totalBorrowShares: market.totalBorrowShares, price: oracle.price, lltv: market.lltv };
+  const health = morphoBlueHealth(pos);
+  if (!health.liquidatable) return { bucket: BUCKET.HEALTHY, code: null, health };
+  if (collateral === 0n) return { bucket: BUCKET.DEAD, code: UNLIQUIDATABLE.NOTHING_TO_SEIZE, health };
+  const plan = sizeMorphoBlueLiquidation(pos);
+  if (plan.status !== "SIZED") return { ...R(POSITION_REFUSED.SIZING_ROUNDING_EDGE), health, plan };
+  if (typeof loanTotalSupply !== "bigint") return { ...R(POSITION_REFUSED.LOAN_SUPPLY_UNREADABLE), health, plan };
+  if (plan.repaidAssets > loanTotalSupply) return { bucket: BUCKET.DEAD, code: UNLIQUIDATABLE.BAD_DEBT_UNREPAYABLE, health, plan, loanTotalSupply };
+  const seizedValueWei = toWei ? toWei(plan.seizedValueLoanAssets) : null;
+  if (typeof seizedValueWei === "bigint" && gasCostWei > 0n && seizedValueWei < gasCostWei) return { bucket: BUCKET.DEAD, code: UNLIQUIDATABLE.DUST_BELOW_GAS, health, plan, seizedValueWei, gasCostWei };
+  return { bucket: BUCKET.LIVE, code: null, health, plan };
+}
+
+/** Per-market bucket counts from the classified rows; throws STATUS_ACCOUNTING_BROKEN unless every row is in one bucket. */
+export function tallyBlueMarket(outcomes) {
+  const t = { borrowers: outcomes.length, closed: 0, healthy: 0, liquidatable: 0, unliquidatable: 0, refused: 0 };
+  const key = { CLOSED: "closed", HEALTHY: "healthy", LIVE: "liquidatable", DEAD: "unliquidatable", REFUSED: "refused" };
+  for (const o of outcomes) {
+    if (!Object.hasOwn(key, o?.bucket)) throw new SafetyError("STATUS_ACCOUNTING_BROKEN", `unknown bucket ${String(o?.bucket).slice(0, 24)}`);
+    t[key[o.bucket]]++;
+  }
+  t.flagged = t.liquidatable + t.unliquidatable + t.refused;
+  t.open = t.healthy + t.liquidatable + t.unliquidatable; // positions with debt whose class was decided
+  if (t.borrowers !== t.closed + t.healthy + t.flagged) throw new SafetyError("STATUS_ACCOUNTING_BROKEN", `${t.borrowers} borrowers != closed + healthy + flagged`);
+  return t;
+}
+
+/**
+ * Candidate order (the design rule in the header): priced candidates first, by USD incentive, then USD seized value,
+ * both descending, then market id + borrower ascending; then every unpriced candidate by market id + borrower
+ * ascending. Raw token sizes never order anything. Returns a new array.
+ */
+export function rankBlueCandidates(cands) {
+  const key = (c) => `${c.marketId}${c.borrower}`;
+  const byKey = (a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+  const priced = cands.filter((c) => typeof c.incentiveUsdMicro === "bigint" && typeof c.valueUsdMicro === "bigint");
+  const unpriced = cands.filter((c) => !priced.includes(c));
+  priced.sort((a, b) => cmpDesc(a.incentiveUsdMicro, b.incentiveUsdMicro) || cmpDesc(a.valueUsdMicro, b.valueUsdMicro) || byKey(a, b));
+  return [...priced, ...unpriced.sort(byKey)];
 }
 
 /**
@@ -393,10 +476,15 @@ export function sizeMorphoBlueLiquidation({ collateral, borrowShares: bs, totalB
   if (repaidShares > bs) return { status: "ROUNDING_EDGE", liquidationIncentiveFactorWad: lif }; // liquidate() would underflow
   const repaidAssets = toAssetsUp(repaidShares, tba, tbs);
   const seizedValue = (seized * price) / ORACLE_PRICE_SCALE;
+  // Morpho.liquidate(): when the position's collateral reaches 0 the remaining shares are realised as bad debt against
+  // the market at the post-repay totals: min(totalBorrowAssets', toAssetsUp(shares, tba', tbs')). Not the liquidator's.
+  const badDebtShares = seized === collateral ? bs - repaidShares : 0n;
+  const tba1 = tba > repaidAssets ? tba - repaidAssets : 0n;
+  const badDebtUp = toAssetsUp(badDebtShares, tba1, tbs - repaidShares);
   return {
     status: "SIZED", mode: repayAll ? "REPAY_ALL_SHARES" : "SEIZE_ALL_COLLATERAL", liquidationIncentiveFactorWad: lif,
     seizedAssets: seized, repaidShares, repaidAssets, seizedValueLoanAssets: seizedValue,
-    incentiveLoanAssets: seizedValue > repaidAssets ? seizedValue - repaidAssets : 0n, badDebtShares: bs - repaidShares,
+    incentiveLoanAssets: seizedValue > repaidAssets ? seizedValue - repaidAssets : 0n, badDebtShares, badDebtAssets: badDebtUp < tba1 ? badDebtUp : tba1,
     liquidateArgs: { seizedAssets: repayAll ? 0n : seized, repaidShares: repayAll ? bs : 0n }, // exactly one is non-zero
   };
 }
@@ -494,12 +582,15 @@ function indexRow(r, head) {
  * markets[id].status. `rpc` must be a makeFailoverRpc client over >= 2 distinct providers (rpc.providers).
  */
 export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, morphoState = null, maxMarkets = 32, maxDiscoveryChunks = 16, maxPositions = 4000, maxCandidates = 50, marketsFileMaxBytes = MARKETS_FILE_MAX_BYTES }) {
-  const out = { scanner: SCANNER, status: "OK", error: null, evaluated: 0, candidates: [], unliquidatable: [], summary: {} };
+  const out = { scanner: SCANNER, status: "OK", error: null, evaluated: 0, candidates: [], unliquidatable: [], refused: [], summary: {} };
   const chainCfg = MORPHO_BLUE_LIQ_CHAINS[cfg?.chainId];
   if (!morphoBlueLiqEnabled(cfg) || !rpc) return { ...out, status: "DISABLED" };
   const morpho = MORPHO_BLUE_SINGLETON;
   if (cfg.morpho && lc(cfg.morpho) !== morpho) return { ...out, status: "ERROR", error: "MORPHO_ADDRESS_MISMATCH" };
   const st = morphoState ? (morphoState.blueLiq ??= new Map()).get(cfg.chainId) ?? morphoState.blueLiq.set(cfg.chainId, createMorphoBlueLiqState()).get(cfg.chainId) : createMorphoBlueLiqState();
+  // Round 2 gas source: only the immediately previous scan's successful estimate; this scan consumes it whatever happens
+  const prevSim = st.lastSim;
+  st.lastSim = null;
   const t0 = performance.now();
   const ms = {};
   const lap = (k, t) => (ms[k] = Math.round(performance.now() - t));
@@ -549,7 +640,8 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     // malformed log, range floor, head behind the index) yields no candidate: its borrower set is not proven at the pin
     const indexStatusOf = (id) => (idx?.error ? "ERROR" : idx?.markets?.[id]?.status ?? "MISSING");
 
-    // the health round: one pinned quorum batch
+    // the health round: one pinned quorum batch, STRICT (round 2: any provider's JSON-RPC error on it refuses the read)
+    const strict = { strictAnswers: true };
     const items = [];
     const at = (it) => items.push(it) - 1;
     const known = [...st.markets.keys()].sort();
@@ -559,8 +651,10 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     for (const tok of [...known.map((id) => st.markets.get(id).params.loanToken), ...feedSpecs.map(([t]) => t)]) {
       if (!st.decimals.has(tok) && !decIdx.has(tok)) decIdx.set(tok, at({ target: tok, fn: ABI.decimals, args: [] }));
     }
-    // every qualifying reference market's oracle (trust is decided after the read), and the chain's pinned USD feeds
-    const refIdx = [...usdReferences(st, cfg.chainId)].flatMap(([tok, ids]) => ids.map((id) => [tok, id, at({ target: st.markets.get(id).params.oracle, fn: ABI.oraclePrice, args: [] })]));
+    // read-ahead only: the oracles of references that qualified at the PREVIOUS pin (eligibility is decided after the
+    // batch on this pin's totals; a stale hint can only cost a second batch, never make a reference trusted)
+    const refAhead = new Map();
+    for (const ids of usdReferences(st, cfg.chainId).values()) for (const id of ids) refAhead.set(id, at({ target: st.markets.get(id).params.oracle, fn: ABI.oraclePrice, args: [] }));
     const feedIdx = feedSpecs.map(([tok, spec]) => [tok, spec, at({ target: spec.feed, fn: FN_LATEST_ROUND, args: [] }), at({ target: spec.feed, fn: ABI.decimals, args: [] })]);
     let budget = maxPositions;
     let capped = 0;
@@ -572,113 +666,102 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
       capped += all.length - borrowers.length;
       const p = st.markets.get(id).params;
       return { id, p, indexStatus, pIdx: at({ target: morpho, fn: ABI.idToMarketParams, args: [id] }), oIdx: at({ target: p.oracle, fn: ABI.oraclePrice, args: [] }),
-        rows: borrowers.map((b) => [b, at({ target: morpho, fn: ABI.position, args: [id, b] })]) };
+        rows: [...borrowers.map((b) => [b, at({ target: morpho, fn: ABI.position, args: [id, b] })]), ...all.slice(borrowers.length).map((b) => [b, null])] };
     });
-    // loan-token totalSupply() at the pin, once per token (BAD_DEBT_UNREPAYABLE)
+    // loan-token totalSupply() at the pin, once per token (BAD_DEBT_UNREPAYABLE / LOAN_SUPPLY_UNREADABLE)
     const supplyIdx = new Map();
     for (const { p } of sel) if (!supplyIdx.has(p.loanToken)) supplyIdx.set(p.loanToken, at({ target: p.loanToken, fn: FN_TOTAL_SUPPLY, args: [] }));
     const t2 = performance.now();
-    const r = await q.callMany(items);
+    const r = await q.callMany(items, strict);
     lap("healthRound", t2);
-    s.healthRound = { calls: items.length, chunksPerProvider: Math.ceil(items.length / 146) };
     for (const [tok, i] of decIdx) if (r[i].ok) st.decimals.set(tok, Number(r[i].value[0]));
     for (const [id, i] of mIdx) {
       if (r[i].ok && r[i].value[4] > 0n) st.totals.set(id, r[i].value[2]); // market(): [tsa, tss, tba, tbs, lastUpdate, fee]
       else st.totals.delete(id); // never created at this pin (an orphaned CreateMarket) or unreadable: not selected
     }
+    // USD references: eligibility on THIS pin's totals (st.totals now holds them); any qualifying oracle not read ahead
+    // is read now, strict, at the same pin
+    const current = usdReferences(st, cfg.chainId);
+    const late = [...current.values()].flat().filter((id) => !refAhead.has(id));
+    const rLate = late.length ? await q.callMany(late.map((id) => ({ target: st.markets.get(id).params.oracle, fn: ABI.oraclePrice, args: [] })), strict) : [];
+    s.healthRound = { calls: items.length, referenceCalls: late.length, chunksPerProvider: Math.ceil(items.length / 146) };
+    const refRow = (id) => (refAhead.has(id) ? r[refAhead.get(id)] : rLate[late.indexOf(id)]);
+    const refs = new Map([...current].map(([tok, ids]) => [tok, ids.map((id) => {
+      const x = refRow(id);
+      return { id, oracle: st.markets.get(id).params.oracle, price: x?.ok && x.value[0] > 0n ? x.value[0] : null };
+    })]));
     // USD prices: only a reference market an independent word bounds (resolveUsdPrices); the rest is USD_PRICE_UNTRUSTED
-    const refs = new Map();
-    for (const [tok, id, i] of refIdx) {
-      (refs.get(tok) ?? refs.set(tok, []).get(tok)).push({ id, oracle: st.markets.get(id).params.oracle, price: r[i].ok && r[i].value[0] > 0n ? r[i].value[0] : null });
-    }
     const feeds = new Map(feedIdx.map(([tok, spec, iR, iD]) => [tok, { spec, check: checkUsdFeed(r[iR], r[iD], spec, q.head.timestampS) }]));
     const priced = resolveUsdPrices({ chainId: cfg.chainId, refs, feeds, decimals: st.decimals });
     Object.assign(st, { usdPx: priced.usdPx, usdTrust: priced.trust });
     s.usdReferences = Object.fromEntries(Object.entries(priced.report).filter(([, x]) => x.status === "TRUSTED").map(([tok, x]) => [tok, x.refMarket]));
     s.usdPricing = priced.report;
 
-    // dust bound: the last simulated gas on this chain, else the planning bound; x the pinned base fee
-    const gasUnits = st.lastSimGas ?? (typeof cfg.gasUnits === "bigint" && cfg.gasUnits > 0n ? cfg.gasUnits : PLANNING_GAS_UNITS_DEFAULT);
+    // dust bound: the immediately previous scan's successful simulation estimate, else the planning default; x base fee
+    const fromPrev = typeof prevSim?.gasUnits === "bigint" && prevSim.gasUnits > 0n;
+    const gasUnits = fromPrev ? prevSim.gasUnits : typeof cfg.gasUnits === "bigint" && cfg.gasUnits > 0n ? cfg.gasUnits : PLANNING_GAS_UNITS_DEFAULT;
     const gasCostWei = gasUnits * q.head.baseFeePerGas;
-    const nativePx = cfg.nativePriceUsdWad ?? null;
     const markets = {};
     const cands = [];
     const dead = [];
-    const deadRow = (id, p, borrower, reason, extra) => dead.push({ marketId: id, borrower, loanToken: p.loanToken, collateralToken: p.collateralToken, reason, ...extra,
-      pricedAtBlock: q.head.number, executable: false, broadcast: false });
+    const refused = [];
+    const rowBase = (id, p, borrower) => ({ marketId: id, borrower, loanToken: p.loanToken, collateralToken: p.collateralToken });
+    const tail = { pricedAtBlock: q.head.number, executable: false, broadcast: false };
     for (const { id, p, indexStatus, pIdx, oIdx, rows } of sel) {
+      if (indexStatus !== "OK") { markets[id] = { status: "INDEX_INCOMPLETE", index: indexStatus, ...tallyBlueMarket([]) }; continue; }
       const m = r[mIdx.get(id)];
       const pr = r[pIdx];
       const px = r[oIdx];
-      const fail = (status) => (markets[id] = { status, borrowers: rows.length });
-      if (indexStatus !== "OK") { markets[id] = { status: "INDEX_INCOMPLETE", index: indexStatus, borrowers: 0 }; continue; }
-      if (!m.ok || m.value[4] === 0n) { fail("NOT_CREATED"); continue; }
-      if (!pr.ok || pr.value.map((v) => (typeof v === "string" ? lc(v) : v)).join() !== [p.loanToken, p.collateralToken, p.oracle, p.irm, p.lltv].join()) { fail("PARAMS_MISMATCH"); continue; }
-      const [, , totalBorrowAssets, totalBorrowShares] = m.value;
-      if (!px.ok || !(px.value[0] > 0n)) {
-        // the market status is unchanged (fail closed: DEGRADED); its open positions are reported, never candidates
-        const reason = !px.ok ? UNLIQUIDATABLE.ORACLE_REVERTED : UNLIQUIDATABLE.ORACLE_ZERO;
-        let n = 0;
-        for (const [borrower, i] of rows) {
-          if (!r[i].ok || r[i].value[1] === 0n) continue;
-          n++;
-          deadRow(id, p, borrower, reason, { borrowedAssets: toAssetsUp(r[i].value[1], totalBorrowAssets, totalBorrowShares), collateral: r[i].value[2] });
-        }
-        markets[id] = { status: reason, borrowers: rows.length, unliquidatable: n };
-        continue;
-      }
-      const price = px.value[0];
+      const created = m.ok && m.value[4] > 0n;
+      const paramsOk = pr.ok && pr.value.map((v) => (typeof v === "string" ? lc(v) : v)).join() === [p.loanToken, p.collateralToken, p.oracle, p.irm, p.lltv].join();
+      const market = { status: !created ? "NOT_CREATED" : !paramsOk ? "PARAMS_MISMATCH" : "OK", totalBorrowAssets: created ? m.value[2] : 0n, totalBorrowShares: created ? m.value[3] : 0n, lltv: p.lltv };
+      const oracle = { ok: px.ok, price: px.ok ? px.value[0] : null };
       const sup = r[supplyIdx.get(p.loanToken)];
       const loanTotalSupply = sup?.ok ? sup.value[0] : null;
-      const toWei = toWeiOf(st, cfg.chainId, p.loanToken, nativePx);
-      let open = 0;
-      let liquidatable = 0;
-      let unliquidatable = 0;
-      for (const [borrower, i] of rows) {
-        if (!r[i].ok) continue;
-        const [, borrowShares, collateral] = r[i].value;
-        if (borrowShares === 0n) continue;
-        open++;
-        const pos = { collateral, borrowShares, totalBorrowAssets, totalBorrowShares, price, lltv: p.lltv };
-        const h = morphoBlueHealth(pos);
-        if (!h.liquidatable) continue;
-        const plan = sizeMorphoBlueLiquidation(pos);
-        const why = deadPositionReason({ borrowedAssets: h.borrowed, plan, loanTotalSupply, toWei, gasCostWei });
-        if (why) {
-          unliquidatable++;
-          deadRow(id, p, borrower, why.reason, { ...why, borrowedAssets: h.borrowed, collateral, hfWad: h.hfWad, oraclePrice: price, plan, gasUnits });
-          continue;
+      const toWei = toWeiOf(st, cfg.chainId, p.loanToken);
+      const outcomes = rows.map(([borrower, i]) => {
+        const pos = i === null ? null : r[i].ok ? { ok: true, borrowShares: r[i].value[1], collateral: r[i].value[2] } : { ok: false };
+        const o = classifyBluePosition({ market, position: pos, oracle, loanTotalSupply, toWei, gasCostWei });
+        const borrowedAssets = pos?.ok && market.status === "OK" ? toAssetsUp(pos.borrowShares, market.totalBorrowAssets, market.totalBorrowShares) : null;
+        if (o.bucket === BUCKET.REFUSED) refused.push({ ...rowBase(id, p, borrower), code: o.code, borrowedAssets, collateral: pos?.ok ? pos.collateral : null, ...(o.plan ? { plan: o.plan } : {}), ...tail });
+        else if (o.bucket === BUCKET.DEAD) {
+          const { bucket: _b, code, health: h, ...why } = o;
+          dead.push({ ...rowBase(id, p, borrower), reason: code, ...why, borrowedAssets, collateral: pos.collateral, hfWad: h?.hfWad ?? null, oraclePrice: oracle.price, gasUnits, ...tail });
+        } else if (o.bucket === BUCKET.LIVE) {
+          cands.push({ ...rowBase(id, p, borrower), oracle: p.oracle, irm: p.irm, loanDecimals: st.decimals.get(p.loanToken) ?? null,
+            oraclePrice: oracle.price, lltvWad: p.lltv, borrowedAssets: o.health.borrowed, maxBorrowAssets: o.health.maxBorrow, hfWad: o.health.hfWad,
+            plan: o.plan, pricedAtBlock: q.head.number, pricedAtBlockHash: q.head.hash, executable: false, broadcast: false });
         }
-        liquidatable++;
-        cands.push({ marketId: id, borrower, loanToken: p.loanToken, collateralToken: p.collateralToken, oracle: p.oracle, irm: p.irm, loanDecimals: st.decimals.get(p.loanToken) ?? null,
-          oraclePrice: price, lltvWad: p.lltv, borrowedAssets: h.borrowed, maxBorrowAssets: h.maxBorrow, hfWad: h.hfWad,
-          plan, pricedAtBlock: q.head.number, pricedAtBlockHash: q.head.hash, executable: false, broadcast: false });
-      }
-      out.evaluated += open;
-      markets[id] = { status: "OK", borrowers: rows.length, open, liquidatable, unliquidatable, oraclePrice: price };
+        return o;
+      });
+      const t = tallyBlueMarket(outcomes);
+      out.evaluated += t.open;
+      const status = market.status !== "OK" ? market.status : !oracle.ok ? UNLIQUIDATABLE.ORACLE_REVERTED : !(oracle.price > 0n) ? UNLIQUIDATABLE.ORACLE_ZERO : "OK";
+      markets[id] = { status, ...t, ...(status === "OK" ? { oraclePrice: oracle.price } : {}) };
     }
-    // USD ranking (pinned oracle prices, exact integers): incentive, then seized value; unpriced rows last, by 18-dec repay
+    // USD values (pinned oracle prices, exact integers) and the order of the design rule (rankBlueCandidates)
     for (const c of cands) {
-      const sized = c.plan.status === "SIZED";
-      Object.assign(c, { incentiveUsdMicro: sized ? usdOf(st, c.loanToken, c.plan.incentiveLoanAssets) : null, valueUsdMicro: usdOf(st, c.loanToken, sized ? c.plan.seizedValueLoanAssets : c.borrowedAssets),
+      Object.assign(c, { incentiveUsdMicro: usdOf(st, c.loanToken, c.plan.incentiveLoanAssets), valueUsdMicro: usdOf(st, c.loanToken, c.plan.seizedValueLoanAssets),
         usdPrice: st.usdPx.has(c.loanToken) ? "TRUSTED" : USD_PRICE_UNTRUSTED });
     }
-    const norm = (c) => scale18(c.plan.repaidAssets ?? 0n, c.loanDecimals ?? 18);
-    cands.sort((a, b) => cmpDesc(a.incentiveUsdMicro, b.incentiveUsdMicro) || cmpDesc(a.valueUsdMicro, b.valueUsdMicro) || cmpDesc(norm(a), norm(b)) || (`${a.marketId}${a.borrower}` < `${b.marketId}${b.borrower}` ? -1 : 1));
-    out.candidates = cands.slice(0, maxCandidates);
-    dead.sort((a, b) => (a.reason !== b.reason ? (a.reason < b.reason ? -1 : 1) : `${a.marketId}${a.borrower}` < `${b.marketId}${b.borrower}` ? -1 : 1));
+    out.candidates = rankBlueCandidates(cands).slice(0, maxCandidates);
+    const byKeyThen = (f) => (a, b) => (f(a) !== f(b) ? (f(a) < f(b) ? -1 : 1) : `${a.marketId}${a.borrower}` < `${b.marketId}${b.borrower}` ? -1 : 1);
+    dead.sort(byKeyThen((d) => d.reason));
+    refused.sort(byKeyThen((d) => d.code));
     out.unliquidatable = dead.slice(0, maxCandidates);
-    const byReason = {};
-    for (const d of dead) byReason[d.reason] = (byReason[d.reason] ?? 0) + 1;
-    s.unliquidatable = { total: dead.length, byReason, gasUnits, gasSource: st.lastSimGas != null ? "LAST_SIMULATED" : "PLANNING_BOUND", gasCostWei };
+    out.refused = refused.slice(0, maxCandidates);
+    const countBy = (rows, f) => rows.reduce((acc, x) => ((acc[f(x)] = (acc[f(x)] ?? 0) + 1), acc), {});
+    s.unliquidatable = { total: dead.length, byReason: countBy(dead, (d) => d.reason), gasUnits, gasSource: fromPrev ? "PREVIOUS_SCAN_ESTIMATE" : "PLANNING_DEFAULT",
+      gasEstimateBlock: fromPrev ? prevSim.block : null, gasEstimateAgeBlocks: fromPrev ? q.head.number - prevSim.block : null, gasCostWei };
+    s.refused = { total: refused.length, byCode: countBy(refused, (d) => d.code) };
     if (cfg.blueLiqExec && out.candidates.length) {
       s.execution = await planMorphoBlueExecutions({
         q, chainId: cfg.chainId, morpho, executor: cfg.blueLiqExec.executor ?? null, candidates: out.candidates, sizing: cfg.sizing ?? morphoSizingConfigFromEnv({}),
-        toWeiFor: (c) => toWeiOf(st, cfg.chainId, c.loanToken, nativePx), maxExec: cfg.blueLiqExec.maxExec ?? 8,
+        toWeiFor: (c) => toWeiOf(st, cfg.chainId, c.loanToken), maxExec: cfg.blueLiqExec.maxExec ?? 8,
       });
-      // the lowest agreed simulation estimate of this cycle is the next cycle's dust gas bound
+      // the lowest agreed simulation estimate of THIS scan is the next scan's dust gas bound (and only the next one's)
       const sims = out.candidates.map((c) => c.execution?.gasEstimate).filter((g) => typeof g === "bigint" && g > 0n);
-      if (sims.length) st.lastSimGas = sims.reduce((a, g) => (g < a ? g : a));
+      if (sims.length) st.lastSim = { gasUnits: sims.reduce((a, g) => (g < a ? g : a)), block: q.head.number };
     }
     Object.assign(s, { selectedMarkets: selected.length, markets, candidates: cands.length, positionsSkippedByCap: capped });
     // r2 coverage: OK only when discovery and every selected market's index are complete through the pin and no market
@@ -701,7 +784,8 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     };
     const inProgress = (x) => x === "OK" || x === "BACKFILL_IN_PROGRESS";
     const indexBad = indexState === "ERROR" || indexRows.some((x) => !x || !inProgress(x.status));
-    if (!inProgress(discovery.status) || indexBad || Object.values(markets).some((x) => x.status !== "OK")) out.status = "DEGRADED";
+    // round 2: a refused borrower (unread, unreadable, unsized, unknown supply) is an undecided flagged row: DEGRADED
+    if (!inProgress(discovery.status) || indexBad || Object.values(markets).some((x) => x.status !== "OK") || refused.length > 0) out.status = "DEGRADED";
     else if (!s.coverage.completeThroughPin) out.status = "BACKFILL_IN_PROGRESS";
   } catch (e) {
     Object.assign(out, { status: "ERROR", error: e?.code ?? "SCAN_FAILED" });

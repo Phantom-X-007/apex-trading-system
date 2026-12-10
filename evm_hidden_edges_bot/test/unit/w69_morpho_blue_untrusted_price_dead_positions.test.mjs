@@ -12,7 +12,7 @@ import * as S from "../../morpho_blue_liq_scanner.mjs";
 import * as I from "../../morpho_borrower_indexer.mjs";
 import * as X from "../../morpho_blue_liq_exec.mjs";
 import { ABI } from "../../morpho_preliq_watcher.mjs";
-import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, abiDecode, abiEncode, defineFn, makeFailoverRpc, toQuantity } from "../../rpc_and_safety.mjs";
+import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, RpcNoAnswerError, abiDecode, abiEncode, defineFn, makeFailoverRpc, toQuantity } from "../../rpc_and_safety.mjs";
 import { encodeV3Error } from "../../../keepers_evm/executor_v3_encoder.mjs";
 import { CHAINLINK_ETH_USD_BASE, CHAINLINK_ETH_USD_MAINNET, DEFAULT_ETH_USD_MAX_AGE_S } from "../../../keepers_evm/keeper_runner.mjs";
 import * as F from "./morpho_blue_multi_market_fixture.mjs";
@@ -72,19 +72,19 @@ const BORROW_AT = HEAD - 4_000n;
 const word = (a) => `0x${"0".repeat(24)}${a.slice(2)}`;
 const MC3 = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [defineFn(sig, [], ["uint256"]).selector.toLowerCase(), sig]));
 
-function ethNode(mkts, { feed = FEED_ROUND } = {}) {
+function ethNode(mkts, { feed = FEED_ROUND, supply = new Map(), baseFee = BASE_FEE } = {}) {
   const byId = new Map(mkts.map((m) => [m.id, m]));
   return {
     async call(method, params = []) {
       if (method === "eth_chainId") return toQuantity(1n);
-      if (method === "eth_getBlockByNumber") return { number: toQuantity(HEAD), hash: HASH, timestamp: toQuantity(TS), baseFeePerGas: toQuantity(BASE_FEE) };
+      if (method === "eth_getBlockByNumber") return { number: toQuantity(HEAD), hash: HASH, timestamp: toQuantity(TS), baseFeePerGas: toQuantity(baseFee) };
       if (method === "eth_getLogs") {
         const f = params[0];
         if (f.topics[0] === S.CREATE_MARKET_TOPIC0) return [];
         const m = byId.get(String(f.topics[1]).toLowerCase());
         const [from, to] = [BigInt(f.fromBlock), BigInt(f.toBlock)];
         if (!m || BORROW_AT < from || BORROW_AT > to) return [];
-        return [...m.pos.keys()].map((who) => ({ address: S.MORPHO_BLUE_SINGLETON, topics: [I.BORROW_TOPIC0, m.id, word(who), word(A(0x999))], blockNumber: toQuantity(BORROW_AT), data: "0x" }));
+        return [...m.pos.keys(), ...(m.revertPos ?? [])].map((who) => ({ address: S.MORPHO_BLUE_SINGLETON, topics: [I.BORROW_TOPIC0, m.id, word(who), word(A(0x999))], blockNumber: toQuantity(BORROW_AT), data: "0x" }));
       }
       if (method === "eth_call" && String(params[0].to).toLowerCase() === MULTICALL3_ADDRESS) {
         const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
@@ -94,21 +94,24 @@ function ethNode(mkts, { feed = FEED_ROUND } = {}) {
           const args = `0x${cd.slice(10)}`;
           if (t === MULTICALL3_ADDRESS) {
             const v = MC3.get(sel);
-            return [true, abiEncode(["uint256"], [v === "getChainId()" ? 1n : v === "getBlockNumber()" ? HEAD : v === "getBasefee()" ? BASE_FEE : TS])];
+            return [true, abiEncode(["uint256"], [v === "getChainId()" ? 1n : v === "getBlockNumber()" ? HEAD : v === "getBasefee()" ? baseFee : TS])];
           }
           const mid = () => String(abiDecode(["bytes32"], args)[0]).toLowerCase();
           if (t === S.MORPHO_BLUE_SINGLETON && sel === SEL(ABI.market)) return [true, abiEncode(ABI.market.outTypes, byId.get(mid())?.market ?? [0n, 0n, 0n, 0n, 0n, 0n])];
           if (t === S.MORPHO_BLUE_SINGLETON && sel === SEL(ABI.idToMarketParams)) return [true, abiEncode(ABI.idToMarketParams.outTypes, byId.get(mid()).params)];
           if (t === S.MORPHO_BLUE_SINGLETON && sel === SEL(ABI.position)) {
             const [id, who] = abiDecode(["bytes32", "address"], args);
-            return [true, abiEncode(ABI.position.outTypes, byId.get(String(id).toLowerCase()).pos.get(String(who).toLowerCase()) ?? [0n, 0n, 0n])];
+            const m = byId.get(String(id).toLowerCase());
+            if (m.revertPos?.has(String(who).toLowerCase())) return [false, "0x"]; // an agreed position() revert
+            return [true, abiEncode(ABI.position.outTypes, m.pos.get(String(who).toLowerCase()) ?? [0n, 0n, 0n])];
           }
           if (t === S.USD_FEEDS[ETH][WETH].feed && sel === SEL(FN_LRD)) return feed ? [true, abiEncode(FN_LRD.outTypes, feed)] : [false, "0x"];
           if (t === S.USD_FEEDS[ETH][WETH].feed && sel === SEL(ABI.decimals)) return [true, abiEncode(["uint8"], [8n])];
           const orc = mkts.find((m) => m.params[2] === t);
           if (orc && sel === SEL(ABI.oraclePrice)) return orc.price === null ? [false, "0x"] : [true, abiEncode(["uint256"], [orc.price])];
           if (DEC.has(t) && sel === SEL(ABI.decimals)) return [true, abiEncode(["uint8"], [DEC.get(t)])];
-          if (SUPPLY.has(t) && sel === SEL(FN_TS)) return [true, abiEncode(["uint256"], [SUPPLY.get(t)])];
+          const sup = supply.has(t) ? supply.get(t) : SUPPLY.get(t); // a test may override (null: totalSupply() reverts)
+          if (sel === SEL(FN_TS) && typeof sup === "bigint") return [true, abiEncode(["uint256"], [sup])];
           return [false, "0x"];
         })]);
       }
@@ -144,7 +147,7 @@ const OP = A(0x0b0b);
 const MAXU = (1n << 256n) - 1n;
 const QUOTE = (tokenIn, amountIn) => (tokenIn === F.COLA ? (amountIn * 999n) / 1000n : tokenIn === F.COLB ? (amountIn * 1_000n * 10n ** 6n * 999n) / (F.E18 * 1000n) : 0n);
 const PROFIT = { [F.COLA]: 42_000_000_000_000_000n, [F.COLB]: 85_000_000n };
-function execNode({ baseFee = 1n } = {}) {
+function execNode({ baseFee = 1n, gas = () => 800_000n, healthRaw = null } = {}) {
   return F.node({
     baseFee,
     row: (t, sel, args) => {
@@ -157,7 +160,9 @@ function execNode({ baseFee = 1n } = {}) {
       return null;
     },
     raw: (method, params, n) => {
-      if (method === "eth_estimateGas") return toQuantity(800_000n);
+      if (method === "eth_estimateGas") return toQuantity(gas());
+      const h = healthRaw ? healthRaw(method, params) : undefined;
+      if (h !== undefined) return h;
       if (method !== "eth_call" || String(params[0].to).toLowerCase() !== EXEC) return undefined;
       n.simCalls++;
       const col = String(params[0].data).toLowerCase().includes(F.COLA.slice(2)) ? F.COLA : F.COLB;
@@ -236,7 +241,7 @@ describe("Ethereum scan on the real positions: dead / dust / bad debt are not li
     assert.deepEqual(second.candidates.map((c) => c.borrower), [HONEST_B]);
     assert.equal(second.summary.candidates, 1);
     assert.deepEqual(second.summary.unliquidatable.byReason, { BAD_DEBT_UNREPAYABLE: 1, DUST_BELOW_GAS: 2 });
-    assert.deepEqual([second.summary.unliquidatable.gasUnits, second.summary.unliquidatable.gasSource, second.summary.unliquidatable.gasCostWei], [600_000n, "PLANNING_BOUND", GAS_COST]);
+    assert.deepEqual([second.summary.unliquidatable.gasUnits, second.summary.unliquidatable.gasSource, second.summary.unliquidatable.gasCostWei], [600_000n, "PLANNING_DEFAULT", GAS_COST]);
     const y = deadOf(second, YETH_B);
     // 0.000364 yETH seized for ~0.000344 WETH (~$0.53) against ~0.00327 ETH of gas at the real 5.45 gwei base fee
     assert.deepEqual([y.reason, y.plan.mode, y.plan.seizedAssets, y.seizedValueWei, y.gasCostWei], [S.UNLIQUIDATABLE.DUST_BELOW_GAS, "SEIZE_ALL_COLLATERAL", 363913089488546n, y.plan.seizedValueLoanAssets, GAS_COST]);
@@ -258,7 +263,7 @@ describe("Ethereum scan on the real positions: dead / dust / bad debt are not li
     assert.equal(h.valueUsdMicro, (h.plan.seizedValueLoanAssets * SYN.honestRef.price) / SCALE); // ~10.4 WETH at ~$1,534
     assert.ok(h.valueUsdMicro < 20_000n * 10n ** 6n, "an honest ~10 WETH position is worth ~$16 k, never billions");
   });
-  it("without an honest reference WETH is USD_PRICE_UNTRUSTED: ranked by raw size with the flag; dust still found (WETH is 1:1 wei)", async () => {
+  it("without an honest reference WETH is USD_PRICE_UNTRUSTED: null USD values and the flag; dust still found (WETH is 1:1 wei)", async () => {
     const { second, st } = await ethScan(ALL.filter((m) => m !== SYN.honestRef));
     assert.equal(st.usdPx.has(WETH), false);
     assert.deepEqual([second.summary.usdPricing[WETH].status, second.summary.usdPricing[WETH].reason], [S.USD_PRICE_UNTRUSTED, "REF_OUTSIDE_FEED_BOUND"]);
@@ -270,7 +275,7 @@ describe("Ethereum scan on the real positions: dead / dust / bad debt are not li
   it("an oracle that reverts: its open position is ORACLE_REVERTED (never a candidate); the market status and DEGRADED stay fail-closed", async () => {
     const { second } = await ethScan([...ALL, SYN.reverting]);
     assert.equal(second.status, "DEGRADED");
-    assert.deepEqual(second.summary.markets[SYN.reverting.id], { status: "ORACLE_REVERTED", borrowers: 1, unliquidatable: 1 });
+    assert.deepEqual(second.summary.markets[SYN.reverting.id], { status: "ORACLE_REVERTED", borrowers: 1, closed: 0, healthy: 0, liquidatable: 0, unliquidatable: 1, refused: 0, flagged: 1, open: 1 });
     const d = deadOf(second, REVERT_B);
     assert.deepEqual([d.reason, d.borrowedAssets, d.collateral], [S.UNLIQUIDATABLE.ORACLE_REVERTED, 10n ** 18n, 5n]);
     assert.equal(second.candidates.some((c) => c.borrower === REVERT_B), false);
@@ -284,15 +289,15 @@ describe("Ethereum scan on the real positions: dead / dust / bad debt are not li
 });
 
 describe("Base exec fixture: honest positions are still counted and planned; dust is never planned", () => {
-  it("honest: both stay candidates, both SIMULATED_READY, nothing unliquidatable; the next cycle's dust gas is the last simulated", async () => {
+  it("honest: both stay candidates, both SIMULATED_READY, nothing unliquidatable; the next scan's dust gas is this scan's estimate", async () => {
     const nodes = [execNode(), execNode()];
     const cfg = F.cfgFor({ blueLiqExec: { executor: EXEC, maxExec: 8 } });
     const { second, st, cfg: c2 } = await F.twoCycles(nodes, cfg);
     assert.deepEqual(second.candidates.map((c) => [c.borrower, c.execution.status]), [[F.BW, "SIMULATED_READY"], [F.BU, "SIMULATED_READY"]]);
     assert.deepEqual([second.unliquidatable, second.summary.unliquidatable.total, second.summary.markets[F.MKTS[1].id].liquidatable], [[], 0, 1]);
-    assert.equal(st.lastSimGas, 800_000n);
+    assert.deepEqual(st.lastSim, { gasUnits: 800_000n, block: F.HEAD });
     const third = await S.scanMorphoBlueLiq({ cfg: c2, rpc: F.rpcOver(nodes), nowMs: F.NOW_MS, cycle: 3, morphoState: { blueLiq: new Map([[F.CID, st]]) } });
-    assert.deepEqual([third.summary.unliquidatable.gasSource, third.summary.unliquidatable.gasUnits], ["LAST_SIMULATED", 800_000n]);
+    assert.deepEqual([third.summary.unliquidatable.gasSource, third.summary.unliquidatable.gasUnits, third.summary.unliquidatable.gasEstimateAgeBlocks], ["PREVIOUS_SCAN_ESTIMATE", 800_000n, 0n]);
   });
   it("seized value below gas x base fee: DUST_BELOW_GAS, no candidate, 0 quotes simulated", async () => {
     const fee = 2n * 10n ** 12n; // 600k x 2e12 = 1.2 ETH > ~1.04 WETH seized (BW) and ~0.70 ETH of USDC seized (BU)
@@ -315,5 +320,359 @@ describe("Base exec fixture: honest positions are still counted and planned; dus
     } finally {
       F.FEED_ANSWER.value = 3_000n * 10n ** 8n;
     }
+  });
+});
+
+// ======================= Round 2 (Codex REQUEST_CHANGES at c62747ea) =======================
+// An independent reference: Morpho.sol liquidate() and _isHealthy transcribed line by line (SharesMathLib, MathLib,
+// UtilsLib.zeroFloorSub), written apart from the scanner's sizer. null = liquidate() reverts.
+const WAD = 10n ** 18n;
+const VSH = 10n ** 6n;
+const mdDown = (x, y, d) => (x * y) / d;
+const mdUp = (x, y, d) => (x * y + d - 1n) / d;
+const rAssetsDown = (s, ta, ts) => mdDown(s, ta + 1n, ts + VSH);
+const rAssetsUp = (s, ta, ts) => mdUp(s, ta + 1n, ts + VSH);
+const rSharesUp = (a, ta, ts) => mdUp(a, ts + VSH, ta + 1n);
+const rLif = (lltv) => {
+  const f = (WAD * WAD) / (WAD - (3n * 10n ** 17n * (WAD - lltv)) / WAD);
+  return f < 115n * 10n ** 16n ? f : 115n * 10n ** 16n;
+};
+function refLiquidate({ collateral, bs, tba, tbs, price, lltv }, seizedIn, repaidSharesIn) {
+  if ((seizedIn === 0n) === (repaidSharesIn === 0n)) return null; // exactlyOneZero
+  const lif = rLif(lltv);
+  let seized = seizedIn;
+  let rs = repaidSharesIn;
+  if (seized > 0n) rs = rSharesUp(mdUp(mdUp(seized, price, SCALE), WAD, lif), tba, tbs);
+  else seized = mdDown((rAssetsDown(rs, tba, tbs) * lif) / WAD, SCALE, price);
+  const ra = rAssetsUp(rs, tba, tbs);
+  if (rs > bs || seized > collateral) return null; // the uint128 subtractions underflow
+  const tba1 = tba > ra ? tba - ra : 0n;
+  const tbs1 = tbs - rs;
+  let badDebtShares = 0n;
+  let badDebtAssets = 0n;
+  if (collateral - seized === 0n) {
+    badDebtShares = bs - rs;
+    const up = rAssetsUp(badDebtShares, tba1, tbs1);
+    badDebtAssets = up < tba1 ? up : tba1;
+  }
+  return { seizedAssets: seized, repaidShares: rs, repaidAssets: ra, badDebtShares, badDebtAssets };
+}
+/** The decision list of the lead's round-2 brief, applied to the reference liquidate(). */
+function refClassify({ market, position, oracle, loanTotalSupply, toWei, gasCostWei }) {
+  if (position == null) return ["REFUSED", "POSITION_CAP_REACHED"];
+  if (market.status === "NOT_CREATED") return ["REFUSED", "MARKET_NOT_CREATED"];
+  if (market.status !== "OK") return ["REFUSED", "MARKET_PARAMS_MISMATCH"];
+  if (!position.ok) return ["REFUSED", "POSITION_UNREADABLE"];
+  const { borrowShares: bs, collateral } = position;
+  if (bs === 0n) return ["CLOSED", null];
+  if (!oracle.ok) return ["DEAD", "ORACLE_REVERTED"];
+  if (oracle.price === 0n) return ["DEAD", "ORACLE_ZERO"];
+  const s = { collateral, bs, tba: market.totalBorrowAssets, tbs: market.totalBorrowShares, price: oracle.price, lltv: market.lltv };
+  const healthy = (mdDown(collateral, oracle.price, SCALE) * market.lltv) / WAD >= rAssetsUp(bs, s.tba, s.tbs);
+  if (healthy) return ["HEALTHY", null];
+  if (collateral === 0n) return ["DEAD", "NOTHING_TO_SEIZE"];
+  const liq = refLiquidate(s, 0n, bs) ?? refLiquidate(s, collateral, 0n); // the largest call that does not revert
+  if (!liq) return ["REFUSED", "SIZING_ROUNDING_EDGE"];
+  if (typeof loanTotalSupply !== "bigint") return ["REFUSED", "LOAN_SUPPLY_UNREADABLE", liq];
+  if (liq.repaidAssets > loanTotalSupply) return ["DEAD", "BAD_DEBT_UNREPAYABLE", liq];
+  const w = toWei ? toWei(mdDown(liq.seizedAssets, oracle.price, SCALE)) : null;
+  if (typeof w === "bigint" && gasCostWei > 0n && w < gasCostWei) return ["DEAD", "DUST_BELOW_GAS", liq];
+  return ["LIVE", null, liq];
+}
+const rng = (() => {
+  let x = 0x2545f4914f6cdd1dn;
+  return (bits) => {
+    let out = 0n;
+    for (let k = 0n; k < BigInt(bits); k += 64n) {
+      x ^= (x << 13n) & 0xffffffffffffffffn; x ^= x >> 7n; x ^= (x << 17n) & 0xffffffffffffffffn;
+      out = (out << 64n) | x;
+    }
+    return out & ((1n << BigInt(bits)) - 1n);
+  };
+})();
+const pickR = (arr) => arr[Number(rng(16) % BigInt(arr.length))];
+const LLTVS = [0n, 385_000_000_000_000_000n, 625_000_000_000_000_000n, 860_000_000_000_000_000n, 915_000_000_000_000_000n, 980_000_000_000_000_000n];
+function randomState() {
+  const tba = rng(pickR([1, 20, 70, 100]));
+  const tbs = tba * VSH + rng(pickR([1, 20, 60]));
+  const bs = pickR([0n, 1n, rng(pickR([8, 40, 80])), tbs]) % (tbs + 1n);
+  const collateral = pickR([0n, 1n, rng(pickR([8, 40, 70, 100]))]);
+  const price = pickR([0n, 1n, rng(pickR([60, 110, 120, 128])), SCALE]);
+  const supply = pickR([null, 0n, rng(pickR([20, 70, 100]))]);
+  return {
+    market: { status: pickR(["OK", "OK", "OK", "OK", "OK", "OK", "NOT_CREATED", "PARAMS_MISMATCH"]), totalBorrowAssets: tba, totalBorrowShares: tbs, lltv: pickR(LLTVS) },
+    position: pickR([null, { ok: false }, ...Array(8).fill(0)]) ?? null,
+    oracle: pickR([{ ok: false, price: null }, ...Array(6).fill({ ok: true, price })]),
+    loanTotalSupply: supply, toWei: pickR([null, (raw) => raw, (raw) => (raw * 7n) / 3n]), gasCostWei: pickR([0n, rng(pickR([20, 60]))]),
+    bs, collateral,
+  };
+}
+
+describe("round 2: ONE pure decision per borrower (classifyBluePosition) against an independent Morpho.sol reference", () => {
+  const codex = { market: { status: "OK", totalBorrowAssets: 1_000n * WAD, totalBorrowShares: 1_000n * WAD * VSH, lltv: 860_000_000_000_000_000n },
+    position: { ok: true, borrowShares: 1_000n * WAD * VSH, collateral: 100n * WAD }, oracle: { ok: true, price: SCALE }, toWei: (x) => x, gasCostWei: GAS_COST };
+  it("hand-worked (Codex B1, Morpho.sol): 1,000 WETH owed on collateral worth 100 WETH: seize all, repay 95.800000000000000060, 904.199999999999999940 realised as bad debt", () => {
+    const o = S.classifyBluePosition({ ...codex, loanTotalSupply: 200n * WAD });
+    assert.deepEqual([o.bucket, o.code, o.plan.mode], [S.BUCKET.LIVE, null, "SEIZE_ALL_COLLATERAL"]);
+    assert.deepEqual([o.plan.seizedAssets, o.plan.repaidAssets, o.plan.repaidShares], [100n * WAD, 95_800_000_000_000_000_060n, 95_800_000_000_000_000_060_000_000n]);
+    assert.deepEqual([o.plan.badDebtShares, o.plan.badDebtAssets], [904_199_999_999_999_999_940_000_000n, 904_199_999_999_999_999_940n]);
+    // the feasibility line is the repayment, never the 1,000 WETH debt
+    assert.equal(S.classifyBluePosition({ ...codex, loanTotalSupply: 95_800_000_000_000_000_060n }).bucket, S.BUCKET.LIVE);
+    assert.deepEqual([S.classifyBluePosition({ ...codex, loanTotalSupply: 95_800_000_000_000_000_059n }).code], [S.UNLIQUIDATABLE.BAD_DEBT_UNREPAYABLE]);
+    assert.deepEqual([S.classifyBluePosition({ ...codex, loanTotalSupply: null }).bucket, S.classifyBluePosition({ ...codex, loanTotalSupply: null }).code], [S.BUCKET.REFUSED, "LOAN_SUPPLY_UNREADABLE"]);
+  });
+  it("hand-worked (Morpho.sol, repay all shares): 10 WETH owed, 1,100 collateral at 0.01: seized = floor(10e18 x LIF / 1e18) x 100, no bad debt", () => {
+    const o = S.classifyBluePosition({ market: { ...codex.market }, position: { ok: true, borrowShares: 10n * WAD * VSH, collateral: 1_100n * WAD }, oracle: { ok: true, price: SCALE / 100n },
+      loanTotalSupply: 10n ** 30n, toWei: (x) => x, gasCostWei: 1n });
+    assert.equal(rLif(860_000_000_000_000_000n), 1_043_841_336_116_910_229n); // 1 / 0.958, floored
+    assert.deepEqual([o.bucket, o.plan.mode, o.plan.seizedAssets, o.plan.repaidAssets, o.plan.badDebtShares, o.plan.badDebtAssets],
+      [S.BUCKET.LIVE, "REPAY_ALL_SHARES", 1_043_841_336_116_910_229_000n, 10n * WAD, 0n, 0n]);
+  });
+  it("zero seizable collateral is DEAD (NOTHING_TO_SEIZE) at any base fee, before any gas test (Codex B2)", () => {
+    for (const gasCostWei of [0n, 1n, GAS_COST]) {
+      const o = S.classifyBluePosition({ ...codex, position: { ok: true, borrowShares: 5n, collateral: 0n }, loanTotalSupply: 10n ** 30n, gasCostWei });
+      assert.deepEqual([o.bucket, o.code], [S.BUCKET.DEAD, S.UNLIQUIDATABLE.NOTHING_TO_SEIZE]);
+    }
+  });
+  it("property (6,000 random states): bucket, code and every liquidate() amount equal the reference; the outcome list is closed", () => {
+    const codes = new Set([null, ...Object.values(S.UNLIQUIDATABLE), ...Object.values(S.POSITION_REFUSED)]);
+    const seen = new Map();
+    for (let i = 0; i < 6_000; i++) {
+      const x = randomState();
+      if (x.position === 0 || x.position === undefined) x.position = { ok: true, borrowShares: x.bs, collateral: x.collateral };
+      const o = S.classifyBluePosition(x);
+      const [bucket, code, liq] = refClassify(x);
+      assert.deepEqual([o.bucket, o.code], [bucket, code], `case ${i}`);
+      assert.ok(Object.values(S.BUCKET).includes(o.bucket) && codes.has(o.code), `case ${i}: outside the closed list`);
+      if (liq && o.plan) {
+        for (const k of ["seizedAssets", "repaidShares", "repaidAssets", "badDebtShares", "badDebtAssets"]) assert.equal(o.plan[k], liq[k], `case ${i} ${k}`);
+        assert.equal(o.plan.liquidateArgs.seizedAssets === 0n, o.plan.liquidateArgs.repaidShares !== 0n, `case ${i}: exactly one argument is non-zero`);
+      }
+      seen.set(`${bucket}:${code}`, (seen.get(`${bucket}:${code}`) ?? 0) + 1);
+    }
+    // every outcome on the list is reached by the generator (the property is not vacuous)
+    for (const k of ["CLOSED:null", "HEALTHY:null", "LIVE:null", "DEAD:ORACLE_REVERTED", "DEAD:ORACLE_ZERO", "DEAD:NOTHING_TO_SEIZE", "DEAD:BAD_DEBT_UNREPAYABLE", "DEAD:DUST_BELOW_GAS",
+      "REFUSED:POSITION_CAP_REACHED", "REFUSED:MARKET_NOT_CREATED", "REFUSED:MARKET_PARAMS_MISMATCH", "REFUSED:POSITION_UNREADABLE", "REFUSED:LOAN_SUPPLY_UNREADABLE"]) {
+      assert.ok(seen.get(k) > 0, `${k} never generated: ${JSON.stringify([...seen])}`);
+    }
+  });
+  it("tallyBlueMarket: borrowers = closed + healthy + flagged, flagged = live + dead + refused; an unknown bucket is STATUS_ACCOUNTING_BROKEN", () => {
+    const t = S.tallyBlueMarket(["CLOSED", "HEALTHY", "LIVE", "LIVE", "DEAD", "REFUSED"].map((bucket) => ({ bucket })));
+    assert.deepEqual(t, { borrowers: 6, closed: 1, healthy: 1, liquidatable: 2, unliquidatable: 1, refused: 1, flagged: 4, open: 4 });
+    assert.throws(() => S.tallyBlueMarket([{ bucket: "LIVE" }, { bucket: "MAYBE" }]), (e) => e.code === "STATUS_ACCOUNTING_BROKEN");
+  });
+});
+
+const mkSyn = (params, market, price, pos, extra = {}) => {
+  const m = { params, market, price, pos, ...extra };
+  m.id = S.marketIdOf(params);
+  return m;
+};
+const LLTV86 = 860_000_000_000_000_000n;
+const LIVE_AT = 1_796_831_000n;
+const CODEX_B = A(0x7005);
+const CODEX_MKT = mkSyn([WETH, A(0x91), A(0x92), IRM, LLTV86], [2_000n * WAD, 0n, 1_000n * WAD, 1_000n * WAD * VSH, LIVE_AT, 0n], SCALE, new Map([[CODEX_B, [0n, 1_000n * WAD * VSH, 100n * WAD]]]));
+
+describe("round 2 B1: repayment feasibility is the sized repayment, never the total debt (BAD_DEBT_UNREPAYABLE)", () => {
+  it("Codex's fixture: 1,000 WETH owed, collateral worth 100 WETH, supply 200 WETH: a live candidate repaying exactly 95.800000000000000060 WETH", async () => {
+    const { second } = await ethScan([CODEX_MKT, SYN.honestRef], { supply: new Map([[WETH, 200n * WAD]]) });
+    assert.equal(second.status, "OK");
+    const c = second.candidates.find((x) => x.borrower === CODEX_B);
+    assert.ok(c, JSON.stringify(second.unliquidatable.map((d) => [d.borrower, d.reason])));
+    assert.deepEqual([c.plan.mode, c.plan.repaidAssets, c.plan.badDebtAssets], ["SEIZE_ALL_COLLATERAL", 95_800_000_000_000_000_060n, 904_199_999_999_999_999_940n]);
+    assert.equal(c.borrowedAssets > 200n * WAD, true); // the debt is larger than the supply: irrelevant to the liquidator
+    assert.deepEqual(second.unliquidatable, []);
+  });
+  it("supply one wei below the repayment: BAD_DEBT_UNREPAYABLE; an unreadable supply: REFUSED (LOAN_SUPPLY_UNREADABLE), DEGRADED, no candidate", async () => {
+    const below = (await ethScan([CODEX_MKT, SYN.honestRef], { supply: new Map([[WETH, 95_800_000_000_000_000_059n]]) })).second;
+    assert.deepEqual(below.unliquidatable.map((d) => [d.borrower, d.reason]), [[CODEX_B, "BAD_DEBT_UNREPAYABLE"]]);
+    const none = (await ethScan([CODEX_MKT, SYN.honestRef], { supply: new Map([[WETH, null]]) })).second;
+    assert.equal(none.status, "DEGRADED");
+    assert.deepEqual([none.candidates, none.unliquidatable], [[], []]);
+    assert.deepEqual(none.refused.map((d) => [d.borrower, d.code]), [[CODEX_B, "LOAN_SUPPLY_UNREADABLE"]]);
+    assert.deepEqual(none.summary.refused, { total: 1, byCode: { LOAN_SUPPLY_UNREADABLE: 1 } });
+  });
+});
+
+describe("round 2 B2: zero collateral is DEAD (NOTHING_TO_SEIZE) whatever the base fee", () => {
+  const ZB = A(0x7004);
+  const zero = mkSyn([WETH, A(0x93), A(0x94), IRM, LLTV86], [20n * WAD, 0n, 10n * WAD, 10n * WAD * VSH, LIVE_AT, 0n], SCALE, new Map([[ZB, [0n, 10n ** 24n, 0n]], [A(0x7006), [0n, 0n, 0n]]]));
+  for (const baseFee of [0n, BASE_FEE]) {
+    it(`base fee ${baseFee}: never a candidate, counted dead, the zero-share control is CLOSED`, async () => {
+      const { second } = await ethScan([zero, SYN.honestRef, SYN.honestLiq], { baseFee });
+      assert.equal(second.candidates.some((c) => c.borrower === ZB), false);
+      assert.deepEqual(deadOf(second, ZB).reason, "NOTHING_TO_SEIZE");
+      assert.deepEqual(second.summary.markets[zero.id], { status: "OK", borrowers: 2, closed: 1, healthy: 0, liquidatable: 0, unliquidatable: 1, refused: 0, flagged: 1, open: 1, oraclePrice: SCALE });
+      assert.ok(second.candidates.some((c) => c.borrower === HONEST_B)); // the other live borrower stays visible
+    });
+  }
+});
+
+describe("round 2 B3: a configured native USD price never stands in for a refused pinned feed", () => {
+  it("3,901-second-old feed + MORPHO_NATIVE_PRICE_USD=3000: FEED_STALE and the USDC profit is PROFIT_UNPRICED, never SIMULATED_READY", async () => {
+    F.FEED_ANSWER.ageS = 3_901n;
+    try {
+      const nodes = [execNode(), execNode()];
+      const { second } = await F.twoCycles(nodes, F.cfgFor({ blueLiqExec: { executor: EXEC, maxExec: 8 }, nativePriceUsdWad: 3_000n * WAD }));
+      assert.equal(second.summary.usdPricing[F.WETH].reason, "FEED_STALE");
+      assert.equal(F.cand(second, F.BU).execution.status, "PROFIT_UNPRICED");
+      assert.equal(F.cand(second, F.BU).execution.livePlan, undefined);
+      assert.equal(F.cand(second, F.BW).execution.status, "SIMULATED_READY"); // WETH -> wei is the identity
+    } finally {
+      F.FEED_ANSWER.ageS = 60n;
+    }
+  });
+});
+
+describe("round 2 B4: reference eligibility is read on the CURRENT pin's totals", () => {
+  it("the only reference goes from $5 M borrowed to 0: at the first zero-borrow pin WETH is USD_PRICE_UNTRUSTED (NO_REFERENCE_MARKET)", async () => {
+    const ref = F.MKTS[0];
+    const was = ref.market[2];
+    const nodes = [F.node(), F.node()];
+    const cfg = F.cfgFor();
+    const rpc = F.rpcOver(nodes);
+    const morphoState = {};
+    try {
+      const first = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: F.NOW_MS, cycle: 1, morphoState });
+      const second = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: F.NOW_MS, cycle: 2, morphoState });
+      assert.equal(second.summary.usdPricing[F.WETH].trust, S.TRUST.CHAINLINK_BOUND);
+      ref.market[2] = 0n;
+      const third = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: F.NOW_MS, cycle: 3, morphoState });
+      assert.deepEqual([third.summary.usdPricing[F.WETH].status, third.summary.usdPricing[F.WETH].reason], [S.USD_PRICE_UNTRUSTED, "NO_REFERENCE_MARKET"]);
+      assert.equal(F.cand(third, F.BW).usdPrice, S.USD_PRICE_UNTRUSTED);
+      // and the converse: the cycle that first reads $5 M already qualifies it (one late read at the same pin); the next
+      // pin reads it ahead (no late read)
+      assert.deepEqual([first.summary.usdPricing[F.WETH].status, first.summary.healthRound.referenceCalls, second.summary.healthRound.referenceCalls], ["TRUSTED", 1, 0]);
+      // just under the threshold at the current pin: not a reference either
+      ref.market[2] = S.REF_MIN_BORROW_USD_MICRO - 1n;
+      const fourth = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: F.NOW_MS, cycle: 4, morphoState });
+      assert.equal(fourth.summary.usdPricing[F.WETH].reason, "NO_REFERENCE_MARKET");
+      ref.market[2] = S.REF_MIN_BORROW_USD_MICRO;
+      const fifth = await S.scanMorphoBlueLiq({ cfg, rpc, nowMs: F.NOW_MS, cycle: 5, morphoState });
+      assert.equal(fifth.summary.usdPricing[F.WETH].trust, S.TRUST.CHAINLINK_BOUND);
+    } finally {
+      ref.market[2] = was;
+    }
+  });
+});
+
+describe("round 2 B5: every indexed borrower lands in exactly one bucket; an unreadable position is REFUSED and the scan DEGRADED", () => {
+  const RB = A(0x7007);
+  it("an agreed position() revert: refused POSITION_UNREADABLE, DEGRADED; the other borrower is still a candidate", async () => {
+    const liq = mkSyn(SYN.honestLiq.params, SYN.honestLiq.market, SCALE, SYN.honestLiq.pos, { revertPos: new Set([RB]) });
+    const { second } = await ethScan([liq, SYN.honestRef]);
+    assert.equal(second.status, "DEGRADED");
+    assert.deepEqual(second.candidates.map((c) => c.borrower), [HONEST_B]);
+    assert.deepEqual(second.refused.map((d) => [d.borrower, d.code, d.executable, d.broadcast]), [[RB, "POSITION_UNREADABLE", false, false]]);
+    assert.deepEqual(second.summary.markets[liq.id], { status: "OK", borrowers: 2, closed: 0, healthy: 0, liquidatable: 1, unliquidatable: 0, refused: 1, flagged: 2, open: 1, oraclePrice: SCALE });
+  });
+  it("property (24 random markets, scan entry point): per market borrowers = closed + healthy + flagged, flagged = live + dead + refused; each borrower in one list, as the reference decides", async () => {
+    const kinds = ["closed", "healthy", "live", "zeroCol", "revert", "dust", "big"];
+    for (let it = 0; it < 24; it++) {
+      const n = 2 + Number(rng(8) % 6n);
+      const pos = new Map();
+      const revertPos = new Set();
+      const kindOf = new Map();
+      for (let k = 0; k < n; k++) {
+        const who = A(0x8000 + it * 16 + k);
+        const kind = pickR(kinds);
+        kindOf.set(who, kind);
+        const bs = WAD * VSH * (1n + rng(6));
+        if (kind === "revert") revertPos.add(who);
+        else pos.set(who, [0n, kind === "closed" ? 0n : kind === "dust" ? 10n ** 9n : bs, kind === "zeroCol" ? 0n : kind === "healthy" ? (bs / VSH) * 2n : kind === "dust" ? 10n ** 3n : (bs / VSH) * 105n / 100n]);
+      }
+      const tbs = [...pos.values()].reduce((a, p) => a + p[1], 0n) + 10n ** 24n;
+      const mkt = mkSyn([WETH, A(0x95), A(0x9600 + it), IRM, LLTV86], [tbs / VSH * 2n, 0n, tbs / VSH, tbs, LIVE_AT, 0n], SCALE, pos, { revertPos });
+      const supplyWeth = pickR([2_155_627n * WAD, null]);
+      const { second } = await ethScan([mkt, SYN.honestRef], { supply: new Map([[WETH, supplyWeth]]) });
+      const row = second.summary.markets[mkt.id];
+      assert.equal(row.borrowers, n, `it ${it}`);
+      assert.equal(row.borrowers, row.closed + row.healthy + row.flagged, `it ${it}`);
+      assert.equal(row.flagged, row.liquidatable + row.unliquidatable + row.refused, `it ${it}`);
+      const lists = [["LIVE", second.candidates], ["DEAD", second.unliquidatable], ["REFUSED", second.refused]];
+      const seenAt = new Map();
+      for (const [b, list] of lists) for (const x of list.filter((y) => y.marketId === mkt.id)) {
+        assert.equal(seenAt.has(x.borrower), false, `it ${it}: ${x.borrower} in two lists`);
+        seenAt.set(x.borrower, b);
+      }
+      assert.equal(seenAt.size, row.flagged, `it ${it}`);
+      const m = { status: "OK", totalBorrowAssets: tbs / VSH, totalBorrowShares: tbs, lltv: LLTV86 };
+      for (const [who] of kindOf) {
+        const p = pos.get(who);
+        const [bucket] = refClassify({ market: m, position: revertPos.has(who) ? { ok: false } : { ok: true, borrowShares: p[1], collateral: p[2] }, oracle: { ok: true, price: SCALE },
+          loanTotalSupply: supplyWeth, toWei: (x) => x, gasCostWei: GAS_COST });
+        assert.equal(seenAt.get(who) ?? (bucket === "CLOSED" || bucket === "HEALTHY" ? bucket : "MISSING"), bucket, `it ${it}: ${who} (${kindOf.get(who)})`);
+      }
+      assert.equal(second.status, row.refused > 0 ? "DEGRADED" : "OK", `it ${it}`);
+    }
+  });
+});
+
+describe("round 2 B6: the health batch is strict: a confirmed JSON-RPC error from any provider refuses the read", () => {
+  const isHealthBatch = (method, params) => method === "eth_call" && String(params[0]?.to).toLowerCase() === MULTICALL3_ADDRESS && String(params[0].data).toLowerCase().includes(SEL(ABI.position).slice(2));
+  it("two providers agree, a third answers the batch with an execution revert: SCAN_STATE_MISMATCH, no candidates", async () => {
+    const odd = execNode({ healthRaw: (method, params) => {
+      if (isHealthBatch(method, params)) throw new RpcAnswerError("execution reverted", 3, "0x");
+      return undefined;
+    } });
+    const { second } = await F.twoCycles([execNode(), execNode(), odd], F.cfgFor());
+    assert.deepEqual([second.status, second.error, second.candidates, second.unliquidatable, second.refused], ["ERROR", "SCAN_STATE_MISMATCH", [], [], []]);
+  });
+  it("control: a third provider that gives NO answer (transport failure) is left out; the two agreeing providers still decide", async () => {
+    const down = execNode({ healthRaw: (method, params) => {
+      if (isHealthBatch(method, params)) throw new RpcNoAnswerError("socket hang up", "NETWORK");
+      return undefined;
+    } });
+    const { second } = await F.twoCycles([execNode(), execNode(), down], F.cfgFor());
+    assert.equal(second.status, "OK", String(second.summary.detail ?? ""));
+    assert.deepEqual(second.candidates.map((c) => c.borrower), [F.BW, F.BU]);
+  });
+});
+
+describe("round 2 B7: priced candidates first by USD; unpriced after them by market id + borrower, never by raw size", () => {
+  const SMALL = A(0x7001);
+  const LARGE = A(0x7003);
+  const UB = A(0x7008);
+  const two = mkSyn([WETH, A(0x61), A(0x97), IRM, LLTV86], [200n * WAD, 0n, 100n * WAD, 100n * WAD * VSH, LIVE_AT, 0n], SCALE,
+    new Map([[SMALL, [0n, 10n * WAD * VSH, 11n * WAD]], [LARGE, [0n, 20n * WAD * VSH, 22n * WAD]]]));
+  const usdc = mkSyn([USDC, A(0x98), A(0x99), IRM, LLTV86], [10n ** 13n, 0n, 10n ** 12n, 10n ** 18n, LIVE_AT, 0n], 10n ** 24n, new Map([[UB, [0n, 1_000n * 10n ** 12n, 1_100n * WAD]]]));
+  it("WETH untrusted: [USDC (priced), then the two WETH rows by borrower ascending] although the larger WETH row is 20 WETH", async () => {
+    const { second } = await ethScan([two, usdc, REAL.selfDealt]);
+    assert.equal(second.summary.usdPricing[WETH].status, S.USD_PRICE_UNTRUSTED);
+    assert.deepEqual(second.candidates.map((c) => [c.borrower, c.usdPrice]), [[UB, "TRUSTED"], [SMALL, S.USD_PRICE_UNTRUSTED], [LARGE, S.USD_PRICE_UNTRUSTED]]);
+    for (const c of second.candidates.slice(1)) assert.deepEqual([c.valueUsdMicro, c.incentiveUsdMicro], [null, null]);
+  });
+  it("rankBlueCandidates (pure): USD desc, then key; unpriced never interleave; the order is a total order (input order never matters)", () => {
+    const c = (marketId, borrower, inc, val) => ({ marketId, borrower, incentiveUsdMicro: inc, valueUsdMicro: val });
+    const rows = [c("0xb", "0x1", null, null), c("0xa", "0x2", 5n, 50n), c("0xa", "0x1", null, null), c("0xc", "0x1", 5n, 60n), c("0xa", "0x3", 9n, 1n), c("0xa", "0x4", 5n, 60n)];
+    const want = [["0xa", "0x3"], ["0xa", "0x4"], ["0xc", "0x1"], ["0xa", "0x2"], ["0xa", "0x1"], ["0xb", "0x1"]];
+    for (let k = 0; k < 50; k++) {
+      const shuffled = [...rows].sort(() => (rng(1) ? 1 : -1));
+      assert.deepEqual(S.rankBlueCandidates(shuffled).map((x) => [x.marketId, x.borrower]), want);
+    }
+  });
+});
+
+describe("round 2 non-blocking: tolerance documented exactly; gas source is the immediately previous scan's estimate only", () => {
+  it("withinRatio at 500 bps accepts price / ref in [10,000 / 10,500, 10,500 / 10,000]: 95 % is refused, 95.2381 % accepted", () => {
+    assert.equal(S.withinRatio(95n, 100n), false);
+    assert.equal(S.withinRatio(10_000n, 10_500n), true);
+    assert.equal(S.withinRatio(9_999n, 10_500n), false);
+    assert.equal(S.withinRatio(952_381n, 1_000_000n), true);
+    assert.equal(S.withinRatio(952_380n, 1_000_000n), false);
+  });
+  it("after a scan whose plans all fail (GAS_ESTIMATE_MISMATCH) the next scan uses the planning default, not an older estimate", async () => {
+    const est = [800_000n, 800_000n];
+    const nodes = [execNode({ gas: () => est[0] }), execNode({ gas: () => est[1] })];
+    const cfg = F.cfgFor({ blueLiqExec: { executor: EXEC, maxExec: 8 } });
+    const { second, st, cfg: c2 } = await F.twoCycles(nodes, cfg);
+    assert.equal(F.cand(second, F.BW).execution.status, "SIMULATED_READY");
+    const ms = { blueLiq: new Map([[F.CID, st]]) };
+    est[1] = 1_000_000n; // the providers now disagree on the estimate
+    const third = await S.scanMorphoBlueLiq({ cfg: c2, rpc: F.rpcOver(nodes), nowMs: F.NOW_MS, cycle: 3, morphoState: ms });
+    assert.deepEqual(third.candidates.map((c) => c.execution.status), ["GAS_ESTIMATE_MISMATCH", "GAS_ESTIMATE_MISMATCH"]);
+    assert.deepEqual([third.summary.unliquidatable.gasSource, third.summary.unliquidatable.gasUnits, third.summary.unliquidatable.gasEstimateBlock], ["PREVIOUS_SCAN_ESTIMATE", 800_000n, F.HEAD]);
+    const fourth = await S.scanMorphoBlueLiq({ cfg: c2, rpc: F.rpcOver(nodes), nowMs: F.NOW_MS, cycle: 4, morphoState: ms });
+    assert.deepEqual([fourth.summary.unliquidatable.gasSource, fourth.summary.unliquidatable.gasUnits, fourth.summary.unliquidatable.gasEstimateBlock], ["PLANNING_DEFAULT", S.PLANNING_GAS_UNITS_DEFAULT, null]);
   });
 });

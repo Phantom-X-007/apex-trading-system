@@ -39,6 +39,7 @@ const BORROWS = [[LIQ, S0 + 50n], [SAFE, S0 + 60n]];
 const SEL = (fn) => fn.selector.toLowerCase();
 const MC3 = new Map(["getChainId()", "getBlockNumber()", "getCurrentBlockTimestamp()", "getBasefee()"].map((sig) => [defineFn(sig, [], ["uint256"]).selector.toLowerCase(), sig]));
 const SENDS = [];
+const FN_TOTAL_SUPPLY = defineFn("totalSupply()", [], ["uint256"]);
 
 /** One provider. `lie` rewrites its logs; `state` overrides its pinned contract answers; `unpinned` = it has no pinned block. */
 function node({ lie = null, state = {}, unpinned = false, headTs = null, chainId = 8453 } = {}) {
@@ -75,6 +76,8 @@ function node({ lie = null, state = {}, unpinned = false, headTs = null, chainId
           }
           if (t === PARAMS[2] && sel === SEL(ABI.oraclePrice)) return state.oracleRevert ? [false, "0x"] : [true, abiEncode(["uint256"], [state.price ?? PRICE])];
           if (t === PARAMS[0] && sel === SEL(ABI.decimals)) return [true, abiEncode(["uint8"], [6n])];
+          // the loan token's totalSupply() (#874 round 2: an unreadable supply refuses the row, LOAN_SUPPLY_UNREADABLE)
+          if (t === PARAMS[0] && sel === SEL(FN_TOTAL_SUPPLY)) return state.supplyRevert ? [false, "0x"] : [true, abiEncode(["uint256"], [10n ** 15n])];
           return [false, "0x"];
         })]);
       }

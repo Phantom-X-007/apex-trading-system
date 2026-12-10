@@ -1008,10 +1008,11 @@ export async function runCycle(ctx) {
     if (scan.status === "ERROR") appendEvent(eventsFile, { ts: nowMs, type: "SCANNER_ERROR", cycle, scanner: scan.scanner, error: scan.error, detail: scan.summary?.detail });
   }
   if (blueLiq) {
-    // candidates = liquidatable now; unliquidatable = unhealthy but dead (oracle reverts, bad debt, dust below gas), never planned
-    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, unliquidatable: blueLiq.unliquidatable ?? [], summary: blueLiq.summary,
+    // candidates = liquidatable now; unliquidatable = unhealthy but dead (oracle reverts, nothing to seize, bad debt, dust
+    // below gas), never planned; refused = flagged rows the scan could not decide (the scan is DEGRADED)
+    scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, unliquidatable: blueLiq.unliquidatable ?? [], refused: blueLiq.refused ?? [], summary: blueLiq.summary,
       ...(blueLiq.late ? { late: true, scanCycle: blueLiq.scanCycle } : {}),
-      ...(blueLiq.earlierResults ? { earlierResults: blueLiq.earlierResults.map((r) => ({ late: true, scanCycle: r.scanCycle, status: r.status, error: r.error ?? null, evaluated: r.evaluated, candidates: r.candidates, unliquidatable: r.unliquidatable ?? [], summary: r.summary })) } : {}),
+      ...(blueLiq.earlierResults ? { earlierResults: blueLiq.earlierResults.map((r) => ({ late: true, scanCycle: r.scanCycle, status: r.status, error: r.error ?? null, evaluated: r.evaluated, candidates: r.candidates, unliquidatable: r.unliquidatable ?? [], refused: r.refused ?? [], summary: r.summary })) } : {}),
       ...(blueLiq.droppedUnreported ? { droppedUnreported: blueLiq.droppedUnreported } : {}) };
   }
   const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };
