@@ -750,10 +750,12 @@ describe("pre-sign guards", () => {
     profitRaw: E18, gasLimit: 500_000n, bid: { ok: true, perGasWei: gwei(1) }, pricedAtBlock: 16, ...extra,
   });
 
-  function armed({ profit = E18, head = () => ({ number: 16 }), balance = 10n * E18, receipt = { status: 1, gasUsed: 300_000n, gasPrice: gwei(1.1), logs: [] }, nonce = [7, 7], env = {}, now, providerExtra = {} } = {}) {
+  function armed({ profit = E18, head = () => ({ number: 16 }), balance = 10n * E18, receipt = { status: 1, gasUsed: 300_000n, gasPrice: gwei(1.1), logs: [] }, nonce = null, env = {}, now, providerExtra = {} } = {}) {
     const sent = [];
+    // v2.6: a mined send advances the chain nonce (the nonce mark expects it); a fixed pair models a pending one
+    const nonceOf = () => nonce ?? [7 + sent.length, 7 + sent.length];
     const provider = {
-      getTransactionCount: async (_, tag) => (tag === "pending" ? nonce[0] : nonce[1]),
+      getTransactionCount: async (_, tag) => (tag === "pending" ? nonceOf()[0] : nonceOf()[1]),
       getBalance: async () => (typeof balance === "function" ? balance() : balance),
       broadcastTransaction: async (raw) => { sent.push(ethers.Transaction.from(raw)); },
       getTransaction: async () => ({}),
