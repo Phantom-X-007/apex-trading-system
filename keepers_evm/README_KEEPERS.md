@@ -301,6 +301,14 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   recorded. `candidate.execution` is status only (no calldata). Only with `KEEPER_LIVE_ARMED=1` AND
   `KEEPER_CASCADE_LIVE_PLANS=1` does a `SIMULATED_READY` plan reach the live signer, which re-simulates, caps, journals
   and submits it like every cascade plan (a chain not armed in the session is refused `CHAIN_NOT_ARMED`).
+  Pre-review hardening (`EXEC_PLAN_RULES` R1-R6 at the top of the module, from the #842 / #845 / #850 reviews):
+  `eth_estimateGas` is pinned by the pin's HASH too, and a provider's replies count only after its `confirmPin`
+  succeeds; ONE classifier (`classifyPinnedReply`) treats only transport failures, a refused pin hash and a failed pin
+  confirmation as no answer: every JSON-RPC error is an answer that must agree (`GAS_ESTIMATE_MISMATCH` past 2 % or on
+  any error, `GAS_ESTIMATE_OUT_OF_RANGE`, costed at the highest estimate), from >= 2 DISTINCT providers
+  (`rpcProviderKey` rule). Costs round up (gas units = ceil(estimate x 1.2)), `KEEPER_CASCADE_MIN_NET_PROFIT_ETH`
+  must be > 0, step 0 approves exactly the sized pull and the pull is measured (the same call approving pull - 1 must
+  fail at step 0 on every provider, else `SIM_PULL_MISMATCH`); the status records only `calldataKeccak` + `calldataBytes`.
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,

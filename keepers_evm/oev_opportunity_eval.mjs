@@ -30,7 +30,7 @@
 import { SafetyError, defineFn, errText, keccak256 } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { GET_USER_ACCOUNT_DATA_FN } from "./aave_v3_borrower_scan.mjs";
 import { AAVE_V3_PERIPHERY, loadAaveV3Catalog, planAaveV3Candidate, readAaveV3SizingInputs, selectAaveV3Pair } from "./aave_v3_liquidation_inputs.mjs";
-import { FN as XFN, GAS_HEADROOM_BPS, LIQUIDATION_CALL_SIG, UNIV3_VENUES, buildAaveV3LiquidationCall, createAaveV3ExecPlanner, simulate } from "./aave_v3_liquidation_exec.mjs";
+import { FN as XFN, GAS_HEADROOM_BPS, LIQUIDATION_CALL_SIG, UNIV3_VENUES, buildAaveV3LiquidationCall, createAaveV3ExecPlanner, simulateOnQuorum as simulate } from "./aave_v3_liquidation_exec.mjs";
 import { FLASH_KIND, MODE_CALL, STEP_BUILDERS, bindV3Call, encodeFunctionCall } from "./executor_v3_encoder.mjs";
 import { BPS, debtUnitsToWei } from "./flashloan_cascade_planner.mjs";
 
