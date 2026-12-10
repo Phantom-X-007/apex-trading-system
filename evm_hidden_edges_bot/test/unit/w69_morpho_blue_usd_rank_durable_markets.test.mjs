@@ -2,10 +2,11 @@
 // integers), and the discovered CreateMarket list + cursor is durable (atomic write, validated on load, fail closed).
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import * as S from "../../morpho_blue_liq_scanner.mjs";
-import { BW, BU, CID, COLA, CREATED, E24, HEAD, LOGS_FROM, MKTS, MORPHO, NOW_MS, SCALE, USDC, WETH, cfgFor, cleanupTmp, node, rpcOver, twoCycles } from "./morpho_blue_multi_market_fixture.mjs";
+import { A, BW, BU, CID, COLA, CREATED, E18, E24, HEAD, LOGS_FROM, MKTS, MORPHO, NOW_MS, SCALE, USDC, WETH, cfgFor, cleanupTmp, node, rpcOver, twoCycles } from "./morpho_blue_multi_market_fixture.mjs";
 
 after(cleanupTmp);
 
@@ -85,6 +86,79 @@ describe("W69 Morpho Blue: the discovered market list is durable", () => {
       assert.equal(r.status, "ERROR");
       assert.equal(r.error, "MARKETS_CORRUPT", text.slice(0, 40));
       assert.equal(fs.readFileSync(file, "utf8"), text);
+    }
+  });
+});
+
+describe("W69 Morpho Blue round 2 (Codex REQUEST_CHANGES at f38ba4ea)", () => {
+  const OPTS = { chainId: CID, morpho: MORPHO, deployBlock: S.MORPHO_BLUE_LIQ_CHAINS[CID].deployBlock };
+  it("a quorum pin one block behind the saved cursor never rewrites the file (MARKETS_PIN_BEHIND_CURSOR); the restart still loads", async () => {
+    const cfg = cfgFor();
+    await twoCycles([node(), node()], cfg);
+    const file = S.marketsFileFor(cfg);
+    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    const id = MKTS[1].id;
+    // Codex's case: cursor H+1 and a correctly hashed market created at H+1; both providers pin at H
+    const ahead = JSON.stringify({ ...doc, cursor: String(HEAD + 1n), markets: { ...doc.markets, [id]: { ...doc.markets[id], createdBlock: String(HEAD + 1n) } } });
+    fs.writeFileSync(file, `${ahead}\n`);
+    assert.equal(S.loadMarketList(file, OPTS).cursor, HEAD + 1n, "the loader accepts the saved file");
+    const morphoState = {};
+    const r = await S.scanMorphoBlueLiq({ cfg, rpc: rpcOver([node(), node()]), nowMs: NOW_MS, cycle: 1, morphoState });
+    assert.equal(r.summary.pinnedBlock, HEAD);
+    assert.equal(r.summary.discovery.status, "MARKETS_PIN_BEHIND_CURSOR");
+    assert.equal(r.summary.discovery.complete, false);
+    assert.equal(r.summary.discovery.chunks, 0);
+    assert.equal(r.summary.discovery.cursor, HEAD + 1n, "the cursor never moves backwards");
+    assert.equal(r.status, "DEGRADED");
+    assert.equal(morphoState.blueLiq.get(CID).cursor, HEAD + 1n);
+    assert.equal(fs.readFileSync(file, "utf8"), `${ahead}\n`, "the existing file is kept byte for byte");
+    const again = await S.scanMorphoBlueLiq({ cfg, rpc: rpcOver([node(), node()]), nowMs: NOW_MS, cycle: 1, morphoState: {} });
+    assert.notEqual(again.error, "MARKETS_CORRUPT");
+    assert.equal(again.summary.discovery.status, "MARKETS_PIN_BEHIND_CURSOR");
+  });
+  it("write-time self-check: a market list the loader would reject is never written (MARKETS_SELF_CHECK_FAILED)", () => {
+    const file = S.marketsFileFor(cfgFor());
+    const st = S.createMorphoBlueLiqState();
+    const p = MKTS[1].params;
+    st.markets.set(MKTS[1].id, { createdBlock: HEAD + 1n, params: { loanToken: p[0], collateralToken: p[1], oracle: p[2], irm: p[3], lltv: p[4] } });
+    st.cursor = HEAD;
+    assert.throws(() => S.persistMarketList(file, st, OPTS), (e) => e.code === "MARKETS_SELF_CHECK_FAILED");
+    assert.equal(fs.existsSync(file), false, "nothing was written");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "previous bytes");
+    assert.throws(() => S.persistMarketList(file, st, OPTS), (e) => e.code === "MARKETS_SELF_CHECK_FAILED");
+    assert.equal(fs.readFileSync(file, "utf8"), "previous bytes");
+    st.cursor = HEAD + 1n; // consistent: written, and it round-trips through the loader
+    S.persistMarketList(file, st, OPTS);
+    const back = S.loadMarketList(file, OPTS);
+    assert.equal(back.cursor, HEAD + 1n);
+    assert.equal(back.markets.get(MKTS[1].id).createdBlock, HEAD + 1n);
+  });
+  it("equal USD borrow: the lower market id wins the scan slot (100 WETH = 300,000 USDC at $3,000)", () => {
+    const mkParams = (loan, n) => [loan, COLA, A(0x5000 + n), A(0x13), 860_000_000_000_000_000n];
+    const pair = (wethLower) => {
+      for (let n = 0; ; n++) {
+        const w = mkParams(WETH, n);
+        const u = mkParams(USDC, n + 1);
+        const [wi, ui] = [S.marketIdOf(w), S.marketIdOf(u)];
+        if ((wi < ui) === wethLower) return { w, u, wi, ui };
+      }
+    };
+    for (const wethLower of [true, false]) {
+      const { w, u, wi, ui } = pair(wethLower);
+      const st = S.createMorphoBlueLiqState();
+      for (const [id, q] of [[wi, w], [ui, u]]) st.markets.set(id, { createdBlock: 1n, params: { loanToken: q[0], collateralToken: q[1], oracle: q[2], irm: q[3], lltv: q[4] } });
+      st.decimals.set(WETH, 18).set(USDC, 6);
+      st.usdPx = new Map([[WETH, 3_000n * E24], [USDC, SCALE]]);
+      st.totals.set(wi, 100n * E18).set(ui, 300_000n * 10n ** 6n);
+      const low = wi < ui ? wi : ui;
+      const high = wi < ui ? ui : wi;
+      assert.deepEqual(S.selectMarkets(st, 1), [low], `wethLower=${wethLower}`);
+      assert.deepEqual(S.selectMarkets(st, 32), [low, high]);
+      // the order does not depend on Map insertion order
+      const rev = S.createMorphoBlueLiqState();
+      Object.assign(rev, { ...st, totals: new Map([...st.totals].reverse()) });
+      assert.deepEqual(S.selectMarkets(rev, 32), [low, high]);
     }
   });
 });
