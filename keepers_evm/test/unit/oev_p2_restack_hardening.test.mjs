@@ -172,13 +172,15 @@ describe("R6 ONCE / R7 BUCKETS: nothing for live.execute; every borrower in exac
     const o2 = await run(st);
     assert.deepEqual([o2.out.status, o2.by(B2).status], ["DEGRADED", "BORROWER_UNREADABLE"]);
   });
-  it("a clean evaluation is OK and every borrower is ready or dead", async () => {
+  it("a clean evaluation is OK and every borrower is ready or dead, each with its own row", async () => {
     const st = threeBorrowers();
     st.users[addr(0xb9)] = ethUser(1n * WAD, 0n);
-    const { out } = await run(st);
+    const { out, by } = await run(st);
     assert.equal(out.status, "OK");
     assert.deepEqual(out.affected.buckets, { ready: 3, refused: 0, dead: 1 });
-    assert.ok(out.borrowers.every((b) => b.bucket === "ready"));
+    assert.equal(out.borrowers.length, 4, "#846 r2: the debt-free borrower has its own (dead) row");
+    assert.deepEqual([by(addr(0xb9)).bucket, by(addr(0xb9)).status], ["dead", "NOT_LIQUIDATABLE"]);
+    assert.ok(out.borrowers.every((b) => b.bucket === "ready" || b.borrower === addr(0xb9)));
   });
 });
 
@@ -199,13 +201,16 @@ describe("R8 INPUTS: types before patterns; the evaluator never throws", () => {
 });
 
 describe("R9 NO STAND-INS: a catalog the pin contradicts is dropped, never reused", () => {
-  it("after AAVE_CATALOG_CHANGED the next evaluation reloads the catalog at its own pin", async () => {
+  it("#846 r2: a reserve list the pin contradicts evicts the cached catalog, which is reloaded at THAT pin (no stale refusal)", async () => {
     const st = threeBorrowers();
     const ev = O.createOevOpportunityEvaluator({ executors: new Map([[1, EXEC]]), settings: SETTINGS });
     assert.equal((await run(st, { ev })).out.status, "OK");
     const grown = threeBorrowers();
     grown.reserves = [...grown.reserves, { asset: addr(0x6b17), id: 3n, aToken: addr(0xa3), vDebt: addr(0xd3), cfg: { lt: 7_700n, bonus: 10_500n, decimals: 18n }, virtual: 10n ** 24n }];
-    assert.equal((await run(grown, { ev })).out.status, "AAVE_CATALOG_CHANGED");
+    const n = [oevNode(grown), oevNode(grown)];
+    const first = await run(grown, { ev, nodes: n });
+    assert.equal(first.out.status, "OK");
+    assert.equal(first.out.options.length, 4, "3 singles + the batch, priced on the reloaded catalog");
     assert.equal((await run(grown, { ev })).out.status, "OK");
   });
 });

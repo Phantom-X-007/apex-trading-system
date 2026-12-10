@@ -39,8 +39,40 @@ export const OBS0 = NOW_S - 100n;
 export const FLASH_STEPS_ARGS = ["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"];
 export const LIQ_SELECTOR = E.encodeFunctionCall(X.LIQUIDATION_CALL_SIG, [WETH, USDC, addr(1), 1n, false]).slice(0, 10);
 
-// ---- DualAggregator storage (Sourcify storageLayout of 0x7c7fdfca…: slot 13 HotVars, mapping slot 17 Transmission) ----
+// ---- DualAggregator storage (Sourcify storageLayout of 0x7c7fdfca…: mapping slot 4 Signer, slot 11 latest config digest,
+// slot 13 HotVars, mapping slot 17 Transmission) ----
 export const transSlot = (round) => BigInt(keccak256(Buffer.from(hex32(round).slice(2) + hex32(17n).slice(2), "hex")));
+export const signerSlotOf = (a) => BigInt(keccak256(Buffer.from(a.slice(2).padStart(64, "0") + hex32(4n).slice(2), "hex")));
+export const signerWord = ({ active = true, index }) => (active ? 1n : 0n) | (BigInt(index) << 8n);
+export const CONFIG_DIGEST = BigInt(`0x0001${"c0".repeat(30)}`);
+export const EPOCH_ROUND0 = 0x1234n; // hotWord's default latestEpochAndRound
+
+// ---- an INDEPENDENT secp256k1 signer for the fixture's oracles (affine, plain double-and-add; not the module's code) ----
+const CP = BigInt(`0xffffffffffffffffffffffffffffffff${"fffffffffffffffffffffffefffffc2f"}`);
+const CN = BigInt(`0xfffffffffffffffffffffffffffffffe${"baaedce6af48a03bbfd25e8cd0364141"}`);
+const CG = [BigInt(`0x79be667ef9dcbbac55a06295ce870b07${"029bfcdb2dce28d959f2815b16f81798"}`), BigInt(`0x483ada7726a3c4655da4fbfc0e1108a8${"fd17b448a68554199c47d08ffb10d4b8"}`)];
+const md = (a, m) => ((a % m) + m) % m;
+const minv = (a, m) => { let [r0, r1, s0, s1] = [md(a, m), m, 1n, 0n]; while (r1) { const q = r0 / r1; [r0, r1, s0, s1] = [r1, r0 - q * r1, s1, s0 - q * s1]; } return md(s0, m); };
+const padd = (p, q) => {
+  if (!p) return q;
+  if (!q) return p;
+  if (p[0] === q[0] && md(p[1] + q[1], CP) === 0n) return null;
+  const l = p[0] === q[0] ? md(3n * p[0] * p[0] * minv(2n * p[1], CP), CP) : md((q[1] - p[1]) * minv(q[0] - p[0], CP), CP);
+  const x = md(l * l - p[0] - q[0], CP);
+  return [x, md(l * (p[0] - x) - p[1], CP)];
+};
+const pmul = (k, p = CG) => { let r = null; for (let q = p; k > 0n; k >>= 1n, q = padd(q, q)) if (k & 1n) r = padd(r, q); return r; };
+/** An oracle key -> its address (keccak of the uncompressed public key). */
+export const oracleAddress = (key) => { const [x, y] = pmul(key); return `0x${keccak256(Buffer.from(hex32(x).slice(2) + hex32(y).slice(2), "hex")).slice(-40)}`; };
+/** ECDSA over a 32-byte digest with a deterministic nonce -> { r, s, v (0 / 1: rawVs byte) }. */
+export function oracleSign(key, digest) {
+  const k = md(BigInt(keccak256(Buffer.from(hex32(key).slice(2) + hex32(digest).slice(2), "hex"))), CN - 1n) + 1n;
+  const R = pmul(k);
+  const r = md(R[0], CN);
+  return { r, s: md(minv(k, CN) * (digest + r * key), CN), v: Number(R[1] & 1n) };
+}
+export const ORACLE_KEYS = [0x51n, 0x52n, 0x53n, 0x54n].map((k) => k * 0x1000_0000_0000_0001n);
+export const ORACLES = ORACLE_KEYS.map(oracleAddress);
 export const hotWord = ({ f = 1n, epochAndRound = 0x1234n, agg, sec, latestSecondary = true, gasWords = 0xabcdefn }) =>
   f | (epochAndRound << 8n) | (agg << 48n) | (sec << 80n) | (gasWords << 112n) | ((latestSecondary ? 1n : 0n) << 240n);
 export const transWord = ({ answer, obs, rec }) => BigInt.asUintN(192, answer) | (obs << 192n) | (rec << 224n);
@@ -50,7 +82,8 @@ const transOf = (w = 0n) => ({ answer: BigInt.asIntN(192, w & ((1n << 192n) - 1n
 const cfgWord = ({ lt, bonus, decimals }) => 7_500n | (lt << 16n) | (bonus << 32n) | (decimals << 48n) | (1n << 56n) | (1n << 63n) | (1_000n << 152n); // active, flash-loan enabled
 /** The chain truth. users: borrower -> { coll: { asset: amount }, debt: { asset: amount } } (config bits follow them). */
 export function oevChain({ users = {}, answer = 3_000n * E8, extra = {} } = {}) {
-  const storage = new Map([[13n, hotWord({ agg: ROUND0, sec: ROUND0 })], [transSlot(ROUND0), transWord({ answer, obs: OBS0, rec: NOW_S - 90n })]]);
+  const storage = new Map([[13n, hotWord({ agg: ROUND0, sec: ROUND0 })], [transSlot(ROUND0), transWord({ answer, obs: OBS0, rec: NOW_S - 90n })], [11n, CONFIG_DIGEST],
+    ...ORACLES.map((a, index) => [signerSlotOf(a), signerWord({ index })])]);
   return {
     reserves: [
       { asset: WETH, id: 0n, aToken: addr(0xa0), vDebt: addr(0xd0), cfg: { lt: 8_250n, bonus: 10_500n, decimals: 18n }, virtual: 10n ** 24n },
@@ -80,11 +113,12 @@ function views(st, storage, overridden) {
 /** This file's own v3.8 getUserAccountData (GenericLogic): collateral floor, debt ceil, HF = wadDiv(sum c x LT, d) / 1e4. */
 export function accountOf(st, u, prices) {
   let c = 0n, d = 0n, lt = 0n;
+  const em = u?.eMode ? st.eModes?.[Number(u.eMode)] : null; // a category's LT on the reserves in its bitmap
   for (const r of st.reserves) {
     const unit = 10n ** r.cfg.decimals;
     const a = u?.coll?.[r.asset] ?? 0n;
     const b = u?.debt?.[r.asset] ?? 0n;
-    if (a > 0n) { const v = (a * prices[r.asset]) / unit; c += v; lt += v * r.cfg.lt; }
+    if (a > 0n) { const v = (a * prices[r.asset]) / unit; c += v; lt += v * (em && ((em.bitmap >> r.id) & 1n) ? em.lt : r.cfg.lt); }
     if (b > 0n) d += (b * prices[r.asset] + unit - 1n) / unit;
   }
   return [c, d, 0n, c === 0n ? 0n : lt / c, 7_500n, d === 0n ? MAXU : (lt * WAD + d / 2n) / d / 10_000n];
@@ -111,11 +145,11 @@ function answer(st, v, target, name, args) {
     case "virtualBalance": return [reserveOf(st, args[0]).virtual];
     case "decimals": return [reserveOf(st, target).cfg.decimals];
     case "totalSupply": return [10n ** 30n];
-    case "eModeConfig": return [0n, 0n, 0n];
-    case "eModeBitmap": return [0n];
+    case "eModeConfig": { const em = st.eModes?.[Number(args[0])]; return em ? [em.lt - 300n, em.lt, em.bonus] : [0n, 0n, 0n]; }
+    case "eModeBitmap": return [st.eModes?.[Number(args[0])]?.bitmap ?? 0n];
     case "userConfig": return [configOf(st, u)];
-    case "userEMode": return [0n];
-    case "account": if (st.accountRevert?.has(args[0]) && (st.accountRevertWhen ?? (() => true))(v)) return REVERT;
+    case "userEMode": return [u?.eMode ?? 0n];
+    case "account": if (st.accountRevert?.has(args[0]) && (st.accountRevertWhenBorrower ? st.accountRevertWhenBorrower(v, args[0]) : (st.accountRevertWhen ?? (() => true))(v))) return REVERT;
       return st.accountLie ? st.accountLie(accountOf(st, u, v.prices), args[0], v) : accountOf(st, u, v.prices);
     case "balanceOf": {
       const under = st.reserves.find((r) => r.asset === target && r.aToken === args[0]); // #832 round 4: the reserve's cash
@@ -150,7 +184,9 @@ export function oevNode(st, over = {}, { delayMs = null } = {}) {
       if (delayMs) await new Promise((r) => setTimeout(r, delayMs()));
       n.methods.push(method);
       const s = { ...st, ...over };
-      const ov = s.ignoreOverride ? null : params[method === "eth_call" || method === "eth_estimateGas" ? 2 : 99]?.[ETH_AGG]?.stateDiff;
+      // ignoreOverrideChunk(calls): this provider drops the override on the Multicall3 chunks the predicate selects
+      const mcCalls = method === "eth_call" && String(params[0]?.to).toLowerCase() === MULTICALL3_ADDRESS ? abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`)[0] : null;
+      const ov = s.ignoreOverride || (mcCalls && s.ignoreOverrideChunk?.(mcCalls)) ? null : params[method === "eth_call" || method === "eth_estimateGas" ? 2 : 99]?.[ETH_AGG]?.stateDiff;
       const storage = new Map(s.storage);
       if (ov) for (const [k, w] of Object.entries(ov)) storage.set(BigInt(k), BigInt(w));
       if (method === "eth_chainId") return "0x1";
@@ -214,7 +250,7 @@ export function oevNode(st, over = {}, { delayMs = null } = {}) {
   return n;
 }
 export const rpcOver = (nodes) => makeFailoverRpc(HOSTS.slice(0, nodes.length), { expectChainId: 1, retries: 0, clientFactory: (u) => nodes[HOSTS.indexOf(u)] });
-export const quorumOf = (nodes) => openScanQuorum(rpcOver(nodes), { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30, concurrency: 64 });
+export const quorumOf = (nodes, { chunkSize } = {}) => openScanQuorum(rpcOver(nodes), { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30, concurrency: 64, ...(chunkSize ? { chunkSize } : {}) });
 /** A decodeSvrHint-shaped trigger (svr_mevshare_listener.mjs OEV P1) for the pinned ETH/USD SVR aggregator. */
 export const trigger = (answer, over = {}) => ({
   kind: "svr_oracle_update", chainId: 1, hintHash: `0x${"11".repeat(32)}`, txHash: null, feed: "eth-usd-svr", aggregator: ETH_AGG, decimals: 8,
@@ -224,12 +260,19 @@ export const trigger = (answer, over = {}) => ({
 const word = (v) => BigInt.asUintN(256, BigInt(v)).toString(16).padStart(64, "0");
 /**
  * The exact forward(aggregator, transmitSecondary(ctx, report, rs, ss, vs)) calldata of an SVR update whose median is
- * `answer` and whose report is observed at `obs` (3 sorted observations, 1 signature), canonical as the aggregator
- * requires (encoded by atlas_svr_r9_shapes.mjs from the ABI spec, not by the module's decoder).
+ * `answer` and whose report is observed at `obs` (3 sorted observations), canonical as the aggregator requires (encoded
+ * by atlas_svr_r9_shapes.mjs from the ABI spec, not by the module's decoder). By default the pinned fixture aggregator
+ * ACCEPTS it: config digest = slot 11, epochAndRound = EPOCH_ROUND0 + 1, f + 1 = 2 signatures by registered oracles over
+ * keccak256(abi.encode(keccak256(report), ctx)) (this file's own signer). `signWith`: oracle keys; `sigs`: raw
+ * { r, s, v } overrides; `ctxWords`: the three context words.
  */
-export function forwardFor(answer, obs, { aggregator = ETH_AGG, observations = [answer - 1n, answer, answer + 1n], ...opt } = {}) {
+export function forwardFor(answer, obs, { aggregator = ETH_AGG, observations = [answer - 1n, answer, answer + 1n], epochAndRound = EPOCH_ROUND0 + 1n, configDigest = CONFIG_DIGEST,
+  ctxWords = [configDigest, epochAndRound, 3n], signWith = ORACLE_KEYS.slice(0, 2), sigs = null, ...opt } = {}) {
   const report = word(obs) + `000102${"0".repeat(58)}` + word(0x80) + word(1n) + word(observations.length) + observations.map(word).join("");
-  return encodeForward({ agg: aggregator.slice(2), ctx: [word(1), word(2), word(3)], report, rs: [word(7)], ss: [word(8)], vs: word(0) }, opt);
+  const digest = BigInt(keccak256(Buffer.from(keccak256(Buffer.from(report, "hex")).slice(2) + ctxWords.map(word).join(""), "hex")));
+  const signed = sigs ?? signWith.map((k) => oracleSign(k, digest));
+  const vs = signed.map((x) => x.v.toString(16).padStart(2, "0")).join("").padEnd(64, "0");
+  return encodeForward({ agg: aggregator.slice(2), ctx: ctxWords.map(word), report, rs: signed.map((x) => word(x.r)), ss: signed.map((x) => word(x.s)), vs }, opt);
 }
 /** forwardFor of a fixture trigger (its answer and observationsTimestamp). */
 export const forwardOf = (t, opt) => forwardFor(BigInt(t.answer), BigInt(t.observationsTimestamp), opt);

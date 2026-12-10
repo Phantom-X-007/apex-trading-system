@@ -401,6 +401,15 @@ costs, one status builder holding closed codes and calldata digests only, every 
 makes the cycle DEGRADED). It returns ranked options (net before bid, gas, calldata keccak + bytes) for the bid optimizer
 (P3); no runner wiring, no env var, nothing signed or sent. Latency: `test/bench/oev_eval_latency_bench.mjs`.
 
+Round 2 (Codex review at 7433df49): one pure function, `svrReportAcceptance`, decides whether the pinned DualAggregator
+would accept the report as a new round (config digest, `f + 1` signatures, uint40 epoch-and-round strictly newer, every
+signature ecrecovered (`secp256k1_recover.mjs`, verification only) to an active `s_signers` entry with no index twice,
+observations > f, median in range); the override then writes every word `_report` writes, epoch-and-round included.
+Transmitter authorisation is not checked (the forwarder is not in the trigger). Each chunk of the overridden read carries
+its own attestation (`callManyAttested`); a provider's chunked batch is judged from all its chunk outcomes
+(`classifyChunkedBatch`). Threshold: minimum > 0; offered when net >= minimum (`oevOfferRefusal`, singles and batches,
+cost-cap refusals never offered). A pinned read that contradicts the cached catalog reloads it at that pin.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
