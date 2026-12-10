@@ -1,4 +1,4 @@
-"""W63 follow-up (Pure Lane A, v26.9.0 / apex-shell-v26-9): the classic page's Services job list links a job's output only when
+"""W63 follow-up (Pure Lane A, v26.10.2 / apex-shell-v26-10-2): the classic page's Services job list links a job's output only when
 /api/controls returned its log path.
 
 Since #622 a non-owner (team link, owner investor preview) gets a job's `last` record without `log` (status/started/ended/code only),
@@ -70,5 +70,5 @@ def test_job_without_last_record_renders_no_run_line():
 
 
 def test_static_version_bumped_in_lockstep():
-    assert V.VERSION == "26.9.0" and V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.2" and V.SHELL == "apex-shell-v26-10-2"
     assert f'const SHELL = "{V.SHELL}";' in (STATIC / "sw.js").read_text(encoding="utf-8")
