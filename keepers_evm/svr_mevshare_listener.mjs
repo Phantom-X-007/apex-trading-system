@@ -12,12 +12,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import { writeJsonAtomic } from "./soak_metrics.mjs";
+import { AbiError, SVR_FORWARD_SELECTOR, SVR_TRANSMIT_SECONDARY_SELECTOR, decodeForwardCall, decodeMedianReport, decodeTransmitSecondary,
+  selectorOf } from "./svr_report_abi.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const LIVE_BROADCAST_CAPABLE = false;
 export const MEVSHARE_STREAM_URL = "https://mev-share.flashbots.net";
-export const SVR_FORWARD_SELECTOR = "0x6fadcf72";
-export const SVR_TRANSMIT_SECONDARY_SELECTOR = "0xba0cb29e";
+export { SVR_FORWARD_SELECTOR, SVR_TRANSMIT_SECONDARY_SELECTOR }; // defined once in svr_report_abi.mjs (shared with the Atlas client)
 export const SVR_FEED_TABLE_FILE = path.join(HERE, "targets", "svr_feeds_ethereum.json");
 export const SVR_STATUS_SCHEMA = "apex.svr_shadow_status.v1";
 export const DEFAULT_BLOCK_SPAN = 3; // bundle window stateBlock+1 .. +1+span (Chainlink's sample: the next 1-4 blocks)
@@ -39,16 +40,10 @@ export const SVR_REFUSALS = Object.freeze(Object.fromEntries([
 ].map((k) => [k, k])));
 const R = SVR_REFUSALS;
 const refuse = (refusal, detail = null) => ({ ok: false, refusal, detail });
-class AbiError extends Error {}
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 // an optional hint field is absent (undefined/null) or a string matching `re`; any other JSON type is malformed. Never coerces.
 const fieldOk = (v, re) => v === undefined || v === null || (typeof v === "string" && re.test(v));
 const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
-const int192 = (b, o, what) => { // a two's-complement int192 word must be the sign extension of its low 192 bits
-  const v = BigInt.asIntN(256, u256(b, o));
-  if (BigInt.asIntN(192, v) !== v) throw new AbiError(`${what} outside int192`);
-  return v;
-};
 
 /** Load + validate the pinned table (throws FEED_TABLE_INVALID). Map: lowercase aggregator -> frozen row. */
 export function loadSvrFeedTable(file = SVR_FEED_TABLE_FILE) {
@@ -67,53 +62,25 @@ export function loadSvrFeedTable(file = SVR_FEED_TABLE_FILE) {
   return map;
 }
 
-// strict, bounds-checked ABI reads over a Buffer; any violation throws AbiError
-const u256 = (b, o) => {
-  if (o + 32 > b.length) throw new AbiError("word out of bounds");
-  return BigInt(`0x${b.toString("hex", o, o + 32)}`);
-};
-const num = (b, o, max = b.length) => {
-  const v = u256(b, o);
-  if (v > BigInt(max)) throw new AbiError("length/offset out of range");
-  return Number(v);
-};
-const dyn = (b, base, head, elem = 1, maxLen = b.length) => { // bytes (elem 1) or a 32-byte-element array (elem 32)
-  const at = base + num(b, base + head);
-  const len = num(b, at, maxLen);
-  if (at + 32 + elem * len > b.length) throw new AbiError("dynamic value out of bounds");
-  return { at: at + 32, len, bytes: b.subarray(at + 32, at + 32 + elem * len) };
-};
-
+// The ABI reads (forward / transmitSecondary / report) live in svr_report_abi.mjs; this module uses its lenient mode.
 function decodeTx(tx, table) {
   const cd = typeof tx.callData === "string" && /^0x(?:[0-9a-fA-F]{2})*$/.test(tx.callData) ? Buffer.from(tx.callData.slice(2), "hex") : null;
   if (!cd || cd.length < 4) return refuse(R.HINT_CALLDATA_MISSING);
   if (cd.length > MAX_CALLDATA_BYTES) return refuse(R.HINT_OVERSIZE, "callData");
   let stage = R.FORWARD_ABI_INVALID;
   try {
-    const toWord = u256(cd, 4);
-    if (toWord >> 160n) throw new AbiError("dirty address");
-    const to = `0x${toWord.toString(16).padStart(40, "0")}`;
-    const inner = dyn(cd, 4, 32).bytes;
+    const { to, inner } = decodeForwardCall(cd);
     const row = table.get(to);
     if (!row) return refuse(R.AGGREGATOR_NOT_PINNED, to);
-    const innerSel = inner.length >= 4 ? `0x${inner.toString("hex", 0, 4)}` : null;
+    const innerSel = selectorOf(inner);
     if (innerSel !== SVR_TRANSMIT_SECONDARY_SELECTOR) return refuse(R.NOT_TRANSMIT_SECONDARY, innerSel);
     stage = R.TRANSMIT_ABI_INVALID; // (bytes32[3] ctx, bytes report, bytes32[] rs, bytes32[] ss, bytes32 rawVs)
-    if (dyn(inner, 4, 128, 32, 64).len !== dyn(inner, 4, 160, 32, 64).len) throw new AbiError("rs/ss length mismatch");
-    const rep = dyn(inner, 4, 96).bytes;
+    const rep = decodeTransmitSecondary(inner).report;
     stage = R.REPORT_ABI_INVALID; // (uint32 observationsTimestamp, bytes32 observers, int192[] observations, int192 juels)
-    const ts = u256(rep, 0);
-    if (ts >> 32n) throw new AbiError("observationsTimestamp > uint32");
-    int192(rep, 96, "juelsPerFeeCoin");
-    const { at, len } = dyn(rep, 0, 64, 32, MAX_OBSERVATIONS);
-    if (!len) throw new AbiError("no observations");
-    const obs = [];
-    for (let i = 0; i < len; i++) {
-      const v = int192(rep, at + 32 * i, "observation");
-      if (i && obs[i - 1] > v) return refuse(R.REPORT_OBSERVATIONS_UNSORTED); // the aggregator reverts on unsorted input
-      obs.push(v);
-    }
-    return { ok: true, row, observationsTimestamp: Number(ts), obs };
+    const d = decodeMedianReport(rep, { maxObservations: MAX_OBSERVATIONS });
+    if (d.unsorted) return refuse(R.REPORT_OBSERVATIONS_UNSORTED); // the aggregator reverts on unsorted input
+    const { observationsTimestamp, observations: obs } = d;
+    return { ok: true, row, observationsTimestamp, obs };
   } catch (e) {
     if (e instanceof AbiError) return refuse(stage, e.message);
     throw e;
