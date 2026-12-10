@@ -16,7 +16,7 @@ import * as E from "../../executor_v3_encoder.mjs";
 import * as L from "../../evm_live_signer.mjs";
 import { keeperLiveSpec } from "../../keeper_live_plans.mjs";
 import { handOverAaveV3Plans, keeperCascadeSettings, loadRunnerConfig, main, runKeeperCycle } from "../../keeper_runner.mjs";
-import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, RpcTransportError, SafetyError, abiDecode, abiEncode, defineFn, keccak256, makeFailoverRpc, openScanQuorum, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, RpcMalformedReplyError, RpcNoAnswerError, RpcTransportError, SafetyError, classifyHttpReply, classifyProviderOutcome, makeRpc, abiDecode, abiEncode, defineFn, keccak256, makeFailoverRpc, openScanQuorum, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { armedEnv, createMockEvm, tempDir, writeKeyFile } from "./live_harness.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -139,7 +139,7 @@ function node(st, over = {}) {
         n.estimateTags.push(params[1]);
         // R1: only the pin's hash is served (a block number is refused like a node that pruned it)
         if (params[1]?.blockHash !== HASH || params[1]?.requireCanonical !== true) throw new RpcAnswerError("header not found", -32000);
-        if (s.down) throw Object.assign(new Error("down"), { transport: true });
+        if (s.down) throw new RpcNoAnswerError("RPC request failed: connect ECONNREFUSED", "NETWORK"); // #842 r6: the transport's typed no-answer
         if (s.gasEcho) return s.gasEcho(params[0].data); // round 2 R4: a provider echoing the input (throws or returns)
         if (s.gasReply) return s.gasReply();
         return toQuantity(s.gas);
@@ -150,7 +150,7 @@ function node(st, over = {}) {
         n.sims++;
         n.served = true;
         assert.equal(params[0].from, OPERATOR, "simulated from the executor's operator");
-        if (s.down) throw Object.assign(new Error("down"), { transport: true });
+        if (s.down) throw new RpcNoAnswerError("RPC request failed: connect ECONNREFUSED", "NETWORK"); // #842 r6: the transport's typed no-answer
         if (s.simEcho) return s.simEcho(params[0].data); // round 2 R4: a provider echoing the input (throws or returns)
         if (s.simReply) return s.simReply();
         if (s.simRevert) throw new RpcAnswerError("execution reverted", 3, s.simRevert);
@@ -469,16 +469,24 @@ describe("W69 Aave v3 execution: pre-review hardening (EXEC_PLAN_RULES R1-R6)", 
     const no = (x) => (x.answer ? "ANSWER" : x.why);
     assert.deepEqual(X.classifyPinnedReply({ ok: true, value: "0x01" }, { pinConfirmed: true }), { answer: true, kind: "RESULT", value: "0x01" });
     assert.equal(no(X.classifyPinnedReply({ ok: true, value: "0x01" }, { pinConfirmed: false })), "PIN_UNCONFIRMED");
+    // round 2 (Codex F1): the reasons are the shared classifyProviderOutcome's (#842), read from the transport's types
+    const ans = new RpcAnswerError("internal error", -32603, undefined, { rpcError: { code: -32603, message: "internal error" }, httpStatus: 503 });
     const table = [
-      [new RpcTransportError("RPC request to x failed: timeout", { network: true }), "TRANSPORT"],
-      [new RpcTransportError("RPC HTTP 503 from x", { network: true }), "TRANSPORT"],
-      [new RpcTransportError("RPC HTTP 400 from x"), "TRANSPORT"],
-      [Object.assign(new RpcTransportError("RPC HTTP 429 from x (RPC_RATE_LIMITED after 4 backoff retries)", { network: true }), { code: "RPC_RATE_LIMITED" }), "TRANSPORT"],
-      [new SafetyError("RPC_ALL_ENDPOINTS_FAILED", "1 endpoint(s) failed"), "TRANSPORT"],
-      [new RpcAnswerError("header not found", -32000), "HASH_REFUSED"],
-      [new RpcAnswerError("requested block 0xab.. is not currently canonical", -32000), "HASH_REFUSED"],
-      [new RpcAnswerError("missing trie node 1234", -32000), "HASH_REFUSED"],
-      [new RpcTransportError("RPC response id mismatch from x"), "ANSWER"],
+      [new RpcNoAnswerError("RPC request to x failed: timeout", "TIMEOUT"), "TIMEOUT"],
+      [new RpcNoAnswerError("RPC request to x failed: reset", "NETWORK"), "NETWORK"],
+      [new RpcTransportError("RPC request to x failed: reset", { network: true }), "NETWORK"],
+      [new RpcNoAnswerError("RPC HTTP 503 from x", "HTTP_503", { httpStatus: 503 }), "HTTP_503"],
+      [new RpcNoAnswerError("RPC HTTP 400 from x", "HTTP_400", { network: false, httpStatus: 400 }), "HTTP_400"],
+      [new RpcNoAnswerError("RPC HTTP 429 from x (RPC_RATE_LIMITED after 4 backoff retries)", "RATE_LIMITED", { code: "RPC_RATE_LIMITED", httpStatus: 429 }), "RATE_LIMITED"],
+      [Object.assign(new SafetyError("RPC_ALL_ENDPOINTS_FAILED", "2 endpoint(s) failed"), { causes: [new RpcNoAnswerError("a", "NETWORK"), new RpcNoAnswerError("b", "HTTP_502", { httpStatus: 502 })] }), "ALL_ENDPOINTS"],
+      // failover never hides an endpoint's answer: one cause with a JSON-RPC answer makes the whole outcome that answer
+      [Object.assign(new SafetyError("RPC_ALL_ENDPOINTS_FAILED", "2 endpoint(s) failed"), { causes: [new RpcNoAnswerError("a", "NETWORK"), ans] }), "ANSWER"],
+      [new SafetyError("RPC_ALL_ENDPOINTS_FAILED", "1 endpoint(s) failed"), "ANSWER"], // (no causes: nothing proves silence)
+      [new RpcAnswerError("header not found", -32000), "PIN_REFUSED"],
+      [new RpcAnswerError("requested block 0xab.. is not currently canonical", -32000), "PIN_REFUSED"],
+      [new RpcAnswerError("missing trie node 1234", -32000), "PIN_REFUSED"],
+      [new RpcMalformedReplyError("RPC response id mismatch from x"), "ANSWER"],
+      [ans, "ANSWER"],
       [new RpcAnswerError("execution reverted", 3, "0x08c379a0"), "ANSWER"],
       [new RpcAnswerError("execution failed", 3), "ANSWER"],
       [new RpcAnswerError("header not found", 3), "ANSWER"],
@@ -490,6 +498,12 @@ describe("W69 Aave v3 execution: pre-review hardening (EXEC_PLAN_RULES R1-R6)", 
       [new Error("boom"), "ANSWER"],
     ];
     for (const [e, want] of table) assert.equal(no(c(e)), want, `${e.message} (${e.code})`);
+    // ONE opinion: the planner's verdict is exactly the shared classifier's, row for row
+    for (const [e] of table) {
+      const shared = classifyProviderOutcome({ ok: false, error: e, pinConfirmed: true });
+      assert.equal(no(c(e)), shared.kind === "ANSWER" ? "ANSWER" : shared.reason, e.message);
+    }
+    assert.equal(c(Object.assign(new SafetyError("RPC_ALL_ENDPOINTS_FAILED", "x"), { causes: [new RpcNoAnswerError("a", "NETWORK"), ans] })).code, -32603, "the cause's own answer");
     for (const [e] of table) assert.equal(no(c(e, false)), "PIN_UNCONFIRMED");
     assert.equal(c(new RpcAnswerError("execution reverted", 3, "0xAbCd")).data, "0xabcd");
   });
@@ -1041,5 +1055,123 @@ describe("W69 Aave v3 execution: round 2 (Codex F3 / F4 / F5 at bd52d1e3)", () =
     assert.equal(hc.length, 1);
     free({ chains: [] });
     await hd;
+  });
+});
+
+// #833 round 2 Phase B (Codex F1 / F2 at bd52d1e3): the planner consumes #842's shared transport classification
+/**
+ * A provider behind the REAL transport (makeRpc -> classifyHttpReply, #842 r6) over a stub fetch: node(st, over) answers
+ * each request as a well-formed HTTP 200 JSON-RPC reply, unless craft(method, params, id) returns { status, body }.
+ */
+function httpNode(st, over = {}, craft = () => null) {
+  const n = node(st, over);
+  const reply = (status, obj) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+  const fetchImpl = async (_url, init) => {
+    const req = JSON.parse(init.body);
+    const c = craft(req.method, req.params, req.id);
+    if (c) return new Response(c.body, { status: c.status, headers: { "content-type": c.type ?? "application/json" } });
+    try {
+      return reply(200, { jsonrpc: "2.0", id: req.id, result: await n.call(req.method, req.params) });
+    } catch (e) {
+      if (!(e instanceof RpcAnswerError)) throw e;
+      return reply(200, { jsonrpc: "2.0", id: req.id, error: { code: e.code, message: e.message, ...(e.data !== undefined ? { data: e.data } : {}) } });
+    }
+  };
+  const rpc = makeRpc(HOSTS[2], { fetchImpl, retries: 0, rateLimitRetries: 0 });
+  return Object.assign(rpc, { node: n });
+}
+const rpcErr = (id, code = -32603, message = "internal error") => JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
+/** The aggregate3 rows of a Multicall3 eth_call ([target, selector] lower-case), else null. */
+function mc3Rows(method, params) {
+  if (method !== "eth_call" || String(params?.[0]?.to).toLowerCase() !== MULTICALL3_ADDRESS.toLowerCase()) return null;
+  const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
+  return calls.map(([t, , cd]) => [String(t).toLowerCase(), cd.slice(0, 10).toLowerCase()]);
+}
+
+describe("W69 Aave v3 execution: round 2 Phase B (Codex F1 / F2: one classification, the shared transport's)", () => {
+  it("F1: a matching-id -32603 on the gas estimate is an ANSWER at HTTP 200, 400, 429 and 503 (the third provider confirms the pin) -> GAS_ESTIMATE_MISMATCH", async () => {
+    for (const status of [200, 400, 429, 503]) {
+      const st = chain();
+      const third = httpNode(st, {}, (m, _p, id) => (m === "eth_estimateGas" ? { status, body: rpcErr(id) } : null));
+      const { r } = await run(st, [node(st), node(st), third]);
+      assert.equal(r.status, "GAS_ESTIMATE_MISMATCH", `HTTP ${status}`);
+      assert.deepEqual(r.detail, { answers: 3, nonQuantity: 1, rpcErrorCode: -32603 }, `HTTP ${status}`);
+      noPlan(r);
+    }
+  });
+  it("F1: the same answer from a provider that then FAILS its pin confirmation is absent -> SIMULATED_READY on the other two", async () => {
+    const st = chain();
+    const third = httpNode(st, { loseBlockAfterSim: true }, (m, _p, id) => (m === "eth_estimateGas" ? { status: 400, body: rpcErr(id) } : null));
+    const { r } = await run(st, [node(st), node(st), third]);
+    assert.deepEqual([r.status, r.gasEstimates], [READY, 2]);
+  });
+  it("F1: no-answer bodies follow the transport exactly — plain text at 400 / 503 and non-JSON at 200 are absent; another id, `{}` or no result at 200 are MALFORMED answers (fail closed)", async () => {
+    const id0 = 7;
+    // the shared transport's documented classification, asserted explicitly (classifyHttpReply, #842 r6 rule (c))
+    const t = (status, body) => {
+      const v = classifyHttpReply({ status, bodyBytes: body, expectedId: id0 });
+      return v.kind === "NO_ANSWER" ? `NO_ANSWER:${v.reason}` : v.kind;
+    };
+    assert.equal(t(400, "Bad Request"), "NO_ANSWER:HTTP_400");
+    assert.equal(t(503, "<html>upstream down</html>"), "NO_ANSWER:HTTP_503");
+    assert.equal(t(200, "<html>oops</html>"), "NO_ANSWER:NETWORK");
+    assert.equal(t(200, JSON.stringify({ jsonrpc: "2.0", id: id0 + 999, result: "0xdbba0" })), "MALFORMED");
+    assert.equal(t(200, "{}"), "MALFORMED");
+    assert.equal(t(200, JSON.stringify({ jsonrpc: "2.0", id: id0 })), "MALFORMED");
+    assert.equal(t(400, rpcErr(id0)), "RPC_ERROR");
+    assert.equal(t(429, rpcErr(id0, -32005, "rate limit exceeded")), "NO_ANSWER:HTTP_429", "a closed-list refusal off 2xx");
+    // the planner: absent -> the other two decide; MALFORMED -> an answer that refuses (through the failover layer's
+    // RPC_ALL_ENDPOINTS_FAILED, whose cause is read, never hidden)
+    const cases = [
+      [{ status: 400, body: "Bad Request", type: "text/plain" }, READY],
+      [{ status: 503, body: "<html>upstream down</html>", type: "text/html" }, READY],
+      [{ status: 200, body: "<html>oops</html>", type: "text/html" }, READY],
+      [(id) => ({ status: 200, body: JSON.stringify({ jsonrpc: "2.0", id: id + 999, result: "0xdbba0" }) }), "GAS_ESTIMATE_MISMATCH"],
+      [{ status: 200, body: "{}" }, "GAS_ESTIMATE_MISMATCH"],
+      [(id) => ({ status: 200, body: JSON.stringify({ jsonrpc: "2.0", id }) }), "GAS_ESTIMATE_MISMATCH"],
+      [(id) => ({ status: 429, body: rpcErr(id, -32005, "rate limit exceeded") }), READY],
+    ];
+    for (const [c, want] of cases) {
+      const st = chain();
+      const third = httpNode(st, {}, (m, _p, id) => (m === "eth_estimateGas" ? (typeof c === "function" ? c(id) : c) : null));
+      const { r } = await run(st, [node(st), node(st), third]);
+      const label = typeof c === "function" ? String(c(1).body).slice(0, 60) : `${c.status} ${c.body}`;
+      assert.equal(r.status, want, label);
+      if (want === READY) assert.equal(r.gasEstimates, 2, label);
+    }
+  });
+  it("F1: the simulation too — a matching-id error answer at HTTP 400 / 503 on the third provider's probe -> SIM_PROVIDER_DISAGREEMENT; plain-text 503 is absent", async () => {
+    for (const [status, body, want] of [[400, null, "SIM_PROVIDER_DISAGREEMENT"], [503, null, "SIM_PROVIDER_DISAGREEMENT"], [503, "<html>down</html>", READY]]) {
+      const st = chain();
+      const third = httpNode(st, {}, (m, p, id) => (m === "eth_call" && String(p?.[0]?.to).toLowerCase() === EXEC ? { status, body: body ?? rpcErr(id) } : null));
+      const { r } = await run(st, [node(st), node(st), third]);
+      assert.equal(r.status, want, `HTTP ${status}`);
+    }
+  });
+  it("F2: a matching-id JSON-RPC error at HTTP 200 on ONLY the QuoterV2 batch or ONLY the factory / operator wiring batch is an answer -> refused, never SIMULATED_READY", async () => {
+    const quoteSel = X.FN.quote.selector.toLowerCase();
+    const factorySel = X.FN.factory.selector.toLowerCase();
+    const only = (pick) => (m, p, id) => {
+      const rows = mc3Rows(m, p);
+      return rows && rows.some(pick) ? { status: 200, body: rpcErr(id) } : null;
+    };
+    const cases = [
+      ["quote batch", only(([t, s]) => t === V1.quoter && s === quoteSel), "QUOTE_STATE_MISMATCH"],
+      ["wiring batch", only(([t, s]) => t === V1.router && s === factorySel), "WIRING_STATE_MISMATCH"],
+    ];
+    for (const [label, craft, want] of cases) {
+      const st = chain();
+      const third = httpNode(st, {}, craft);
+      const { r } = await run(st, [node(st), node(st), third]);
+      assert.equal(r.status, want, label);
+      noPlan(r);
+      assert.equal(X.EXEC_STATUS_CODES.has(want), true);
+    }
+    // controls: the same batches with a closed-list no-answer (rate limit at 429) are absent -> the other two decide
+    for (const pick of [([t, s]) => t === V1.quoter && s === quoteSel, ([t, s]) => t === V1.router && s === factorySel]) {
+      const st = chain();
+      const third = httpNode(st, {}, (m, p, id) => (mc3Rows(m, p)?.some(pick) ? { status: 429, body: rpcErr(id, -32005, "rate limit exceeded") } : null));
+      assert.equal((await run(st, [node(st), node(st), third])).r.status, READY);
+    }
   });
 });

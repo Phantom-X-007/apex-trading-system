@@ -40,15 +40,24 @@
  *                   (the same pinned header batch) succeeds AFTER both replies landed; otherwise they are NO_ANSWER;
  *                 - the base fee is the pinned header's (quorum.head.baseFeePerGas), which every pinned batch's BASEFEE
  *                   view attested; never eth_gasPrice, never another block's.
- *   R2 ANSWERS  ONE pure classifier (classifyPinnedReply). NO_ANSWER is a CLOSED allow-list of transport-level outcomes:
- *               a network failure / timeout (RpcTransportError, network), an HTTP error with no JSON-RPC body after the
- *               client's retry / backoff budget (RpcTransportError "RPC HTTP <status>", RPC_RATE_LIMITED; a failover
- *               client's RPC_ALL_ENDPOINTS_FAILED: no endpoint of that provider returned any JSON-RPC reply), the
- *               provider refusing the pinned hash (no revert data, not code 3, "header not found" / "unknown block" /
- *               "not currently canonical" / "block not found" / "missing trie node"), and a failed pin confirmation.
- *               EVERYTHING else is an ANSWER — any result (hex or malformed) and any JSON-RPC error object of any code
- *               (3, -32000 "gas required exceeds allowance", -32603, ...). Every confirmed answer must agree: never a
- *               majority, never a dropped outlier:
+ *   R2 ANSWERS  The single rule for #833 and #842 (round 2, Codex F1 / F2): "A well-formed JSON-RPC 2.0 response for
+ *               the request id — result or error object with integer code and string message — is an ANSWER at any
+ *               HTTP status, and all answers must agree. NO ANSWER is the closed list: network failure, timeout, a body
+ *               that is not a well-formed JSON-RPC response for the request id (whatever the transport in #842
+ *               classifies as no-answer), a refused pin hash, a failed pin confirmation. A no-answer provider is simply
+ *               absent: at least two distinct providers must still give agreeing answers."
+ *               The planner has NO opinion of its own: classifyPinnedReply is a thin mapping of the shared
+ *               classifyProviderOutcome (rpc_and_safety.mjs, #842), which reads the transport's typed outcome
+ *               (classifyHttpReply -> RpcAnswerError / RpcMalformedReplyError / RpcNoAnswerError) and, through the
+ *               failover layer, every endpoint's own outcome (RPC_ALL_ENDPOINTS_FAILED is a no-answer only when EVERY
+ *               cause is one; otherwise it is that cause's answer). Where #842 documents a 2xx exception it is followed
+ *               exactly: a parseable 2xx body that is not a usable response for our id (another id, `{}`, no result)
+ *               is MALFORMED = an ANSWER (fail closed: it refuses), a non-JSON / empty 2xx body is NO_ANSWER (NETWORK),
+ *               and the closed-list provider refusals on a non-2xx status (rate limit -32005 / -32011 / 429 wording,
+ *               archive, log range) are NO_ANSWER. The quote and wiring batches use the shared quorum's
+ *               callMany({ strictAnswers: true }): ONE provider's JSON-RPC error answer on either batch refuses
+ *               (QUOTE_STATE_MISMATCH / WIRING_STATE_MISMATCH), never outvoted by two agreeing rows. Every confirmed
+ *               answer must agree: never a majority, never a dropped outlier:
  *                 - SIM: byte-identical (revert data, or the success return, case-insensitive; an error without data
  *                   by code + message), none malformed, else SIM_PROVIDER_DISAGREEMENT;
  *                 - GAS: every answer a gas quantity (an error or malformed reply: GAS_ESTIMATE_MISMATCH), the highest
@@ -92,9 +101,9 @@
  * SIM_UNEXPECTED_SUCCESS, SIM_PULL_MISMATCH, SIM_PULL_UNPROVABLE, GAS_ESTIMATE_UNAVAILABLE, GAS_ESTIMATE_MISMATCH, GAS_ESTIMATE_OUT_OF_RANGE,
  * GAS_EXCEEDS_PROFIT, and the bid rule's own (BELOW_MIN_NET_PROFIT, BASE_GAS_EXCEEDS_TX_COST_CAP, ...).
  */
-import { SafetyError, defineFn, keccak256, rpcProviderKey } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import { SafetyError, classifyProviderOutcome, defineFn, keccak256, rpcProviderKey } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import { FLASH_KIND, MODE_CALL, STEP_BUILDERS, bindV3Call, decodeV3Revert, encodeFunctionCall } from "./executor_v3_encoder.mjs";
-import { isValidAddress, revertDataOf } from "./evm_live_signer.mjs";
+import { isValidAddress } from "./evm_live_signer.mjs";
 import { BPS, computeKeeperPriorityBid, debtUnitsToWei, flashFee } from "./flashloan_cascade_planner.mjs";
 import { aaveV3PlanId } from "./aave_v3_handoff_journal.mjs";
 
@@ -169,7 +178,7 @@ export const calldataDigest = (data) => ({ calldataKeccak: keccak256(Buffer.from
 export const EXEC_STATUS_CODES = Object.freeze(new Set([
   "SIMULATED_READY", "NOT_SIZED", "EXEC_ERROR", "INVALID_INPUT", "FLASH_AMOUNT_INVALID",
   "CHAIN_UNSUPPORTED", "VENUE_WIRING_CHANGED", "EXECUTOR_NOT_CONFIGURED", "EXECUTOR_OPERATOR_UNSET", "NO_SWAP_ROUTE",
-  "QUOTE_SHORTFALL", "QUOTE_STATE_MISMATCH",
+  "QUOTE_SHORTFALL", "QUOTE_STATE_MISMATCH", "WIRING_STATE_MISMATCH",
   "SIM_QUORUM_UNMET", "SIM_PROVIDER_DISAGREEMENT", "SIM_REVERTED", "SIM_UNEXPECTED_SUCCESS", "SIM_PULL_MISMATCH", "SIM_PULL_UNPROVABLE",
   "GAS_ESTIMATE_UNAVAILABLE", "GAS_ESTIMATE_MISMATCH", "GAS_ESTIMATE_OUT_OF_RANGE", "GAS_EXCEEDS_PROFIT",
   // the cascade bid rule's refusals (computeKeeperPriorityBid)
@@ -236,24 +245,22 @@ export function providerIdentity(p) {
   if (!s) return null;
   return rpcProviderKey(s) ?? rpcProviderKey(`https://${s}`) ?? s;
 }
-const NOT_CANONICAL_RE = /not currently canonical|unknown block|header not found|block not found|missing trie node/i;
 const HEX_BYTES_RE = /^0x(?:[0-9a-f]{2})*$/i;
 const QUANTITY_RE = /^0x[0-9a-f]{1,64}$/i;
 /**
- * R2: THE classifier of one pinned read (pure). `outcome` = { ok: true, value } | { ok: false, error }; `pinConfirmed`
- * = quorum.confirmPin(p) succeeded after the reply landed (R1). Returns { answer: false, why } for the closed NO_ANSWER
- * allow-list, else { answer: true, kind: "RESULT", value } or { answer: true, kind: "ERROR", code, message, data }.
+ * R2: one pinned read's classification — a pure MAPPING of the shared classifyProviderOutcome (#842), never a rule of
+ * its own. `outcome` = { ok: true, value } | { ok: false, error }; `pinConfirmed` = quorum.confirmPin(p) succeeded after
+ * the reply landed (R1). Returns { answer: false, why } (why = the shared closed-list reason: PIN_UNCONFIRMED,
+ * PIN_REFUSED, NETWORK, TIMEOUT, RATE_LIMITED, HTTP_<status>, ALL_ENDPOINTS, ...), else { answer: true, kind: "RESULT",
+ * value } or { answer: true, kind: "ERROR", code, message, data } (the shared answerErrorOf form; hex data lower-cased).
  */
 export function classifyPinnedReply(outcome, { pinConfirmed }) {
-  if (pinConfirmed !== true) return { answer: false, why: "PIN_UNCONFIRMED" };
-  if (outcome?.ok === true) return { answer: true, kind: "RESULT", value: outcome.value };
-  const e = outcome?.error;
-  const msg = String(e?.message ?? "");
-  if (e?.transport === true && (e.network === true || /^RPC HTTP \d{3}\b/.test(msg))) return { answer: false, why: "TRANSPORT" };
-  if (e?.code === "RPC_ALL_ENDPOINTS_FAILED") return { answer: false, why: "TRANSPORT" };
-  const data = revertDataOf(e);
-  if (data === null && Number(e?.code) !== 3 && (e?.code === "SCAN_BLOCK_NOT_CANONICAL" || NOT_CANONICAL_RE.test(msg))) return { answer: false, why: "HASH_REFUSED" };
-  return { answer: true, kind: "ERROR", code: e?.code ?? null, message: msg.slice(0, 200), data };
+  const shared = outcome?.ok === true ? { ok: true, result: outcome.value } : { ok: false, error: outcome?.error };
+  const c = classifyProviderOutcome({ ...shared, pinConfirmed: pinConfirmed === true });
+  if (c.kind === "NO_ANSWER") return { answer: false, why: c.reason };
+  if (!("error" in c)) return { answer: true, kind: "RESULT", value: c.value };
+  const data = typeof c.error.data === "string" ? (HEX_BYTES_RE.test(c.error.data) ? c.error.data.toLowerCase() : c.error.data) : null;
+  return { answer: true, kind: "ERROR", code: c.error.code ?? null, message: String(c.error.message ?? ""), data };
 }
 /** R2 SIM: an answer's comparison key (identical keys = byte-identical answers). */
 const simKey = (a) => {
@@ -432,8 +439,10 @@ export function createAaveV3ExecPlanner({ executors = new Map(), settings, clock
       const perCand = (c) => (c.sizing.collateralAsset === c.sizing.debtAsset ? [] : UNIV3_FEE_TIERS.map((f) => ({
         target: venue.quoter, fn: FN.quote, args: [c.sizing.collateralAsset, c.sizing.debtAsset, c.sizing.plan.collateralSeized, f, 0n],
       })));
-      const opts = { mismatchCode: "QUOTE_STATE_MISMATCH" };
-      const [s, ...qs] = await Promise.allSettled([quorum.callMany(shared, opts), ...todo.map((c) => (c ? quorum.callMany(perCand(c), opts) : Promise.resolve([])))]);
+      // R2 (round 2, Codex F2): strictAnswers — one provider's JSON-RPC error answer on either batch refuses it
+      const quoteOpts = { mismatchCode: "QUOTE_STATE_MISMATCH", strictAnswers: true };
+      const wiringOpts = { mismatchCode: "WIRING_STATE_MISMATCH", strictAnswers: true };
+      const [s, ...qs] = await Promise.allSettled([quorum.callMany(shared, wiringOpts), ...todo.map((c) => (c ? quorum.callMany(perCand(c), quoteOpts) : Promise.resolve([])))]);
       timing.quoteMs = clock() - t0;
       timing.execRounds = 1;
       if (s.status === "rejected") throw s.reason;

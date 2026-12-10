@@ -353,6 +353,16 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   forwards nothing (`AAVE_HANDOFF_JOURNAL_*`). Bound: per chain, records within 50,000 blocks of the newest pin, at
   most 10,000 after a compaction; the floor it leaves refuses older pins (`AAVE_PLAN_PIN_BELOW_JOURNAL_FLOOR`). The
   Aave call's results in `aaveV3Handoff` carry codes, hashes and integers only.
+  Round 2 Phase B (on #842 r6's shared transport, Codex F1 / F2): one rule for both PRs — a well-formed JSON-RPC 2.0
+  response for the request id (result, or error with integer code and string message) is an ANSWER at any HTTP
+  status and all answers must agree; NO ANSWER is the closed list (network failure, timeout, a body that is not a
+  well-formed response for the id as #842's transport classifies it, a refused pin hash, a failed pin confirmation),
+  and a no-answer provider is simply absent (>= 2 distinct providers must still agree). `classifyPinnedReply` is now
+  a mapping of the shared `classifyProviderOutcome` (failover causes are read, never hidden behind
+  `RPC_ALL_ENDPOINTS_FAILED`); #842's 2xx exception is followed exactly (another id / `{}` / no result at 200 is a
+  MALFORMED answer that refuses, non-JSON at 200 is absent). The quote and wiring batches use
+  `callMany({ strictAnswers: true })`: one provider's error answer refuses them (`QUOTE_STATE_MISMATCH`,
+  `WIRING_STATE_MISMATCH`).
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,
