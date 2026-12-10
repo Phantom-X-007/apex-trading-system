@@ -206,16 +206,12 @@ npm run watch:keepers
   never starve another chain's live plan. The registry holds only its listed keys (plain objects), unique lender names,
   the canonical WETH anchor (never `NATIVE`), and an optional pool `routerVersion` (`"01"` SwapRouter, `"02"` default).
 - **Not wired (owner asks, no feed exists):**
-  - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the signer would
-    still refuse them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`);
   - cascade `aaveV3` candidates: the borrower-discovery feed now exists (W69 Aave v3 below) and reports liquidatable
     accounts, but the per-reserve planner input (reserve balances, decimals, liquidation bonus, oracle prices), the
     per-asset swap pools and an Aave liquidation livePlan are still missing, so no cascade candidate is built from it;
     `compoundV3` has no discovery feed;
   - whale backrun targets need a pending-transaction feed (MEV-Share hints or a mempool stream), and the runner
     still refuses them (`BACKRUN_BUNDLE_SIGNER_REQUIRED`); the signer's MEV-Share path below is not routed yet (P5);
-  - cascade `aaveV3` / `compoundV3` candidates need a borrower-discovery feed (an indexer or event-log backfill of
-    positions near liquidation) and per-asset swap pools; the runner reads neither;
   - cascade `skyClipper` candidates: the Sky scan already reads each auction's `sales` / `tail` / `cusp` / `chost`, but
     a snipe also needs the Clipper's abacus (`calc` + `cut` / `step` or `tau`), collateral-to-DAI pools, DssFlash
     capacity and, to be forwardable at all, an owner-approved exchange callee for `Clipper.take(..., who, data)` (an
