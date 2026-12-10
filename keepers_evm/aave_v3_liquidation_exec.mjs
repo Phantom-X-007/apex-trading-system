@@ -68,16 +68,18 @@
  *               only. The signer form (livePlan, non-enumerable) carries the bytes, read by the armed runner alone.
  *   R5 AMOUNTS  The flash loan is what Aave actually pulls (plan.borrowAmount, #832's aaveV38Executed), and step 0
  *               approves exactly that amount; the request (plan.debtToCover) stays the liquidationCall argument. The
- *               simulated profit must equal quote - borrowAmount - premium exactly (the quote is at the same pin), so a
- *               Pool that pulls (or seizes) another amount than sized is SIM_PULL_MISMATCH; one that pulls more than
- *               the approval reverts (SIM_REVERTED).
+ *               simulated pull is MEASURED, in the same parallel round: a third eth_call per provider, the same call with
+ *               step 0 approving borrowAmount - 1, must fail at step 0 (StepFailed(0)) on every confirmed answer (R2
+ *               rules: >= 2 distinct providers, identical bytes). The main probe reaching InsufficientProfit proves
+ *               pull <= borrowAmount, the under-approved one failing proves pull > borrowAmount - 1: anything else is
+ *               SIM_PULL_MISMATCH (a Pool that pulls more than sized already reverts the main probe: SIM_REVERTED).
  *   R6 ONCE     A plan reaches the signer at most once across cycles and restarts through the signer's existing
  *               pending journal (lookup first, one unreconciled record blocks the chain: BLOCKED_PENDING, durable
  *               across restarts); with KEEPER_LIVE_ARMED or KEEPER_CASCADE_LIVE_PLANS off the session's executePlans is
  *               never handed an Aave plan (keeper_runner).
  * Refusal codes (that candidate only, unless shared): CHAIN_UNSUPPORTED, VENUE_WIRING_CHANGED, EXECUTOR_NOT_CONFIGURED,
  * EXECUTOR_OPERATOR_UNSET, NO_SWAP_ROUTE, QUOTE_SHORTFALL, SIM_QUORUM_UNMET, SIM_PROVIDER_DISAGREEMENT, SIM_REVERTED,
- * SIM_UNEXPECTED_SUCCESS, SIM_PULL_MISMATCH, GAS_ESTIMATE_UNAVAILABLE, GAS_ESTIMATE_MISMATCH, GAS_ESTIMATE_OUT_OF_RANGE,
+ * SIM_UNEXPECTED_SUCCESS, SIM_PULL_MISMATCH, SIM_PULL_UNPROVABLE, GAS_ESTIMATE_UNAVAILABLE, GAS_ESTIMATE_MISMATCH, GAS_ESTIMATE_OUT_OF_RANGE,
  * GAS_EXCEEDS_PROFIT, and the bid rule's own (BELOW_MIN_NET_PROFIT, BASE_GAS_EXCEEDS_TX_COST_CAP, ...).
  */
 import { SafetyError, defineFn, errText, keccak256, rpcProviderKey } from "../evm_hidden_edges_bot/rpc_and_safety.mjs";
@@ -130,10 +132,12 @@ export function aaveV3ExecutorsFromEnv(env, chainIds) {
  * R5: flashAmount = the sized actual repayment (plan.borrowAmount), which step 0 approves exactly; debtToCover = the
  * liquidationCall request (>= it).
  */
-export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, debtAsset, collateralAsset, debtToCover, flashAmount, feeTier, debtUnitsPerEth, minNetProfitWei }) {
+export function buildAaveV3LiquidationCall({ executor, pool, router, borrower, debtAsset, collateralAsset, debtToCover, flashAmount, feeTier, debtUnitsPerEth, minNetProfitWei, approveAmount = flashAmount }) {
   if (typeof flashAmount !== "bigint" || flashAmount <= 0n || flashAmount > debtToCover) throw refuse("FLASH_AMOUNT_INVALID", "flashAmount must be the actual repayment, 0 < flashAmount <= debtToCover");
+  // approveAmount: only the R5 pull probe passes another value (flashAmount - 1); 0 would mean "the live amount" to the executor
+  if (typeof approveAmount !== "bigint" || approveAmount <= 0n || approveAmount > flashAmount) throw refuse("FLASH_AMOUNT_INVALID", "approveAmount must be in (0, flashAmount]");
   const steps = [STEP_BUILDERS.raw({
-    target: pool, tokenIn: debtAsset, tokenOut: collateralAsset === debtAsset ? undefined : collateralAsset, mode: MODE_CALL, amountIn: flashAmount,
+    target: pool, tokenIn: debtAsset, tokenOut: collateralAsset === debtAsset ? undefined : collateralAsset, mode: MODE_CALL, amountIn: approveAmount,
     callData: encodeFunctionCall(LIQUIDATION_CALL_SIG, [collateralAsset, debtAsset, borrower, debtToCover, false]),
   })];
   if (collateralAsset !== debtAsset) steps.push(STEP_BUILDERS.uniV3ExactInputSingle({ router, tokenIn: collateralAsset, tokenOut: debtAsset, fee: feeTier, recipient: executor }));
@@ -181,26 +185,32 @@ const simKey = (a) => {
 };
 
 /**
- * R1 + R2: one provider's two raw reads at the pin's hash, then quorum.confirmPin(p) after both landed; each reply
- * classified. -> { id, sim, gas } (each a classifyPinnedReply result).
+ * R1 + R2: one provider's raw reads at the pin's hash (the probe, the estimate and, for R5, the under-approved pull
+ * probe), all in flight together, then quorum.confirmPin(p) after every one landed; each reply classified.
+ * -> { id, sim, gas, pull } (each a classifyPinnedReply result; pull null without a pull probe).
  */
-async function pinnedRepliesOn(quorum, p, probe, live) {
+async function pinnedRepliesOn(quorum, p, probe, live, under) {
   const tag = { blockHash: quorum.head.hash, requireCanonical: true };
   const settle = (method, tx) => Promise.resolve().then(() => p.call(method, [tx, tag])).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
-  const [sim, gas] = await Promise.all([settle("eth_call", probe), settle("eth_estimateGas", live)]);
+  const [sim, gas, pull] = await Promise.all([settle("eth_call", probe), settle("eth_estimateGas", live), under ? settle("eth_call", under) : null]);
   const pinConfirmed = await Promise.resolve().then(() => quorum.confirmPin(p)).then(() => true, () => false);
-  return { id: providerIdentity(p), sim: classifyPinnedReply(sim, { pinConfirmed }), gas: classifyPinnedReply(gas, { pinConfirmed }) };
+  const cls = (o) => (o === null ? null : classifyPinnedReply(o, { pinConfirmed }));
+  return { id: providerIdentity(p), sim: cls(sim), gas: cls(gas), pull: cls(pull) };
 }
 const distinct = (rows) => new Set(rows.map((r) => r.id).filter((id) => id !== null)).size;
 
-/** R1 + R2 over every pinned provider in parallel -> { actual, gasEstimate, gasEstimates } or throws its refusal. */
-export async function simulateOnQuorum(quorum, { executor, operator, binding }) {
+/**
+ * R1 + R2 (+ R5 with `pullProbe`: the same call with step 0 approving the sized pull - 1) over every pinned provider in
+ * parallel -> { actual, gasEstimate, gasEstimates } or throws its refusal.
+ */
+export async function simulateOnQuorum(quorum, { executor, operator, binding, pullProbe = null }) {
   if (typeof quorum?.confirmPin !== "function" || typeof quorum?.head?.hash !== "string" || !Array.isArray(quorum?.scanProviders)) {
     throw refuse("SIM_QUORUM_UNMET", "no pinned scan quorum (scanProviders / confirmPin / head hash)");
   }
   const probe = { from: operator, to: executor, data: binding.encode(MAXU), gas: SIM_GAS };
   const live = { from: operator, to: executor, data: binding.encode(1n) };
-  const got = await Promise.all(quorum.scanProviders.map((p) => pinnedRepliesOn(quorum, p, probe, live)));
+  const under = pullProbe ? { from: operator, to: executor, data: pullProbe.encode(MAXU), gas: SIM_GAS } : null;
+  const got = await Promise.all(quorum.scanProviders.map((p) => pinnedRepliesOn(quorum, p, probe, live, under)));
   const sims = got.filter((g) => g.sim.answer).map((g) => ({ id: g.id, key: simKey(g.sim) }));
   if (distinct(sims) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(sims)} distinct provider(s) answered the simulation at the pin's hash, 2 required`);
   if (sims.some((s) => s.key !== sims[0].key || s.key === "MALFORMED")) {
@@ -212,6 +222,15 @@ export async function simulateOnQuorum(quorum, { executor, operator, binding }) 
   const data = key.slice(7);
   const d = data === "0x" ? null : decodeV3Revert(data);
   if (!(d?.name === "InsufficientProfit" && d.args[1] === MAXU)) throw refuse("SIM_REVERTED", d?.name ?? (data === "0x" ? "NO_DATA" : data.slice(0, 10)));
+  if (pullProbe) {
+    const pulls = got.filter((g) => g.pull?.answer).map((g) => ({ id: g.id, key: simKey(g.pull) }));
+    if (distinct(pulls) < 2) throw refuse("SIM_QUORUM_UNMET", `${distinct(pulls)} distinct provider(s) answered the pull probe at the pin's hash, 2 required`);
+    if (pulls.some((x) => x.key !== pulls[0].key || x.key === "MALFORMED")) throw refuse("SIM_PROVIDER_DISAGREEMENT", `${pulls.length} confirmed pull-probe answers differ`);
+    const u = pulls[0].key.startsWith("REVERT:0x") && pulls[0].key.length > 9 ? decodeV3Revert(pulls[0].key.slice(7)) : null;
+    if (!(u?.name === "StepFailed" && u.args[0] === 0n)) {
+      throw refuse("SIM_PULL_MISMATCH", `with step 0 approving the sized pull - 1 the simulation did not fail at step 0 (${u?.name ?? pulls[0].key.slice(0, 24)}): the Pool pulls less than sized`);
+    }
+  }
   const gases = got.filter((g) => g.gas.answer).map((g) => ({ id: g.id, a: g.gas }));
   if (distinct(gases) < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${distinct(gases)} distinct provider(s) estimated gas at the pin's hash, 2 required`);
   const odd = gases.filter(({ a }) => !(a.kind === "RESULT" && typeof a.value === "string" && QUANTITY_RE.test(a.value)));
@@ -275,16 +294,18 @@ async function planOne({ quorum, chainId, deployment, venue, executor, operator,
     debtToCover: p.debtToCover, flashAmount: p.borrowAmount, feeTier: best?.feeTier, debtUnitsPerEth: z.debtUnitsPerEth, minNetProfitWei: settings.minNetProfitWei,
   });
   const digest = calldataDigest(binding.data); // R4: the status file's only trace of the calldata
+  // R5: the pull probe needs a 1-atom under-approval that is still > 0 (0 means "the live amount" to the executor)
+  if (p.borrowAmount < 2n) throw refuse("SIM_PULL_UNPROVABLE", "a 1-atom repayment cannot be under-approved", { quote, extra: digest });
+  const pullProbe = buildAaveV3LiquidationCall({
+    executor, pool: deployment.pool, router: venue.router, borrower: c.borrower, debtAsset: z.debtAsset, collateralAsset: z.collateralAsset,
+    debtToCover: p.debtToCover, flashAmount: p.borrowAmount, feeTier: best?.feeTier, debtUnitsPerEth: z.debtUnitsPerEth, minNetProfitWei: settings.minNetProfitWei, approveAmount: p.borrowAmount - 1n,
+  });
   let sim;
   try {
-    sim = await simulateOnQuorum(quorum, { executor, operator, binding });
+    sim = await simulateOnQuorum(quorum, { executor, operator, binding, pullProbe });
   } catch (e) {
     throw Object.assign(e, { quote, extra: digest });
   }
-  // R5: the quote is at the same pin, so the executor's gain is exactly quote - sized pull - premium; anything else
-  // means the Pool pulled (or seized) another amount than sized
-  const expected = amountOut - p.borrowAmount - fee;
-  if (sim.actual !== expected) throw refuse("SIM_PULL_MISMATCH", `simulated gain ${sim.actual} != quote - sized pull - premium ${expected}`, { quote, extra: { ...digest, simulatedProfit: sim.actual, expectedProfit: expected } });
   const baseFeeWei = quorum.head.baseFeePerGas; // R1: the pinned header's base fee
   const profitWei = debtUnitsToWei(sim.actual, z.debtUnitsPerEth); // R3: rounded DOWN
   const econ = planEconomics({ profitWei, gasEstimate: sim.gasEstimate, baseFeeWei, settings });

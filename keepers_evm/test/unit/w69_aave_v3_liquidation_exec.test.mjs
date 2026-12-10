@@ -270,7 +270,7 @@ describe("W69 Aave v3 execution: quote, 2-provider simulation, gas and bid", () 
     assert.equal(r.netAfterBidWei, r.netProfitWei - r.priorityBidWei);
     assert.ok(r.priorityBidWei > 0n && r.priorityBidWei <= (r.netProfitWei * SETTINGS.bidShareBps) / 10_000n);
     // both providers simulated and estimated; the signer plan is non-enumerable (never in the status file)
-    assert.deepEqual(nodes.map((n) => [n.sims, n.estimates]), [[1, 1], [1, 1]]);
+    assert.deepEqual(nodes.map((n) => [n.sims, n.estimates]), [[2, 1], [2, 1]], "the probe + the R5 pull probe, one estimate");
     assert.equal(Object.keys(r).includes("livePlan"), false);
     assert.equal(JSON.stringify(r, (_k, v) => (typeof v === "bigint" ? String(v) : v)).includes(r.livePlan.data.slice(2, 40)), false);
     const lp = r.livePlan;
@@ -578,8 +578,21 @@ describe("W69 Aave v3 execution: pre-review hardening (EXEC_PLAN_RULES R1-R6)", 
     const less = (await run({ ...st }, [node(st, { pullDelta: -1n }), node(st, { pullDelta: -1n })])).r;
     assert.equal(less.status, "SIM_PULL_MISMATCH", less.error);
     noPlan(less);
-    const seized = (await run(st, [node(st, { simSkew: 7n }), node(st, { simSkew: 7n })])).r;
-    assert.equal(seized.status, "SIM_PULL_MISMATCH", seized.error);
+    // the pull probe went out on every provider in the same round: the same call with step 0 approving the pull - 1
+    const nodes = [node(st), node(st)];
+    const approvals = [];
+    for (const n of nodes) {
+      const call = n.call;
+      n.call = (m, p) => {
+        if (m === "eth_call" && p[0]?.to?.toLowerCase() === EXEC) approvals.push(E.abiDecode(FLASH_STEPS_ARGS, `0x${p[0].data.slice(10)}`)[4][0][4]);
+        return call(m, p);
+      };
+    }
+    assert.equal((await run(st, nodes)).r.status, READY);
+    assert.deepEqual(approvals.sort(), [sizing.plan.borrowAmount - 1n, sizing.plan.borrowAmount - 1n, sizing.plan.borrowAmount, sizing.plan.borrowAmount].sort());
+    // one provider whose pull probe does not fail at step 0 (a Pool pulling less there) disagrees with the other
+    const odd = (await run(st, [node(st), node(st, { pullDelta: -1n })])).r;
+    assert.equal(odd.status, "SIM_PROVIDER_DISAGREEMENT", odd.error);
     const more = (await run(st, [node(st, { pullDelta: 1n }), node(st, { pullDelta: 1n })])).r;
     assert.deepEqual([more.status, /StepFailed/.test(more.error)], ["SIM_REVERTED", true]);
     noPlan(more);

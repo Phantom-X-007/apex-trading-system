@@ -307,8 +307,8 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   confirmation as no answer: every JSON-RPC error is an answer that must agree (`GAS_ESTIMATE_MISMATCH` past 2 % or on
   any error, `GAS_ESTIMATE_OUT_OF_RANGE`, costed at the highest estimate), from >= 2 DISTINCT providers
   (`rpcProviderKey` rule). Costs round up (gas units = ceil(estimate x 1.2)), `KEEPER_CASCADE_MIN_NET_PROFIT_ETH`
-  must be > 0, step 0 approves exactly the sized pull and a simulated gain other than quote - pull - premium is
-  `SIM_PULL_MISMATCH`; the status records only `calldataKeccak` + `calldataBytes`.
+  must be > 0, step 0 approves exactly the sized pull and the pull is measured (the same call approving pull - 1 must
+  fail at step 0 on every provider, else `SIM_PULL_MISMATCH`); the status records only `calldataKeccak` + `calldataBytes`.
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,
