@@ -134,9 +134,15 @@ test("documented examples and real non-SVR forwards are named refusals", () => {
   assert.equal(decodeSvrHint(d.flashbotsHistoryNoTxs, TABLE).refusal, R.HINT_NO_TXS);
   assert.equal(decodeSvrHint(d.chainlinkSingleTx, TABLE).refusal, R.HINT_HASH_INVALID); // doc placeholders
   const withHash = { ...clone(d.chainlinkBundle), hash: G0.hash };
-  assert.equal(decodeSvrHint(withHash, TABLE).refusal, R.HINT_SELECTOR_MISMATCH, "elided callData does not start with 0x6fadcf72");
+  // R3: the doc's elided callData ("0x80640b.....") is not hex, so the whole frame is malformed before any classification
+  assert.deepEqual(decodeSvrHint(withHash, TABLE), { ok: false, refusal: R.HINT_FIELD_INVALID, detail: "txs[0].callData:string" });
   withHash.txs = withHash.txs.map((t) => ({ ...t, callData: `0x6fadcf72${t.callData.slice(10)}` }));
-  assert.equal(decodeSvrHint(withHash, TABLE).refusal, R.HINT_CALLDATA_MISSING, "elided callData is not hex");
+  assert.equal(decodeSvrHint(withHash, TABLE).refusal, R.HINT_FIELD_INVALID, "elided callData is not hex");
+  const hexBundle = { ...clone(d.chainlinkBundle), hash: G0.hash };
+  hexBundle.txs = hexBundle.txs.map((t) => ({ ...t, callData: "0x80640b00" }));
+  assert.equal(decodeSvrHint(hexBundle, TABLE).refusal, R.HINT_SELECTOR_MISMATCH, "hex callData that does not start with 0x6fadcf72");
+  hexBundle.txs = hexBundle.txs.map((t) => ({ ...t, callData: "0x6fadcf" }));
+  assert.equal(decodeSvrHint(hexBundle, TABLE).refusal, R.HINT_CALLDATA_MISSING, "hex callData shorter than a selector");
   for (const n of FX.nonSvrForward) {
     const r = decodeSvrHint(n.hint, TABLE);
     assert.equal(r.refusal, R.NOT_TRANSMIT_SECONDARY);
@@ -160,8 +166,8 @@ test("wrong address, unknown/mismatched selector, wrong chain, missing fields, b
   unk.txs[0].functionSelector = "0x12345678";
   assert.equal(decodeSvrHint(unk, TABLE).refusal, R.NOT_SVR_FORWARD);
   const typo = clone(G0);
-  typo.txs[0].functionSelector = "6fadc72"; // the Chainlink TS sample's typo
-  assert.equal(decodeSvrHint(typo, TABLE).refusal, R.NOT_SVR_FORWARD);
+  typo.txs[0].functionSelector = "6fadc72"; // the Chainlink TS sample's typo: not a 4-byte hex selector (R3: malformed)
+  assert.equal(decodeSvrHint(typo, TABLE).refusal, R.HINT_FIELD_INVALID);
   const mism = clone(G0);
   mism.txs[0].callData = "0xa9059cbb" + cd.slice(10);
   assert.equal(decodeSvrHint(mism, TABLE).refusal, R.HINT_SELECTOR_MISMATCH);
@@ -628,4 +634,183 @@ test("R2 follow-up: bounded JSONL never writes a row over the cap and never thro
   assert.equal(append(big), false);
   for (let i = 0; i < 20; i++) append({ i, pad: "y".repeat(10) });
   assert.ok(fs.statSync(f).size <= 64 && fs.statSync(`${f}.1`).size <= 64);
+});
+
+// ---- Round 3 (Codex REQUEST_CHANGES at 3b533234) ----
+
+const NON_SVR_TX = () => clone(FX.docExamples.flashbotsCurl.txs[0]);
+const frameAt = (block, patch) => ({ hash: `0x${"ab".repeat(32)}`, logs: null, stateBlock: hexBlock(block), txs: [NON_SVR_TX()], ...patch });
+/** Gating state after feeding `frames` (objects are JSON-encoded, strings sent as is) and then the unmodified golden G0. */
+function gateAfter(frames) {
+  const trig = [];
+  const L = createSvrListener({ feedTable: TABLE, onTrigger: (t) => trig.push(t) });
+  for (const f of frames) L.handleData(typeof f === "string" ? f : JSON.stringify(f));
+  L.handleData(JSON.stringify(G0));
+  const s = L.stats();
+  return { triggers: trig.length, headBlock: s.headBlock, dedupSize: s.dedupSize, duplicates: s.duplicates, refusals: s.refusals };
+}
+
+test("R3 #1 (Codex): malformed transaction envelopes never advance the cutoff; the BTC/USD golden still triggers", () => {
+  const far = G0_BLOCK + 4; // >= G0's maxBlock: an advanced cutoff would make G0 STALE_TARGET_BLOCK_PASSED
+  const cases = {
+    "object-valued txs": frameAt(far, { txs: { 0: NON_SVR_TX() } }),
+    "txs containing a number": frameAt(far, { txs: [7] }),
+    "non-SVR tx with a numeric hash": frameAt(far, { txs: [{ ...NON_SVR_TX(), hash: 5 }] }),
+  };
+  for (const [name, frame] of Object.entries(cases)) {
+    const g = gateAfter([frame]);
+    assert.equal(g.triggers, 1, `${name}: ${JSON.stringify(g.refusals)}`);
+    assert.equal(g.headBlock, G0_BLOCK, name);
+    assert.equal(g.refusals[R.STALE_TARGET_BLOCK_PASSED], undefined, name);
+    assert.equal(g.refusals[R.HINT_FIELD_INVALID], 1, `${name} is a counted refusal, not a silent non-SVR frame`);
+  }
+  // controls: the same envelope, well formed, is an accepted non-SVR frame that does advance the cutoff
+  for (const ok of [frameAt(far, {}), frameAt(far, { txs: null }), frameAt(far, { txs: [] })]) {
+    const g = gateAfter([ok]);
+    assert.equal(g.triggers, 0);
+    assert.equal(g.headBlock, far);
+    assert.equal(g.refusals[R.STALE_TARGET_BLOCK_PASSED], 1);
+  }
+});
+
+test("R3 #1 property: no frame rejected at any stage moves the cutoff, the de-dup set or the duplicate counter", () => {
+  const rand = rng(0xc0ffee);
+  const pick = (a) => a[Math.floor(rand() * a.length)];
+  const evil = () => ({ toString: 1 });
+  const badValues = [5, true, [], ["0x1"], {}, evil(), "0xzz", "0x12", "", "x".repeat(80)];
+  const txFields = ["to", "hash", "functionSelector", "callData", "chainId"];
+  const svrTx = () => clone(G0.txs[0]);
+  const mutators = [
+    (f) => { f.txs = pick([{}, { 0: NON_SVR_TX() }, "x", 5, true, evil()]); },
+    (f) => { f.txs.splice(Math.floor(rand() * (f.txs.length + 1)), 0, pick([0, "tx", null, [], true, [NON_SVR_TX()]])); },
+    (f) => { pick(f.txs)[pick(txFields)] = pick(badValues); },
+    (f) => { pick(f.txs).chainId = pick(["0x2105", "0x0", "0x89"]); },
+    (f) => { f.stateBlock = pick([5, [], {}, evil(), "0xzz", "", `0x${"f".repeat(13)}`]); },
+    (f) => { f.hash = pick([5, null, "0x12", `0x${"g".repeat(64)}`, evil()]); },
+    (f) => `${JSON.stringify(f).slice(0, 1 + Math.floor(rand() * 40))}`, // truncated JSON
+  ];
+  let checked = 0;
+  for (let k = 0; k < 400; k++) {
+    const frames = [];
+    for (let n = 1 + Math.floor(rand() * 4); n > 0; n--) {
+      const f = frameAt(G0_BLOCK + 4 + Math.floor(rand() * 1000), {});
+      if (rand() < 0.5) f.txs.push(rand() < 0.5 ? svrTx() : NON_SVR_TX()); // SVR-shaped and plain bundles alike
+      if (rand() < 0.3) f.hash = G0.hash; // a rejected frame carrying the golden's own hash must not pre-empt it
+      const out = pick(mutators)(f);
+      frames.push(out === undefined ? f : out);
+    }
+    const g = gateAfter(frames);
+    assert.equal(g.triggers, 1, `case ${k}: ${JSON.stringify(frames).slice(0, 400)} ${JSON.stringify(g.refusals)}`);
+    assert.equal(g.headBlock, G0_BLOCK, `case ${k}`);
+    assert.equal(g.dedupSize, 1);
+    assert.equal(g.duplicates, 0);
+    checked++;
+  }
+  assert.equal(checked, 400);
+});
+
+/** Ground-truth SSE stream: good events (expected payloads) and oversize events (marker "Z", must vanish whole). */
+function genSseStream(rand, cap) {
+  let last = "";
+  const eol = () => { // a bare CR followed by a line starting with LF would be one CRLF terminator, so never generate that
+    const opts = last === "\r" ? ["\r\n", "\r"] : ["\n", "\r\n", "\r"];
+    last = opts[Math.floor(rand() * opts.length)];
+    return last;
+  };
+  const alphabet = ["a", "b", "é", "€", ":", " ", "{", "}"];
+  const text = (bytes) => { // a string of exactly `bytes` UTF-8 bytes
+    let s = "", n = 0;
+    while (n < bytes) {
+      const c = alphabet[Math.floor(rand() * alphabet.length)];
+      const b = Buffer.byteLength(c);
+      if (n + b > bytes) { s += "a"; n += 1; } else { s += c; n += b; }
+    }
+    return s;
+  };
+  const marked = (bytes) => `Z${text(Math.max(0, bytes - 1))}`;
+  let out = "", good = [], oversize = 0;
+  for (let e = 0; e < 12; e++) {
+    if (rand() < 0.2) out += `:${text(Math.floor(rand() * 10))}${eol()}`; // short comment between events
+    if (rand() < 0.15) out += eol(); // stray blank line (no data, no dispatch)
+    const kind = Math.floor(rand() * 5);
+    if (kind <= 1) { // good: 1-3 data lines, total (payload + 1 per line) <= cap, sometimes exactly cap
+      const lines = 1 + Math.floor(rand() * 3);
+      let budget = cap - lines;
+      const parts = [];
+      for (let i = 0; i < lines; i++) {
+        const take = i === lines - 1 && rand() < 0.4 ? budget : Math.floor(rand() * (budget + 1));
+        parts.push(text(take));
+        budget -= take;
+      }
+      // "data:" without the space is the same field unless the payload itself starts with a space
+      for (const p of parts) out += `${rand() < 0.2 && !p.startsWith(" ") ? "data:" : "data: "}${p}${eol()}`;
+      out += eol();
+      good.push(parts.join("\n"));
+    } else { // oversize: (a) one huge line first then more lines, (b) small lines then a huge one, (c) many lines summing over
+      const shape = kind - 2;
+      const lines = [];
+      if (shape === 0) lines.push(marked(cap + 1 + Math.floor(rand() * 3 * cap)), marked(Math.floor(rand() * cap / 4)));
+      else if (shape === 1) lines.push(marked(Math.floor(rand() * cap / 4)), marked(cap + 1 + Math.floor(rand() * 3 * cap)));
+      else { const per = Math.ceil(cap / 3) + 1; lines.push(marked(per), marked(per), marked(per)); }
+      if (rand() < 0.3) out += `:${"Z".repeat(cap + 6 + Math.floor(rand() * cap))}${eol()}`; // an over-long comment drops it too
+      for (const p of lines) out += `data: ${p}${eol()}`;
+      out += eol();
+      oversize++;
+    }
+  }
+  return { text: out, good, oversize };
+}
+
+test("R3 #2 (Codex): an oversized event split before its line ends is dropped whole; no remaining line leaks", () => {
+  const big = "X".repeat(1_060_000);
+  for (const [eolA, eolB] of [["\n", "\n"], ["\r\n", "\r\n"], ["\r", "\r"]]) {
+    for (const asBytes of [false, true]) {
+      const enc = (s) => (asBytes ? new TextEncoder().encode(s) : s);
+      const got = [];
+      const p = createSseParser({ onData: (d) => got.push(d) });
+      p.push(enc(`data: ${big}`)); // the chunk ends just before the line's terminator
+      p.push(enc(`${eolA}data: {"leak":1}${eolB}${eolB}data: next${eolB}${eolB}`));
+      assert.deepEqual(got, ["next"], `eol ${JSON.stringify(eolA)} asBytes=${asBytes}`);
+      assert.equal(p.stats.oversize, 1);
+      // the same bytes in one chunk: identical result
+      const one = [];
+      const q = createSseParser({ onData: (d) => one.push(d) });
+      q.push(enc(`data: ${big}${eolA}data: {"leak":1}${eolB}${eolB}data: next${eolB}${eolB}`));
+      assert.deepEqual(one, got);
+    }
+  }
+  // a CR that ends the oversized line arrives alone; the LF of its CRLF comes in the next chunk
+  const got = [];
+  const p = createSseParser({ onData: (d) => got.push(d), maxEventBytes: 64 });
+  p.push(`data: ${"X".repeat(200)}`);
+  p.push("\r");
+  p.push("\ndata: leak\r\n\r\ndata: next\r\n\r\n");
+  assert.deepEqual(got, ["next"]);
+});
+
+test("R3 #2 property: any chunking (bytes or strings) emits exactly the good events; no oversize prefix ever leaks", () => {
+  const rand = rng(0x55e);
+  for (let k = 0; k < 300; k++) {
+    const cap = [16, 40, 64, 97][k % 4];
+    const { text, good, oversize } = genSseStream(rand, cap);
+    const asBytes = k % 2 === 0;
+    const src = asBytes ? new TextEncoder().encode(text) : text;
+    const cuts = [];
+    for (let i = 0; i < src.length;) {
+      const step = rand() < 0.3 ? 1 : 1 + Math.floor(rand() * (rand() < 0.5 ? 8 : 3 * cap));
+      cuts.push([i, Math.min(src.length, i + step)]);
+      i += step;
+    }
+    const got = [];
+    const p = createSseParser({ onData: (d) => got.push(d), maxEventBytes: cap });
+    assert.equal(typeof p.bufferedBytes, "function");
+    for (const [a, b] of cuts) {
+      p.push(src.slice(a, b));
+      assert.ok(p.bufferedBytes() <= cap + 5, `case ${k}: ${p.bufferedBytes()} bytes buffered at cap ${cap}`);
+    }
+    for (const g of got) assert.ok(!g.includes("Z"), `case ${k}: part of an oversize event leaked: ${JSON.stringify(g)}`);
+    assert.deepEqual(got, good, `case ${k} (cap ${cap}, ${asBytes ? "bytes" : "string"}, ${cuts.length} chunks)`);
+    assert.equal(p.stats.oversize, oversize, `case ${k}`);
+    assert.equal(p.stats.events, good.length);
+  }
 });

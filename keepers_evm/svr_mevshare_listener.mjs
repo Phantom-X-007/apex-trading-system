@@ -27,7 +27,8 @@ const DEFAULT_STATE_DIR = path.join(HERE, "..", "state", "paper", "keepers_evm")
 const BLOCK_HEX = /^0x[0-9a-fA-F]{1,12}$/;
 const HASH_HEX = /^0x[0-9a-fA-F]{64}$/;
 const ADDR_HEX = /^0x[0-9a-fA-F]{40}$/;
-const ANY = /^/;
+const TX_FIELDS = [["to", ADDR_HEX], ["hash", HASH_HEX], ["functionSelector", /^0x[0-9a-fA-F]{8}$/],
+  ["callData", /^0x(?:[0-9a-fA-F]{2})*$/], ["chainId", /^0x[0-9a-fA-F]{1,64}$/]];
 
 export const SVR_REFUSALS = Object.freeze(Object.fromEntries([
   "HINT_NOT_OBJECT", "HINT_HASH_INVALID", "HINT_NO_TXS", "HINT_CHAIN_MISMATCH", "HINT_SELECTOR_MISMATCH",
@@ -131,33 +132,40 @@ export function decodeSvrHint(event, table, opts = {}) {
   }
 }
 
-/** True when the envelope (hash + stateBlock) is well-formed, so its block may advance the stale cutoff. */
-export const hintEnvelopeValid = (event) => isObj(event) && typeof event.hash === "string" && HASH_HEX.test(event.hash)
-  && typeof event.stateBlock === "string" && BLOCK_HEX.test(event.stateBlock);
-
-function decodeHint(event, table, { headBlock = null, blockSpan = DEFAULT_BLOCK_SPAN } = {}) {
+/**
+ * Whole-frame validation, run before any classification: null when every field the decoder reads (hash, stateBlock, txs
+ * and each tx's to/hash/functionSelector/callData/chainId) is absent or well-formed and every tx claims chain 1, else the
+ * refusal. So NOT_SVR_FORWARD / HINT_NO_TXS can only describe a well-formed frame; a malformed one is a counted refusal.
+ */
+function frameRefusal(event) {
   if (!isObj(event)) return refuse(R.HINT_NOT_OBJECT);
   if (typeof event.hash !== "string" || !HASH_HEX.test(event.hash)) return refuse(R.HINT_HASH_INVALID);
-  if (!fieldOk(event.stateBlock, ANY)) return refuse(R.HINT_FIELD_INVALID, `stateBlock:${kind(event.stateBlock)}`);
+  if (!fieldOk(event.stateBlock, BLOCK_HEX)) return refuse(R.HINT_FIELD_INVALID, `stateBlock:${kind(event.stateBlock)}`);
   const txs = event.txs;
-  if (!Array.isArray(txs) || !txs.length) return refuse(R.HINT_NO_TXS);
-  for (const [i, tx] of txs.entries()) { // every field read below is a string (or absent) before anything inspects it
-    if (!isObj(tx)) continue;
-    for (const k of ["functionSelector", "callData", "chainId"]) {
-      if (!fieldOk(tx[k], ANY)) return refuse(R.HINT_FIELD_INVALID, `txs[${i}].${k}:${kind(tx[k])}`);
-    }
+  if (txs !== undefined && txs !== null && !Array.isArray(txs)) return refuse(R.HINT_FIELD_INVALID, `txs:${kind(txs)}`);
+  for (const [i, tx] of (txs ?? []).entries()) {
+    if (!isObj(tx)) return refuse(R.HINT_FIELD_INVALID, `txs[${i}]:${kind(tx)}`);
+    for (const [k, re] of TX_FIELDS) if (!fieldOk(tx[k], re)) return refuse(R.HINT_FIELD_INVALID, `txs[${i}].${k}:${kind(tx[k])}`);
+    if (typeof tx.chainId === "string" && !/^0x0*1$/.test(tx.chainId)) return refuse(R.HINT_CHAIN_MISMATCH, tx.chainId.slice(0, 20));
   }
+  return null;
+}
+
+/** True only for a frame that passes whole-frame validation and carries a stateBlock: only such a frame may move the cutoff. */
+export const hintWellFormed = (event) => frameRefusal(event) === null && typeof event.stateBlock === "string";
+
+function decodeHint(event, table, { headBlock = null, blockSpan = DEFAULT_BLOCK_SPAN } = {}) {
+  const bad = frameRefusal(event);
+  if (bad) return bad;
+  const txs = event.txs;
+  if (!txs?.length) return refuse(R.HINT_NO_TXS);
   const hits = [];
   let first = null;
-  txs.forEach((tx, i) => {
-    if (!isObj(tx)) return;
+  txs.forEach((tx, i) => { // every tx is an object whose read fields are absent or well-formed strings (frameRefusal)
     const sel = typeof tx.functionSelector === "string" ? tx.functionSelector.toLowerCase() : null;
     const cdSel = typeof tx.callData === "string" && tx.callData.length >= 10 ? tx.callData.slice(0, 10).toLowerCase() : null;
     if (sel !== SVR_FORWARD_SELECTOR && !(sel === null && cdSel === SVR_FORWARD_SELECTOR)) return;
-    const r = typeof tx.chainId === "string" && !/^0x0*1$/.test(tx.chainId) ? refuse(R.HINT_CHAIN_MISMATCH, tx.chainId.slice(0, 20))
-      : !fieldOk(tx.to, ADDR_HEX) || !fieldOk(tx.hash, HASH_HEX)
-        ? refuse(R.HINT_FIELD_INVALID, `txs[${i}].${fieldOk(tx.to, ADDR_HEX) ? "hash" : "to"}`)
-        : cdSel !== null && cdSel !== SVR_FORWARD_SELECTOR ? refuse(R.HINT_SELECTOR_MISMATCH, cdSel) : decodeTx(tx, table);
+    const r = cdSel !== null && cdSel !== SVR_FORWARD_SELECTOR ? refuse(R.HINT_SELECTOR_MISMATCH, cdSel) : decodeTx(tx, table);
     if (r.ok) hits.push({ i, tx, ...r });
     else first ??= r;
   });
@@ -180,14 +188,21 @@ function decodeHint(event, table, { headBlock = null, blockSpan = DEFAULT_BLOCK_
 
 /**
  * Incremental SSE parser (`data:` lines, `:` comments) over raw bytes: the caps count UTF-8 bytes, not UTF-16 units. CR/LF
- * bytes never occur inside a UTF-8 multi-byte sequence, so lines split on bytes and only complete lines are decoded. An
- * event over maxEventBytes is dropped whole, never buffered. Chunks are Uint8Array (as fetch delivers) or strings.
+ * bytes never occur inside a UTF-8 multi-byte sequence, so lines split on bytes and only complete lines are decoded. Chunks
+ * are Uint8Array (as fetch delivers) or strings. An event over maxEventBytes (the sum of its data payloads + 1 per line) is
+ * dropped WHOLE: nothing of it is emitted, however the bytes are chunked. A line longer than lineMax = maxEventBytes + 5
+ * (the longest `data: ` line that can fit) drops its event whatever its field, so at most lineMax bytes are ever buffered.
+ * The parser tracks line position explicitly: when an over-long line is abandoned mid-way, the bytes up to its terminator
+ * are skipped as part of that line, so its terminator is never mistaken for the blank line that ends the event.
  */
 export function createSseParser({ onData, maxEventBytes = 1_048_576 }) {
-  const EMPTY = Buffer.alloc(0), CR = 0x0d, LF = 0x0a;
+  const CR = 0x0d, LF = 0x0a, lineMax = maxEventBytes + 5;
   const dec = new TextDecoder();
-  let buf = EMPTY, data = [], size = 0, oversize = false;
+  // pending: the bytes of an unterminated line (copies); skipping: inside an abandoned over-long line, until its terminator;
+  // afterCR: the previous chunk ended with a CR terminator, so a leading LF is the second half of that CRLF
+  let pending = [], pendingLen = 0, skipping = false, afterCR = false, data = [], size = 0, oversize = false;
   const stats = { events: 0, comments: 0, oversize: 0 };
+  const drop = () => { oversize = true; data = []; size = 0; };
   const line = (l) => {
     if (!l.length) {
       if (oversize) stats.oversize++;
@@ -197,30 +212,38 @@ export function createSseParser({ onData, maxEventBytes = 1_048_576 }) {
     else if (!oversize && l.toString("latin1", 0, 4) === "data" && (l.length === 4 || l[4] === 0x3a)) {
       const v = l.subarray(l[5] === 0x20 ? 6 : 5);
       size += v.length + 1;
-      if (size > maxEventBytes) { oversize = true; data = []; } else data.push(dec.decode(v));
+      if (size > maxEventBytes) drop(); else data.push(dec.decode(v));
     }
+  };
+  const endLine = (seg) => { // a terminator was seen: `seg` is the rest of the current line
+    if (skipping) { skipping = false; return; } // the end of an abandoned line; its event is already dropped
+    const l = pendingLen ? Buffer.concat([...pending, seg]) : seg;
+    pending = []; pendingLen = 0;
+    if (l.length > lineMax) drop(); else line(l);
+  };
+  const hold = (seg) => { // an unterminated tail: buffered up to lineMax; past that the line is abandoned and its event dropped
+    if (skipping || !seg.length) return;
+    if (pendingLen + seg.length > lineMax) { pending = []; pendingLen = 0; skipping = true; drop(); return; }
+    pending.push(Buffer.from(seg)); // copy, so a consumed chunk is not retained
+    pendingLen += seg.length;
   };
   return {
     stats,
-    reset() { buf = EMPTY; data = []; size = 0; oversize = false; },
+    bufferedBytes: () => pendingLen,
+    reset() { pending = []; pendingLen = 0; skipping = false; afterCR = false; data = []; size = 0; oversize = false; },
     push(chunk) {
-      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      // the pending tail holds no CR/LF except possibly a final CR, so scanning resumes at that CR (or the new bytes)
-      let i = buf.length && buf[buf.length - 1] === CR ? buf.length - 1 : buf.length;
-      buf = buf.length ? Buffer.concat([buf, bytes]) : bytes;
+      const b = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (!b.length) return;
       let start = 0;
-      for (; i < buf.length; i++) {
-        const b = buf[i];
-        if (b !== LF && b !== CR) continue;
-        if (b === CR && i === buf.length - 1) break; // a trailing CR may be half of CRLF
-        line(buf.subarray(start, i));
-        if (b === CR && buf[i + 1] === LF) i++;
+      if (afterCR) { afterCR = false; if (b[0] === LF) start = 1; }
+      for (let i = start; i < b.length; i++) {
+        const c = b[i];
+        if (c !== LF && c !== CR) continue;
+        endLine(b.subarray(start, i));
+        if (c === CR) { if (i + 1 === b.length) afterCR = true; else if (b[i + 1] === LF) i++; }
         start = i + 1;
       }
-      buf = start ? Buffer.from(buf.subarray(start)) : buf; // copy, so a consumed chunk is not retained
-      // a pending line may hold the 6-byte "data: " prefix and half a CRLF beyond its payload; any more is over the cap
-      // however the bytes were chunked, so it is dropped now rather than buffered
-      if (buf.length > maxEventBytes + 7) { buf = EMPTY; data = []; oversize = true; }
+      hold(b.subarray(start));
     },
   };
 }
@@ -255,7 +278,11 @@ export function createSvrListener({
   };
   const reject = (r) => { c.refusals[r.refusal] = (c.refusals[r.refusal] ?? 0) + 1; return sink(onRefusal, r); };
 
-  /** Never throws. Only an accepted frame (a trigger, or a well-formed non-SVR hint) advances the stale-block cutoff. */
+  /**
+   * Never throws. Gating state (the stale-block cutoff and the de-dup set) moves only on an accepted frame: a trigger, or a
+   * non-SVR hint that also passes whole-frame validation (checked here again, not inferred from the refusal code). A frame
+   * rejected at any stage (SSE framing, JSON, field validation, decode) changes neither.
+   */
   function handleData(text, arrivalMs = nowMs()) {
     const t0 = performance.now();
     c.hints++;
@@ -265,7 +292,7 @@ export function createSvrListener({
     const ms = performance.now() - t0;
     keep(lat.all, ms);
     const nonSvr = !res.ok && (res.refusal === R.NOT_SVR_FORWARD || res.refusal === R.HINT_NO_TXS);
-    if ((res.ok || nonSvr) && hintEnvelopeValid(ev)) headBlock = Math.max(headBlock ?? 0, Number.parseInt(ev.stateBlock, 16));
+    if ((res.ok || nonSvr) && hintWellFormed(ev)) headBlock = Math.max(headBlock ?? 0, Number.parseInt(ev.stateBlock, 16));
     if (nonSvr) return undefined;
     c.svrCandidates++;
     keep(lat.svr, ms);
