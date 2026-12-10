@@ -254,6 +254,37 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   reconciling re-read started after it clears it. Ordinary index runs start only once the pin's ancestry holds the anchor.
 - **Memory (r2):** every RPC reply is stream-read under a 2 MiB cap (`AAVE_V3_MAX_RPC_RESPONSE_BYTES`); a larger reply
   is `RPC_RESPONSE_TOO_LARGE`, and a Borrow-log range is halved down to the 500-block floor (`RANGE_LIMIT_AT_FLOOR`).
+- **Free providers (W69 hardening):** the shared client (`evm_hidden_edges_bot/rpc_and_safety.mjs` `makeRpc`) handles
+  free endpoints as follows:
+  - It pages `eth_getLogs` under each provider's own maximum range. The defaults come from measurement
+    (`LOG_RANGE_DEFAULTS`): Tenderly Base 1,000 blocks, drpc 100, blastapi 10, publicnode Ethereum 3,000, flashbots
+    2,000.
+  - A `#maxLogRange=N` URL fragment (N >= 10) overrides the default for that URL and is never sent. An endpoint that
+    answers with a range limit halves its own page.
+  - Pages are fetched one after another and joined. The quorum still compares the whole range, so a provider that
+    omits a page's logs is a disagreement.
+  - Bounds: at most 128 pages per range, and all pages together within the 2 MiB reply cap. Beyond either bound the
+    indexer halves the range.
+  - It reads the JSON-RPC body of 4xx replies. drpc's HTTP 400 range message counts as a range limit. publicnode's
+    HTTP 403 "Archive requests require a personal token" is `ARCHIVE_UNAVAILABLE`: no answer for that range.
+  - HTTP 429 on pinned reads gets exponential backoff with jitter, never sooner than `Retry-After`, up to 3 retries.
+    After that the provider gives no answer this round (`RPC_RATE_LIMITED`), never a disagreement. Each provider has
+    its own deadline per read (20 s pinned, 10 s scan head), covering all its URLs, chain-id checks, retries and pages:
+    no request starts after it, and an independent provider always gets its own full budget.
+  - Health rounds keep at most 3 pinned batches in flight per provider (`SCAN_QUORUM_CONCURRENCY`).
+
+  Recommended free pairs, measured 2026-12-09, with no keys in URLs:
+
+  | Chain | Use | Leave out |
+  |---|---|---|
+  | Arbitrum | `https://arb1.arbitrum.io/rpc` + `https://arbitrum.gateway.tenderly.co` | publicnode (HTTP 403 on every `eth_getLogs`) |
+  | Base | `https://base-rpc.publicnode.com` + `https://base.gateway.tenderly.co` | drpc (100-block cap) |
+  | Ethereum | `https://rpc.mevblocker.io` + `https://mainnet.gateway.tenderly.co` | |
+
+  Use exactly two providers per chain. A third provider that cannot serve logs can take one of the two log slots
+  whenever its head is high. On Base, publicnode's free archive reaches only about 30 days back, so set
+  `KEEPER_AAVE_V3_START_BLOCK_8453` within that window. A backfill from the deployment block needs a paid archive
+  provider.
 - **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
   candidates, index status, timing). It is a disarmed target list: nothing is signed or sent from it.
 - **Sizing (W69 PR 2, `aave_v3_liquidation_inputs.mjs`, no new env var):** the top 16 candidates, through the SAME
@@ -309,6 +340,29 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   (`rpcProviderKey` rule). Costs round up (gas units = ceil(estimate x 1.2)), `KEEPER_CASCADE_MIN_NET_PROFIT_ETH`
   must be > 0, step 0 approves exactly the sized pull and the pull is measured (the same call approving pull - 1 must
   fail at step 0 on every provider, else `SIM_PULL_MISMATCH`); the status records only `calldataKeccak` + `calldataBytes`.
+  Round 2 (Codex REQUEST_CHANGES at bd52d1e3): `candidate.execution` is built by ONE function (`execStatusRecord`):
+  a closed-list status (`EXEC_STATUS_CODES`, else `EXEC_ERROR`), whitelisted numbers, the calldata digest, and a
+  `detail` of closed-form values only (`rpcErrorCode` integer, 4-byte `revertSelector`, counts, gas bounds); no
+  provider text and no `error` string reach `keeper_status.json`. Aave plans never ride the existing `live.execute`
+  call: it happens exactly as without Aave, and the plans follow in their OWN call once the scan has resolved.
+  Before that call every plan passes the durable handoff journal `<stateDir>/aave_v3_handoff_journal.jsonl`
+  (`aave_v3_handoff_journal.mjs`): lookup first, record (fsync), then hand over; a recorded plan id is refused
+  `AAVE_PLAN_ALREADY_FORWARDED` in every later cycle and after any restart, whatever became of its transaction
+  (a crash between record and handoff loses that plan, never doubles it). The plan id binds chain, borrower, both
+  assets, the pinned block hash and the calldata keccak. A corrupt / torn / unreadable journal or a failed append
+  forwards nothing (`AAVE_HANDOFF_JOURNAL_*`). Bound: per chain, records within 50,000 blocks of the newest pin, at
+  most 10,000 after a compaction; the floor it leaves refuses older pins (`AAVE_PLAN_PIN_BELOW_JOURNAL_FLOOR`). The
+  Aave call's results in `aaveV3Handoff` carry codes, hashes and integers only.
+  Round 2 Phase B (on #842 r6's shared transport, Codex F1 / F2): one rule for both PRs — a well-formed JSON-RPC 2.0
+  response for the request id (result, or error with integer code and string message) is an ANSWER at any HTTP
+  status and all answers must agree; NO ANSWER is the closed list (network failure, timeout, a body that is not a
+  well-formed response for the id as #842's transport classifies it, a refused pin hash, a failed pin confirmation),
+  and a no-answer provider is simply absent (>= 2 distinct providers must still agree). `classifyPinnedReply` is now
+  a mapping of the shared `classifyProviderOutcome` (failover causes are read, never hidden behind
+  `RPC_ALL_ENDPOINTS_FAILED`); #842's 2xx exception is followed exactly (another id / `{}` / no result at 200 is a
+  MALFORMED answer that refuses, non-JSON at 200 is absent). The quote and wiring batches use
+  `callMany({ strictAnswers: true })`: one provider's error answer refuses them (`QUOTE_STATE_MISMATCH`,
+  `WIRING_STATE_MISMATCH`).
 ## OEV P4 — MEV-Share backrun bundles in the signer (Lane B, disarmed)
 
 `createBackrunBundleSubmitter({ ..., signerAddresses }).submitBackrunBundle({ targetTxHash, rawTx, block, maxBlock,
@@ -413,3 +467,136 @@ missing exits 2 before any I/O, and the offline sample mode is never armed.
   transaction, a log from another address and a malformed log record nothing. Gas burned by reverted transactions is
   not in this block (the circuit breaker counts it). If the file is unreadable the next sweep is not settled until the
   file is moved aside (`realizedProfit.chains.<id>.problem` says so).
+
+## OEV P6 — Chainlink SVR Atlas shadow client (Lane B, read-only)
+
+`atlas_svr_client.mjs` subscribes to the SVR Atlas solver WebSocket and parses auction-open frames for Base (8453) and
+Arbitrum (42161). It only logs. The one frame it can write is `solver_subscribe ["userOperations"]`; it has no signing,
+no solver-operation builder and no submit call (a test scans the source for them).
+
+- **Switch:** `KEEPER_ATLAS_SHADOW=1` (ships 0), `node keepers_evm/atlas_svr_client.mjs`. Not wired into `keeper_runner`.
+- **Pins (`ATLAS_PINS`):** Atlas v1.6.4, AtlasVerification and DAppControl per chain, from the Chainlink docs table and
+  `FastLane-Labs/atlas-config` @ `8f3c6871`, each checked on chain on two public providers per chain on 2026-12-09
+  (cross-links, EIP-712 domain `AtlasVerification` / `1.6.4`, `getSolverGasLimit()` 6,000,000, escrow 64 / 128 blocks).
+- **Parser:** pure, named refusals (`REFUSAL`). Required userOp fields are the SDK's `UserOperationPartialRaw`; `hints`
+  (an open map) must carry `aggregator` + `medianPrice`. Other chains on the shared stream refuse `CHAIN_NOT_PINNED`.
+- **Client:** capped exponential reconnect, `STREAM_STALE` after 120 s without a live-subscription frame (socket retired
+  and replaced at once, without waiting for a close event a half-open peer may never send), dedup by `auction_id`
+  that survives reconnects (round 7, below), frames, opens and closes from a retired socket or an old subscription id
+  never deliver or reconnect.
+- **Input contract (round 5 sweep, `oev_p6_atlas_svr_input_sweep.test.mjs`):** invalid static config refuses to start
+  with a named `TypeError` / `RangeError` / `Error` before any file or socket: unknown option keys, a non-`ws(s)://` url,
+  non-function callbacks, a `now()` that does not return finite ms, a static `headBlock` outside `[0, 2^64)`, timing and
+  cap options that are not positive safe integers or exceed their bound (every timer delay <= 2^31-1 ms), a flag other
+  than `0` / `1` (empty included), and a state dir or status file that cannot be written. At run time nothing an
+  external input does can end the process: a bad head reading (non-integer, non-finite, negative, async, throwing) is
+  `BAD_HEAD` and a bad clock reading is `BAD_CLOCK` (the frame proves nothing for liveness); throwing or rejecting
+  `onAuction` / `onRefusal` count in `callbackErrors`; socket constructor / setup / subscribe failures count in `errors`
+  and reconnect; JSONL / status write failures count in `writeErrors` (+ `lastWriteError`) and a row that would push
+  the active JSONL over `maxJsonlBytes` is dropped (`droppedRecords`). A child-process test runs all rows under
+  `--unhandled-rejections=strict`. `node keepers_evm/atlas_svr_client.mjs` exits 2 on a bad config.
+- **Round 6 (adapter shapes, clock sequences):** every value an adapter returns (`headBlock`, `now`, `monotonicNow`,
+  `onAuction`, `onRefusal`, `fetchImpl`, `json()`) goes through one `settle()`, which also handles what a thenable's own
+  `then` returns and rejections that arrive later or after `close()`. Stall detection uses monotonic elapsed time only
+  (`monotonicNow`, default `performance.now`; a backward step counts 0 and is `BAD_CLOCK`); the wall clock `now` only
+  stamps frames, and a backward wall step is `BAD_CLOCK` without touching any timer. A test that simulates time must
+  drive `monotonicNow`.
+- **Round 7 (trust boundary, three structural rules; `oev_p6_atlas_svr_r7_rules.test.mjs`):** untrusted inputs are the
+  remote WebSocket peer (every frame), environment / config and the file system; the injected adapters are in-process
+  code whose ordinary failures (throw, reject, bad value) are contained, and objects crafted to defeat promise handling
+  are out of scope except as rule C contains them (full text at the top of the module).
+  - *B, fail toward stall:* a bad monotonic reading (throw, NaN, non-number, async, backwards) counts as one full
+    `checkIntervalMs` (default 5 s; the shadow uses `statusEveryMs`), never zero; 3 in a row (`CLOCK_FAULT_AFTER`) retire
+    the socket and count `CLOCK_FAULT`; and every `checkStale()` counts as at least one check interval, so no sequence of
+    clock readings delays stall detection past `staleAfterMs` + one check interval (property test over 400 generated
+    fault sequences).
+  - *C, process containment:* every value a thenable hands to its callbacks, on any call, gets a rejection handler. The
+    standalone process (`runStandaloneShadow`, used only when the file is run as main; importing it installs nothing)
+    counts any unhandled rejection or uncaught exception in the status file (`processFaults`), logs one bounded line (at
+    most 20) and keeps running: it holds no funds and sends nothing but the subscribe frame.
+  - *D, one row per auction identity:* the first accepted frame binds its `auction_id` to the chain, user-operation hash
+    and every parsed field; a later frame with that id is `DUPLICATE_AUCTION` (identical) or `AUCTION_REPLAY_CHANGED`
+    (anything changed, e.g. the deadline), never written. Rounds 2-6 evicted the lowest deadline, which a replay could
+    raise; round 7 never evicted and refused new ids at `seenCap` until restart, which live traffic (~8,200 auctions per
+    day on Arbitrum) would reach in about 8 days. Round 7b replaces both with the window below.
+- **Round 7b (bounded report-timestamp window; `oev_p6_atlas_svr_r7b_window.test.mjs`).** Identity rule: **one row per
+  (chain, auction_id) per de-dup window.** Time is measured on the oracle report itself: the uint32 observation timestamp
+  in word 0 of `hints.rawReport`, read from the report bytes only (no other field, hint or envelope key is ever used for
+  it); a frame without one is `REPORT_TIMESTAMP_MISSING`. The reference is the wall clock's high-water mark (largest
+  readable `now()`, never decreasing).
+  - *Rule 1:* a report older than `maxReportAgeMs` (default 10 min) is `AUCTION_STALE`; more than `maxReportSkewMs`
+    (default 2 min) ahead is `AUCTION_FUTURE`; an unreadable `now()` is `AUCTION_CLOCK_UNAVAILABLE`. Counted, never
+    written, and not liveness (a peer replaying old auctions cannot mask a stall). A backward wall step stays `BAD_CLOCK`
+    and cannot reopen a window (the high-water mark still judges age); a forward glitch fails closed (fresh reports read
+    as stale until real time catches up, visible in the status counts).
+  - *Rule 2:* an accepted id is held while its report is within `dedupWindowMs` (default 2 x age + skew = 22 min) of the
+    high-water mark, then evicted (`dedupEvicted`). A replay of an evicted id with the same report is stale by rule 1
+    (startup refuses `dedupWindowMs < maxReportAgeMs`); with a new report it is new content and a new row.
+  - *Memory:* at the measured rate (~57 Arbitrum + 43 Base per 10 min) the window holds ~125 / ~95 ids per chain (a 30-day
+    simulation peaked at 138 / 104). `seenCap` (65,536 per chain) bounds memory; see round 8 for what happens at it.
+- **Round 8 (two invariants, one decision function; `oev_p6_atlas_svr_r8_invariants.test.mjs`).** `classifyFrame(state,
+  frame, nowWall) -> {row?, liveness, refusal?}` decides every row and every liveness tick; the client only applies it.
+  - *I1 (rows):* for any frame sequence, at most one row per (chain, auction_id) per de-dup window. A held key is released
+    only when its report leaves the window. At `seenCap` keys inside the window a chain declines new ids
+    `AUCTION_RATE_EXCEEDED` (counted as `rateDeclined`, visible with `dedupHeld` in status) and recovers on its own within
+    one window (+ skew); `dedupEvictedEarly` is gone. Keys are (chain, auction_id): the same UUID on another chain is its own row.
+  - *I2 (liveness):* only the first ack of a connection, or a frame that passes the shared validator with a fresh signed
+    report timestamp and is the first sighting of its key, moves the stall timer, for pinned and unpinned chains alike
+    (unpinned ids share one bounded pool, never written). Stale, future, malformed, duplicate, changed, rate-declined and
+    unknown frames do not, so a socket is retired within `staleAfterMs` + one check interval of its last live frame.
+  - *Test:* a reference model written from I1 / I2 is compared frame by frame with `classifyFrame` over 2,500 random
+    sequences (fresh / stale / future / boundary reports, pinned and other chains, malformed frames, exact and changed
+    replays, floods past a small cap, wall-clock back steps and unreadable readings, reconnects), and with the whole client
+    over 400 sequences (rows across reconnects, the stall timer, retirement by the first check past the threshold).
+- **Round 9 (strict structure; `oev_p6_atlas_svr_r9_strict.test.mjs`).** "Passes the shared validator" now means *fully
+  decoded*, not *present*. `hints.rawReport` and `hints.forwardData` (both required) are decoded by the Ethereum SVR
+  listener's own decoder, moved unchanged to `svr_report_abi.mjs` (the listener keeps its lenient mode). The Atlas client
+  uses strict mode, which applies OCR2Aggregator's rules (libocr @ 7112dc75): the report must be exactly 160 + 32n bytes, the
+  offsets canonical, 1 to 31 observations, int192 values in sorted order and observer indices below 31. `forwardData` must
+  be exactly `forward(aggregator, transmitSecondary(ctx, report, rs, ss, rawVs))`, with the aggregator's exact calldata
+  length and 1 to 31 signatures. The forward target must equal `hints.aggregator`, the transmitted report must equal
+  `hints.rawReport` byte for byte, and `medianPrice` must equal `observations[n/2]`. Any failure is refused with a named code
+  (`REPORT_ABI_INVALID`, `REPORT_OBSERVATIONS_UNSORTED`, `NOT_SVR_FORWARD`, `FORWARD_ABI_INVALID`, `NOT_TRANSMIT_SECONDARY`,
+  `TRANSMIT_ABI_INVALID`, `BAD_HINT`) on every chain. It never produces a row and never counts as liveness. Example: a
+  32-byte "timestamp only" report no longer keeps a socket current. An ack is accepted only from a JSON-RPC 2.0 response
+  that has exactly one of result/error, `id` equal to the subscribe id and a UUID result. Anything else is
+  `MALFORMED_ENVELOPE`, `UNKNOWN_RESPONSE` or `RPC_ERROR`, does not use up the connection's one ack, and a later valid ack
+  still counts. A repeated ack is `UNKNOWN_RESPONSE`. The R8 model generator also emits 60 report / forwardData shapes and
+  24 malformed responses.
+- **Envelope first (R10):** every frame's JSON-RPC 2.0 envelope is classified once, before any other parsing, by the pure
+  `classifyEnvelope`. A notification has a string `method` and no `id`, `result` or `error`; a response has an `id`, exactly
+  one of `result`/`error`, and no `method`/`params`. A server request (`method` plus `id`) is `SERVER_REQUEST`; `method` with
+  `result`/`error`, or a response with `params`, is `MIXED_ENVELOPE`; a batch, a non-object, a bad `jsonrpc` or any unknown
+  top-level member is `MALFORMED_ENVELOPE` (the live feed sends none). Only `solver_subscription` reaches the auction
+  validator, and its `params` must be exactly `{subscription, result}`. An invalid envelope is never a row, never liveness
+  and never enters the de-dup memory, so the next valid notification of that auction is still its first sighting. Every
+  frame of the 2026-12-09 capture is a plain envelope. The result query also requires the reply's JSON-RPC `id` to be the
+  request's (`RESULT_MISMATCH` otherwise).
+- **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
+  It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.
+
+## OEV P7 — Atlas SolverOperation builder and signer (Lane B, disarmed)
+
+`atlas_solver_op.mjs` turns a P6 auction, an evaluated V3 plan and a bid into an Atlas v1.6.4 `SolverOperation` and its
+EIP-712 digest (domain `AtlasVerification` / `1.6.4` / chainId / pinned AtlasVerification). It does no network I/O and
+nothing calls it yet (submission is P9).
+
+- **Rules (named refusals, `SOLVER_OP_REFUSAL`):** `to` = pinned Atlas, `value` = 0, `gas` ≤ the DAppControl solver gas
+  limit (6,000,000; a lower on-chain read binds), `maxFeePerGas` equal to the user op's, `deadline` ≤ the auction's, plan
+  calldata one of the four ApexOevSolver V3 selectors, addresses one-case or valid EIP-55 (`BAD_CHECKSUM`).
+- **SolverAuth (merged ApexOevSolver, #843 round 2):** `data = abi.encode(execData, minNetProfit, maxBid, validUntil, sig)`,
+  `sig` an EIP-712 `SolverAuth(executionEnvironment, bidToken, maxBid, execData, minNetProfit, validUntil)` under
+  `("ApexOevSolver", "1", chainId, solver)`. The builder signs `maxBid` = the bid (`BID_OVER_MAX` above the caller's cap) and
+  `validUntil` = now + 30 s, fresh per build, never beyond now + 120 s (`AUTH_EXPIRED` / `AUTH_TTL_TOO_LONG`; both bounds
+  re-checked against the signing clock). The issuer records a value only when it is inside the bound, so a refused burst
+  cannot push its own window out. Building leaves the auth signature empty; signing fills it, then signs the final Atlas op.
+- **Signing:** `KEEPER_ATLAS_SIGN_ARMED=1` and `KEEPER_LIVE_ARMED=1` (both ship 0), with the dedicated
+  `KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE`, which signs both the SolverAuth and the op; the funds, reputation and shared keys
+  are refused. `signSolverOperation` signs only with the opaque handle `loadAtlasSolverSigner` returns
+  (`ATLAS_SIGNER_UNVERIFIED` otherwise, `ATLAS_KEY_REUSED` when the signer is a configured sibling key) and re-proves key
+  separation against its own env. It re-validates every rule on the bytes it signs (pins, gas, value, selector, bid token,
+  auth `maxBid` == bid, the caller's `maxBid` cap — required — and, when passed, a lower on-chain gas limit, `headBlock` and
+  the P6 auction), so a hand-made `built` with consistent digests cannot widen a bound. `buildAtlasResultQuery` is the P6
+  result query with a real EIP-55 check.
+- **Golden tests:** the op #843's Base fork test signs and real Atlas executes (digest == `getSolverPayload`), and ops from
+  #838's captured auctions (ethers 6 and live `getSolverPayload`).
