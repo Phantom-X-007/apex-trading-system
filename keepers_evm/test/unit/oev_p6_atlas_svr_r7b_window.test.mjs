@@ -119,7 +119,7 @@ test("R7b rule 2: an id is held for the window, then evicted; its replay with th
   h.send(frame(uuid(7), sec(h.t) - 12));
   assert.equal(h.got.length, 2, "identity rule: a NEW report after the window is new content, one new row");
   assert.notEqual(h.got[1].rawReportSha256, h.got[0].rawReportSha256);
-  assert.equal(h.c.stats().dedupEvictedEarly, 0);
+  assert.equal(h.c.stats().rateDeclined, 0);
   h.c.close();
 });
 
@@ -243,7 +243,7 @@ test("R7b long run: 30 simulated days at the measured live rate (57 Arbitrum + 4
   assert.ok(n > 400_000, `${n} auctions`);
   assert.equal(st.auctions, n, "every fresh auction was written");
   assert.equal(dupRows, 0, "an auction id was written twice");
-  assert.equal(st.dedupEvictedEarly, 0, "the memory cap was never touched");
+  assert.equal(st.rateDeclined, 0, "the memory cap was never touched: no fresh auction declined");
   assert.ok(maxHeld[42161] <= 2 * 57 * 2.2 && maxHeld[8453] <= 2 * 43 * 2.2, `held ids per chain ${JSON.stringify(maxHeld)} (window ~2.2 x per-10-min rate)`);
   assert.ok(st.seen < 1_000, `the de-dup map stays bounded: ${st.seen}`);
   assert.ok(st.dedupEvicted > n - 1_000);
@@ -307,7 +307,7 @@ test("R7b property: 300 random arrival orders, report skews, wall-clock walks (b
     const named = ["DUPLICATE_AUCTION", "AUCTION_REPLAY_CHANGED", "AUCTION_STALE", "AUCTION_FUTURE", "AUCTION_CLOCK_UNAVAILABLE"].reduce((a, k) => a + (st.refusals[k] ?? 0), 0);
     assert.equal(st.auctions + named, frames, `unaccounted frame: ${tag} ${JSON.stringify(st.refusals)}`);
     assert.equal(st.auctions, rows.length);
-    assert.equal(st.dedupEvictedEarly, 0, tag);
+    assert.equal(st.rateDeclined, 0, tag);
     assert.equal(st.internalErrors, 0, tag);
     c.close();
   }

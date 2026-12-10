@@ -226,7 +226,7 @@ test("R7 rule D property: 300 random permutations / replays / mutations across r
     assert.equal(new Set(triples).size, triples.length, tag);
     assert.deepEqual([...new Set(emitted)].sort(), [...firstSent.keys()].sort(), `every id's first frame is accepted (none refused for memory): ${tag}`);
     const st = c.stats();
-    assert.equal(st.dedupEvictedEarly, 0, tag);
+    assert.equal(st.rateDeclined, 0, tag);
     const refusedAuctions = ["DUPLICATE_AUCTION", "AUCTION_REPLAY_CHANGED", "STALE_DEADLINE"].reduce((n, k) => n + (st.refusals[k] ?? 0), 0);
     assert.equal(st.auctions + refusedAuctions, frames, `every frame is accepted once or refused with a named code: ${tag}`);
     assert.equal(st.internalErrors, 0, tag);

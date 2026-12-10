@@ -409,8 +409,20 @@ no solver-operation builder and no submit call (a test scans the source for them
     high-water mark, then evicted (`dedupEvicted`). A replay of an evicted id with the same report is stale by rule 1
     (startup refuses `dedupWindowMs < maxReportAgeMs`); with a new report it is new content and a new row.
   - *Memory:* at the measured rate (~57 Arbitrum + 43 Base per 10 min) the window holds ~125 / ~95 ids per chain (a 30-day
-    simulation peaked at 138 / 104). `seenCap` (65,536 per chain) is a last resort only: reached inside the window, the
-    oldest-by-report id is evicted early and counted `dedupEvictedEarly` (status); no new auction is ever refused for
-    memory and nothing waits for a restart. The status file shows `dedupHeld` per chain and the window settings.
+    simulation peaked at 138 / 104). `seenCap` (65,536 per chain) bounds memory; see round 8 for what happens at it.
+- **Round 8 (two invariants, one decision function; `oev_p6_atlas_svr_r8_invariants.test.mjs`).** `classifyFrame(state,
+  frame, nowWall) -> {row?, liveness, refusal?}` decides every row and every liveness tick; the client only applies it.
+  - *I1 (rows):* for any frame sequence, at most one row per (chain, auction_id) per de-dup window. A held key is released
+    only when its report leaves the window. At `seenCap` keys inside the window a chain declines new ids
+    `AUCTION_RATE_EXCEEDED` (counted as `rateDeclined`, visible with `dedupHeld` in status) and recovers on its own within
+    one window (+ skew); `dedupEvictedEarly` is gone. Keys are (chain, auction_id): the same UUID on another chain is its own row.
+  - *I2 (liveness):* only the first ack of a connection, or a frame that passes the shared validator with a fresh signed
+    report timestamp and is the first sighting of its key, moves the stall timer, for pinned and unpinned chains alike
+    (unpinned ids share one bounded pool, never written). Stale, future, malformed, duplicate, changed, rate-declined and
+    unknown frames do not, so a socket is retired within `staleAfterMs` + one check interval of its last live frame.
+  - *Test:* a reference model written from I1 / I2 is compared frame by frame with `classifyFrame` over 2,500 random
+    sequences (fresh / stale / future / boundary reports, pinned and other chains, malformed frames, exact and changed
+    replays, floods past a small cap, wall-clock back steps and unreadable readings, reconnects), and with the whole client
+    over 400 sequences (rows across reconnects, the stall timer, retirement by the first check past the threshold).
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.
