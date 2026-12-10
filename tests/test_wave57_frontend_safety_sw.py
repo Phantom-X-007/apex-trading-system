@@ -1,8 +1,8 @@
-"""Wave 57 Batch A2 (Pure Lane A, v26.9.0 / apex-shell-v26-9) — Frontend HALT Safety, Edition/SW Firewall,
+"""Wave 57 Batch A2 (Pure Lane A, v26.10.2 / apex-shell-v26-10-2) — Frontend HALT Safety, Edition/SW Firewall,
 Zero-Data Honesty & UI Truth.
 
 Verifies:
-  1. Version & SW shell bump (`26.9.0` / `apex-shell-v26-9`), JS syntax (`node --check`), security audit 7/7, Lane A guard.
+  1. Version & SW shell bump (`26.10.2` / `apex-shell-v26-10-2`), JS syntax (`node --check`), security audit 7/7, Lane A guard.
   2. [P1] HALT transport error (`Failed to fetch`) caught cleanly, UNCONFIRMED toast shown, retry button preserved, immediate status re-fetch.
   3. [P1] `GET /api/mainnet` 503 keeps owner's one-way set-HALT button clickable, renders Risk breakers UNAVAILABLE (never Breakers ready), viewer zero controls.
   4. [P1] Service Worker cache extension allowlist, auth-header bypass (`X-APEX-Token`/`Authorization`), TERMINAL artwork firewall, CSS caustic edition gating, and server-injected `<meta name="apex-edition-lock" content="terminal">` bootstrap lock.
@@ -43,14 +43,14 @@ def _run_node(script: str, *args: str) -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------------------ 1. Version, Syntax, Security, Lane A
 def test_v26_1_0_lockstep_security_and_lane_a_guard():
-    assert V.VERSION == "26.9.0"
-    assert V.SHELL == "apex-shell-v26-9"
+    assert V.VERSION == "26.10.2"
+    assert V.SHELL == "apex-shell-v26-10-2"
     sw = SW_JS.read_text(encoding="utf-8")
-    assert 'const SHELL = "apex-shell-v26-9";' in sw
-    assert 'const VERSION = "26.9.0";' in (V2 / "atelier_gallery.js").read_text(encoding="utf-8")
-    assert 'const VERSION = "26.9.0";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
-    assert 'version: "26.9.0",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
-    assert "v26.9.0" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
+    assert 'const SHELL = "apex-shell-v26-10-2";' in sw
+    assert 'const VERSION = "26.10.2";' in (V2 / "atelier_gallery.js").read_text(encoding="utf-8")
+    assert 'const VERSION = "26.10.2";' in (V2 / "intel_workbench.js").read_text(encoding="utf-8")
+    assert 'version: "26.10.2",' in (V2 / "frontier_viz.js").read_text(encoding="utf-8")
+    assert "v26.10.2" in (V2 / "atelier_os.css").read_text(encoding="utf-8").splitlines()[0]
 
     report = SA.run_audit(ROOT)
     assert report["ok"] is True and report["critical_violations"] == [] and len(report["checks"]) == 7
@@ -185,7 +185,7 @@ function makeSwEnv(swHref) {
   // 1. Standard internal SW
   const pub = makeSwEnv("https://apex.local/sw.js");
   await pub.runInstall();
-  const shellCache = pub.stores.get("apex-shell-v26-9");
+  const shellCache = pub.stores.get("apex-shell-v26-10-2");
   const precacheKeys = Array.from(shellCache.keys());
 
   // Auth headers must completely bypass SW cache
@@ -214,7 +214,7 @@ function makeSwEnv(swHref) {
   // 2. TERMINAL-scoped SW (?edition=terminal)
   const term = makeSwEnv("https://apex.local/sw.js?edition=terminal");
   await term.runInstall();
-  const termCache = term.stores.get("apex-shell-v26-9");
+  const termCache = term.stores.get("apex-shell-v26-10-2");
   const termPrecacheKeys = Array.from(termCache.keys());
   const termArtIntercepted = term.dispatchFetch("/static/art/hero-atelier-command.png").intercepted;
 

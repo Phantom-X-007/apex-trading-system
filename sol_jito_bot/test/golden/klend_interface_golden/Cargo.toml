@@ -1,0 +1,19 @@
+# Golden generator for test/fixtures/klend_liquidation_golden.v1.json (test-only, never built by CI):
+#   cargo run --release --manifest-path sol_jito_bot/test/golden/klend_interface_golden/Cargo.toml -- \
+#     sol_jito_bot/test/fixtures/klend_mainnet_obligation_snapshot.json 1234567 1000
+# klend-interface is pinned to Kamino-Finance/klend release 1.28.1.
+[package]
+name = "klend_golden"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "c3258aaab68c1820fb0e34cab33d0d5e09ebf118" }
+solana-pubkey = { version = "2.1", features = ["curve25519"] }
+solana-instruction = "2.1"
+serde_json = "1"
+base64 = "0.22"
+bytemuck = "1"
+
+[workspace]
