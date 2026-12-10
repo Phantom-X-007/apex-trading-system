@@ -562,7 +562,7 @@ export function checkProviderClocks(reads, maxSlotSpread) {
 }
 const ctxSlot = (res) => (Number.isSafeInteger(res?.context?.slot) && res.context.slot > 0 ? BigInt(res.context.slot) : refuse("RPC_MALFORMED", "context.slot"));
 
-export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRefreshMs = 300_000, maxSlotSpread = 10n, maxIndex = 250_000, nowFn = Date.now, swapVenue = "orca_whirlpool" }) {
+export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRefreshMs = 300_000, maxSlotSpread = 10n, sameSlotAttempts = 4, sameSlotRetryMs = 150, maxIndex = 250_000, nowFn = Date.now, swapVenue = "orca_whirlpool" }) {
   if (!rpc || typeof rpc.call !== "function") refuse("CONFIG_INVALID", "rpc.call required");
   const call = (method, params) => rpc.call(assertKlendFeedRpcMethod(method), params);
   // W69: a client with `providers` (createKlendFeedRpcClient) is read on every distinct provider in parallel; a bare
@@ -671,22 +671,63 @@ export function createKlendLiquidationFeed({ rpc, maxObligations = 500, indexRef
     return { ok: true, observedSlot, obligations, stats: { indexed: index.length, fetched: window.length, decoded: decoded.length, liquidatable: obligations.length, refused, fetchDecodeMs: Number(t1 - t0) / 1e6, evaluateMs: Number(t2 - t1) / 1e6 } };
   }
   /**
-   * W69 execution slice: one obligation re-read at build time with the same quorum rules as `scan` (every provider byte-equal,
-   * reserves + market + Clock at or after the obligation read, within `maxSlotSpread`). Any refusal throws (fail closed).
+   * W69 #845 round 2: one getMultipleAccounts answered by EVERY answering provider at ONE context slot, byte for byte on every
+   * account (the Clock sysvar included: at one slot it has one value). Reads are pinned with `minContextSlot` (the head bound,
+   * then the highest slot seen); providers that answer at different slots are asked again at the highest one, at most
+   * `sameSlotAttempts` reads, then PROVIDER_SLOT_MISMATCH. An answer below `floor` (behind the cycle head) is STALE_SLOT.
    */
-  async function readObligation(address, { headSlot = null } = {}) {
-    const ob = await multiple([address]);
-    const obligation = decodeKlendObligation(ob.accounts[0] ?? {});
-    const keys = [...new Set([...obligation.deposits, ...obligation.borrows].map((x) => x.reserve))];
-    const got = await multiple([KAMINO_MAIN_MARKET, SYSVAR_CLOCK_ADDRESS, ...keys], ob.slot);
-    if (got.slot < ob.slot || got.slot - ob.slot > maxSlotSpread) refuse("STALE_SLOT", "reserve read vs obligation read");
-    const market = decodeKlendLendingMarket(got.accounts[0] ?? {});
+  const multipleAtOneSlot = async (keys, floor, label) => {
+    let pin = floor;
+    let quorumErr = null;
+    for (let attempt = 0; attempt < sameSlotAttempts; attempt++) {
+      if (attempt > 0 && sameSlotRetryMs > 0) await new Promise((r) => setTimeout(r, sameSlotRetryMs));
+      let got;
+      try {
+        got = await views("getMultipleAccounts", [keys, { encoding: "base64", commitment: "confirmed", ...(pin ? { minContextSlot: Number(pin) } : {}) }], (res) => {
+          if (!Array.isArray(res?.value) || res.value.length !== keys.length) refuse("RPC_MALFORMED", "getMultipleAccounts");
+          return { slot: ctxSlot(res), accounts: res.value.map(toAccount) };
+        });
+      } catch (err) {
+        // a re-read pinned to the highest slot: a provider that has not reached it yet answers "min context slot not reached"
+        if (attempt === 0 || err?.code !== "RPC_QUORUM_UNMET") throw err;
+        quorumErr = err;
+        continue;
+      }
+      quorumErr = null;
+      const lo = got.reduce((m, v) => (v.slot < m ? v.slot : m), got[0].slot);
+      const hi = got.reduce((m, v) => (v.slot > m ? v.slot : m), got[0].slot);
+      if (floor && lo < floor) refuse("STALE_SLOT", `${label}: slot ${lo} is below the head bound ${floor}`);
+      if (lo === hi) {
+        for (const v of got) if (v.accounts.some((a, i) => !sameAcc(a, got[0].accounts[i]))) refuse("PROVIDER_DISAGREEMENT", `${label}: different bytes at slot ${lo}`);
+        return got[0];
+      }
+      pin = hi;
+    }
+    if (quorumErr) throw quorumErr;
+    return refuse("PROVIDER_SLOT_MISMATCH", `${label}: providers never answered at one slot in ${sameSlotAttempts} reads`);
+  };
+  /**
+   * W69 execution slice: the obligation re-read at build time, then EVERY account the plan depends on (obligation, market,
+   * Clock, reserves) read together at ONE slot >= that read, byte-equal on every provider (`multipleAtOneSlot`). With
+   * `headSlot` (the cycle head), every read is pinned to >= headSlot - maxSlotLag and refused STALE_SLOT below it. The plan
+   * uses Clock (unix time: oracle age, interest accrual), so Clock is compared at the same slot, never excluded.
+   */
+  async function readObligation(address, { headSlot = null, maxSlotLag = null } = {}) {
+    const lag = maxSlotLag === null || maxSlotLag === undefined ? maxSlotSpread : BigInt(maxSlotLag);
+    const floor = headSlot === null || headSlot === undefined ? null : BigInt(headSlot) - lag > 0n ? BigInt(headSlot) - lag : 1n;
+    const reserveKeys = (ob) => [...new Set([...ob.deposits, ...ob.borrows].map((x) => x.reserve))];
+    const ob = await multipleAtOneSlot([address], floor, "obligation read");
+    const keys = reserveKeys(decodeKlendObligation(ob.accounts[0] ?? {}));
+    const got = await multipleAtOneSlot([address, KAMINO_MAIN_MARKET, SYSVAR_CLOCK_ADDRESS, ...keys], ob.slot, "plan read");
+    const obligation = decodeKlendObligation(got.accounts[0] ?? {});
+    const now = reserveKeys(obligation);
+    if (now.length !== keys.length || now.some((k, i) => k !== keys[i])) refuse("OBLIGATION_CHANGED", "reserves changed between the two reads");
+    const market = decodeKlendLendingMarket(got.accounts[1] ?? {});
     if (market.emergencyMode !== 0) refuse("MARKET_EMERGENCY_MODE");
-    const clock = decodeClock(got.accounts[1]);
-    if (clock.slot > got.slot || got.slot - clock.slot > maxSlotSpread) refuse("STALE_SLOT", "clock sysvar vs reserve read");
-    if (headSlot !== null && BigInt(headSlot) - got.slot > maxSlotSpread) refuse("STALE_SLOT", "reserve read behind head");
-    const reserves = new Map(keys.map((k, i) => [k, decodeKlendReserve(got.accounts[i + 2] ?? {})]));
-    return { slot: got.slot, obligationSlot: ob.slot, obligation, market, clock, reserves };
+    const clock = decodeClock(got.accounts[2]);
+    if (clock.slot > got.slot || got.slot - clock.slot > maxSlotSpread) refuse("STALE_SLOT", "clock sysvar vs plan read");
+    const reserves = new Map(keys.map((k, i) => [k, decodeKlendReserve(got.accounts[i + 3] ?? {})]));
+    return { slot: got.slot, obligationSlot: got.slot, obligation, market, clock, reserves };
   }
   return Object.freeze({ scan, readObligation });
 }

@@ -87,7 +87,8 @@ import {
   VERIFIED_LENDING_PROTOCOLS,
   scanLendingLiquidations,
 } from "./lending_liq_scanner.mjs";
-import { createKlendFeedRpcClient, createKlendLiquidationFeed } from "./kamino_liquidation_feed.mjs";
+import { createKlendFeedRpcClient, createKlendLiquidationFeed, evaluateKlendObligation } from "./kamino_liquidation_feed.mjs";
+import { encodeVerifiedKlendLiquidation } from "./klend_liquidation_encoder.mjs";
 import {
   DEFAULT_LST_SLIPPAGE_BUFFER_BP,
   SAMPLE_LST_CLMM_OPPORTUNITIES,
@@ -1872,7 +1873,7 @@ export async function runScanOnce({
   const liveObligations = Array.isArray(liqFeedCycle?.obligations) ? liqFeedCycle.obligations : [];
   // W69: DISARMED only, one per cycle: shadow-simulate the verified liquidation leg of the first live Kamino row (status only).
   const kaminoShadowSim = !live && liquidationFeed && liveObligations.length && typeof activeRpc?.simulateTransaction === "function"
-    ? await simulateKlendLiquidationLeg({ feed: liquidationFeed, rpc: activeRpc, row: liveObligations[0] })
+    ? await simulateKlendLiquidationLeg({ feed: liquidationFeed, rpc: activeRpc, row: liveObligations[0], headSlot: liqFeedCycle?.observedSlot ?? null })
     : null;
   const baseIds = new Set(baseLendingInputs.map((o) => String(o?.obligationId ?? "")));
   const lendingInputs = [...baseLendingInputs, ...liveObligations.filter((o) => !baseIds.has(String(o?.obligationId ?? "")))];
@@ -2303,7 +2304,9 @@ async function runArmedMain({ cli, cfg, env, scannerEnv, deps = {} }) {
       requireMainnetGenesis: deps.requireMainnetGenesis ?? true,
       klendFlashFeeReader,
       // W69: the verified Kamino liquidation slice re-reads its obligation on every provider at build time.
-      klendLiquidationReader: liquidationFeed ? (address) => liquidationFeed.readObligation(address) : null,
+      // #845 round 2: the reader gets the cycle head bound ({ headSlot, maxSlotLag }) and reads every account at one slot.
+      klendLiquidationReader: liquidationFeed ? (address, opts) => liquidationFeed.readObligation(address, opts) : null,
+      klendLiquidationCodec: liquidationFeed ? Object.freeze({ evaluate: evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation }) : null,
       triangularLegBuilders: deps.triangularLegBuilders ?? null,
       onEvent: (type, payload) => {
         try {

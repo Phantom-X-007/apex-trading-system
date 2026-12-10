@@ -16,6 +16,7 @@ import * as K from "../../kamino_liquidation_feed.mjs";
 import * as S from "../../sol_live_tx_signer.mjs";
 import * as X from "../../sol_live_executor.mjs";
 import { simulateKlendLiquidationLeg } from "../../klend_liquidation_shadow.mjs";
+import { encodeVerifiedKlendLiquidation } from "../../klend_liquidation_encoder.mjs";
 import { loadRunnerConfig, runScanOnce } from "../../sol_jito_runner.mjs";
 import { base58Encode, decodeClock } from "../../live_pool_snapshot_writer.mjs";
 import { FAKE_JUPITER_BASE, createFakeSolanaNetwork, pubkeyFor } from "../helpers/fake_solana_network.mjs";
@@ -34,6 +35,7 @@ const PAYER = SIGNER.publicKey;
 const WSOL_ATA = S.getAssociatedTokenAddress({ owner: PAYER, mint: S.WSOL_MINT });
 const COLL_MINT = "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs";
 const TIP = 20_000n;
+const CODEC = Object.freeze({ evaluate: K.evaluateKlendObligation, encode: encodeVerifiedKlendLiquidation });
 const ENV = {
   SOL_JITO_KLEND_LENDING_MARKET_AUTHORITY: "9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo",
   SOL_JITO_KLEND_WSOL_RESERVE: DEBT,
@@ -102,7 +104,7 @@ function resolve({ cand = candidate(), reader = async () => state(), outOf = gen
   const jupiter = withJupiter ? X.createJupiterSwapClient({ baseUrl: FAKE_JUPITER_BASE, fetchImpl: net.fetch }) : null;
   return X.resolveSolExecution(cand, {
     rpc: null, jupiter, klendWsol: X.readKlendWsolReserveConfig(ENV),
-    cfg: { minProfitLamports: 50_000n, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, klendFlashFeeReader: async () => ({ flashLoanFeeSf: 0n }), klendLiquidationReader: reader, ...cfg },
+    cfg: { minProfitLamports: 50_000n, flashFeeBps: "0", slippageBps: 30n, microLamportsPerCu: 0n, klendFlashFeeReader: async () => ({ flashLoanFeeSf: 0n }), klendLiquidationReader: reader, klendLiquidationCodec: CODEC, currentSlot: SLOT, ...cfg },
   });
 }
 const build = (plan) => plan.build({ payer: PAYER, tipAccount: S.JITO_TIP_ACCOUNTS[0] });
@@ -300,4 +302,103 @@ test("mainnet: flash borrow from the SOL reserve -> refresh -> liquidate passes 
   }
   assert.equal(SIM_FLASH.read.repayReserve, "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q");
   assert.equal(base58Encode(S.decodePubkey(SIM_FLASH.read.repayReserve)), SIM_FLASH.read.repayReserve);
+});
+
+// ------------------------------------------------------------------------------------------ #845 round 2 (Codex at c43e883c)
+
+/** `getMultipleAccounts` provider at `slot`; `honorPin` answers at max(slot, minContextSlot) like a real RPC; Clock encodes the answer slot. */
+function slotProvider(name, { slot = SLOT, honorPin = true, clockTweak = null } = {}) {
+  const accounts = new Map(raw);
+  accounts.set(OBL, obligationBytes());
+  const calls = [];
+  return {
+    calls,
+    provider: name,
+    async call(method, params) {
+      assert.equal(method, "getMultipleAccounts");
+      const pin = params[1]?.minContextSlot;
+      calls.push(pin ?? null);
+      const at = honorPin && pin !== undefined && BigInt(pin) > slot ? BigInt(pin) : slot;
+      return { context: { slot: Number(at) }, value: params[0].map((k) => {
+        let data = accounts.get(k).data;
+        if (k === CLOCK) {
+          data = Buffer.from(data);
+          const base = data.readBigUInt64LE(0);
+          data.writeBigUInt64LE(at, 0);
+          data.writeBigInt64LE(data.readBigInt64LE(32) + (at > base ? at - base : 0n), 32); // ~1 s per slot, the same on every provider
+          if (clockTweak) clockTweak(data);
+        }
+        return { owner: accounts.get(k).owner, data: [data.toString("base64"), "base64"] };
+      }) };
+    },
+  };
+}
+const feedOf = (...providers) => K.createKlendLiquidationFeed({ rpc: { call: async () => null, providers }, sameSlotRetryMs: 0 });
+const buildCode = async (opts) => {
+  const plan = resolve(opts);
+  if (!plan.ok) return plan.reason;
+  return build(plan).then((b) => ({ built: b }), (err) => err.code);
+};
+
+test("R2 #1 (Codex fixture): both providers agree 100 slots behind the cycle head -> STALE_SLOT, never a plan (fails on c43e883c)", async () => {
+  const head = SLOT + 100n;
+  // matching, consistent data at SLOT with the cycle head at SLOT + 100: the executor checks the returned slot itself
+  assert.equal(await buildCode({ reader: async () => state(), cfg: { currentSlot: head } }), "STALE_SLOT");
+  // the runner's reader forwards the executor's { headSlot, maxSlotLag } to the feed, which refuses before any decode
+  const feed = feedOf(slotProvider("a", { honorPin: false }), slotProvider("b", { honorPin: false }));
+  assert.equal(await buildCode({ reader: (a, o) => feed.readObligation(a, o), cfg: { currentSlot: head } }), "STALE_SLOT");
+  // within maxSlotLag (10) of the head, and a build that reads newer than the head, both build; the bound reaches the reader
+  const seen = [];
+  const ok = await buildCode({ reader: async (a, o) => (seen.push(o), state()), cfg: { currentSlot: SLOT + 10n } });
+  assert.equal(ok.built.minContextSlot, SLOT);
+  assert.deepEqual(seen, [{ headSlot: SLOT + 10n, maxSlotLag: 10n }]);
+  assert.ok((await buildCode({ reader: async () => state(), cfg: { currentSlot: SLOT - 3n } })).built);
+  assert.equal(await buildCode({ reader: async () => state(), cfg: { currentSlot: SLOT + 11n } }), "STALE_SLOT");
+  assert.equal(await buildCode({ reader: async () => state(), cfg: { currentSlot: SLOT + 11n, maxSlotLag: 11n } }).then((r) => Boolean(r.built)), true);
+  // no cycle head at all: refused at plan time
+  assert.equal(await buildCode({ cfg: { currentSlot: null } }), "HEAD_SLOT_UNAVAILABLE");
+  // the feed pins its reads to >= head - maxSlotLag (minContextSlot); a provider that honours it is read there
+  const a = slotProvider("a");
+  const b = slotProvider("b");
+  const st = await feedOf(a, b).readObligation(OBL, { headSlot: head, maxSlotLag: 10n });
+  assert.equal(st.slot, head - 10n);
+  assert.equal(a.calls[0], Number(head - 10n));
+});
+
+test("R2 #2 (Codex fixture): providers at adjacent slots with different Clock bytes -> never a plan; one slot, every account byte-equal (fails on c43e883c)", async () => {
+  // Codex's fixture: provider B one slot ahead (its Clock one slot on), neither moves -> the reads never meet at one slot
+  const fixed = feedOf(slotProvider("a", { honorPin: false }), slotProvider("b", { slot: SLOT + 1n, honorPin: false }));
+  await assert.rejects(fixed.readObligation(OBL), { code: "PROVIDER_SLOT_MISMATCH" });
+  assert.equal(await buildCode({ reader: (x, o) => fixed.readObligation(x, o) }), "PROVIDER_SLOT_MISMATCH");
+  // a provider that honours minContextSlot is re-read at the higher slot: both answer there and the Clock bytes are compared
+  const a = slotProvider("a");
+  const b = slotProvider("b", { slot: SLOT + 1n });
+  const st = await feedOf(a, b).readObligation(OBL);
+  assert.equal(st.slot, SLOT + 1n);
+  assert.equal(st.obligationSlot, st.slot, "obligation, market, Clock and reserves: one slot");
+  assert.equal(st.clock.slot, SLOT + 1n);
+  assert.ok(a.calls.includes(Number(SLOT + 1n)), "A was re-read pinned to B's slot");
+  // same slot, Clock bytes differ (unix time +1 s on B) -> PROVIDER_DISAGREEMENT
+  const drift = feedOf(slotProvider("a"), slotProvider("b", { clockTweak: (d) => d.writeBigInt64LE(d.readBigInt64LE(32) + 1n, 32) }));
+  await assert.rejects(drift.readObligation(OBL), { code: "PROVIDER_DISAGREEMENT" });
+  // the executor refuses a reader whose obligation and reserves come from different slots
+  assert.equal(await buildCode({ reader: async () => ({ ...state(), obligationSlot: SLOT - 1n }) }), "PLAN_READ_SLOTS_DIFFER");
+});
+
+test("R2 sweep: the flash fee the floor charges is the plan-slot WSOL reserve's; a snapshot fee from another slot that differs refuses (fails on c43e883c)", async () => {
+  assert.equal(await buildCode({ cfg: { klendFlashFeeReader: async () => ({ flashLoanFeeSf: 5n }), flashFeeBps: "10" } }), "KLEND_FLASH_FEE_MISMATCH");
+  assert.ok((await buildCode({ cfg: { klendFlashFeeReader: async () => ({ flashLoanFeeSf: "0" }) } })).built);
+  assert.ok((await buildCode({ cfg: { klendFlashFeeReader: null } })).built, "no snapshot: the plan-slot fee alone");
+});
+
+test("R2 sweep: the disarmed shadow re-read carries the cycle head; the codec is required (no static import from the executor)", async (t) => {
+  const cfg = loadRunnerConfig({ SOL_JITO_LIVE_ARMED: "0" }, { stateDir: tmp(t) });
+  const seen = [];
+  const r = row();
+  const feed = { scan: async () => ({ ok: true, observedSlot: SLOT, obligations: [r], stats: { liquidatable: 1 } }), readObligation: async (_a, o) => (seen.push(o), state()) };
+  const simulate = async () => ({ context: { slot: Number(SLOT) }, value: { err: { InstructionError: [6, { Custom: 6016 }] }, unitsConsumed: 1, logs: [] } });
+  await runScanOnce({ env: { SOL_JITO_LIVE_ARMED: "0" }, config: cfg, rpcClient: headClient(simulate), liquidationFeed: feed, obligations: [], lstOpportunities: [] });
+  assert.deepEqual(seen, [{ headSlot: SLOT }]);
+  assert.equal(resolve({ cfg: { klendLiquidationCodec: null } }).reason, "EXECUTION_UNRESOLVED: KLEND_LIQ_CODEC_NOT_CONFIGURED");
+  assert.doesNotMatch(fs.readFileSync(path.join(HERE, "../../sol_live_executor.mjs"), "utf8"), /from "\.\/(kamino_liquidation_feed|klend_liquidation_encoder)\.mjs"/);
 });
