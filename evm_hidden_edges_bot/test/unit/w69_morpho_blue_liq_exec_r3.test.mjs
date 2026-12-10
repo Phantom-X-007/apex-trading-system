@@ -11,7 +11,7 @@ import { after, describe, it } from "node:test";
 
 import * as X from "../../morpho_blue_liq_exec.mjs";
 import * as R from "../../hidden_edges_runner.mjs";
-import { RpcAnswerError, abiDecode, abiEncode, createCircuitBreaker, toQuantity } from "../../rpc_and_safety.mjs";
+import { RpcAnswerError, RpcTransportError, abiDecode, abiEncode, createCircuitBreaker, toQuantity } from "../../rpc_and_safety.mjs";
 import { encodeV3Error } from "../../../keepers_evm/executor_v3_encoder.mjs";
 import {
   A, BW, CID, COLA, COLB, E18, HEAD, HOSTS, NOW_MS, SENDS, SEL, cand, cfgFor, cleanupTmp, node as baseNode, rpcOver, tmpDir, twoCycles,
@@ -72,7 +72,7 @@ describe("#842 r3 A: a confirmed answer is never dropped (Codex's case)", () => 
     }
   });
   it("a third provider with NO answer (transport error) is left out: the other two make the plan", async () => {
-    const e = await execOf([node(), node(), node({ gas: () => { throw new Error("ECONNRESET"); } })]);
+    const e = await execOf([node(), node(), node({ gas: () => { throw new RpcTransportError("RPC request failed: ECONNRESET", { network: true }); } })]);
     assert.equal(e.status, "SIMULATED_READY", String(e.error ?? ""));
     assert.equal(e.gasEstimate, 800_000n);
   });
@@ -158,7 +158,7 @@ describe("#842 r3 B: property — the agreement gate passes iff >= 2 confirmed a
           switch (s.gas.k) {
             case "REVERT": throw new RpcAnswerError("execution reverted", 3, "0x");
             case "MALFORMED": return "0xzz";
-            case "ERROR": throw new Error("ETIMEDOUT");
+            case "ERROR": throw new RpcTransportError("RPC request failed: ETIMEDOUT", { network: true }); // r4: a typed network failure (a bare Error is an answer)
             default: return toQuantity(s.gas.g);
           }
         },

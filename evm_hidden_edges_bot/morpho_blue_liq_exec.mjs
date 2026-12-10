@@ -30,19 +30,23 @@
  *                 header views must state the pinned number / timestamp / BASEFEE, rows identical, >= 2 providers);
  *               - the simulation (eth_call) and eth_estimateGas cannot run inside Multicall3 (msg.sender must be the
  *                 operator), so each is a raw read tagged with the pin's hash, and a provider's reply counts only once
- *                 q.confirmPin(p) (the same pinned header batch) resolves AFTER that reply landed. An error, a refusal
- *                 of the hash, or a failed confirmPin (the provider no longer holds the pin's hash, or states another
- *                 header for it): that provider's reply for another block is NO answer, never a vote.
+ *                 q.confirmPin(p) (the same pinned header batch) resolves AFTER that reply landed. A failed confirmPin
+ *                 (the provider no longer holds the pin's hash, or states another header for it): NO answer.
  *             Fewer than 2 distinct providers answering: SIM_QUORUM_UNMET / GAS_ESTIMATE_UNAVAILABLE.
  *   ALL       (r3, Codex REQUEST_CHANGES at 9130782d; the repo's quorum rule, PR #828 / openScanQuorum.callMany) EVERY
- *             confirmed answer must agree; never a majority, never a dropped outlier. Only a provider with NO confirmed
- *             answer (a transport error, a refusal of the hash, a failed confirmPin) is left out. A confirmed reply that
- *             is malformed, out of range or a revert of eth_estimateGas is an answer, and it refuses the plan.
- *             The quote step (q.callMany) already holds every answering provider to identical rows.
+ *             confirmed answer must agree; never a majority, never a dropped outlier.
+ *   ANSWER    (r4, Codex REQUEST_CHANGES at 60e898a5) ONE function decides it: classifyProviderOutcome (rpc_and_safety).
+ *             NO_ANSWER is a closed allow-list of transport outcomes only: network failure / timeout, an HTTP status
+ *             without a JSON-RPC body (5xx, 429 past the backoff budget), the provider refusing the pin's hash (the
+ *             scan quorum's own NOT_CANONICAL_RE wording, no data, no revert), and a failed confirmPin. EVERYTHING else
+ *             is an answer: any result, and any JSON-RPC error of any code / message / data (code 3 "execution
+ *             failed", -32000 "gas required exceeds allowance", -32015, unknown codes, missing data). An error never
+ *             agrees with a result, so one confirmed error refuses the plan, its code recorded. The simulation, the gas
+ *             estimate and the quote step (q.callMany strictAnswers) all use it.
  *   SIM       every confirmed answer's raw bytes (the revert data, or the success return data) are identical across
- *             providers (case-insensitive hex), and none is malformed, else SIM_PROVIDER_DISAGREEMENT; only then is
- *             the agreed answer decoded.
- *   GAS       every confirmed estimate is a gas quantity (a revert / malformed reply: GAS_ESTIMATE_MISMATCH) within
+ *             providers (case-insensitive hex), and none is malformed or an error without revert data, else
+ *             SIM_PROVIDER_DISAGREEMENT; only then is the agreed answer decoded.
+ *   GAS       every confirmed estimate is a gas quantity (any error / malformed reply: GAS_ESTIMATE_MISMATCH) within
  *             GAS_ESTIMATE_AGREE_BPS (2 %) of the lowest one (max x 10^4 <= min x (10^4 + 200)), else
  *             GAS_ESTIMATE_MISMATCH; the plan uses the MAX. (Clients estimate by binary search with their own tolerance,
  *             geth's is 1.5 %, so two honest clients may differ slightly at the same state; a larger gap means different
@@ -59,10 +63,10 @@
  *             signer form (livePlan, non-enumerable) carries it, read by the armed runner alone.
  * Uniswap V3 single-hop only: no verified Aerodrome / Slipstream quoter exists in this repo, so none is used.
  */
-import { SafetyError, errText, defineFn, keccak256 } from "./rpc_and_safety.mjs";
+import { SafetyError, classifyProviderOutcome, errText, defineFn, keccak256 } from "./rpc_and_safety.mjs";
 import { profitSharePriorityFee } from "./flashloan_optimal_sizer.mjs";
 import { FLASH_KIND, MODE_CALL, STEP_BUILDERS, bindV3Call, decodeV3Revert, encodeFunctionCall } from "../keepers_evm/executor_v3_encoder.mjs";
-import { isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
+import { isValidAddress } from "../keepers_evm/evm_live_signer.mjs";
 
 export const MORPHO_BLUE_LIQ_SOURCE = "morpho_blue_liq";
 export const MORPHO_LIQUIDATE_SIG = "liquidate((address,address,address,address,uint256),address,uint256,uint256,bytes)";
@@ -119,49 +123,40 @@ const HEX_BYTES = /^0x(?:[0-9a-f]{2})*$/i;
 /** The plan's calldata as keeper_status.json may hold it: a hash and a size, never the bytes (STATUS rule). */
 export const calldataDigest = (data) => ({ calldataKeccak: keccak256(Buffer.from(String(data).slice(2), "hex")), calldataBytes: (String(data).length - 2) / 2 });
 
-/** An error that is the node's answer ("this call reverts"), not a failure to answer: its raw revert bytes, else null. */
-const revertAnswerOf = (e) => {
-  const data = revertDataOf(e);
-  if (data) return data.toLowerCase();
-  return /revert/i.test(String(e?.message ?? "")) ? "0x" : null;
-};
+/** One raw read as an outcome for classifyProviderOutcome: { ok: true, result } | { ok: false, error }. Never throws. */
+const outcomeOf = (p, method, params) => Promise.resolve().then(() => p.call(method, params)).then((result) => ({ ok: true, result }), (error) => ({ ok: false, error }));
+/** An error-as-answer, recorded: its JSON-RPC code and message (bounded, for the refusal text). */
+const errLabel = (err) => `code ${String(err.code).slice(0, 24)} ${String(err.message).slice(0, 48)}`.trim();
 /**
- * One simulation answer: { kind: SUCCESS | REVERT | MALFORMED, data: raw bytes, lower case }; null = no answer (a
- * transport error or a refusal of the hash). A reply that is not hex data is an answer (MALFORMED), never dropped.
+ * ANSWER (classifyProviderOutcome) -> one simulation answer: SUCCESS (hex result), REVERT (an error carrying hex revert
+ * data: the probe's expected InsufficientProfit), ERROR (any other error: never agrees), MALFORMED (a non-hex result).
  */
-async function simulateOn(p, tx, tag) {
-  let out;
-  try {
-    out = await p.call("eth_call", [tx, tag]);
-  } catch (e) {
-    const data = revertAnswerOf(e);
-    return data === null ? null : { kind: "REVERT", data };
-  }
-  return typeof out === "string" && HEX_BYTES.test(out) ? { kind: "SUCCESS", data: out.toLowerCase() } : { kind: "MALFORMED", data: "" };
+function simAnswerOf(c) {
+  if (c.error === undefined) return typeof c.value === "string" && HEX_BYTES.test(c.value) ? { kind: "SUCCESS", data: c.value.toLowerCase() } : { kind: "MALFORMED", data: "" };
+  const data = typeof c.error.data === "string" && HEX_BYTES.test(c.error.data) ? c.error.data.toLowerCase() : null;
+  return data !== null ? { kind: "REVERT", data } : { kind: "ERROR", data: errLabel(c.error) };
+}
+/** ANSWER -> one gas answer: GAS (any hex quantity; the GAS rule judges range), ERROR (any error), MALFORMED. */
+function gasAnswerOf(c) {
+  if (c.error !== undefined) return { kind: "ERROR", label: errLabel(c.error) };
+  return typeof c.value === "string" && /^0x[0-9a-f]+$/i.test(c.value) ? { kind: "GAS", gas: BigInt(c.value) } : { kind: "MALFORMED" };
 }
 /**
- * One gas answer: { kind: GAS, gas } for any hex quantity (in range or not: the GAS rule judges it), { kind: REVERT }
- * or { kind: MALFORMED }; null = no answer. (r3: an out-of-range or malformed reply is an answer, never dropped.)
- */
-async function estimateOn(p, tx, tag) {
-  let raw;
-  try {
-    raw = await p.call("eth_estimateGas", [tx, tag]);
-  } catch (e) {
-    return revertAnswerOf(e) === null ? null : { kind: "REVERT" };
-  }
-  return typeof raw === "string" && /^0x[0-9a-f]+$/i.test(raw) ? { kind: "GAS", gas: BigInt(raw) } : { kind: "MALFORMED" };
-}
-/**
- * PIN rule: one provider's raw reads at the pin's hash, counted only if q.confirmPin(p) resolves after they landed
- * (a reply for another block is no answer). Both reads leave in one round; one confirmPin covers both.
+ * PIN rule (r4): one provider's two raw reads at the pin's hash, each classified by classifyProviderOutcome; when
+ * either is an ANSWER, q.confirmPin(p) must resolve after both landed, else both are NO_ANSWER (PIN_UNCONFIRMED).
+ * Returns { sim, gas }, each null (NO_ANSWER) or the answer.
  */
 async function pinnedReadsOn(q, p, probe, live) {
   const tag = { blockHash: q.head.hash, requireCanonical: true };
-  const [sim, gas] = await Promise.all([simulateOn(p, probe, tag), estimateOn(p, live, tag)]);
-  if (sim === null && gas === null) return { sim, gas };
-  const held = await q.confirmPin(p).then(() => true, () => false);
-  return held ? { sim, gas } : { sim: null, gas: null };
+  const [so, go] = await Promise.all([outcomeOf(p, "eth_call", [probe, tag]), outcomeOf(p, "eth_estimateGas", [live, tag])]);
+  let s = classifyProviderOutcome(so);
+  let g = classifyProviderOutcome(go);
+  if (s.kind === "ANSWER" || g.kind === "ANSWER") {
+    const pinConfirmed = await Promise.resolve().then(() => q.confirmPin(p)).then(() => true, () => false);
+    s = classifyProviderOutcome({ ...so, pinConfirmed });
+    g = classifyProviderOutcome({ ...go, pinConfirmed });
+  }
+  return { sim: s.kind === "ANSWER" ? simAnswerOf(s) : null, gas: g.kind === "ANSWER" ? gasAnswerOf(g) : null };
 }
 /** SIM / GAS rules over every pinned provider in parallel (PLAN_AGREEMENT_RULES); throws the named refusal. */
 export async function simulateOnQuorum(q, { executor, operator, binding }) {
@@ -172,18 +167,20 @@ export async function simulateOnQuorum(q, { executor, operator, binding }) {
   const answers = got.map((g) => g.sim).filter((s) => s !== null);
   if (answers.length < 2) throw refuse("SIM_QUORUM_UNMET", `${answers.length} provider(s) answered the simulation at the pin's hash, 2 required`);
   const key = (a) => `${a.kind}:${a.data}`;
+  // r4: an error without revert data (ERROR) is an answer that never agrees with anything but the same error
   if (answers.some((a) => key(a) !== key(answers[0]) || a.kind === "MALFORMED")) {
-    const named = [...new Set(answers.map((a) => (a.kind === "REVERT" ? decodeV3Revert(a.data)?.name ?? a.data.slice(0, 10) : a.kind)))];
-    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${answers.length} providers returned different or malformed simulation bytes (${named.join(" / ").slice(0, 80)})`);
+    const named = [...new Set(answers.map((a) => (a.kind === "REVERT" ? decodeV3Revert(a.data)?.name ?? a.data.slice(0, 10) : a.kind === "ERROR" ? a.data : a.kind)))];
+    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${answers.length} providers returned different or malformed simulation answers (${named.join(" / ").slice(0, 120)})`);
   }
   const a = answers[0];
   if (a.kind === "SUCCESS") throw refuse("SIM_UNEXPECTED_SUCCESS", "the minProfit = MAX probe did not revert");
+  if (a.kind === "ERROR") throw refuse("SIM_REVERTED", `every provider answered ${a.data.slice(0, 80)} (no revert data)`);
   const d = a.data === "0x" ? null : decodeV3Revert(a.data);
   if (!(d?.name === "InsufficientProfit" && d.args[1] === MAXU)) throw refuse("SIM_REVERTED", d?.name ?? (a.data === "0x" ? "NO_DATA" : a.data.slice(0, 10)));
   const ests = got.map((g) => g.gas).filter((g) => g !== null);
   if (ests.length < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${ests.length} provider(s) estimated gas at the pin's hash, 2 required`);
   const odd = ests.filter((g) => g.kind !== "GAS");
-  if (odd.length) throw refuse("GAS_ESTIMATE_MISMATCH", `${odd.length} of ${ests.length} confirmed eth_estimateGas answers are not a gas quantity (${[...new Set(odd.map((g) => g.kind))].join(" / ")})`);
+  if (odd.length) throw refuse("GAS_ESTIMATE_MISMATCH", `${odd.length} of ${ests.length} confirmed eth_estimateGas answers are not a gas quantity (${[...new Set(odd.map((g) => g.label ?? g.kind))].join(" / ").slice(0, 120)})`);
   const est = ests.map((g) => g.gas);
   const lo = est.reduce((x, y) => (y < x ? y : x));
   const hi = est.reduce((x, y) => (y > x ? y : x));
@@ -264,7 +261,7 @@ export async function planMorphoBlueExecutions({ q, chainId, morpho, executor = 
     if (!venue) throw refuse("CHAIN_UNSUPPORTED", `no verified Uniswap V3 venue for chain ${String(chainId).slice(0, 12)}`);
     const shared = [{ target: venue.router, fn: FN.factory }, { target: venue.quoter, fn: FN.factory }, ...(executor ? [{ target: executor, fn: FN.operator }] : [])];
     const quotes = (c) => (c.collateralToken === c.loanToken ? [] : UNIV3_FEE_TIERS.map((f) => ({ target: venue.quoter, fn: FN.quote, args: [c.collateralToken, c.loanToken, c.plan.seizedAssets, f, 0n] })));
-    const opts = { mismatchCode: "QUOTE_STATE_MISMATCH" };
+    const opts = { mismatchCode: "QUOTE_STATE_MISMATCH", strictAnswers: true }; // r4: any provider error refuses (classifyProviderOutcome)
     const [s, ...qs] = await Promise.allSettled([q.callMany(shared, opts), ...todo.map((c) => q.callMany(quotes(c), opts))]);
     timing.quoteMs = Math.round(clock() - t0);
     if (s.status === "rejected") throw s.reason;
