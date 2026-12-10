@@ -295,9 +295,25 @@ no solver-operation builder and no submit call (a test scans the source for them
     most 20) and keeps running: it holds no funds and sends nothing but the subscribe frame.
   - *D, one row per auction identity:* the first accepted frame binds its `auction_id` to the chain, user-operation hash
     and every parsed field; a later frame with that id is `DUPLICATE_AUCTION` (identical) or `AUCTION_REPLAY_CHANGED`
-    (anything changed, e.g. the deadline), never written. Ids are never evicted (rounds 2-6 evicted the lowest deadline,
-    and a replay of an evicted id with a raised deadline was indistinguishable from a new auction): a chain at `seenCap`
-    ids (default 65,536, ~250 bytes each, so <= ~16 MB per chain) refuses new auctions `DEDUP_FULL` (counted, `dedupFull` in the status) until the
-    process restarts. The guarantee is per process; a restart starts a new dedup scope.
+    (anything changed, e.g. the deadline), never written. Rounds 2-6 evicted the lowest deadline, which a replay could
+    raise; round 7 never evicted and refused new ids at `seenCap` until restart, which live traffic (~8,200 auctions per
+    day on Arbitrum) would reach in about 8 days. Round 7b replaces both with the window below.
+- **Round 7b (bounded report-timestamp window; `oev_p6_atlas_svr_r7b_window.test.mjs`).** Identity rule: **one row per
+  (chain, auction_id) per de-dup window.** Time is measured on the oracle report itself: the uint32 observation timestamp
+  in word 0 of `hints.rawReport`, read from the report bytes only (no other field, hint or envelope key is ever used for
+  it); a frame without one is `REPORT_TIMESTAMP_MISSING`. The reference is the wall clock's high-water mark (largest
+  readable `now()`, never decreasing).
+  - *Rule 1:* a report older than `maxReportAgeMs` (default 10 min) is `AUCTION_STALE`; more than `maxReportSkewMs`
+    (default 2 min) ahead is `AUCTION_FUTURE`; an unreadable `now()` is `AUCTION_CLOCK_UNAVAILABLE`. Counted, never
+    written, and not liveness (a peer replaying old auctions cannot mask a stall). A backward wall step stays `BAD_CLOCK`
+    and cannot reopen a window (the high-water mark still judges age); a forward glitch fails closed (fresh reports read
+    as stale until real time catches up, visible in the status counts).
+  - *Rule 2:* an accepted id is held while its report is within `dedupWindowMs` (default 2 x age + skew = 22 min) of the
+    high-water mark, then evicted (`dedupEvicted`). A replay of an evicted id with the same report is stale by rule 1
+    (startup refuses `dedupWindowMs < maxReportAgeMs`); with a new report it is new content and a new row.
+  - *Memory:* at the measured rate (~57 Arbitrum + 43 Base per 10 min) the window holds ~125 / ~95 ids per chain (a 30-day
+    simulation peaked at 138 / 104). `seenCap` (65,536 per chain) is a last resort only: reached inside the window, the
+    oldest-by-report id is evicted early and counted `dedupEvictedEarly` (status); no new auction is ever refused for
+    memory and nothing waits for a restart. The status file shows `dedupHeld` per chain and the window settings.
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
   It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.

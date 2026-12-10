@@ -4,7 +4,8 @@
 //      force a reconnect; every check counts as at least one check interval. Bound: threshold + one check interval.
 //   C. Process containment: values a hostile then() hands over on ANY call get a rejection handler; the standalone shadow
 //      process counts process-level faults in its status file and keeps running; library consumers are unaffected.
-//   D. One row per auction identity, whatever the order, replays or changed fields; a full chain refuses, never evicts.
+//   D. One row per (chain, auction_id) per de-dup window, whatever the order, replays or changed fields (R7b: the window is
+//      the report timestamp; see oev_p6_atlas_svr_r7b_window.test.mjs for the window, clock and long-run cases).
 // Run: node --test keepers_evm/test/unit/oev_p6_atlas_svr_r7_rules.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CLOCK_FAULT_AFTER, REFUSAL, createAtlasSvrClient, startAtlasShadow } from "../../atlas_svr_client.mjs";
-import { ACK, ADAPTER_SHAPES, BASE, SUB, TIME_SEQUENCES, fakeWs, tick } from "./atlas_svr_sweep_cases.mjs";
+import { ACK, ADAPTER_SHAPES, BASE, FIX_NOW, SUB, TIME_SEQUENCES, fakeWs, tick } from "./atlas_svr_sweep_cases.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CHILD = path.join(HERE, "atlas_svr_standalone_child.mjs");
@@ -152,10 +153,10 @@ test("R7 rule B property: 400 random fault sequences: elapsed never under-counts
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Rule D.
-test("R7 rule D, Codex R6 P2 #3 exactly (seenCap 2): three Base ids, reconnect, exact replay, deadline 67,981,446 -> 67,981,449: one JSONL row per id", async () => {
+test("R7 rule D, Codex R6 P2 #3 exactly (R7b defaults): three Base ids, reconnect, exact replay, deadline 67,981,446 -> 67,981,449: one JSONL row per id", async () => {
   const W = fakeWs();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-r7-d-"));
-  const s = startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: dir, WebSocketImpl: W, statusEveryMs: 60_000, seenCap: 2, reconnectDelayMs: 1, maxReconnectDelayMs: 2 });
+  const s = startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: dir, WebSocketImpl: W, statusEveryMs: 60_000, now: () => FIX_NOW, reconnectDelayMs: 1, maxReconnectDelayMs: 2 });
   const note = JSON.parse(BASE[0].raw);
   const frame = (id, deadline, sub) => { const m = structuredClone(note); m.params.result.auction_id = id; m.params.subscription = sub;
     if (deadline !== undefined) m.params.result.partial_user_operation.deadline = `0x${deadline.toString(16)}`; return JSON.stringify(m); };
@@ -174,8 +175,8 @@ test("R7 rule D, Codex R6 P2 #3 exactly (seenCap 2): three Base ids, reconnect, 
   const auctions = lines.filter((l) => l.ev === "auction");
   const key = (a) => `${a.chainId}|${a.auctionId}|${a.userOpHash}`;
   assert.equal(new Set(auctions.map(key)).size, auctions.length, "two rows with the same auction id and user-operation hash");
-  assert.deepEqual(auctions.map((a) => a.auctionId), [uuid(1), uuid(2)]);
-  assert.deepEqual(lines.filter((l) => l.ev === "refusal").map((l) => l.code), [REFUSAL.DEDUP_FULL, REFUSAL.DUPLICATE_AUCTION, REFUSAL.AUCTION_REPLAY_CHANGED]);
+  assert.deepEqual(auctions.map((a) => a.auctionId), [uuid(1), uuid(2), uuid(3)]);
+  assert.deepEqual(lines.filter((l) => l.ev === "refusal").map((l) => l.code), [REFUSAL.DUPLICATE_AUCTION, REFUSAL.AUCTION_REPLAY_CHANGED]);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -195,8 +196,7 @@ test("R7 rule D property: 300 random permutations / replays / mutations across r
     const r = rng(1_000 + seed);
     const W = fakeWs();
     const got = []; const refused = [];
-    const seenCap = 1 + Math.floor(r() * 6);
-    const c = createAtlasSvrClient({ WebSocketImpl: W, seenCap, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 5,
+    const c = createAtlasSvrClient({ WebSocketImpl: W, now: () => FIX_NOW, reconnectDelayMs: 1, maxReconnectDelayMs: 2, closeGraceMs: 5,
       onAuction: (a) => got.push(a), onRefusal: (x) => refused.push(x.code) });
     let sub = SUB; let sock = W.all[0];
     sock.open(); sock.msg(ack(sub));
@@ -219,14 +219,15 @@ test("R7 rule D property: 300 random permutations / replays / mutations across r
       sock.msg(JSON.stringify(m)); frames++;
       if (!firstSent.has(id)) firstSent.set(id, true);
     }
-    const tag = `seed ${seed}, seenCap ${seenCap}, ${ids.length} ids, ${frames} frames`;
+    const tag = `seed ${seed}, ${ids.length} ids, ${frames} frames`;
     const emitted = got.map((a) => a.auctionId);
     assert.equal(new Set(emitted).size, emitted.length, `an auction id emitted twice: ${tag}`);
     const triples = got.map((a) => `${a.chainId}|${a.auctionId}|${a.userOpHash}`);
     assert.equal(new Set(triples).size, triples.length, tag);
-    assert.ok(emitted.length <= seenCap, `more than seenCap ids on one chain: ${tag}`);
+    assert.deepEqual([...new Set(emitted)].sort(), [...firstSent.keys()].sort(), `every id's first frame is accepted (none refused for memory): ${tag}`);
     const st = c.stats();
-    const refusedAuctions = ["DUPLICATE_AUCTION", "AUCTION_REPLAY_CHANGED", "DEDUP_FULL", "STALE_DEADLINE"].reduce((n, k) => n + (st.refusals[k] ?? 0), 0);
+    assert.equal(st.dedupEvictedEarly, 0, tag);
+    const refusedAuctions = ["DUPLICATE_AUCTION", "AUCTION_REPLAY_CHANGED", "STALE_DEADLINE"].reduce((n, k) => n + (st.refusals[k] ?? 0), 0);
     assert.equal(st.auctions + refusedAuctions, frames, `every frame is accepted once or refused with a named code: ${tag}`);
     assert.equal(st.internalErrors, 0, tag);
     c.close();
