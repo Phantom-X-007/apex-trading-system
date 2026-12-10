@@ -102,6 +102,9 @@ test("chain / address mismatch is refused", () => {
       userOpHash: `0x21d03d618fa4fb9166ae91f199b774b64390b8bf6ecdd2ae4637096e7b60e5e${"3"}`, to: "0xb15BdDC2180cF83B3ECb1eDE074a177c9C7Acc5f",
       gas: "0x4e20", maxFeePerGas: "0x4c4b40", deadline: "0x19d8c75", dapp: "0x43b4aae0f98fc9ebd86a1e9496cdb9d7208ee55b",
       control: "0x43b4aae0f98fc9ebd86a1e9496cdb9d7208ee55b", value: "0x0", data: "0x1ad6fbc3", from: "0xfc8b8974fc3adb8281a6c4c38d7cc895769a8568" } } } };
+  // It has no SVR hints: the shared (chain-independent) validator refuses that before any pin is compared (R4).
+  assert.equal(parse(JSON.stringify(docs)).code, REFUSAL.HINTS_MISSING);
+  docs.params.result.partial_user_operation.hints = JSON.parse(b.raw).params.result.partial_user_operation.hints;
   assert.equal(parse(JSON.stringify(docs)).code, REFUSAL.ATLAS_MISMATCH);
 });
 
@@ -551,6 +554,84 @@ test("R3 liveness: the frames that do prove a live subscription still keep it (a
     adv(2_000);
     assert.equal(c.checkStale().ok, true, name);
     assert.equal(s.closeCalls, undefined, `${name}: socket kept`);
+    c.close();
+  }
+});
+
+// Round 4 (Codex at 0132ac6f): a foreign-chain frame with malformed SVR hints returned CHAIN_NOT_PINNED (pin lookup ran before
+// the hint checks) and so refreshed liveness. Pinned and foreign frames now share one validator; only the pin comparisons differ.
+const HINT_BREAKS = {
+  missing_hints: { code: REFUSAL.HINTS_MISSING, fn: (u) => { delete u.hints; } },
+  invalid_aggregator: { code: REFUSAL.BAD_HINT, fn: (u) => { u.hints.aggregator = "0x1234"; } },
+  zero_median_price: { code: REFUSAL.BAD_HINT, fn: (u) => { u.hints.medianPrice = "0x0"; } },
+  non_hex_raw_report: { code: REFUSAL.BAD_HINT, fn: (u) => { u.hints.rawReport = "0xzz"; } },
+  non_hex_forward_data: { code: REFUSAL.BAD_HINT, fn: (u) => { u.hints.forwardData = "0xzz"; } },
+};
+
+test("R4 liveness: Codex's five foreign-chain frames with malformed SVR hints do not mask a stall (ack t=0, frame t=119 s, check t=121 s)", () => {
+  assert.ok(FOREIGN.length >= 2);
+  for (const note of FOREIGN) {
+    for (const [name, { code, fn }] of Object.entries(HINT_BREAKS)) {
+      const raw = edit(note, (_r, u) => fn(u));
+      const { c, s, adv } = subscribedClient();
+      adv(119_000); s.msg(raw);
+      assert.equal(c.stats().refusals[code], 1, `chain ${chainOf(note)} ${name}: refused ${code}`);
+      assert.equal(c.stats().refusals.CHAIN_NOT_PINNED, undefined, `chain ${chainOf(note)} ${name}: counted as a foreign auction`);
+      adv(2_000);
+      assert.equal(c.checkStale().code, REFUSAL.STREAM_STALE, `chain ${chainOf(note)} ${name} masked a stall`);
+      assert.equal(s.closeCalls, 1, `chain ${chainOf(note)} ${name}: stalled socket retired`);
+      c.close();
+    }
+  }
+});
+
+test("R4 one validator: every field / hint / deadline break gives the SAME refusal on a pinned and a foreign chain", () => {
+  const breaks = { ...Object.fromEntries(Object.entries(HINT_BREAKS).map(([k, v]) => [k, v.fn])),
+    hints_not_object: (u) => { u.hints = []; },
+    aggregator_number: (u) => { u.hints.aggregator = 1; },
+    median_leading_zero: (u) => { u.hints.medianPrice = "0x01"; },
+    raw_report_odd: (u) => { u.hints.rawReport = "0xabc"; },
+    forward_data_number: (u) => { u.hints.forwardData = 7; },
+    unknown_uop_field: (u) => { u.extra = "0x"; },
+    unknown_result_field: (_u, r) => { r.extra = 1; },
+    bad_auction_id: (_u, r) => { r.auction_id = "nope"; },
+    uop_missing: (_u, r) => { delete r.partial_user_operation; },
+    ...Object.fromEntries(["userOpHash", "to", "gas", "maxFeePerGas", "deadline", "dapp", "control"].map((k) => [`missing_${k}`, (u) => { delete u[k]; }])),
+    gas_zero: (u) => { u.gas = "0x0"; },
+    fee_zero: (u) => { u.maxFeePerGas = "0x0"; },
+    gas_leading_zero: (u) => { u.gas = "0x00"; },
+    value_bad: (u) => { u.value = "12"; },
+    data_bad: (u) => { u.data = "0xg0"; },
+    from_bad: (u) => { u.from = "0x12"; },
+    to_bad: (u) => { u.to = "0xzz"; },
+    control_bad: (u) => { u.control = 5; },
+    hash_short: (u) => { u.userOpHash = "0x01"; },
+    stale_deadline: (u) => { u.deadline = "0x1"; },
+  };
+  const head = () => 2; // any chain: deadline 0x1 <= head
+  for (const [name, fn] of Object.entries(breaks)) {
+    const ctx = name === "stale_deadline" ? { headBlock: head } : {};
+    const pinned = parse(edit(BASE[0], (r, u) => fn(u, r)), ctx);
+    assert.equal(pinned.ok, false, `${name}: pinned frame accepted`);
+    for (const note of FOREIGN) {
+      const foreign = parse(edit(note, (r, u) => fn(u, r)), ctx);
+      assert.deepEqual([foreign.code, foreign.detail], [pinned.code, pinned.detail], `${name}: chain ${chainOf(note)} drifted from pinned`);
+      assert.notEqual(foreign.code, REFUSAL.CHAIN_NOT_PINNED, `${name}: chain ${chainOf(note)}`);
+    }
+  }
+  // And the untouched frames: pinned parses, every captured foreign frame reaches CHAIN_NOT_PINNED (liveness), even with a head.
+  assert.equal(parse(BASE[0].raw).ok, true);
+  for (const note of FOREIGN) assert.equal(parse(note.raw, { headBlock: () => 1 }).code, REFUSAL.CHAIN_NOT_PINNED);
+});
+
+test("R4 liveness: every valid captured foreign-chain auction still keeps the subscription alive", () => {
+  for (const note of FOREIGN) {
+    const { c, s, adv } = subscribedClient();
+    adv(119_000); s.msg(note.raw);
+    adv(2_000);
+    assert.equal(c.checkStale().ok, true, `chain ${chainOf(note)}`);
+    assert.equal(s.closeCalls, undefined, `chain ${chainOf(note)}: socket kept`);
+    assert.equal(c.stats().auctions, 0);
     c.close();
   }
 });
