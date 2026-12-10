@@ -151,13 +151,16 @@ describe("#842 r2 C: costs round up, proceeds round down, READY only at net afte
     assert.equal(high.status, "NET_BELOW_MIN");
     assert.equal(high.livePlan, undefined);
   });
-  it("loan -> wei floors exactly once (the native-USD fallback no longer floors a floor)", () => {
+  it("#874 round 2: no configured native-USD fallback: without a pinned native price the loan token never converts", () => {
     const st = S.createMorphoBlueLiqState();
     const px = SCALE / 3n + 7n; // an oracle price whose USD value of `raw` is fractional
     st.usdPx = new Map([[COLB, px]]);
     const nat = 3_000n * E18 + 1n;
     const raw = 1_000_001n;
-    assert.equal(S.toWeiOf(st, CID, COLB, nat)(raw), (raw * px * 10n ** 30n) / (SCALE * nat));
+    // (the old 4th argument, a configured native USD price, is ignored: it can never stand in for a refused feed)
+    assert.equal(S.toWeiOf(st, CID, COLB, nat)(raw), null);
+    st.usdPx.set(WETH, 3_000n * 10n ** 24n);
+    assert.equal(S.toWeiOf(st, CID, COLB, nat)(raw), (raw * px) / (3_000n * 10n ** 24n)); // one floor of the exact ratio
   });
 
   // a straightforward rational reference: q = [num, den] with den > 0
@@ -181,14 +184,18 @@ describe("#842 r2 C: costs round up, proceeds round down, READY only at net afte
     let ready = 0;
     let boundary = 0;
     for (let i = 0; i < 4_000; i++) {
-      const path = i % 3; // 0: WETH loan 1:1, 1: priced against the pinned WETH oracle, 2: the native-USD fallback
+      const path = i % 3; // 0: WETH loan 1:1, 1: priced against the pinned WETH oracle, 2: no WETH price (#874 r2: null, no fallback)
       const px = 1n + rnd(pick([8, 40, 90, 120]));
       const pxN = 1n + rnd(pick([40, 90, 120]));
       const nat = 1n + rnd(pick([30, 64, 72]));
       st.usdPx = new Map(path === 1 ? [[COLB, px], [WETH, pxN]] : [[COLB, px]]);
       const raw = rnd(pick([8, 40, 70, 100]));
-      const proceedsQ = path === 0 ? [raw, 1n] : path === 1 ? [raw * px, pxN] : [raw * px * 10n ** 30n, SCALE * nat];
       const profitWei = S.toWeiOf(st, CID, path === 0 ? WETH : COLB, path === 2 ? nat : null)(raw);
+      if (path === 2) {
+        assert.equal(profitWei, null, `toWeiOf case ${i}: a configured native price never converts`);
+        continue;
+      }
+      const proceedsQ = path === 0 ? [raw, 1n] : [raw * px, pxN];
       assert.equal(profitWei, fl(proceedsQ), `toWeiOf case ${i}`);
 
       const gasEstimate = 1n + (rnd(32) % X.MAX_GAS_ESTIMATE);
