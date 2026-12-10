@@ -75,7 +75,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
-  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic, isLogRangeLimitError, providerText,
+  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, classifyProviderOutcome, defineFn, errText, eventTopic, isLogRangeLimitError, providerText,
   quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
 } from "./rpc_and_safety.mjs";
 
@@ -185,25 +185,38 @@ export function sightingsKey(m) {
  * parallel round as its logs): one that cannot confirm the pin's hash is no answer, never a disagreement.
  * r3: with `reconfirm`, that provider's answer counts only once reconfirm() resolves, asked after its own logs landed,
  * so a confirmation brackets every read it vouches for (a branch switch after an earlier confirmation is no answer).
+ * #847 r2 (the ONE answer rule, as the pinned reads and the head read): each provider's eth_getLogs outcome is classified
+ * by the shared classifyProviderOutcome with its pin confirmation (both witnesses): a NO_ANSWER (transport failure,
+ * timeout, rate limit, archive / range shapes, a refused or unconfirmed pin) is absent; a confirmed provider's
+ * well-formed JSON-RPC error at any HTTP status is an ANSWER that never agrees with a log list, so the window is
+ * DISCOVERY_BEHIND (cursor held), never outvoted by two agreeing providers. A range-limit reply still halves the span.
  */
 export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit = isRangeLimitError, what = "Borrow logs" } = {}) {
   const keys = new Set();
   const distinct = (Array.isArray(providers) ? providers : []).filter((p, i) => !keys.has(p?.provider ?? i) && keys.add(p?.provider ?? i));
-  const witness = (fn, when) => fn?.().catch((e) => {
-    throw new SafetyError("SCAN_PIN_UNCONFIRMED", `${when}, a scan provider does not confirm the pin (${e?.code ?? errText(e, 60)})`);
-  });
-  const got = await Promise.allSettled(distinct.map(async (p) => {
-    const sightings = parse((await Promise.all([p.call("eth_getLogs", [filter]), witness(p.pinned, "before its logs")]))[0]);
-    await witness(p.reconfirm, "after its logs");
-    return sightings;
+  const witness = (fn) => (typeof fn === "function" ? Promise.resolve().then(fn).then(() => true, () => false) : Promise.resolve(true));
+  const got = await Promise.all(distinct.map(async (p) => {
+    const [outcome, before] = await Promise.all([
+      Promise.resolve().then(() => p.call("eth_getLogs", [filter])).then((result) => ({ ok: true, result }), (error) => ({ ok: false, error })),
+      witness(p.pinned),
+    ]);
+    const after = before && (await witness(p.reconfirm)); // asked after its logs landed
+    return { outcome, pinConfirmed: before && after, unconfirmed: !before ? "before its logs" : !after ? "after its logs" : null };
   }));
-  const capped = got.find((r) => r.status === "rejected" && isRangeLimit(r.reason));
-  if (capped) throw capped.reason;
-  const bad = got.find((r) => r.status === "rejected" && r.reason?.code === "RPC_MALFORMED");
-  if (bad) throw bad.reason;
-  const ok = got.filter((r) => r.status === "fulfilled").map((r) => r.value);
-  const why = got.find((r) => r.status === "rejected")?.reason;
-  if (ok.length < 2) throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required${why ? ` (${errText(why, 90)})` : ""}`);
+  const capped = got.find((g) => !g.outcome.ok && isRangeLimit(g.outcome.error));
+  if (capped) throw capped.outcome.error;
+  const answers = got.map((g) => ({ g, c: classifyProviderOutcome({ ...g.outcome, pinConfirmed: g.pinConfirmed }) })).filter((x) => x.c.kind === "ANSWER");
+  // a malformed reply (or a JSON-RPC error the transport marked malformed) refuses as before, whoever else answered
+  const ok = answers.filter((x) => !x.c.error).map((x) => parse(x.c.value));
+  const bad = answers.find((x) => x.c.error && x.g.outcome.error?.code === "RPC_MALFORMED");
+  if (bad) throw bad.g.outcome.error;
+  if (answers.some((x) => x.c.error)) throw new SafetyError("DISCOVERY_BEHIND", `${what}: a pin-confirmed scan provider answered with an error, which never agrees with a log list`);
+  const absent = got.length - answers.length;
+  const unconfirmed = got.find((g) => g.unconfirmed !== null)?.unconfirmed;
+  if (ok.length < 2) {
+    const why = unconfirmed ? `; SCAN_PIN_UNCONFIRMED: ${unconfirmed}, a scan provider does not confirm the pin` : "";
+    throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required (${absent} gave no answer${why})`);
+  }
   if (ok.some((m) => sightingsKey(m) !== sightingsKey(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the ${what}`);
   return ok[0];
 }

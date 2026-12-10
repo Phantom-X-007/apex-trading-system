@@ -56,7 +56,7 @@ function node({ lie = null, head = HEAD, zeroShares = false, forkFrom = null, on
   const n = {
     lie, down: false, getLogs: 0, ethCalls: 0, forkFrom, onLogs, seq: [],
     async call(method, params = []) {
-      if (n.down) throw Object.assign(new Error("connect ECONNREFUSED"), { transport: true });
+      if (n.down) throw Object.assign(new Error("connect ECONNREFUSED"), { transport: true, network: true }); // (#847 r2: typed no-answer)
       if (method === "eth_chainId") return "0x1";
       if (method === "eth_blockNumber") return toQuantity(head);
       if (method === "eth_getBlockByNumber") return { number: toQuantity(head), hash: hashAt(head), timestamp: toQuantity(tsOf(head)), baseFeePerGas: "0x1" };

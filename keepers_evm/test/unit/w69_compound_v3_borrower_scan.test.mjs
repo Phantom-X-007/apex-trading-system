@@ -13,9 +13,11 @@ import * as C from "../../compound_v3_borrower_scan.mjs";
 import { keeperCascadeSettings, loadRunnerConfig, main, runKeeperCycle } from "../../keeper_runner.mjs";
 import {
   BORROW_TOPIC0, INDEX_FILE_MAX_BYTES, INDEX_SCHEMA, MAX_BORROWERS_PER_MARKET_LIMIT, borrowersForMarket, loadBorrowerIndex, markReorgEvidence, parseBorrowLog,
-  runBorrowerIndexer, saveBorrowerIndex,
+  quorumBorrowLogs, runBorrowerIndexer, saveBorrowerIndex,
 } from "../../../evm_hidden_edges_bot/morpho_borrower_indexer.mjs";
-import { FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, abiDecode, abiEncode, defineFn, makeFailoverRpc, toQuantity } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
+import {
+  FN_AGGREGATE3, MULTICALL3_ADDRESS, RpcAnswerError, RpcNoAnswerError, abiDecode, abiEncode, defineFn, makeFailoverRpc, openScanQuorum, toQuantity,
+} from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 
 const E6 = 10n ** 6n;
 const E18 = 10n ** 18n;
@@ -306,7 +308,7 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
     for (const n of nodes) assert.equal(n.methods.some((m) => SEND_METHODS.test(m)), false);
   });
 
-  it("nothing liquidatable: ONE health round per provider (every chunk in flight together), no collateral read", async () => {
+  it("nothing liquidatable: ONE health round + ONE verify round per provider (#847 r2: every borrower recomputed, both directions)", async () => {
     const comets = truth(1);
     const usdc = comets.get(USDC_C);
     // (the mock Comet computes isLiquidatable from its accounting: enough collateral makes every account healthy)
@@ -333,12 +335,14 @@ describe("W69 Compound v3: discovery + health scan through the 2-provider quorum
     assert.equal(c.status, "OK", c.error);
     assert.equal(c.scanned, 304);
     assert.deepEqual(c.candidates, []);
-    assert.equal(c.timing.healthRounds, 1);
-    const rows = 6 * (5 + C.MAX_COMET_ASSETS) + 2 * 304; // per Comet: 3 views + 24 asset infos + baseScale + totalsBasic
+    assert.equal(c.timing.healthRounds, 2, "health + verify");
+    const rows = 6 * (5 + C.MAX_COMET_ASSETS) + 3 * 304; // per Comet: 3 views + 24 asset infos + baseScale + totalsBasic; per account 3
+    // verify: the two Comets with borrowers (USDC, WETH) price their base and 2 assets; one asset in each account's assetsIn
+    const verifyRows = 2 * 3 + 304;
     for (const n of nodes) {
       assert.equal(n.methods.filter((m) => m === "eth_getBlockByNumber").length, 1, "one head read per provider");
-      assert.equal(n.views.filter((v) => v === "userCollateral").length, 0, "no collateral round without a candidate");
-      assert.equal(n.stateCalls, Math.ceil(rows / 146), "one eth_call per chunk, no retries");
+      assert.equal(n.views.filter((v) => v === "userCollateral").length, 304, "only the assets each account is in");
+      assert.equal(n.stateCalls, Math.ceil(rows / 146) + Math.ceil(verifyRows / 146), "one eth_call per chunk, no retries");
     }
     release();
     await src.indexing();
@@ -480,7 +484,10 @@ describe("W69 Compound v3: config and the disarmed runner", () => {
         const [c, b] = cfg.chains;
         assert.equal(c.rpc, null, urls);
         assert.equal(c.refused.status, urls.startsWith("ftp") ? "RPC_URL_INVALID" : "RPC_PROVIDERS_INSUFFICIENT", urls);
-        if (!urls.startsWith("ftp")) assert.match(c.refused.error, /KEEPER_COMPOUND_V3_RPC_URLS_1 \(or KEEPER_AAVE_V3_RPC_URLS_1\) must name >= 2 distinct providers \([01] configured\)/);
+        // #847 r2 (R8): closed code + numeric context, never a sentence naming the env variables
+        if (!urls.startsWith("ftp")) assert.deepEqual(c.refused.context, { required: 2, distinct: urls ? 1 : 0 });
+        else assert.deepEqual(c.refused.context, { required: 2, urls: 2 });
+        assert.equal("error" in c.refused, false);
         assert.equal(c.markets.length, 6, "the refused chain keeps its Comet list (status per chain)");
         assert.equal(b.refused, null, "Base still configured");
         assert.equal(b.rpc.providers.length, 2);
@@ -548,7 +555,7 @@ describe("W69 Compound v3: config and the disarmed runner", () => {
       assert.equal(by[1].status, "OK", by[1].error);
       assert.deepEqual(by[1].candidates.map((x) => x.borrower), [LIQ, LIQW, LIQ2]);
       assert.equal(by[8453].status, "RPC_PROVIDERS_INSUFFICIENT");
-      assert.match(by[8453].error, /KEEPER_COMPOUND_V3_RPC_URLS_8453 \(or KEEPER_AAVE_V3_RPC_URLS_8453\) must name >= 2 distinct providers \(1 configured\)/);
+      assert.deepEqual(by[8453].context, { required: 2, distinct: 1 }, "#847 r2 (R8): numeric context, no prose");
       assert.deepEqual(by[8453].candidates, []);
     }
     assert.deepEqual(baseNode.methods, [], "the refused chain does no I/O at all");
@@ -964,7 +971,8 @@ describe("W69 Compound v3 r2: RPC reply memory is bounded by the byte cap (the A
     const cap = C.COMPOUND_V3_MAX_RPC_RESPONSE_BYTES;
     const { c1, c2, dir, logReplies, maxPulled, logBytes } = await run(25_000);
     assert.equal(c1.status, "BACKFILL_IN_PROGRESS", "the health scan is unaffected (no coverage yet)");
-    assert.equal(c2.status, "DEGRADED", "R7: a Comet whose index run failed is never an OK scan");
+    assert.equal(c2.status, "BACKFILL_IN_PROGRESS", "R7: a Comet whose index run failed is never an OK scan (#847 r2: and its coverage is incomplete)");
+    assert.deepEqual([c2.coverage.complete, c2.coverage.failedComets], [false, ["usdc"]]);
     assert.equal(c2.index.usdc.status, "RANGE_LIMIT_AT_FLOOR");
     assert.equal("error" in c2.index.usdc, false, "R8: the index run's free text (it can carry provider text) never reaches the status");
     assert.equal(c2.index.usdc.lastIndexedBlock ?? null, null, "cursor did not move");
@@ -1137,8 +1145,9 @@ describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 /
     assert.equal(c.status, "DEGRADED");
     assert.equal(st.scanned, 73);
     assert.equal(st.live + st.dead + st.refused, st.flagged);
-    assert.equal(c.candidates.length + c.dead, C.MAX_CANDIDATES, "exactly the cap is cross-checked");
-    assert.equal(st.refusedBy.OVER_CANDIDATE_CAP, 72 - (C.MAX_CANDIDATES - 1), "72 liquidatable on this Comet, the WETH Comet's one shares the cap");
+    // #847 r2: every borrowing account is cross-checked (both directions); the cap bounds the published candidates
+    assert.equal(c.candidates.length, C.MAX_CANDIDATES, "exactly the cap is published");
+    assert.equal(st.refusedBy.OVER_CANDIDATE_CAP, 71 - (C.MAX_CANDIDATES - 1), "71 live on this Comet (72 liquidatable, one dead), the WETH Comet's one shares the cap");
     assert.deepEqual(st.ledger.get(many[0]), { bucket: "dead", code: "NO_COLLATERAL" });
     assert.deepEqual([st.dead, st.deadBy], [1, { NO_COLLATERAL: 1 }]);
     assert.equal(c.candidates.some((x) => x.borrower === many[0]), false);
@@ -1165,7 +1174,8 @@ describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 /
     const out = await runKeeperCycle({ config, live: recordingLive([]), compoundV3Discovery: () => Promise.reject(Object.assign(new Error("provider said: secret-token-abc"), { code: -32000 })), now: () => NOW_MS });
     assert.ok(out);
     const doc = JSON.parse(fs.readFileSync(config.statusPath, "utf8"));
-    assert.equal(doc.compoundV3Discovery.error, "COMPOUND_V3_SCAN_ERROR");
+    assert.equal(doc.compoundV3Discovery.status, "SCAN_ERROR", "#847 r2: the scanner's one status builder, a closed code");
+    assert.equal(doc.compoundV3Discovery.liveBroadcastCapable, false);
     assert.equal(JSON.stringify(doc).includes("secret-token-abc"), false, "R8: no provider text in the status file");
   });
 
@@ -1194,7 +1204,8 @@ describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 /
     const cfg = { chains: [{ chainId: 1, blockTimeMs: 12_000n, markets: [], refused: null, rpc: { get providers() { throw Object.assign(Object.create(null), { message: "provider said: secret-token-abc" }); } } }], indexEveryMs: 1_000, chunksPerRun: 1 };
     const out = await C.createCompoundV3DiscoverySource(cfg)({ nowMs: NOW_MS });
     assert.equal(out.chains[0].status, "SCAN_ERROR");
-    assert.equal(out.chains[0].error, null);
+    assert.equal(out.chains[0].context, null);
+    assert.equal("error" in out.chains[0], false);
     assert.equal(JSON.stringify(out).includes("secret-token-abc"), false);
   });
 
@@ -1209,7 +1220,8 @@ describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 /
     }
     const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
     assert.equal(c.status, "DEGRADED");
-    assert.deepEqual(c.markets.find((x) => x.market === "usdc").refusedBy, { PRICE_UNREADABLE: 2 });
+    // #847 r2: every borrowing account is recomputed (both directions), so the healthy-flagged SAFE needs the price too
+    assert.deepEqual(c.markets.find((x) => x.market === "usdc").refusedBy, { PRICE_UNREADABLE: 3 });
     assert.deepEqual(c.candidates.map((x) => x.borrower), [LIQW], "the WETH Comet's price is readable");
     await src.indexing();
   });
@@ -1250,5 +1262,517 @@ describe("W69 Compound v3 hardening: R1 / R2 / R7 / R8 / R9 (restack onto #833 /
     // a needed price that was refused is never guessed
     assert.deepEqual(C.cometLiquidity({ ...at16, principal: -100n, reserved: 1n, prices: [...Array(16).fill(100n), null] }), { liquidatable: null, liquidity: null, missingPrice: true });
     assert.equal(C.cometLiquidity({ ...at16, principal: -100n, reserved: 1n, basePrice: null }).missingPrice, true);
+  });
+});
+
+// =====================================================================================================================
+// #847 round 2 (Codex REQUEST_CHANGES at 4aba3f42): every blocker has a regression test below that fails on 4aba3f42.
+//   B1 accounting cross-check in BOTH directions (accountingBucket)      B2 coverage = [configured start, pin] (cometCoverage)
+//   B3 ONE answer rule at the logs, head, anchor and pinned-state sites  B4 the scan never delays the existing execution
+//   B5 the status document: closed codes and numbers only (one builder)
+// =====================================================================================================================
+describe("W69 Compound v3 round 2 (Codex REQUEST_CHANGES at 4aba3f42)", () => {
+  const H = HEADS[1];
+  const sourceWith = (rpcFactory, extra = {}, urls = HOSTS) => {
+    const dir = tmpDir();
+    const env = envFor([1], { KEEPER_COMPOUND_V3_RPC_URLS_1: urls.join(","), ...extra });
+    const cfg = { ...C.compoundV3DiscoveryConfig(env, { stateDir: dir, rpcFactory }), indexEveryMs: 1_000 };
+    return { dir, cfg, src: C.createCompoundV3DiscoverySource(cfg) };
+  };
+  const rnd = (seed) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), a | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  // ---- B1 ---------------------------------------------------------------------------------------------------------
+  it("B1: accountingBucket -- all four (flag, recomputation) combinations and the boundary liquidity -1 / 0 / +1", () => {
+    const cases = [
+      [true, -1n, "liquidatable"], [false, -1n, "ACCOUNTING_MISMATCH"],
+      [true, 0n, "ACCOUNTING_MISMATCH"], [false, 0n, "healthy"],
+      [true, 1n, "ACCOUNTING_MISMATCH"], [false, 1n, "healthy"],
+      [true, null, "ACCOUNTING_MISMATCH"], [false, null, "healthy"], // (null: no debt, principal >= 0)
+    ];
+    for (const [flag, liq, want] of cases) assert.equal(C.accountingBucket(flag, liq), want, `${flag} ${liq}`);
+    for (const bad of [[1, -1n], ["true", 0n], [true, -1], [false, undefined]]) assert.equal(C.accountingBucket(...bad), "ACCOUNTING_MISMATCH", String(bad));
+  });
+
+  it("B1: Codex's hand-worked fixture (principal -101, index 1.25e15, base price 100,000,001, CFs 85% / 75%): liquidity -1 / 0 / +1, bucketed in both flag directions", () => {
+    const assets = [{ scale: 1n, liquidateCollateralFactor: 850_000_000_000_000_000n }, { scale: 1n, liquidateCollateralFactor: 750_000_000_000_000_000n }];
+    const base = { principal: -101n, assetsIn: 3n, reserved: 0n, baseBorrowIndex: 1_250_000_000_000_000n, basePrice: 100_000_001n, baseScale: 1_000_000n, assets, prices: [1n, 1n] };
+    // stored debt 126, signed liability -12,600; adjusted contributions (2,552, 10,047), (2,552, 10,048), (2,550, 10,051)
+    for (const [balances, liquidity] of [[[3003n, 13396n], -1n], [[3003n, 13398n], 0n], [[3000n, 13402n], 1n]]) {
+      const v = C.cometLiquidity({ ...base, balances });
+      assert.equal(v.liquidity, liquidity);
+      assert.equal(C.accountingBucket(true, v.liquidity), liquidity < 0n ? "liquidatable" : "ACCOUNTING_MISMATCH");
+      assert.equal(C.accountingBucket(false, v.liquidity), liquidity < 0n ? "ACCOUNTING_MISMATCH" : "healthy");
+    }
+  });
+
+  it("B1 (Codex fixture): an indexed underwater account whose isLiquidatable BOTH providers report false is refused ACCOUNTING_MISMATCH and the chain is DEGRADED", async () => {
+    const nodes = [node(), node()];
+    const { src } = sourceFor({ 1: nodes });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    for (const n of nodes) n.lie = (k, comet, args, v) => (k === "isLiquidatable" && args[0] === LIQ ? [false] : v);
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.status, "DEGRADED");
+    const usdc = c.markets.find((x) => x.market === "usdc");
+    assert.deepEqual(usdc.ledger.get(LIQ), { bucket: "refused", code: "ACCOUNTING_MISMATCH" });
+    assert.deepEqual(usdc.refusedBy, { ACCOUNTING_MISMATCH: 1 });
+    assert.deepEqual(c.candidates.map((x) => x.borrower), [LIQ2, LIQW], "the rest still bucketed by the cross-check");
+    await src.indexing();
+  });
+
+  // ---- B2 ---------------------------------------------------------------------------------------------------------
+  it("B2: cometCoverage -- complete only for [configured start, pin]: a later stored start, a run cut below its own pin or lag past polling is BACKFILL; one cycle of polling lag after a finished backfill is COMPLETE", () => {
+    const done = { startBlock: 100n, cursor: 1_000n, anchor: { block: 1_000n, hash: `0x${"ab".repeat(32)}` } };
+    const cov = (entry, o = {}) => C.cometCoverage({ entry, configuredStart: 100n, pin: 1_001n, maxLagBlocks: 10n, ...o });
+    assert.equal(cov(done), "COMPLETE", "a finished backfill, one block of polling lag");
+    assert.equal(cov(done, { pin: 1_010n }), "COMPLETE");
+    assert.equal(cov(done, { pin: 1_011n }), "BACKFILL", "past ordinary polling lag");
+    assert.equal(cov({ ...done, cursor: 999n }), "BACKFILL", "the last committed run stopped below its own pin (chunk budget), even 2 blocks from this pin");
+    assert.equal(cov(done, { configuredStart: 99n }), "BACKFILL", "the index was built from a later start than the configured one");
+    assert.equal(cov(done, { configuredStart: 150n }), "COMPLETE", "an earlier stored start covers more");
+    assert.equal(cov({ startBlock: null, cursor: null, anchor: null }), "BACKFILL", "no index yet");
+    assert.equal(cov({ ...done, anchor: null }), "BACKFILL");
+  });
+
+  it("B2 (Codex fixture 1): first block 21,890,000, pin 21,900,000, chunk budget 1: cursor 21,899,999 is BACKFILL_IN_PROGRESS; once a run reaches its pin, one block of polling lag is OK", async () => {
+    const comets = truth(1);
+    const AT_PIN = addr(0x1111);
+    comets.get(USDC_C).events.push({ kind: "Withdraw", who: AT_PIN, block: H }); // the pin-block withdrawal
+    const nodes = [node({ comets }), node({ comets })];
+    const { src, dir } = sourceFor({ 1: nodes }, { KEEPER_COMPOUND_V3_START_BLOCK_1: "21890000", KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN: "1" });
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.index.usdc.lastIndexedBlock, H - 1n);
+    assert.equal(c.index.usdc.complete, false);
+    assert.equal(stored(dir).includes(AT_PIN), false, "the pin-block withdrawal is not indexed");
+    assert.equal(c.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(c.coverage.complete, false);
+    assert.equal(c.coverage.incompleteComets.length, 6);
+    // the next run (one chunk) reaches its pin; a later pin one block on is ordinary polling lag
+    await src({ nowMs: NOW_MS + 2_000 });
+    await src.indexing();
+    for (const n of nodes) n.head = H + 1n;
+    const ok = (await src({ nowMs: NOW_MS + 3_000 })).chains[0];
+    assert.equal(ok.index.usdc.lastIndexedBlock, H);
+    assert.equal(ok.status, "OK", JSON.stringify(ok.coverage, (k, v) => (typeof v === "bigint" ? `${v}` : v)));
+    assert.equal(ok.coverage.complete, true);
+    await src.indexing();
+  });
+
+  it("B2 (Codex fixture 2): a complete index, then a restart with the start 50,000 blocks earlier: BACKFILL_IN_PROGRESS before and after a budget-limited run, never OK from the old coverage", async () => {
+    const nodes = [node(), node()];
+    const { src, dir } = sourceFor({ 1: nodes });
+    const { second } = await twoCycles(src);
+    assert.equal(second.status, "OK");
+    const env = envFor([1], { KEEPER_COMPOUND_V3_START_BLOCK_1: String(H - 999n - 50_000n), KEEPER_COMPOUND_V3_INDEX_CHUNKS_PER_RUN: "1" });
+    const restarted = C.createCompoundV3DiscoverySource({ ...C.compoundV3DiscoveryConfig(env, { stateDir: dir, rpcFactory: factoryOf({ 1: nodes }) }), indexEveryMs: 1_000 });
+    const r1 = (await restarted({ nowMs: NOW_MS + 5_000 })).chains[0];
+    assert.equal(r1.status, "BACKFILL_IN_PROGRESS");
+    assert.deepEqual([r1.coverage.complete, r1.coverage.incompleteComets.length], [false, 6]);
+    await restarted.indexing();
+    const r2 = (await restarted({ nowMs: NOW_MS + 5_500 })).chains[0];
+    assert.equal(r2.index.usdc.complete, false, "one chunk of the 51,000-block backfill");
+    assert.equal(r2.status, "BACKFILL_IN_PROGRESS");
+    assert.equal(r2.coverage.complete, false);
+    await restarted.indexing();
+  });
+
+  // ---- B3: the production transport over the fixture nodes (HTTP replies, makeRpc's own classification) -------------
+  /** makeRpc (the capped client) over `nodes` with a stub fetch; `reply(i, body)` may replace provider i's HTTP reply. */
+  const httpFactory = (nodes, reply = () => null) => (urls, chainId) => A.aaveV3Rpc(urls, chainId, {
+    retries: 0, rateLimitRetries: 0,
+    fetchImpl: async (url, init) => {
+      const i = HOSTS.indexOf(String(url));
+      const body = JSON.parse(init.body);
+      const json = (status, o) => new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, ...o }), { status, headers: { "content-type": "application/json" } });
+      const over = reply(i, body);
+      if (over) return json(over.status, { error: over.error });
+      try {
+        return json(200, { result: await nodes[i].call(body.method, body.params) });
+      } catch (e) {
+        return json(200, { error: { code: -32000, message: String(e.message) } });
+      }
+    },
+  });
+  const FAULT = { code: -32010, message: "provider fault" };
+  const isStateBatch = (b) => b.method === "eth_call" && abiDecode(FN_AGGREGATE3.inTypes, `0x${b.params[0].data.slice(10)}`)[0].length > MC3_VIEWS.size;
+
+  for (const status of [200, 418, 429, 503]) {
+    it(`B3a: a pin-confirmed third provider's JSON-RPC error answer to eth_getLogs at HTTP ${status} holds the cursor (DISCOVERY_BEHIND), the chain is not OK`, async () => {
+      const nodes = [node(), node(), node()];
+      const { src, dir } = sourceWith(httpFactory(nodes, (i, b) => (i === 2 && b.method === "eth_getLogs" ? { status, error: FAULT } : null)));
+      await src({ nowMs: NOW_MS });
+      await src.indexing();
+      const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+      assert.equal(c.index.usdc.status, "DISCOVERY_BEHIND");
+      assert.equal(c.index.usdc.lastIndexedBlock ?? null, null, "cursor held");
+      assert.deepEqual(stored(dir), []);
+      assert.notEqual(c.status, "OK");
+      await src.indexing();
+    });
+
+    it(`B3a: a third provider's JSON-RPC error answer to the latest-header read at HTTP ${status} refuses the chain (SCAN_HEADER_MISMATCH), no candidates`, async () => {
+      const nodes = [node(), node(), node()];
+      let fail = false;
+      const { src } = sourceWith(httpFactory(nodes, (i, b) => (fail && i === 2 && b.method === "eth_getBlockByNumber" && b.params[0] === "latest" ? { status, error: FAULT } : null)));
+      await src({ nowMs: NOW_MS });
+      await src.indexing();
+      fail = true;
+      const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+      assert.equal(c.status, "SCAN_HEADER_MISMATCH");
+      assert.deepEqual(c.candidates, []);
+      await src.indexing();
+    });
+  }
+
+  it("B3b: a third provider's genuine PIN_REFUSED on the pinned health batch makes it ABSENT: the two agreeing providers proceed (never SCAN_BLOCK_NOT_CANONICAL)", async () => {
+    const nodes = [node(), node(), node()];
+    let refuse = false;
+    const pinRefusal = { status: 200, error: { code: -32000, message: "header not found" } };
+    const { src } = sourceWith(httpFactory(nodes, (i, b) => (refuse && i === 2 && isStateBatch(b) ? pinRefusal : null)));
+    await src({ nowMs: NOW_MS });
+    await src.indexing();
+    refuse = true;
+    const c = (await src({ nowMs: NOW_MS + 500 })).chains[0];
+    assert.equal(c.status, "OK");
+    assert.deepEqual(c.candidates.map((x) => x.borrower), [LIQ, LIQW, LIQ2]);
+    // with only two providers, a pin refusal leaves one: refused under the code it always had
+    const two = [node(), node()];
+    let r2 = false;
+    const s2 = sourceWith(httpFactory(two, (i, b) => (r2 && i === 1 && isStateBatch(b) ? pinRefusal : null)), {}, HOSTS.slice(0, 2));
+    await s2.src({ nowMs: NOW_MS });
+    await s2.src.indexing();
+    r2 = true;
+    assert.equal((await s2.src({ nowMs: NOW_MS + 500 })).chains[0].status, "SCAN_BLOCK_NOT_CANONICAL");
+    await Promise.all([src.indexing(), s2.src.indexing()]);
+  });
+
+  it("B3c: a log vote counts only after that provider's pin confirmation: an unconfirmed forger or error answer is absent; a confirmed error answer holds the window", async () => {
+    const L = [addr(0xa1)];
+    const parse = (raw) => {
+      if (!Array.isArray(raw)) throw Object.assign(new Error("bad"), { code: "RPC_MALFORMED" });
+      return new Map([[1n, new Set(raw)]]);
+    };
+    const p = (i, logs, { confirmed = true } = {}) => ({
+      provider: `https://p${i}.invalid`,
+      call: async () => (logs instanceof Error ? Promise.reject(logs) : logs),
+      pinned: async () => true,
+      reconfirm: async () => {
+        if (!confirmed) throw new Error("SCAN_BLOCK_NOT_CANONICAL");
+        return true;
+      },
+    });
+    const err = new RpcAnswerError("provider fault", -32010, undefined, { rpcError: FAULT, httpStatus: 503 });
+    const got = (ps) => quorumBorrowLogs(ps, {}, parse).then((m) => [...m.get(1n)], (e) => e.code);
+    assert.deepEqual(await got([p(0, L), p(1, L), p(2, [addr(0xbad)], { confirmed: false })]), L, "an unconfirmed forger is absent");
+    assert.deepEqual(await got([p(0, L), p(1, L), p(2, err, { confirmed: false })]), L, "an unconfirmed error answer is absent");
+    assert.equal(await got([p(0, L), p(1, L), p(2, err)]), "DISCOVERY_BEHIND", "a confirmed error answer never agrees");
+    assert.equal(await got([p(0, L), p(1, L, { confirmed: false })]), "DISCOVERY_BEHIND", "one confirmed answer is not a quorum");
+  });
+
+  it("B3 model: random per-provider outcomes (result A / B, error answer at any HTTP status, every no-answer kind) for 2-3 providers at the logs, head, anchor and pinned-state sites match an independent reference of the rule", async () => {
+    const NO_ANSWER = ["NETWORK", "TIMEOUT", "RATE_LIMITED", "ARCHIVE_UNAVAILABLE", "HTTP_503", "PIN_REFUSED", "PIN_UNCONFIRMED"];
+    // the reference (written from the rule text, not from the code): no-answers are absent; an error answer or two
+    // different results refuse; fewer than 2 agreeing answers is unmet; else the agreed result
+    const reference = (outs) => {
+      const ans = outs.filter((k) => !NO_ANSWER.includes(k));
+      if (ans.includes("ERR") || new Set(ans).size > 1) return "REFUSE";
+      return ans.length >= 2 ? ans[0] : "UNMET";
+    };
+    const r = rnd(0x847b3);
+    const pick = (xs) => xs[Math.floor(r() * xs.length)];
+    const errorOf = (k) => {
+      if (k === "ERR") return new RpcAnswerError("provider fault", -32010, undefined, { rpcError: FAULT, httpStatus: pick([200, 418, 429, 503]) });
+      if (k === "PIN_REFUSED") return new RpcAnswerError("header not found", -32000, undefined, { rpcError: { code: -32000, message: "header not found" }, httpStatus: 200 });
+      return new RpcNoAnswerError(`no answer (${k})`, k, k === "RATE_LIMITED" ? { code: "RPC_RATE_LIMITED", httpStatus: 429 } : {});
+    };
+    const N = 21_900_000n;
+    const hashOf = (k) => `0x${(k === "B" ? "bb" : "aa").repeat(32)}`;
+    const block = (k, number = N) => ({ number: toQuantity(number), hash: hashOf(k), timestamp: toQuantity(NOW_S), baseFeePerGas: "0x7" });
+    const PROBE = defineFn("probe()", [], ["uint256"]);
+    const aggregate = (params, k) => {
+      const [calls] = abiDecode(FN_AGGREGATE3.inTypes, `0x${params[0].data.slice(10)}`);
+      const head = [1n, N, NOW_S, 7n].map((v) => [true, abiEncode(["uint256"], [v])]);
+      return abiEncode(FN_AGGREGATE3.outTypes, [[...head, ...calls.slice(4).map(() => [true, abiEncode(["uint256"], [k === "B" ? 2n : 1n])])]]);
+    };
+    const sites = {
+      async logs(outs) {
+        const ps = outs.map((k, i) => ({
+          provider: `https://p${i}.invalid`,
+          call: async () => {
+            if (k === "A" || k === "B" || k === "PIN_UNCONFIRMED") return [k === "B" ? "b" : "a"];
+            throw errorOf(k);
+          },
+          pinned: async () => true,
+          reconfirm: async () => {
+            if (k === "PIN_UNCONFIRMED") throw new Error("unconfirmed");
+            return true;
+          },
+        }));
+        return quorumBorrowLogs(ps, {}, (raw) => new Map([[1n, new Set(raw)]])).then((m) => ([...m.get(1n)][0] === "b" ? "B" : "A"), (e) => (e.code === "DISCOVERY_BEHIND" ? "NOT_AGREED" : `THREW ${e.code}`));
+      },
+      async head(outs) {
+        const ps = outs.map((k, i) => ({
+          provider: `https://p${i}.invalid`,
+          call: async () => {
+            if (k === "A" || k === "B") return block(k);
+            throw errorOf(k);
+          },
+        }));
+        return openScanQuorum({ providers: ps }, { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30 }).then((q) => (q.head.hash === hashOf("B") ? "B" : "A"), (e) => e.code);
+      },
+      async anchor(outs) {
+        const ps = outs.map((k, i) => ({
+          kind: k, provider: `https://p${i}.invalid`,
+          call: async (m, params) => {
+            if (k === "A" || k === "B" || k === "PIN_UNCONFIRMED") return block(k === "B" ? "B" : "A", BigInt(params[0]));
+            throw errorOf(k);
+          },
+        }));
+        const q = {
+          scanProviders: ps,
+          confirmPin: async (p) => {
+            if (p.kind === "PIN_UNCONFIRMED") throw new Error("unconfirmed");
+            return true;
+          },
+        };
+        return C.anchorsOnPinnedChain(q, [{ block: N - 10n, hash: hashOf("A") }]).then((gone) => (gone.length ? "GONE" : "A"), (e) => e.code);
+      },
+      async state(outs) {
+        const ps = outs.map((k, i) => ({
+          provider: `https://p${i}.invalid`,
+          call: async (m, params) => {
+            if (m === "eth_getBlockByNumber") return block("A");
+            if (k === "A" || k === "B") return aggregate(params, k);
+            throw errorOf(k);
+          },
+        }));
+        const q = await openScanQuorum({ providers: ps }, { chainId: 1, nowMs: NOW_MS, maxHeadLagS: 30 });
+        return q.callMany([{ target: OTHER, fn: PROBE }], { mismatchCode: "SCAN_STATE_MISMATCH", strictAnswers: true }).then((rows) => (rows[0].value[0] === 2n ? "B" : "A"), (e) => e.code);
+      },
+    };
+    const noPinWitness = NO_ANSWER.filter((k) => k !== "PIN_UNCONFIRMED"); // (head / pinned batch: the read itself is the pin's witness)
+    const kindsFor = { logs: ["A", "B", "ERR", ...NO_ANSWER], head: ["A", "B", "ERR", ...noPinWitness], anchor: ["A", "B", "ERR", ...NO_ANSWER], state: ["A", "B", "ERR", ...noPinWitness] };
+    const errCode = { logs: "NOT_AGREED", head: "SCAN_HEADER_MISMATCH", anchor: "CURSOR_ANSWER_MISMATCH", state: "SCAN_STATE_MISMATCH" };
+    let checked = 0;
+    for (const [site, run] of Object.entries(sites)) {
+      for (let iter = 0; iter < 250; iter++) {
+        const outs = Array.from({ length: 2 + Math.floor(r() * 2) }, () => pick(kindsFor[site]));
+        const want = reference(outs);
+        const got = await run(outs);
+        const tag = `${site} ${outs.join(",")} -> ${got} (reference ${want})`;
+        if (want === "A" || want === "B") {
+          // agreement: the agreed result, whatever no-answers sit beside it (anchor: "A" = on the pinned chain, "B" = gone)
+          assert.equal(got, site === "anchor" && want === "B" ? "GONE" : want, tag);
+        } else {
+          // refuse / unmet: never an accepted result (anchor: never "on the pinned chain"); an error answer is a contradiction
+          assert.ok(site === "anchor" ? got !== "A" : !["A", "B"].includes(got), tag);
+          if (outs.includes("ERR")) assert.equal(got, errCode[site], tag);
+        }
+        checked++;
+      }
+    }
+    assert.equal(checked, 1_000);
+  });
+
+  // ---- B4 ---------------------------------------------------------------------------------------------------------
+  /**
+   * A fast provider for 100,000 accounts: answers each aggregate3 chunk from a per-pattern cache (the calldata is walked
+   * by offset, not ABI-decoded), every account a healthy borrower (1 USDC debt, 1 WETH collateral), and the fixture
+   * Comet's own views for the per-Comet header rows.
+   */
+  function fastNode() {
+    const base = node();
+    const cache = new Map();
+    const hex = (d, byte) => d.slice(10 + 2 * byte, 10 + 2 * byte + 64);
+    const num = (d, byte) => Number.parseInt(hex(d, byte), 16);
+    const ACCT = new Map([
+      [C.FN.isLiquidatable.selector, [true, abiEncode(["bool"], [false])]],
+      [C.FN.borrowBalanceOf.selector, [true, abiEncode(["uint256"], [E6])]],
+      [C.FN.userBasic.selector, [true, abiEncode(["int104", "uint64", "uint64", "uint16", "uint8"], [-E6, 0n, 0n, 1n, 0n])]],
+      [C.FN.userCollateral.selector, [true, abiEncode(["uint128", "uint128"], [E18, 0n])]],
+    ].map(([s, v]) => [s.toLowerCase(), v]));
+    return {
+      async call(method, params = []) {
+        if (method !== "eth_call") return base.call(method, params);
+        await new Promise((r) => setImmediate(r)); // (a reply arrives in a later turn, as from the network)
+        const d = params[0].data;
+        const len = num(d, 32);
+        const calls = [];
+        for (let i = 0; i < len; i++) {
+          const t = 64 + num(d, 64 + 32 * i);
+          const bo = num(d, t + 64);
+          const bl = num(d, t + bo);
+          const start = 10 + 2 * (t + bo + 32);
+          calls.push({ target: `0x${hex(d, t).slice(24)}`, cd: `0x${d.slice(start, start + 2 * bl)}` });
+        }
+        const key = calls.map((c) => (ACCT.has(c.cd.slice(0, 10)) ? c.cd.slice(0, 10) : `${c.target}${c.cd}`)).join("|");
+        let out = cache.get(key);
+        if (!out) {
+          out = abiEncode(FN_AGGREGATE3.outTypes, [calls.map((c, i) => {
+            if (i < MC3_VIEWS.size) return [true, abiEncode(["uint256"], [[1n, H, NOW_S, 7n][i]])];
+            return ACCT.get(c.cd.slice(0, 10)) ?? base.view(c.target, c.cd);
+          })]);
+          cache.set(key, out);
+        }
+        return out;
+      },
+    };
+  }
+  /** A 100,000-account USDC Comet index at the pin, the chain's other Comets indexed with no account (complete coverage). */
+  function bigIndex(dir) {
+    for (const mk of Object.values(D1)) {
+      const n = mk.comet === USDC_C ? 100_000 : 0;
+      const borrowers = new Map(Array.from({ length: n }, (_, i) => [addr(0x20_0000_0000n + BigInt(i)), { firstSeenBlock: H - 900n, lastSeenBlock: H - 800n, borrowShares: E6 }]));
+      const m = { startBlock: H - 999n, lastIndexedBlock: H, borrowers, anchor: { block: H, hash: node().hashAt(H) }, reconciling: false };
+      saveBorrowerIndex(path.join(dir, `compound_v3_borrowers_1_${mk.comet}.json`), { schema: INDEX_SCHEMA, chainId: 1, morpho: mk.comet, markets: new Map([[C.ALL_ACCOUNTS_MARKET, m]]) });
+    }
+  }
+  /** The longest gap between consecutive runs of a setTimeout(0) chain while `start()` is pending. */
+  async function maxTimerGap(start) {
+    let gap = 0;
+    let last = performance.now();
+    let on = true;
+    const tick = () => {
+      const t = performance.now();
+      gap = Math.max(gap, t - last);
+      last = t;
+      if (on) setTimeout(tick, 0);
+    };
+    setTimeout(tick, 0);
+    const out = await start();
+    on = false;
+    return { gap: Math.max(gap, performance.now() - last), out };
+  }
+  const scanCfg = (dir, nodes) => ({ ...C.compoundV3DiscoveryConfig(envFor([1]), { stateDir: dir, rpcFactory: (urls, id) => rpcOver(nodes, id) }), indexEveryMs: 60_000 });
+
+  it("B4: with a 100,000-account index the existing live.execute call starts as early as with discovery disabled, and before any Compound scan work", async () => {
+    const dir = tmpDir();
+    bigIndex(dir);
+    const cfgOf = () => loadRunnerConfig({ KEEPER_LIVE_ARMED: "0", KEEPER_STATE_DIR: tmpDir(), KEEPER_ENABLE_PEGKEEPER: "0", KEEPER_ENABLE_SKY: "0", KEEPER_ENABLE_AVANTIS: "0" });
+    const order = [];
+    const cycle = async (discovery) => {
+      const at = {};
+      const t0 = performance.now();
+      const live = {
+        execute: async () => {
+          at.ms = performance.now() - t0;
+          order.push("execute");
+          return { planned: 0, broadcast: 0, results: [] };
+        },
+        statusFields: () => ({}),
+      };
+      await runKeeperCycle({ config: cfgOf(), live, compoundV3Discovery: discovery, now: () => NOW_MS });
+      return at.ms;
+    };
+    await cycle(null); // (warm the runner path)
+    const control = await cycle(null);
+    const real = C.createCompoundV3DiscoverySource(scanCfg(dir, [fastNode(), fastNode()]));
+    let scanned = null;
+    const withScan = await cycle(async (a) => {
+      order.push("compound");
+      const out = await real(a);
+      scanned = out.chains[0];
+      return out;
+    });
+    assert.deepEqual(order.slice(-2), ["execute", "compound"], "the existing call starts before any Compound work");
+    assert.equal(scanned.status, "OK");
+    assert.equal(scanned.scanned, 100_000);
+    console.log(`[w69 compound B4] execute started at ${control.toFixed(1)} ms (discovery off) vs ${withScan.toFixed(1)} ms (100,000-account scan on)`);
+    assert.ok(withScan - control < 25, `execution started ${withScan - control} ms later than the discovery-disabled control (4aba3f42: ~85 ms)`);
+    await real.indexing();
+  });
+
+  it("B4: the real scan of a 100,000-account index never starves a concurrent timer (index parsed off the main thread, rows in slices); an unchanged file is not parsed again", async () => {
+    const dir = tmpDir();
+    bigIndex(dir);
+    const loadIndex = C.createCometIndexLoader?.(); // (optional: so this test runs, and fails on its timing, on 4aba3f42 too)
+    const src = C.createCompoundV3DiscoverySource(scanCfg(dir, [fastNode(), fastNode()]), loadIndex ? { loadIndex } : {});
+    const t0 = performance.now();
+    const { gap, out } = await maxTimerGap(() => src({ nowMs: NOW_MS }));
+    console.log(`[w69 compound B4] 100,000-account scan took ${(performance.now() - t0).toFixed(0)} ms`);
+    const c = out.chains[0];
+    console.log(`[w69 compound B4] longest event-loop turn during a 100,000-account scan: ${gap.toFixed(1)} ms`);
+    // (measured here: 19-36 ms with every stub reply landing in the same turn; 4aba3f42 parsed the file alone in one
+    // 85-112 ms turn, then decoded all 200,000 health rows in one more)
+    assert.ok(gap < 75, `a concurrent timer waited ${gap} ms (bound 75 ms)`);
+    assert.equal(c.status, "OK");
+    assert.equal(c.scanned, 100_000);
+    assert.equal(c.timing.healthRounds, 2, "health + verify (every account borrows)");
+    assert.equal(loadIndex.stats.workerLoads, 1, "the 100,000-account file is parsed in a worker");
+    await src.indexing();
+    // the loader: an unchanged file is not read again; a replaced file is; a refusal is never cached
+    const f = path.join(dir, `compound_v3_borrowers_1_${USDC_C}.json`);
+    const l2 = C.createCometIndexLoader();
+    const e1 = await l2(f, 1, USDC_C);
+    assert.equal(await l2(f, 1, USDC_C), e1, "same identity: the validated copy");
+    assert.deepEqual([l2.stats.loads, l2.stats.hits], [1, 1]);
+    const text = fs.readFileSync(f);
+    fs.rmSync(f);
+    fs.writeFileSync(f, text);
+    await l2(f, 1, USDC_C);
+    assert.equal(l2.stats.loads, 2, "a replaced file is loaded again");
+    fs.writeFileSync(f, "{");
+    await assert.rejects(l2(f, 1, USDC_C), (e) => e.code === "INDEX_CORRUPT");
+    await assert.rejects(l2(f, 1, USDC_C), (e) => e.code === "INDEX_CORRUPT", "a refusal is never cached");
+  });
+
+  // ---- B5 ---------------------------------------------------------------------------------------------------------
+  it("B5 property: no string value in the serialized status is outside closed-list codes, hex hashes / addresses, decimal strings and ISO timestamps", async () => {
+    const CLOSED = new Set([...C.SCAN_STATUS_CODES, ...C.ACCOUNT_REFUSAL_CODES, ...C.DEAD_CODES, ...(C.INDEX_RUN_CODES ?? []), ...(C.MARKET_NAMES ?? []), C.COMPOUND_V3_SCAN_SCHEMA]);
+    const OK_RE = /^(?:0x[0-9a-f]{40}|0x[0-9a-f]{64}|-?\d+|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)$/;
+    const strings = (v, at = "$", out = []) => {
+      if (typeof v === "string") out.push([at, v]);
+      else if (Array.isArray(v)) v.forEach((x, i) => strings(x, `${at}[${i}]`, out));
+      else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) strings(x, `${at}.${k}`, out);
+      return out;
+    };
+    const check = (doc, tag) => {
+      const json = JSON.parse(JSON.stringify(doc, (k, v) => (typeof v === "bigint" ? v.toString() : v)));
+      for (const [at, s] of strings(json)) assert.ok(CLOSED.has(s) || OK_RE.test(s), `${tag} ${at} = ${JSON.stringify(s)}`);
+    };
+    // real records: a one-provider chain, a URL the client refuses, backfill, OK, degraded, a reorg refusal, a broken client
+    const one = C.compoundV3DiscoveryConfig({ ...envFor([1, 8453]), KEEPER_COMPOUND_V3_RPC_URLS_8453: HOSTS[0] }, { stateDir: tmpDir(), rpcFactory: factoryOf({ 1: [node(), node()], 8453: [node({ chainId: 8453 })] }) });
+    const shortSrc = C.createCompoundV3DiscoverySource({ ...one, indexEveryMs: 1_000 });
+    const refusedDoc = await shortSrc({ nowMs: NOW_MS });
+    assert.equal(refusedDoc.chains[1].status, "RPC_PROVIDERS_INSUFFICIENT");
+    assert.deepEqual(refusedDoc.chains[1].context, { required: 2, distinct: 1 });
+    check(refusedDoc, "provider shortfall");
+    await shortSrc.indexing();
+    const ftp = C.compoundV3DiscoveryConfig({ ...envFor([1]), KEEPER_COMPOUND_V3_RPC_URLS_1: "ftp://a.invalid,ftp://b.invalid" }, { stateDir: tmpDir() });
+    check(await C.createCompoundV3DiscoverySource(ftp)({ nowMs: NOW_MS }), "client refusal");
+    const nodes = [node(), node()];
+    const { src } = sourceFor({ 1: nodes });
+    const { first, second } = await twoCycles(src);
+    check({ chains: [first, second] }, "backfill + OK");
+    for (const n of nodes) n.lie = (k, comet, args, v) => (k === "isLiquidatable" && args[0] === LIQ ? [false] : v);
+    check(await src({ nowMs: NOW_MS + 2_000 }), "degraded");
+    await src.indexing();
+    for (const n of nodes) n.head = H - 1n; // the pin below every cursor: INDEX_AHEAD_OF_HEAD with its numeric context
+    const ahead = await src({ nowMs: NOW_MS + 4_000 });
+    assert.equal(ahead.chains[0].status, "INDEX_AHEAD_OF_HEAD");
+    check(ahead, "reorg refusal");
+    await src.indexing();
+    const broken = { chains: [{ chainId: 1, blockTimeMs: 12_000n, markets: [], refused: null, rpc: { get providers() { throw new Error("https://secret.invalid/key said no"); } } }], indexEveryMs: 1_000, chunksPerRun: 1 };
+    check(await C.createCompoundV3DiscoverySource(broken)({ nowMs: NOW_MS }), "broken client");
+    // the builder itself: anything outside the closed lists is dropped or replaced, whatever a caller hands it
+    const r = rnd(0x847b5);
+    const junk = ["provider said: secret-token", "https://x.invalid/key", "KEEPER_COMPOUND_V3_RPC_URLS_1 must name", "usdc", "OK", 7, 7n, -1, null, { nested: "prose" }, ["usdc", "prose"]];
+    for (let i = 0; i < 300; i++) {
+      const pick = () => junk[Math.floor(r() * junk.length)];
+      const context = Object.fromEntries(["required", "distinct", "urls", "market", "cursor", "pin", "anchorBlock", "unpersisted", "error", "message"].map((k) => [k, pick()]));
+      const rec = C.compoundV3ChainStatus({ chainId: 1, status: pick(), context });
+      assert.ok(C.SCAN_STATUS_CODES.has(rec.status));
+      check(C.compoundV3StatusDoc({ chains: [rec], status: pick() }), `builder ${i}`);
+    }
   });
 });
