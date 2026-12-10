@@ -14,7 +14,7 @@ import { debtUnitsToWei } from "../../flashloan_cascade_planner.mjs";
 import { READ_ONLY_METHODS, keccak256 } from "../../../evm_hidden_edges_bot/rpc_and_safety.mjs";
 import {
   BASE_FEE, D1, E6, E8, ETH_AGG, EXEC, FLASH_STEPS_ARGS, HEAD, NOW_S, OBS0, ROUND0, SP, USDC, V1, WAD, WETH, WSTETH,
-  accountOf, addr, hotWord, liquidatedBorrowers, oevChain, oevNode, quorumOf, transSlot, transWord, trigger,
+  accountOf, addr, forwardFor, forwardOf, hotWord, liquidatedBorrowers, oevChain, oevNode, quorumOf, transSlot, transWord, trigger,
 } from "./oev_eval_fixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -23,10 +23,10 @@ const [B1, B2, B3] = [addr(0xb1), addr(0xb2), addr(0xb3)];
 const ethUser = (weth, usdc) => ({ coll: { [WETH]: weth }, debt: { [USDC]: usdc } });
 const pricesAt = (a) => ({ [WETH]: a, [USDC]: E8, [WSTETH]: (a * 12n) / 10n });
 
-async function evaluate(st, { nodes = [oevNode(st), oevNode(st)], trig = trigger(2_850n * E8), executor = EXEC, borrowers = Object.keys(st.users) } = {}) {
-  const q = await quorumOf(nodes);
-  const ev = O.createOevOpportunityEvaluator({ executors: new Map([[1, executor]]), settings: SETTINGS });
-  const out = await ev({ trigger: trig, quorum: q, deployment: D1, borrowers });
+async function evaluate(st, { nodes = [oevNode(st), oevNode(st)], trig = trigger(2_850n * E8), fwd = forwardOf(trig), executor = EXEC, borrowers = Object.keys(st.users), settings = SETTINGS, ev = null, quorum = null } = {}) {
+  const q = quorum ?? await quorumOf(nodes);
+  ev ??= O.createOevOpportunityEvaluator({ executors: new Map([[1, executor]]), settings });
+  const out = await ev({ trigger: trig, forwardData: fwd, quorum: q, deployment: D1, borrowers });
   return { out, nodes, by: (b) => out.borrowers.find((x) => x.borrower === b) };
 }
 /** Three borrowers that a 5% ETH drop (3000 -> 2850) makes liquidatable; B3 through the derived (capped) wstETH price. */
@@ -83,7 +83,7 @@ describe("OEV P2 pure core: trigger, DualAggregator override, exact v3.8 HF", ()
     // HF 1.031 survives a 3% drop only if 1.031 x 0.97 >= 1 (+10 bps slack): kept; a far-away account is not
     const rows = [{ ok: true, value: [0n, 1n, 0n, 0n, 0n, 1_031_250_000_000_000_000n] }, { ok: true, value: [0n, 1n, 0n, 0n, 0n, 2n * WAD] }, { ok: false }];
     const pre = O.prefilterAffected({ rows, borrowers: [B1, B2, B3], oldAnswer: 3_000n * E8, newAnswer: 2_910n * E8 });
-    assert.deepEqual([pre.affected.map((a) => a.borrower), pre.unreadable], [[B1], 1]);
+    assert.deepEqual([pre.affected.map((a) => a.borrower), pre.dead, pre.unreadable, pre.truncated], [[B1], [B2], [B3], []], "R7: every row in exactly one list");
   });
 });
 
@@ -99,7 +99,7 @@ describe("OEV P2 evaluator: new-answer HF, sizing, simulation and batching", () 
     assert.deepEqual([hi, hfAt(hi)], [4_000n * E8, WAD], "A* = the smallest answer with HF >= 1e18, and HF(A*) == 1e18");
     assert.ok(hfAt(hi - 1n) < WAD);
     const at = await evaluate(st, { trig: trigger(hi) });
-    assert.equal(at.out.status, "OK", at.out.error);
+    assert.equal(at.out.status, "OK");
     assert.deepEqual([at.by(B1).status, at.by(B1).error, at.by(B1).healthFactorAfter, at.out.options.length], ["NOT_LIQUIDATABLE", undefined, WAD, 0], "HF == 1e18 is not liquidatable (ValidationLogic), by the evaluator's own rule");
     assert.equal(at.nodes[0].sims + at.nodes[1].sims, 0);
     const below = await evaluate(st, { trig: trigger(hi - 1n) });
@@ -110,13 +110,14 @@ describe("OEV P2 evaluator: new-answer HF, sizing, simulation and batching", () 
     assert.deepEqual([o.kind, o.borrowers, o.debtAsset, o.collateralAssets, o.simulatedProfitDebt], ["SINGLE", [B1], USDC, [WETH], 300n * E6]);
     assert.equal(o.gasUnits, (900_000n * 12_000n) / 10_000n);
     assert.equal(o.expectedNetBeforeBidWei, o.profitWei - o.gasUnits * BASE_FEE);
-    assert.match(o.calldataHash, /^0x[0-9a-f]{64}$/);
+    assert.match(o.calldataKeccak, /^0x[0-9a-f]{64}$/);
+    assert.ok(o.calldataBytes > 4);
     assert.deepEqual(below.out.affected.changedReserves, [WETH, WSTETH], "WETH direct, wstETH through its capped adapter");
   });
   it("multi-borrower batch: one executeFlashSteps flashing the sum, liquidate + swap per borrower, kept when it beats the best single", async () => {
     const st = threeBorrowers();
     const { out, nodes } = await evaluate(st);
-    assert.equal(out.status, "OK", out.error);
+    assert.equal(out.status, "OK");
     assert.deepEqual(out.borrowers.map((x) => x.status).sort(), ["BECOMES_LIQUIDATABLE", "BECOMES_LIQUIDATABLE", "BECOMES_LIQUIDATABLE"]);
     assert.deepEqual(out.options.map((o) => o.kind), ["BATCH", "SINGLE", "SINGLE", "SINGLE"]);
     const [batch, ...singles] = out.options;
@@ -130,18 +131,19 @@ describe("OEV P2 evaluator: new-answer HF, sizing, simulation and batching", () 
     assert.equal(batch.debtToCover, singles.reduce((a, s) => a + s.debtToCover, 0n));
     assert.equal(batch.flashAmount, singles.reduce((a, s) => a + s.flashAmount, 0n), "#832 round 3: the flash loan is the sum of the ACTUAL repayments");
     assert.deepEqual(out.batches, [{ debtAsset: USDC, borrowers: [B1, B2, B3], status: "KEPT", expectedNetBeforeBidWei: batch.expectedNetBeforeBidWei }]);
-    // the batch calldata, rebuilt from the same items, hashes to the option's calldataHash and decodes to the plan
+    // the batch calldata, rebuilt from the same items, hashes to the option's calldataKeccak and decodes to the plan
     const items = singles.map((s) => ({ borrower: s.borrowers[0], collateralAsset: s.collateralAssets[0], debtToCover: s.debtToCover, flashAmount: s.flashAmount, feeTier: 500n }));
     const binding = O.buildAaveV3BatchCall({ executor: EXEC, pool: D1.pool, router: V1.router, debtAsset: USDC, items });
-    assert.equal(keccak256(Buffer.from(binding.data.slice(2), "hex")), batch.calldataHash);
+    assert.equal(keccak256(Buffer.from(binding.data.slice(2), "hex")), batch.calldataKeccak);
+    assert.equal(batch.calldataBytes, (binding.data.length - 2) / 2);
     const [kind, provider, loan, amount, steps, profitToken, minProfit] = E.abiDecode(FLASH_STEPS_ARGS, `0x${binding.data.slice(10)}`);
     assert.deepEqual([kind, provider, loan, amount, profitToken, minProfit, steps.length], [2n, D1.pool, USDC, batch.flashAmount, USDC, 1n, 6]);
     assert.throws(() => O.buildAaveV3BatchCall({ executor: EXEC, pool: D1.pool, router: V1.router, debtAsset: USDC, items: items.map((it, k) => (k ? it : { ...it, flashAmount: it.debtToCover + 1n })) }), /FLASH_AMOUNT_INVALID/);
     assert.deepEqual(steps.map((s) => s[0]), [D1.pool, V1.router, D1.pool, V1.router, D1.pool, V1.router], "each swap follows its own liquidation (live amount)");
     assert.deepEqual(steps.map((s) => s[2]), [WETH, USDC, WETH, USDC, WSTETH, USDC]);
     assert.deepEqual(liquidatedBorrowers(binding.data), [B1, B2, B3]);
-    assert.equal(new Set(out.options.map((o) => o.calldataHash)).size, 4);
-    assert.equal(nodes[0].sims, 7, "3 singles (probe + #833 R5 pull probe each) + 1 batch, each on both providers");
+    assert.equal(new Set(out.options.map((o) => o.calldataKeccak)).size, 4);
+    assert.equal(nodes[0].sims, 10, "3 singles (probe + #833 R5 pull probe each) + 1 batch + its 3 per-item pull probes (R5), each on both providers");
   });
   it("a batch that does not beat its best single is recorded NOT_BETTER_THAN_SINGLE and not offered", async () => {
     const st = threeBorrowers({ batchHaircutBps: 7_000n });
@@ -196,7 +198,7 @@ describe("OEV P2 refusals (fail closed, named)", () => {
     const nodes = [oevNode(st), oevNode(st)];
     const q = await quorumOf(nodes);
     const before = nodes[0].methods.length;
-    const out = await O.createOevOpportunityEvaluator({ settings: SETTINGS })({ trigger: trigger(1n, { aggregator: addr(0xbad) }), quorum: q, deployment: D1, borrowers: [B1] });
+    const out = await O.createOevOpportunityEvaluator({ settings: SETTINGS })({ trigger: trigger(1n, { aggregator: addr(0xbad) }), forwardData: forwardOf(trigger(1n)), quorum: q, deployment: D1, borrowers: [B1] });
     assert.deepEqual([out.status, nodes[0].methods.length - before], ["FEED_UNMAPPED", 0]);
     assert.equal((await evaluate(threeBorrowers({ sources: { [WETH]: addr(0x5050) } }))).out.status, "FEED_MAPPING_CHANGED");
     assert.equal((await evaluate(threeBorrowers({ spAggregator: addr(0x5051) }))).out.status, "FEED_MAPPING_CHANGED");

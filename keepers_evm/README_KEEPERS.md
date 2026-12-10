@@ -389,6 +389,18 @@ blocks) and `body: [{ hash: target }, { tx: ours, canRevert: false }]`, our one 
 - **Not yet:** no runner source calls this path. `keeper_runner.mjs` still refuses 2-tx bundles until P5 routes
   `svr_oracle_backrun`.
 
+## OEV P2: SVR oracle-update opportunity evaluator (Lane B, read-only, library only)
+
+`oev_opportunity_eval.mjs` prices a Chainlink SVR update (a `decodeSvrHint` trigger plus the EXACT `forward()` calldata
+of the hinted tx, decoded strictly and bound to the trigger) against the Aave v3 Ethereum borrowers: already-on-chain
+refusal on both aggregator views, exact v3.8 HF before / after under an `eth_call` state override of the DualAggregator
+(checked against `getUserAccountData` on >= 2 providers), #832 sizing, #833 quote + simulation, one multi-borrower batch
+per debt asset (each step approves its own repayment; the pull is measured per item). Rules R1-R9 (`OEV_EVAL_RULES` in
+the module): hash-pinned reads confirmed after the reply, the shared reply classification with strict batches, ceil
+costs, one status builder holding closed codes and calldata digests only, every borrower in one bucket (an unreadable one
+makes the cycle DEGRADED). It returns ranked options (net before bid, gas, calldata keccak + bytes) for the bid optimizer
+(P3); no runner wiring, no env var, nothing signed or sent. Latency: `test/bench/oev_eval_latency_bench.mjs`.
+
 ## Wave 58 PR-B8 — live signer (Lane B)
 
 This folder is Lane B (`scripts/check_lane_guard.py`). It still ships disarmed: `KEEPER_LIVE_ARMED=0` runs only the
