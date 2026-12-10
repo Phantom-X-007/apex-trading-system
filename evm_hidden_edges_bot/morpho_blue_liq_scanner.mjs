@@ -113,7 +113,11 @@ export function usdReferences(st, chainId) {
   return refs;
 }
 const usdOf = (st, tok, amount) => (st.usdPx?.has(tok) ? (amount * st.usdPx.get(tok)) / ORACLE_PRICE_SCALE : null);
-/** raw loan units -> native wei: 1:1 for the wrapped native token, else pinned oracle USD over native USD (null if unpriced). */
+/**
+ * raw loan units -> native wei: 1:1 for the wrapped native token, else pinned oracle USD over native USD (null if
+ * unpriced). #842 r2 ROUNDING: a proceed, so rounded DOWN exactly once (one floor of the exact rational, no floor of a
+ * floor); callers pass raw >= 0.
+ */
 export function toWeiOf(st, chainId, tok, nativePriceUsdWad = null) {
   const wn = WRAPPED_NATIVE_BY_CHAIN[chainId];
   if (tok === wn) return (raw) => raw;
@@ -121,7 +125,7 @@ export function toWeiOf(st, chainId, tok, nativePriceUsdWad = null) {
   const pxN = st.usdPx.get(wn);
   if (px === undefined) return () => null;
   if (pxN !== undefined) return (raw) => (raw * px) / pxN;
-  return nativePriceUsdWad ? (raw) => (((raw * px) / ORACLE_PRICE_SCALE) * 10n ** 30n) / nativePriceUsdWad : () => null;
+  return nativePriceUsdWad ? (raw) => (raw * px * 10n ** 30n) / (ORACLE_PRICE_SCALE * nativePriceUsdWad) : () => null;
 }
 
 /**

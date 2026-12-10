@@ -158,7 +158,7 @@ describe("W69 Morpho Blue exec in the runner: flags at 0 => no sends; armed forw
     HIDDEN_EDGES_STATE_DIR: stateDir, HIDDEN_EDGES_LIVE_ARMED: "0", FIREPIT_ENABLED: "0", EULER_ENABLED: "0", MORPHO_CHAIN_ID: String(CID), MORPHO_BLOCK_TIME_MS: "2000",
     MORPHO_RPC_URLS: HOSTS.join(","), HIDDEN_EDGES_MORPHO_INDEX_PATH: path.join(stateDir, "morpho_index.json"), HIDDEN_EDGES_EXECUTOR_V3_ADDRESS_8453: EXEC,
   });
-  it("disarmed: the full plan lands in keeper_status.json (no livePlan), nothing reaches a send / sign method", async () => {
+  it("disarmed: the plan lands in keeper_status.json with a calldata hash only (no calldata, no livePlan), nothing reaches a send / sign method", async () => {
     SENDS.length = 0;
     const stateDir = tmpDir();
     const cfg = R.buildConfig(envFor(stateDir), { stateDir });
@@ -175,7 +175,9 @@ describe("W69 Morpho Blue exec in the runner: flags at 0 => no sends; armed forw
     assert.equal(e.status, "SIMULATED_READY");
     assert.equal(e.plan.flash.kind, "FLASH_MORPHO");
     assert.equal(e.plan.steps[0].selector, "0xd8eabcb8");
-    assert.match(e.plan.calldata, /^0x/);
+    // #842 r2 (Codex follow-up at 1f4b01e3): never the calldata itself, only its keccak256 and size
+    assert.equal(e.plan.calldata, undefined);
+    assert.match(e.plan.calldataKeccak, /^0x[0-9a-f]{64}$/);
     assert.equal(e.livePlan, undefined);
     assert.equal(doc.liveExecution ?? null, null);
     assert.deepEqual(SENDS, []);

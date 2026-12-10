@@ -18,13 +18,41 @@
  *   QUOTE    one parallel round: SwapRouter02.factory() and QuoterV2.factory() == the verified Uniswap V3 factory,
  *            executor.operator(); QuoterV2.quoteExactInputSingle(seized collateral) at 100/500/3000/10000. Best tier
  *            must return >= repaidAssets + 1, else QUOTE_SHORTFALL; no pool: NO_SWAP_ROUTE.
- *   SIMULATE eth_call(minProfit = MAX) from operator() at the pin's hash must revert InsufficientProfit(actual, MAX)
- *            with the SAME actual on >= 2 providers; eth_estimateGas(minProfit = 1) at the pin on >= 2 (max, +20 %).
+ *   SIMULATE eth_call(minProfit = MAX) from operator() and eth_estimateGas(minProfit = 1), both at the pin's HASH on
+ *            every pinned provider, under the agreement rules below (PLAN_AGREEMENT_RULES).
  *   PRICE    net = profitWei - gasUnits x pinned base fee; bid = profitSharePriorityFee (this bot's sizer rule,
  *            HIDDEN_EDGES_MORPHO_BID_SHARE_BPS / _MAX_PRIORITY_WEI); net - tip must clear HIDDEN_EDGES_MORPHO_MIN_NET_PROFIT_WEI.
+ *
+ * PLAN_AGREEMENT_RULES (#842 r2, Codex REQUEST_CHANGES at 1f4b01e3): the one place they are written down.
+ *   PIN       every read behind a plan is at the scan pin's block HASH (EIP-1898 { blockHash, requireCanonical: true })
+ *             through the scan quorum's own mechanism (openScanQuorum), never a block number:
+ *               - venue wiring, operator() and every quote: q.callMany (the pinned Multicall3 batch; each provider's
+ *                 header views must state the pinned number / timestamp / BASEFEE, rows identical, >= 2 providers);
+ *               - the simulation (eth_call) and eth_estimateGas cannot run inside Multicall3 (msg.sender must be the
+ *                 operator), so each is a raw read tagged with the pin's hash, and a provider's reply counts only once
+ *                 q.confirmPin(p) (the same pinned header batch) resolves AFTER that reply landed. An error, a refusal
+ *                 of the hash, or a failed confirmPin (the provider no longer holds the pin's hash, or states another
+ *                 header for it): that provider's reply for another block is NO answer, never a vote.
+ *             Fewer than 2 distinct providers answering: SIM_QUORUM_UNMET / GAS_ESTIMATE_UNAVAILABLE.
+ *   SIM       every answer's raw bytes (the revert data, or the success return data) are identical across providers
+ *             (case-insensitive hex), else SIM_PROVIDER_DISAGREEMENT; only then is the agreed answer decoded.
+ *   GAS       every answering provider's estimate lies within GAS_ESTIMATE_AGREE_BPS (2 %) of the lowest one
+ *             (max x 10^4 <= min x (10^4 + 200)), else GAS_ESTIMATE_MISMATCH; the plan uses the MAX. (Clients estimate
+ *             by binary search with their own tolerance, geth's is 1.5 %, so two honest clients may differ slightly at
+ *             the same state; a larger gap means different state or a bad provider.) Each estimate must be in
+ *             (0, MAX_GAS_ESTIMATE] so the headroomed limit stays within the sizer's 30M gas bound.
+ *   BASE FEE  the pinned header's own (q.head.baseFeePerGas), which every pinned batch's BASEFEE view attested; never
+ *             eth_gasPrice or another block's.
+ *   ROUNDING  exact BigInt (planEconomics): every cost rounded UP (gas units = ceil(estimate x 1.2), gas cost = units
+ *             x base fee, the tip charged for the whole gas limit), every proceed rounded DOWN (the loan-token -> wei
+ *             conversion floors once). The flash fee is 0 (Morpho) and inside the simulated gain anyway (the executor
+ *             measures the gain after repaying F). A plan is READY only if net after the bid >= minNetProfitWei, which
+ *             must be > 0 (INVALID_INPUT otherwise); net <= 0 is GAS_EXCEEDS_PROFIT, 0 < net after bid < min NET_BELOW_MIN.
+ *   STATUS    keeper_status.json never holds calldata: the plan records its keccak256 and byte length only. The
+ *             signer form (livePlan, non-enumerable) carries it, read by the armed runner alone.
  * Uniswap V3 single-hop only: no verified Aerodrome / Slipstream quoter exists in this repo, so none is used.
  */
-import { SafetyError, errText, defineFn, toQuantity } from "./rpc_and_safety.mjs";
+import { SafetyError, errText, defineFn, keccak256 } from "./rpc_and_safety.mjs";
 import { profitSharePriorityFee } from "./flashloan_optimal_sizer.mjs";
 import { FLASH_KIND, MODE_CALL, STEP_BUILDERS, bindV3Call, decodeV3Revert, encodeFunctionCall } from "../keepers_evm/executor_v3_encoder.mjs";
 import { isValidAddress, revertDataOf } from "../keepers_evm/evm_live_signer.mjs";
@@ -34,6 +62,10 @@ export const MORPHO_LIQUIDATE_SIG = "liquidate((address,address,address,address,
 export const UNIV3_FEE_TIERS = Object.freeze([100n, 500n, 3_000n, 10_000n]);
 export const GAS_HEADROOM_BPS = 12_000n;
 export const FLASH_HEADROOM_BPS = 10n;
+/** GAS rule (PLAN_AGREEMENT_RULES): the highest estimate may exceed the lowest by at most this many bp. */
+export const GAS_ESTIMATE_AGREE_BPS = 200n;
+/** ceil(MAX_GAS_ESTIMATE x 1.2) = 30M, the sizer's gas bound (profitSharePriorityFee). */
+export const MAX_GAS_ESTIMATE = 25_000_000n;
 const BPS = 10_000n;
 const MAXU = (1n << 256n) - 1n;
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -75,43 +107,87 @@ export function buildMorphoBlueLiquidationCall({ executor, morpho, router, param
   return { binding, steps };
 }
 
-/** One simulation answer per provider: PROFIT:<n> (the InsufficientProfit probe), REVERT:<name>, SUCCESS; null = none. */
+const ceilDiv = (a, b) => (a + b - 1n) / b; // a >= 0n, b > 0n
+const HEX_BYTES = /^0x(?:[0-9a-f]{2})*$/i;
+/** The plan's calldata as keeper_status.json may hold it: a hash and a size, never the bytes (STATUS rule). */
+export const calldataDigest = (data) => ({ calldataKeccak: keccak256(Buffer.from(String(data).slice(2), "hex")), calldataBytes: (String(data).length - 2) / 2 });
+
+/** One simulation answer: { kind: SUCCESS | REVERT, data: raw bytes, lower case } ; null = no answer. */
 async function simulateOn(p, tx, tag) {
   try {
-    await p.call("eth_call", [tx, tag]);
-    return "SUCCESS";
+    const out = await p.call("eth_call", [tx, tag]);
+    return typeof out === "string" && HEX_BYTES.test(out) ? { kind: "SUCCESS", data: out.toLowerCase() } : null;
   } catch (e) {
     const data = revertDataOf(e);
-    if (!data) return /revert/i.test(String(e?.message ?? "")) ? "REVERT:NO_DATA" : null;
-    const d = decodeV3Revert(data);
-    if (d?.name === "InsufficientProfit" && d.args[1] === MAXU) return `PROFIT:${d.args[0]}`;
-    return `REVERT:${d?.name ?? data.slice(0, 10)}`;
+    if (data) return { kind: "REVERT", data: data.toLowerCase() };
+    return /revert/i.test(String(e?.message ?? "")) ? { kind: "REVERT", data: "0x" } : null;
   }
 }
-async function estimateOn(p, tx, blockNumber) {
+async function estimateOn(p, tx, tag) {
   try {
-    const g = BigInt(await p.call("eth_estimateGas", [tx, toQuantity(blockNumber)]));
-    return g > 0n && g <= 30_000_000n ? g : null;
+    const raw = await p.call("eth_estimateGas", [tx, tag]);
+    const g = typeof raw === "string" && /^0x[0-9a-f]{1,16}$/i.test(raw) ? BigInt(raw) : null;
+    return g !== null && g > 0n && g <= MAX_GAS_ESTIMATE ? g : null;
   } catch {
     return null;
   }
 }
-/** Every pinned provider in parallel; >= 2 identical answers and no other answer, else the refusal. */
+/**
+ * PIN rule: one provider's raw reads at the pin's hash, counted only if q.confirmPin(p) resolves after they landed
+ * (a reply for another block is no answer). Both reads leave in one round; one confirmPin covers both.
+ */
+async function pinnedReadsOn(q, p, probe, live) {
+  const tag = { blockHash: q.head.hash, requireCanonical: true };
+  const [sim, gas] = await Promise.all([simulateOn(p, probe, tag), estimateOn(p, live, tag)]);
+  if (sim === null && gas === null) return { sim, gas };
+  const held = await q.confirmPin(p).then(() => true, () => false);
+  return held ? { sim, gas } : { sim: null, gas: null };
+}
+/** SIM / GAS rules over every pinned provider in parallel (PLAN_AGREEMENT_RULES); throws the named refusal. */
 export async function simulateOnQuorum(q, { executor, operator, binding }) {
+  if (typeof q?.confirmPin !== "function" || typeof q?.head?.hash !== "string") throw refuse("SIM_QUORUM_UNMET", "no pinned scan quorum (confirmPin / head hash)");
   const probe = { from: operator, to: executor, data: binding.encode(MAXU), gas: SIM_GAS };
   const live = { from: operator, to: executor, data: binding.encode(1n) };
-  const [sims, gases] = await Promise.all([
-    Promise.all(q.scanProviders.map((p) => simulateOn(p, probe, { blockHash: q.head.hash, requireCanonical: true }))),
-    Promise.all(q.scanProviders.map((p) => estimateOn(p, live, q.head.number))),
-  ]);
-  const answers = sims.filter((s) => s !== null);
-  if (answers.length < 2) throw refuse("SIM_QUORUM_UNMET", `${answers.length} provider(s) answered the simulation, 2 required`);
-  if (answers.some((s) => s !== answers[0])) throw refuse("SIM_PROVIDER_DISAGREEMENT", `providers simulated ${[...new Set(answers)].join(" / ").slice(0, 120)}`);
-  if (answers[0] === "SUCCESS") throw refuse("SIM_UNEXPECTED_SUCCESS", "the minProfit = MAX probe did not revert");
-  if (answers[0].startsWith("REVERT:")) throw refuse("SIM_REVERTED", answers[0].slice(7));
-  const est = gases.filter((g) => g !== null);
-  if (est.length < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${est.length} provider(s) estimated gas, 2 required`);
-  return { actual: BigInt(answers[0].slice(7)), gasEstimate: est.reduce((a, b) => (b > a ? b : a)) };
+  const got = await Promise.all(q.scanProviders.map((p) => pinnedReadsOn(q, p, probe, live)));
+  const answers = got.map((g) => g.sim).filter((s) => s !== null);
+  if (answers.length < 2) throw refuse("SIM_QUORUM_UNMET", `${answers.length} provider(s) answered the simulation at the pin's hash, 2 required`);
+  const key = (a) => `${a.kind}:${a.data}`;
+  if (answers.some((a) => key(a) !== key(answers[0]))) {
+    const named = [...new Set(answers.map((a) => (a.kind === "SUCCESS" ? "SUCCESS" : decodeV3Revert(a.data)?.name ?? a.data.slice(0, 10))))];
+    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${answers.length} providers returned different simulation bytes (${named.join(" / ").slice(0, 80)})`);
+  }
+  const a = answers[0];
+  if (a.kind === "SUCCESS") throw refuse("SIM_UNEXPECTED_SUCCESS", "the minProfit = MAX probe did not revert");
+  const d = a.data === "0x" ? null : decodeV3Revert(a.data);
+  if (!(d?.name === "InsufficientProfit" && d.args[1] === MAXU)) throw refuse("SIM_REVERTED", d?.name ?? (a.data === "0x" ? "NO_DATA" : a.data.slice(0, 10)));
+  const est = got.map((g) => g.gas).filter((g) => g !== null);
+  if (est.length < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${est.length} provider(s) estimated gas at the pin's hash, 2 required`);
+  const lo = est.reduce((x, y) => (y < x ? y : x));
+  const hi = est.reduce((x, y) => (y > x ? y : x));
+  if (hi * BPS > lo * (BPS + GAS_ESTIMATE_AGREE_BPS)) throw refuse("GAS_ESTIMATE_MISMATCH", `providers estimated ${lo} .. ${hi} gas at the pin's hash (more than ${GAS_ESTIMATE_AGREE_BPS} bp apart)`);
+  return { actual: d.args[0], gasEstimate: hi, gasEstimates: est.length };
+}
+
+/**
+ * ROUNDING rule (PLAN_AGREEMENT_RULES), exact BigInt. profitWei is already rounded down (toWeiOf floors once);
+ * gas units round up; the tip is the sizer's per-gas bid charged for the whole limit. Throws INVALID_INPUT unless
+ * minNetProfitWei > 0. Returns the numbers and the status (SIMULATED_READY / GAS_EXCEEDS_PROFIT / NET_BELOW_MIN).
+ */
+export function planEconomics({ profitWei, gasEstimate, baseFeeWei, sizing }) {
+  const min = sizing?.minNetProfitWei;
+  if (typeof min !== "bigint" || min <= 0n) throw refuse("INVALID_INPUT", "HIDDEN_EDGES_MORPHO_MIN_NET_PROFIT_WEI must be > 0");
+  for (const [k, v] of [["profitWei", profitWei], ["gasEstimate", gasEstimate], ["baseFeeWei", baseFeeWei]]) {
+    if (typeof v !== "bigint" || v < 0n) throw refuse("INVALID_INPUT", `${k} must be a non-negative bigint`);
+  }
+  if (gasEstimate === 0n || gasEstimate > MAX_GAS_ESTIMATE) throw refuse("INVALID_INPUT", `gasEstimate must be in (0, ${MAX_GAS_ESTIMATE}]`);
+  const gasUnits = ceilDiv(gasEstimate * GAS_HEADROOM_BPS, BPS);
+  const gasCostWei = gasUnits * baseFeeWei;
+  const netProfitWei = profitWei - gasCostWei;
+  const out = { gasUnits, baseFeeWei, gasCostWei, netProfitWei };
+  if (netProfitWei <= 0n) return { ...out, status: "GAS_EXCEEDS_PROFIT" };
+  const bid = profitSharePriorityFee({ netProfitWei, bidShareBps: sizing.bidShareBps, maxPriorityCapWei: sizing.maxPriorityCapWei, gasUnits });
+  const priced = { ...out, priorityBidWei: bid.tipPaidWei, maxPriorityFeePerGasWei: bid.maxPriorityFeePerGasWei, netAfterBidWei: bid.netAfterTipWei };
+  return { ...priced, status: bid.netAfterTipWei >= min ? "SIMULATED_READY" : "NET_BELOW_MIN" };
 }
 
 async function planOne({ q, chainId, morpho, venue, executor, operator, sizing, toWei, c, quoteRows }) {
@@ -130,26 +206,20 @@ async function planOne({ q, chainId, morpho, venue, executor, operator, sizing, 
     executor, morpho, router: venue.router, params: { loanToken: c.loanToken, collateralToken: c.collateralToken, oracle: c.oracle, irm: c.irm, lltv: c.lltvWad },
     borrower: c.borrower, liquidateArgs: z.liquidateArgs, flashAmount, feeTier: best?.feeTier, profitToWei: (raw) => (typeof raw === "bigint" && raw >= 0n ? toWei(raw) : null),
   });
-  Object.assign(plan, { executor, steps: steps.map((s) => ({ target: s.target, tokenIn: s.tokenIn, tokenOut: s.tokenOut, amountIn: s.amountIn, patchOffset: s.patchOffset, selector: s.callData.slice(0, 10) })), calldata: binding.data });
+  Object.assign(plan, { executor, steps: steps.map((s) => ({ target: s.target, tokenIn: s.tokenIn, tokenOut: s.tokenOut, amountIn: s.amountIn, patchOffset: s.patchOffset, selector: s.callData.slice(0, 10) })), ...calldataDigest(binding.data) });
   const sim = await simulateOnQuorum(q, { executor, operator, binding }).catch((e) => { throw Object.assign(e, { plan }); });
   const profitWei = toWei(sim.actual);
   if (typeof profitWei !== "bigint") throw refuse("PROFIT_UNPRICED", "no pinned oracle price converts the loan token to wei", { plan });
-  const gasUnits = (sim.gasEstimate * GAS_HEADROOM_BPS) / BPS;
-  const baseFeeWei = q.head.baseFeePerGas;
-  const gasCostWei = gasUnits * baseFeeWei;
-  const netProfitWei = profitWei - gasCostWei;
-  const rec = { status: "SIMULATED_READY", plan, simulatedProfit: sim.actual, profitWei, gasEstimate: sim.gasEstimate, gasUnits, baseFeeWei, gasCostWei, netProfitWei };
-  if (netProfitWei <= 0n) return { ...rec, status: "GAS_EXCEEDS_PROFIT" };
-  const bid = profitSharePriorityFee({ netProfitWei, bidShareBps: sizing.bidShareBps, maxPriorityCapWei: sizing.maxPriorityCapWei, gasUnits });
-  const priced = { ...rec, priorityBidWei: bid.tipPaidWei, maxPriorityFeePerGasWei: bid.maxPriorityFeePerGasWei, netAfterBidWei: bid.netAfterTipWei };
-  if (bid.netAfterTipWei < sizing.minNetProfitWei) return { ...priced, status: "BELOW_MIN_NET_AFTER_BID" };
+  const econ = planEconomics({ profitWei, gasEstimate: sim.gasEstimate, baseFeeWei: q.head.baseFeePerGas, sizing });
+  const rec = { plan, simulatedProfit: sim.actual, profitWei, gasEstimate: sim.gasEstimate, ...econ };
+  if (econ.status !== "SIMULATED_READY") return rec;
   // the signer form: never in keeper_status.json (non-enumerable); only the armed runner reads it
-  return Object.defineProperty(priced, "livePlan", {
+  return Object.defineProperty(rec, "livePlan", {
     enumerable: false,
     value: Object.freeze({
       id: `${MORPHO_BLUE_LIQ_SOURCE}:${chainId}:${c.marketId}:${c.borrower}`, source: MORPHO_BLUE_LIQ_SOURCE, chainId, kind: "V3", to: executor, data: binding.data, value: 0n, v3: binding,
       // before gas (the signer deducts landed gas and any rollup fee itself); the net after gas and bid only ranks
-      expectedProfitWei: profitWei, rankProfitWei: bid.netAfterTipWei, priorityFeeHintWei: bid.maxPriorityFeePerGasWei,
+      expectedProfitWei: profitWei, rankProfitWei: econ.netAfterBidWei, priorityFeeHintWei: econ.maxPriorityFeePerGasWei,
       pricedAtBlock: q.head.number, pricedAtBlockHash: q.head.hash, minBlockNumber: q.freshHead?.number > q.head.number ? q.freshHead.number : q.head.number,
     }),
   });
