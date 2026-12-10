@@ -365,16 +365,25 @@ function responseOf(m) {
   return Object.freeze({ ok: true, kind: "subscribed", subscriptionId: m.result });
 }
 
-/** Pure: the read-only solver_getSolverOperationResult request body (docs: EIP-55 addresses). P6 never has a signature of its own. */
-export function buildResultQuery(params) {
+/**
+ * Pure: the read-only solver_getSolverOperationResult request body (docs: EIP-55 addresses). P6 never has a signature of its own.
+ * With `toChecksumAddress` (the keccak EIP-55 encoder; P7's buildAtlasResultQuery passes it, and queryAtlasResult forwards the
+ * option) the address must be exactly its EIP-55 form. This module has no keccak, so without one only the mixed-case shape is
+ * checked. Either way a one-case or mis-checksummed address is refused NOT_CHECKSUMMED.
+ */
+export function buildResultQuery(params, { toChecksumAddress = null } = {}) {
   if (!isObj(params)) return refuse(REFUSAL.MALFORMED_ENVELOPE, "params");
   const { auctionId, userOperationHash, solverOperationFrom, signature } = params;
   if (typeof auctionId !== "string" || !UUID_RE.test(auctionId)) return refuse(REFUSAL.BAD_AUCTION_ID);
   if (typeof userOperationHash !== "string" || !B32_RE.test(userOperationHash)) return refuse(REFUSAL.BAD_FIELD, "userOperationHash");
   if (typeof solverOperationFrom !== "string" || !ADDR_RE.test(solverOperationFrom)) return refuse(REFUSAL.BAD_FIELD, "solverOperationFrom");
-  // Shape check only (mixed case): the keccak EIP-55 verification arrives with P7; a one-case address never matches the cache.
   const hex = solverOperationFrom.slice(2);
   if (/[a-f]/.test(hex) === false || /[A-F]/.test(hex) === false) return refuse(REFUSAL.NOT_CHECKSUMMED);
+  if (toChecksumAddress !== null) {
+    let want = null;
+    try { want = typeof toChecksumAddress === "function" ? toChecksumAddress(solverOperationFrom) : null; } catch { want = null; }
+    if (want !== solverOperationFrom) return refuse(REFUSAL.NOT_CHECKSUMMED, "EIP-55");
+  }
   if (typeof signature !== "string" || !/^0x[0-9a-fA-F]{130}$/.test(signature)) return refuse(REFUSAL.BAD_FIELD, "signature");
   return Object.freeze({ ok: true, auctionId, solverOperationFrom, body: JSON.stringify({ jsonrpc: "2.0", id: auctionId, method: "solver_getSolverOperationResult",
     params: [{ auctionId, userOperationHash, solverOperationFrom, signature }] }) });
@@ -501,10 +510,10 @@ export async function queryAtlasResult(params, opts) {
   try {
     const o = optsOf(opts);
     if (o === null) return refuse(REFUSAL.BAD_FIELD, "options");
-    const { fetchImpl = globalThis.fetch, timeoutMs = 3_000 } = o;
+    const { fetchImpl = globalThis.fetch, timeoutMs = 3_000, toChecksumAddress = null } = o;
     if (typeof fetchImpl !== "function") return refuse(REFUSAL.BAD_FIELD, "fetchImpl");
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) return refuse(REFUSAL.BAD_FIELD, "timeoutMs");
-    const q = buildResultQuery(params);
+    const q = buildResultQuery(params, { toChecksumAddress });
     if (!q.ok) return q;
     const work = (async () => {
       let res; let json;

@@ -459,7 +459,14 @@ nothing calls it yet (submission is P9).
 
 - **Rules (named refusals, `SOLVER_OP_REFUSAL`):** `to` = pinned Atlas, `value` = 0, `gas` ≤ the DAppControl solver gas
   limit (6,000,000; a lower on-chain read binds), `maxFeePerGas` equal to the user op's, `deadline` ≤ the auction's, plan
-  calldata one of the four ApexOevSolver V3 selectors, `data = abi.encode(executorCalldata, minNetProfit)`.
+  calldata one of the four ApexOevSolver V3 selectors, addresses one-case or valid EIP-55 (`BAD_CHECKSUM`).
+- **SolverAuth (merged ApexOevSolver, #843 round 2):** `data = abi.encode(execData, minNetProfit, maxBid, validUntil, sig)`,
+  `sig` an EIP-712 `SolverAuth(executionEnvironment, bidToken, maxBid, execData, minNetProfit, validUntil)` under
+  `("ApexOevSolver", "1", chainId, solver)`. The builder signs `maxBid` = the bid (`BID_OVER_MAX` above the caller's cap) and
+  `validUntil` = now + 30 s, fresh per build, never beyond now + 120 s (`AUTH_EXPIRED` / `AUTH_TTL_TOO_LONG`, re-checked
+  at signing). Building leaves the auth signature empty; signing fills it, then signs the final Atlas op.
 - **Signing:** `KEEPER_ATLAS_SIGN_ARMED=1` and `KEEPER_LIVE_ARMED=1` (both ship 0), with the dedicated
-  `KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE`; the funds, reputation and shared keys are refused.
-- **Golden tests:** #843's Base fork digest and ops from #838's captured auctions, matched against `getSolverPayload`.
+  `KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE`, which signs both the SolverAuth and the op; the funds, reputation and shared keys
+  are refused. `buildAtlasResultQuery` is the P6 result query with a real EIP-55 check.
+- **Golden tests:** the op #843's Base fork test signs and real Atlas executes (digest == `getSolverPayload`), and ops from
+  #838's captured auctions (ethers 6 and live `getSolverPayload`).
