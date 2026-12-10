@@ -36,6 +36,8 @@ export const KLEND_DISC = Object.freeze({ obligation: accDisc("Obligation"), res
 export const LIQUIDATION_PRICE_CHECKS = 0b10_0011; // PRICE_LOADED | PRICE_AGE_CHECKED | PRICE_USAGE_ALLOWED (last_update.rs)
 export const KLEND_FEED_RPC_METHODS = Object.freeze(new Set(["getProgramAccounts", "getMultipleAccounts"]));
 const ZERO_PK = "11111111111111111111111111111111";
+/** klend `utils/consts.rs:95-99` NULL_PUBKEY ("nu11111..."): a DISABLED oracle slot, exactly like the all-zero key. */
+export const KLEND_NULL_PUBKEY = base58Encode(Buffer.from([11, 193, 238, 216, 208, 116, 241, 195, 55, 212, 76, 22, 75, 202, 40, 216, 76, 206, 27, 169, 138, 64, 177, 28, 19, 90, 156, 0, 0, 0, 0, 0]));
 const ONE = 1n << 60n;
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -83,15 +85,19 @@ export function decodeKlendReserve(acc) {
   const c = 4856; // ReserveConfig
   const eg = [...r.b.subarray(5480, 5500)].filter((x) => x !== 0);
   return {
-    lastUpdateSlot: r.u64(16), priceStatus: r.u8(25), lendingMarket: r.pk(32), farmCollateral: r.pk(64), farmDebt: r.pk(96),
+    // LastUpdate { slot u64 @16, stale u8 @24, price_status u8 @25 } (state/last_update.rs:55-69)
+    lastUpdateSlot: r.u64(16), stale: r.u8(24), priceStatus: r.u8(25), lendingMarket: r.pk(32), farmCollateral: r.pk(64), farmDebt: r.pk(96),
     mint: r.pk(128), supplyVault: r.pk(160), feeVault: r.pk(192), availableAmount: r.u64(224), borrowedAmountSf: r.u128(232),
     marketPriceSf: r.u128(248), marketPriceTs: r.u64(264), mintDecimals: r.u64(272), cumulativeBorrowRateBsf: r.u256(296),
     feesSf: r.u128(344) + r.u128(360) + r.u128(376), tokenProgram: r.pk(408),
     collateralMint: r.pk(2560), collateralSupply: r.u64(2592), collateralSupplyVault: r.pk(2600),
     emergencyMode: r.u8(c + 8), protocolLiquidationFeePct: r.u8(c + 15), liquidationThresholdPct: r.u8(c + 17),
     minLiquidationBonusBps: r.u16(c + 18), maxLiquidationBonusBps: r.u16(c + 20), flashLoanFeeSf: r.u64(c + 48),
-    borrowFactorPct: r.u64(c + 152), maxAgePriceSeconds: r.u64(c + 240),
+    // TokenInfo @ c+176 (state/token_info.rs:22-57): max_twap_divergence_bps +56, max_age_price +64, max_age_twap +72,
+    // scope { price_feed +80, price_chain [u16;4] +112, twap_chain [u16;4] +120 }, switchboard { price +128, twap +160 }, pyth +192.
+    borrowFactorPct: r.u64(c + 152), maxTwapDivergenceBps: r.u64(c + 232), maxAgePriceSeconds: r.u64(c + 240), maxAgeTwapSeconds: r.u64(c + 248),
     oracles: { scope: r.pk(c + 256), switchboardPrice: r.pk(c + 304), switchboardTwap: r.pk(c + 336), pyth: r.pk(c + 368) },
+    scopePriceChain: [0, 1, 2, 3].map((i) => r.u16(c + 288 + 2 * i)), scopeTwapChain: [0, 1, 2, 3].map((i) => r.u16(c + 296 + 2 * i)),
     elevationGroups: eg,
   };
 }
@@ -107,26 +113,184 @@ export function decodeKlendLendingMarket(acc) {
     emergencyMode: r.u8(122), closeFactorPct: r.u8(126), insolvencyLtvPct: r.u8(127),
     // min_full_liquidation_value_threshold (whole USD): a borrow worth less must be repaid in FULL (liquidation_operations.rs).
     minFullLiquidationUsd: r.u64(128), maxLiquidatableUsdAtOnce: r.u64(136), groups, priceTriggeredLiquidationDisabled: r.u8(3307),
+    // W69 verified encoder (offsets from klend-interface offset_of!, golden fixture): liquidation priority skip thresholds
+    // (whole USD; u64::MAX on Main Market = rule off) and the permissioning authority (non-default = permissioned market).
+    minValueSkipLtvChecksUsd: r.u64(3240), minValueSkipBfChecksUsd: r.u64(3280), permissioningAuthority: r.pk(3400),
   };
 }
 
-/** Reserve price gate: the protocol's own cached oracle price, its status bits and its max age on the chain clock. */
+const enabledKey = (k) => (typeof k === "string" && k !== ZERO_PK && k !== KLEND_NULL_PUBKEY ? k : null);
+const isChain = (c, v) => Array.isArray(c) && c.length === 4 && c.every((x) => x === v);
+const validChain = (c) => Array.isArray(c) && c.length === 4 && !isChain(c, 0xffff) && !isChain(c, 0);
+
+/**
+ * The oracle accounts klend's `refresh_reserve` accepts for this reserve, or a refusal. klend c3258aaa:
+ * - a slot is enabled iff its key is neither `Pubkey::default()` nor NULL_PUBKEY (state/token_info.rs:234-236 scope,
+ *   271-277 switchboard price / twap, 309-311 pyth); a DISABLED slot must be passed as `None`
+ *   (`check_*_acc_matches`, token_info.rs:145-182), i.e. the KLend program id (Anchor Option<Account>,
+ *   libs/klend-interface/src/util.rs:4-23); the switchboard TWAP account is `None` whenever switchboard is disabled;
+ * - at least one of scope / switchboard / pyth must be enabled and an enabled scope needs a price chain
+ *   (`is_valid`, token_info.rs:103-109, 238-241) -> RESERVE_NO_ORACLE / RESERVE_ORACLE_CONFIG_INVALID;
+ * - with the TWAP check on (max_twap_divergence_bps > 0) max_age_twap must be > 0 and every enabled source needs a TWAP
+ *   (`is_twap_config_valid`, token_info.rs:118-143) -> RESERVE_ORACLE_CONFIG_INVALID.
+ * Any of these makes `validate_token_info_config` (handler_refresh_reserve.rs:23-31) revert, so the plan is refused here.
+ */
+export function klendReserveOracleAccounts(res) {
+  const o = res?.oracles ?? refuse("RESERVE_FIELD_MISSING", "oracles");
+  for (const k of ["maxTwapDivergenceBps", "maxAgeTwapSeconds"]) if (typeof res[k] !== "bigint") refuse("RESERVE_FIELD_MISSING", k);
+  const scope = enabledKey(o.scope);
+  const pyth = enabledKey(o.pyth);
+  const switchboardPrice = enabledKey(o.switchboardPrice);
+  const switchboardTwap = switchboardPrice ? enabledKey(o.switchboardTwap) : null;
+  if (!scope && !pyth && !switchboardPrice) refuse("RESERVE_NO_ORACLE", String(res.mint));
+  if (scope && !validChain(res.scopePriceChain)) refuse("RESERVE_ORACLE_CONFIG_INVALID", "scope price chain");
+  if (res.maxTwapDivergenceBps > 0n) {
+    if (res.maxAgeTwapSeconds === 0n) refuse("RESERVE_ORACLE_CONFIG_INVALID", "twap max age 0");
+    if (scope && !validChain(res.scopeTwapChain)) refuse("RESERVE_ORACLE_CONFIG_INVALID", "scope twap chain");
+    if (switchboardPrice && !switchboardTwap) refuse("RESERVE_ORACLE_CONFIG_INVALID", "switchboard twap");
+  }
+  return { pyth, switchboardPrice, switchboardTwap, scope };
+}
+
+/**
+ * Reserve gate: Main Market, not Drift, not emergency, klend's own staleness flag clear, a refreshable oracle config, and
+ * the protocol's cached oracle price with its status bits and max age on the chain clock. `LastUpdate::is_stale`
+ * (state/last_update.rs:120-126) treats `stale != 0` as stale whatever the cached price bits (`mark_stale`, :115-117, keeps
+ * them, e.g. after `update_reserve_config` or a flash borrow, lending_operations.rs:2732,3389), so the cached state is not
+ * used -> RESERVE_STALE.
+ */
 export function checkReservePrice(res, clockUnixTs) {
   if (res.lendingMarket !== KAMINO_MAIN_MARKET) refuse("UNVERIFIED_KAMINO_MARKET", "reserve market");
   if (isBlockedProtocol(res.mint)) refuse("BLOCKED_PROTOCOL_DRIFT", "reserve mint");
   if (res.emergencyMode !== 0) refuse("RESERVE_EMERGENCY_MODE");
+  if (res.stale !== 0) refuse("RESERVE_STALE", String(res.mint));
+  klendReserveOracleAccounts(res);
   if (res.marketPriceSf === 0n || (res.priceStatus & LIQUIDATION_PRICE_CHECKS) !== LIQUIDATION_PRICE_CHECKS) refuse("ORACLE_PRICE_INVALID", res.mint);
   const now = BigInt(clockUnixTs);
   if (res.marketPriceTs > now || now - res.marketPriceTs > res.maxAgePriceSeconds) refuse("ORACLE_PRICE_STALE", res.mint);
 }
 
-const mvSf = (amountSf, res) => (amountSf * res.marketPriceSf) / (10n ** res.mintDecimals * ONE);
 const micros = (sf) => (sf * 1_000_000n) >> 60n;
 const microsCeil = (sf) => (sf * 1_000_000n + ONE - 1n) >> 60n;
-const bpOf = (num, den) => (num * 10_000n) / den;
+
+// -----------------------------------------------------------------------------
+// klend `Fraction` = fixed::types::U68F60 (utils/fraction.rs:2; `fixed` 1.23.1 per klend Cargo.lock), restated bit-for-bit on
+// BigInt bits. `fixed` truncates every Mul / Div (wide product >> 60, (a << 60) / b); integer divisors truncate the bits;
+// floor / ceil are exact. Any result outside u128 (klend would panic) refuses FIXED_POINT_OVERFLOW (fail closed). Round 3:
+// rounds 1-2 floored the bonus to whole bp and used `v x pct / 100`, assuming every floor is a lower bound; the protocol fee
+// `W - W / (1 + b)` RISES with b, so a floored bonus under-charged the fee and over-stated the redeemed liquidity (Codex 220
+// vs klend 218). Every step below is klend's own expression, in klend's order.
+// -----------------------------------------------------------------------------
+const U128_MAX = (1n << 128n) - 1n;
+const fx = (v, what) => (v < 0n || v > U128_MAX ? refuse("FIXED_POINT_OVERFLOW", what) : v);
+const fmin = (a, b) => (a < b ? a : b);
+const fmax = (a, b) => (a > b ? a : b);
+export const KlendFraction = Object.freeze({
+  ONE,
+  mul: (a, b) => fx((a * b) >> 60n, "mul"),
+  div: (a, b) => (b === 0n ? refuse("FIXED_POINT_OVERFLOW", "division by zero") : fx((a << 60n) / b, "div")),
+  sub: (a, b) => fx(a - b, "sub"),
+  fromNum: (n) => fx(BigInt(n) << 60n, "from_num"),
+  /** FractionExtra::from_percent / from_bps (utils/fraction.rs:120-129): Fraction::from_num(x) / 100 | 10_000 (truncating). */
+  fromPercent: (p) => (BigInt(p) << 60n) / 100n,
+  fromBps: (b) => (BigInt(b) << 60n) / 10_000n,
+  floor: (a) => a >> 60n,
+  ceil: (a) => (a + ONE - 1n) >> 60n,
+  /** FractionExtra::full_mul_int_ratio (utils/fraction.rs:147-156): U256(bits) x n / d. */
+  fullMulIntRatio: (a, n, d) => fx((a * n) / d, "full_mul_int_ratio"),
+});
+const F = KlendFraction;
+/** `fraction!(0.99)` (liquidation_operations.rs:385) as U68F60 bits, printed by fixed-macro 1.2.0 in the Rust reference. */
+export const KLEND_FRACTION_0_99 = 1141392289560778506n;
+
+/** liquidity_amount_to_market_value (reserve.rs:1370-1373): amount.full_mul_int_ratio(market_price_sf, 10^decimals x ONE). */
+const mvSf = (amountSf, res) => F.fullMulIntRatio(amountSf, res.marketPriceSf, 10n ** res.mintDecimals * ONE);
+
+/** `CollateralExchangeRate` (reserve.rs:670-673, 1559-1568): total_supply (reserve.rs:1277-1282) / cToken supply, else ONE. */
+function klendExchangeRate(res) {
+  const liqSf = F.sub((res.availableAmount << 60n) + res.borrowedAmountSf, res.feesSf);
+  return res.collateralSupply === 0n || liqSf === 0n ? { supply: 1n, liqSf: ONE } : { supply: res.collateralSupply, liqSf };
+}
+/** fraction_collateral_to_liquidity (reserve.rs:1629-1657): BigFraction (c x liquidity >> 60) / supply. */
+const fracCollToLiq = (x, cSf) => fx(((cSf * x.liqSf) >> 60n) / x.supply, "collateral_to_liquidity");
+/** collateral_to_liquidity (reserve.rs:1598-1601): floor of the above. */
+const collToLiq = (x, c) => F.floor(fracCollToLiq(x, F.fromNum(c)));
+/** liquidity_to_collateral (reserve.rs:1704-1730): floor(BigFraction::from_num(supply x l) / liquidity). */
+const liqToColl = (x, l) => F.floor(fx(((x.supply * l) << 120n) / x.liqSf, "liquidity_to_collateral"));
+/** liquidity_to_collateral_ceil (reserve.rs:1694-1701, 1733-1736): ceil((from_num(l) x supply).div_ceil(liquidity)). */
+const liqToCollCeil = (x, l) => F.ceil(fx(((((l << 60n) * x.supply) << 60n) + x.liqSf - 1n) / x.liqSf, "liquidity_to_collateral_ceil"));
+/** total_redeemable_collateral_amount (reserve.rs:396-405): ceil(avail -> shares) unless that over-redeems, else floor. */
+function klendTotalRedeemableCollateral(res) {
+  const x = klendExchangeRate(res);
+  const ceiled = liqToCollCeil(x, res.availableAmount);
+  return collToLiq(x, ceiled) <= res.availableAmount ? ceiled : liqToColl(x, res.availableAmount);
+}
+/**
+ * ReserveLiquidity::repay (reserve.rs:1299-1320): total_available_amount += repay_amount (checked u64 add);
+ * borrowed_amount_sf -= min(settle_amount, borrowed_amount_sf). liquidate_obligation applies it to the REPAY reserve in
+ * repay_and_withdraw_from_obligation_post_liquidation (lending_operations.rs:2309-2317 -> 3575-3593) BEFORE it refreshes the
+ * withdraw reserve and reads total_redeemable_collateral_amount (:2323-2334), and before post_liquidate_redeem reads the
+ * exchange rate and redeems (:2626, 2643-2650). When both are the same reserve, the redemption sees the post-repay state.
+ */
+function klendReserveAfterRepay(res, repayAmount, settleSf) {
+  const availableAmount = res.availableAmount + repayAmount;
+  if (availableAmount > U64_MAX) refuse("FIXED_POINT_OVERFLOW", "total_available_amount + repay_amount");
+  return { ...res, availableAmount, borrowedAmountSf: res.borrowedAmountSf - fmin(settleSf, res.borrowedAmountSf) };
+}
 
 /**
- * Pure health + liquidation sizing of one decoded obligation against decoded reserves / market and the chain clock.
+ * The liquidator's outcome exactly as klend c3258aaa computes it for a settled debt of `debtLiquidationSf` (Fraction bits:
+ * klend's min(max_liquidatable, from_num(liquidity_amount), borrowed_amount), liquidation_operations.rs:115-138) at the
+ * Fraction bonus `bonusRateSf` (calculate_liquidation_bonus, :375-437):
+ * - ratio = debt / borrowed; TLV = borrowed_value x ratio x (bonus + 1) (:109, 140-143);
+ * - calculate_liquidation_amounts (:322-373): TLV > value -> the whole deposit, settle = debt x (value / TLV) (full
+ *   liquidation: the whole debt); TLV = value -> the whole deposit; else floor(from_num(deposited) x (TLV / value)), 1 share
+ *   for a dust full liquidation; repay = ceil(settle);
+ * - protocol fee in SHARES = ceil((W - W / (1 + bonus)) x from_percent(pct)), capped at W (:821-845;
+ *   post_liquidate_redeem, lending_market/lending_operations.rs:2630-2638);
+ * - redeemed shares = min(liquidator shares, min(W, total_redeemable_collateral_amount)) (lending_operations.rs:2330-2333, 2643);
+ * - redeemed liquidity = collateral_to_liquidity(shares) (redeem_collateral, reserve.rs:565-585); kept shares count toward
+ *   the on-chain minimum as their liquidity equivalent (lending_operations.rs:2680-2685).
+ * - `sameReserve` (repay reserve == withdraw reserve, which klend permits: the handler nets the vault check,
+ *   handler_liquidate_obligation_and_redeem_reserve_collateral.rs:236-251): the redeemable cap and the exchange rate are
+ *   read AFTER ReserveLiquidity::repay(repay_amount, settle) (klendReserveAfterRepay); TLV and seized shares are not (they
+ *   come from calculate_liquidation, before the repay).
+ * Legacy inputs `bonusBps` / `debtLiquidationAmount` are converted with from_bps / from_num (exact for whole-bp bonuses).
+ * Interest the in-tx refresh accrues after the cached slot is not modelled (it only raises the exchange rate).
+ */
+export function klendLiquidationRedeemOutcome({ withdrawRes, depositedShares, depositValueSf, repayValueSf, borrowedSf, debtLiquidationSf, debtLiquidationAmount, bonusRateSf, bonusBps, fullLiquidation, sameReserve = false }) {
+  const bonusRate = bonusRateSf ?? F.fromBps(bonusBps);
+  const debtLiq = fmin(debtLiquidationSf ?? F.fromNum(debtLiquidationAmount), borrowedSf);
+  const mult = bonusRate + ONE;
+  const tlv = F.mul(F.mul(repayValueSf, F.div(debtLiq, borrowedSf)), mult);
+  let withdrawShares;
+  let settleSf = debtLiq;
+  if (tlv > depositValueSf) {
+    withdrawShares = depositedShares;
+    if (!fullLiquidation) settleSf = F.mul(debtLiq, F.div(depositValueSf, tlv));
+  } else if (tlv === depositValueSf) withdrawShares = depositedShares;
+  else {
+    const f = F.mul(F.fromNum(depositedShares), F.div(tlv, depositValueSf));
+    withdrawShares = fullLiquidation && f < ONE ? 1n : F.floor(f);
+  }
+  const w = F.fromNum(withdrawShares);
+  const feeRaw = F.ceil(F.mul(F.sub(w, F.div(w, mult)), F.fromPercent(withdrawRes.protocolLiquidationFeePct)));
+  const protocolFeeShares = fmin(feeRaw, withdrawShares);
+  const liquidatorShares = withdrawShares - protocolFeeShares;
+  const repayAmount = F.ceil(settleSf);
+  const postRes = sameReserve ? klendReserveAfterRepay(withdrawRes, repayAmount, settleSf) : withdrawRes;
+  const redeemable = klendTotalRedeemableCollateral(postRes);
+  const redeemedShares = fmin(liquidatorShares, fmin(withdrawShares, redeemable));
+  const x = klendExchangeRate(postRes);
+  const redeemedLiquidity = redeemedShares === 0n ? 0n : collToLiq(x, redeemedShares);
+  const keptShares = liquidatorShares - redeemedShares;
+  return { tlvSf: tlv, settleSf, repayAmount, withdrawShares, protocolFeeShares, liquidatorShares, redeemableShares: redeemable, redeemedShares,
+    redeemedLiquidity, keptShares, liquidityEquivalent: redeemedLiquidity + collToLiq(x, keptShares) };
+}
+
+/**
+ * Pure health + liquidation sizing of one decoded obligation against decoded reserves / market and the chain clock, in klend's
+ * own Fraction arithmetic (refresh_obligation, lending_operations.rs:1681-1701, 1837-1854; obligation.rs:249-267).
  * Returns `{ liquidatable: false, ... }`, or a scanner input row (`lending_liq_scanner.evaluateLendingLiquidation` shape).
  */
 export function evaluateKlendObligation({ address, obligation: ob, reserves, market, clockUnixTs, obligationSlot, reserveSlot, swapVenue = "orca_whirlpool" }) {
@@ -138,56 +302,99 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
   const deps = ob.deposits.map((d) => {
     const res = get(d.reserve);
     checkReservePrice(res, clockUnixTs);
-    const total = (res.availableAmount << 60n) + res.borrowedAmountSf - res.feesSf;
-    const liq = res.collateralSupply === 0n || total <= 0n ? d.depositedAmount << 60n : (d.depositedAmount * total) / res.collateralSupply;
-    const v = mvSf(liq, res);
+    // calculate_obligation_collateral_market_value (lending_operations.rs:3616-3628)
+    const v = mvSf(fracCollToLiq(klendExchangeRate(res), F.fromNum(d.depositedAmount)), res);
     const thr = BigInt(group ? group.liquidationThresholdPct : res.liquidationThresholdPct);
-    deposited += v;
-    unhealthy += (v * thr) / 100n;
+    deposited = fx(deposited + v, "deposited_value");
+    unhealthy = fx(unhealthy + F.mul(v, F.fromPercent(thr)), "unhealthy_borrow_value");
     return { ...d, res, value: v, thr };
   });
   const bors = ob.borrows.map((x) => {
     const res = get(x.reserve);
     checkReservePrice(res, clockUnixTs);
+    // ObligationLiquidity::accrue_interest (obligation.rs:904-925, 956-970): U256 amount x new / former.
     if (x.cumulativeBorrowRateBsf === 0n || res.cumulativeBorrowRateBsf < x.cumulativeBorrowRateBsf) refuse("NEGATIVE_INTEREST", x.reserve);
-    const v = mvSf((x.borrowedAmountSf * res.cumulativeBorrowRateBsf) / x.cumulativeBorrowRateBsf, res);
-    debt += v;
-    bfDebt += group ? v : (v * (res.borrowFactorPct > 100n ? res.borrowFactorPct : 100n)) / 100n;
-    return { ...x, res, value: v };
+    const borrowedSf = fx((x.borrowedAmountSf * res.cumulativeBorrowRateBsf) / x.cumulativeBorrowRateBsf, "borrowed_amount_sf");
+    const v = mvSf(borrowedSf, res);
+    debt = fx(debt + v, "borrowed_assets_market_value");
+    // borrow_factor_f (reserve.rs:267-275, 1919-1924): ONE in an elevation group, else max(ONE, from_percent(bf)).
+    bfDebt = fx(bfDebt + F.mul(v, group ? ONE : fmax(ONE, F.fromPercent(res.borrowFactorPct))), "borrow_factor_adjusted_debt_value");
+    return { ...x, res, value: v, borrowedSf };
   });
   const base = { deposited, unhealthy, debt, bfDebt };
-  if (deposited === 0n || bfDebt < unhealthy || market.priceTriggeredLiquidationDisabled) return { liquidatable: false, reason: "OBLIGATION_HEALTHY", ...base };
-  if (debt * 100n >= deposited * 99n) refuse("BAD_DEBT_UNSUPPORTED");
-  const repay = bors.reduce((a, b) => (b.value > a.value ? b : a));
-  const withdraw = deps.filter((d) => d.thr > 0n).reduce((a, b) => (a === null || b.value > a.value ? b : a), null) ?? refuse("NO_LIQUIDATABLE_COLLATERAL");
-  // calculate_liquidation_bonus (lower bound: every division floors).
+  if (deposited === 0n || market.priceTriggeredLiquidationDisabled) return { liquidatable: false, reason: "OBLIGATION_HEALTHY", ...base };
+  // check_liquidate_obligation (liquidation_operations.rs:241-249): user_ltv < unhealthy_loan_to_value -> healthy.
+  const userLtv = F.div(bfDebt, deposited);
+  const maxLtv = F.div(unhealthy, deposited);
+  const noBfLtv = F.div(debt, deposited);
+  if (userLtv < maxLtv) return { liquidatable: false, reason: "OBLIGATION_HEALTHY", ...base };
+  // calculate_liquidation_bonus bad-debt branch (:385-404) is not modelled -> refused.
+  if (noBfLtv >= KLEND_FRACTION_0_99) refuse("BAD_DEBT_UNSUPPORTED");
+  // check_permissions_and_strip (utils/permissioning.rs:100): a permissioned market needs its authority's signature.
+  if (market.permissioningAuthority !== ZERO_PK) refuse("PERMISSIONED_MARKET", String(market.permissioningAuthority));
+  // get_liquidation_params (liquidation_operations.rs:205-220) on LtvExceeded: the repay reserve's raw borrow_factor_pct >=
+  // the obligation's highest borrow factor (over borrows worth > min_value_skip_liquidation_bf_checks, 1.0 in a group;
+  // lending_operations.rs:1745/1846), and the withdraw reserve's threshold <= the lowest deposit threshold (over deposits
+  // worth > min_value_skip_liquidation_ltv_checks with a threshold > 0; lending_operations.rs:1689). u64::MAX = rule off.
+  for (const k of ["minValueSkipLtvChecksUsd", "minValueSkipBfChecksUsd"]) if (typeof market[k] !== "bigint") refuse("MARKET_FIELD_MISSING", k);
+  const bfPct = (res) => (group ? 100n : res.borrowFactorPct > 100n ? res.borrowFactorPct : 100n);
+  const highestBf = bors.filter((b) => b.value > market.minValueSkipBfChecksUsd << 60n).reduce((m, b) => (bfPct(b.res) > m ? bfPct(b.res) : m), 100n);
+  const lowestThr = deps.filter((d) => d.thr > 0n && d.value > market.minValueSkipLtvChecksUsd << 60n).reduce((m, d) => (d.thr < m ? d.thr : m), 255n);
+  const repay = bors.filter((b) => b.res.borrowFactorPct >= highestBf).reduce((a, b) => (a === null || b.value > a.value ? b : a), null) ?? refuse("NO_PRIORITY_DEBT_RESERVE");
+  const withdraw = deps.filter((d) => d.thr > 0n && d.thr <= lowestThr).reduce((a, b) => (a === null || b.value > a.value ? b : a), null) ?? refuse("NO_LIQUIDATABLE_COLLATERAL");
+  // calculate_liquidation_bonus (:375-437) + get_emode_max_liquidation_bonus (:286-319), as a Fraction.
   const [cr, dr] = [withdraw.res, repay.res];
   let maxB = BigInt(Math.max(cr.maxLiquidationBonusBps, dr.maxLiquidationBonusBps));
   const g = group?.maxLiquidationBonusBps ?? 0;
-  if (group && cr.elevationGroups.includes(ob.elevationGroup) && dr.elevationGroups.includes(ob.elevationGroup) && g !== 0 && g <= cr.maxLiquidationBonusBps && g <= dr.maxLiquidationBonusBps) maxB = BigInt(g);
-  const minB = BigInt(Math.max(cr.minLiquidationBonusBps, dr.minLiquidationBonusBps));
-  const uf = bpOf(bfDebt - unhealthy, deposited);
-  let bonus = uf > minB ? uf : minB;
-  if (bonus > maxB) bonus = maxB;
-  const toBadDebt = bpOf(deposited - debt, deposited);
-  if (bonus > toBadDebt) bonus = toBadDebt;
-  if (bonus < 1n || bonus > 2_500n) refuse("LIQUIDATION_BONUS_OUT_OF_RANGE", String(bonus));
+  if (group && cr.elevationGroups.includes(ob.elevationGroup) && dr.elevationGroups.includes(ob.elevationGroup) && g !== 0 && g <= cr.maxLiquidationBonusBps && g <= dr.maxLiquidationBonusBps && BigInt(g) < maxB) maxB = BigInt(g);
+  const minBonus = fmax(F.fromBps(Math.max(cr.minLiquidationBonusBps, dr.minLiquidationBonusBps)), userLtv - maxLtv);
+  const bonusRate = fmin(fmin(minBonus, F.fromBps(maxB)), F.sub(ONE, noBfLtv));
+  const mult = bonusRate + ONE;
+  // Whole bp, floored after adding one ulp: from_bps(b) truncates b x 2^60 / 10_000 by < 1 ulp, so a configured whole-bp
+  // bonus reads back as b (not b - 1); any other rate floors (a lower bound for the scanner's profit estimate). Reporting /
+  // scanner input only: every amount below uses the exact `bonusRate` (`liqBonusRateSf` on the row).
+  const bonus = ((bonusRate + 1n) * 10_000n) >> 60n;
+  if (bonus < 1n || bonusRate > F.fromBps(2_500)) refuse("LIQUIDATION_BONUS_OUT_OF_RANGE", String(bonus));
   // calculate_liquidation: a borrow valued below min_full_liquidation_value_threshold must be repaid in FULL (a smaller repay
   // reverts RepayTooSmallForFullLiquidation) and the close factor / at-once caps do not apply; if its bonus-inclusive value
   // exceeds the chosen deposit, klend still settles the full debt for only that deposit (a loss), so that is refused here.
   if (typeof market.minFullLiquidationUsd !== "bigint") refuse("MARKET_FIELD_MISSING", "minFullLiquidationUsd");
   const fullLiquidation = repay.value < market.minFullLiquidationUsd << 60n;
   let maxRepay;
+  let klendMaxLiquidatableSf = repay.borrowedSf;
+  let klendCapBinds = false;
   if (fullLiquidation) {
-    if (withdraw.value * 10_000n < repay.value * (10_000n + bonus)) refuse("FULL_LIQUIDATION_COLLATERAL_SHORTFALL", `${micros(withdraw.value)} < ${microsCeil(repay.value)} x (1 + ${bonus} bp)`);
+    if (F.mul(F.mul(repay.value, ONE), mult) > withdraw.value) refuse("FULL_LIQUIDATION_COLLATERAL_SHORTFALL", `${micros(withdraw.value)} < ${microsCeil(repay.value)} x (1 + ${bonus} bp)`);
     if (repay.value > market.maxLiquidatableUsdAtOnce << 60n) refuse("FULL_LIQUIDATION_ABOVE_MAX_AT_ONCE");
     maxRepay = repay.value;
   } else {
-    // max_liquidatable_borrowed_amount (LtvExceeded) and the seized-collateral cap of the chosen deposit.
-    const cf = bfDebt * 100n > deposited * BigInt(market.insolvencyLtvPct) ? 100n : BigInt(market.closeFactorPct);
-    maxRepay = (debt * cf) / 100n;
-    for (const cap of [repay.value, market.maxLiquidatableUsdAtOnce << 60n, (withdraw.value * 10_000n) / (10_000n + bonus)]) if (cap < maxRepay) maxRepay = cap;
+    // max_liquidatable_borrowed_amount LtvExceeded (:52-74; lending_market.rs:510-520), then the evaluator's own cap: never
+    // more debt than the chosen deposit covers with its bonus (TLV <= deposit value).
+    const cf = userLtv > F.fromPercent(market.insolvencyLtvPct) ? ONE : F.fromPercent(market.closeFactorPct);
+    const maxMv = fmin(fmin(F.mul(debt, cf), repay.value), F.fromNum(market.maxLiquidatableUsdAtOnce));
+    klendMaxLiquidatableSf = F.mul(repay.borrowedSf, F.div(maxMv, repay.value));
+    const seizeCap = F.div(withdraw.value, mult);
+    klendCapBinds = maxMv <= seizeCap;
+    maxRepay = fmin(maxMv, seizeCap);
   }
+  // Raw debt units. When klend's own max binds, ask ceil(max): klend settles min(max, from_num(ask)) = max exactly (an
+  // over-ask is clamped, never taken) and repays ceil(max) = the ask. When the evaluator's collateral cap binds, floor it
+  // (never ask past the cap). A FULL liquidation must cover the whole (still accruing) borrow: ceiled + 1 bp + 1 unit.
+  const full = F.ceil(repay.borrowedSf);
+  const liquidityAmount = fullLiquidation ? full + full / 10_000n + 1n
+    : klendCapBinds ? F.ceil(klendMaxLiquidatableSf) : F.floor(F.mul(repay.borrowedSf, F.div(maxRepay, repay.value)));
+  if (liquidityAmount < 1n || liquidityAmount > U64_MAX) refuse("LIQUIDATION_TOO_SMALL", String(liquidityAmount));
+  // klend settles min(max_liquidatable, from_num(liquidity_amount)) (full: the whole borrow), :115-138.
+  const debtLiquidationSf = fullLiquidation ? repay.borrowedSf : fmin(klendMaxLiquidatableSf, fmin(F.fromNum(liquidityAmount), repay.borrowedSf));
+  // Liquidator's withdraw-side outcome in klend's own units. Off-chain only: the executor sets min_received below
+  // `expectedWithdrawLiquidity` and klend enforces it on chain (LiquidationRewardTooSmall). Shares klend could not redeem stay
+  // cTokens the flash execution cannot swap -> WITHDRAW_RESERVE_ILLIQUID (fail closed rather than size a swap off them).
+  const out = klendLiquidationRedeemOutcome({ withdrawRes: cr, depositedShares: withdraw.depositedAmount, depositValueSf: withdraw.value, repayValueSf: repay.value,
+    borrowedSf: repay.borrowedSf, debtLiquidationSf, bonusRateSf: bonusRate, fullLiquidation, sameReserve: repay.reserve === withdraw.reserve });
+  // klend reverts LiquidationTooSmall on a zero collateral withdrawal (lending_operations.rs:3588-3590).
+  if (out.withdrawShares === 0n || out.liquidatorShares === 0n) refuse("LIQUIDATION_TOO_SMALL", `${out.withdrawShares} collateral shares`);
+  if (out.keptShares > 0n || out.redeemedLiquidity === 0n) refuse("WITHDRAW_RESERVE_ILLIQUID", `${out.redeemedShares} of ${out.liquidatorShares} shares redeemable`);
+  const expectedWithdrawLiquidity = out.redeemedLiquidity;
   let thrBp = (unhealthy * 10_000n + deposited - 1n) / deposited;
   if (thrBp < 1n) thrBp = 1n;
   return {
@@ -195,13 +402,14 @@ export function evaluateKlendObligation({ address, obligation: ob, reserves, mar
     obligationId: address, protocol: "klend", programId: KLEND_PROGRAM_ID, flashProvider: "klend", swapVenue,
     collateralAsset: cr.mint, collateralMint: cr.mint, debtAsset: dr.mint, debtMint: dr.mint,
     collateralValueUsdMicros: micros(deposited), debtValueUsdMicros: micros(bfDebt), liqThresholdBp: thrBp > 10_000n ? 10_000n : thrBp,
-    closeFactorBp: 10_000n, liqBonusBp: bonus, protocolLiqFeeBp: BigInt(cr.protocolLiquidationFeePct) * 100n,
+    closeFactorBp: 10_000n, liqBonusBp: bonus, liqBonusRateSf: bonusRate, protocolLiqFeeBp: BigInt(cr.protocolLiquidationFeePct) * 100n,
     // A full liquidation rounds UP (klend clamps an over-repay to the borrowed amount; an under-repay reverts).
     maxRepayUsdMicros: fullLiquidation ? microsCeil(maxRepay) : micros(maxRepay), fullLiquidation,
     kaminoReserve: { lendingMarket: KAMINO_MAIN_MARKET, flashLoanFeeSf: dr.flashLoanFeeSf, referralFeeBps: 0n },
     dataSlot: obligationSlot < reserveSlot ? obligationSlot : reserveSlot,
     source: { kind: "klend_live_rpc", obligationSlot, reserveSlot, clockUnixTs: BigInt(clockUnixTs) },
-    kaminoLiquidation: { obligation: address, repayReserve: repay.reserve, withdrawReserve: withdraw.reserve },
+    kaminoLiquidation: { obligation: address, repayReserve: repay.reserve, withdrawReserve: withdraw.reserve, liquidityAmount, expectedWithdrawLiquidity,
+      expectedWithdrawCollateral: out.withdrawShares, protocolFeeCollateral: out.protocolFeeShares, debtMintDecimals: dr.mintDecimals, collateralMintDecimals: cr.mintDecimals },
   };
 }
 
@@ -216,7 +424,7 @@ export const KLEND_IX_DISC = Object.freeze({
   liquidateV2: anchorDiscriminator("liquidate_obligation_and_redeem_reserve_collateral_v2"),
 });
 const m = (pubkey, isWritable = false, isSigner = false) => ({ pubkey, isSigner, isWritable });
-const opt = (k, w) => m(k && k !== ZERO_PK ? k : KLEND_PROGRAM_ID, Boolean(k && k !== ZERO_PK) && w);
+const opt = (k, w) => m(enabledKey(k) ?? KLEND_PROGRAM_ID, Boolean(enabledKey(k)) && w);
 const ix = (keys, data, label) => normalizeInstruction({ programId: KLEND_PROGRAM_ID, keys, data }, label);
 const u64le = (v, what) => {
   if (typeof v !== "bigint" || v < 0n || v > U64_MAX) refuse("INVALID_AMOUNT", what);
@@ -226,7 +434,7 @@ const u64le = (v, what) => {
 };
 
 export function klendRefreshReserveIx(address, res) {
-  const o = res.oracles;
+  const o = klendReserveOracleAccounts(res);
   return ix([m(address, true), m(res.lendingMarket), opt(o.pyth), opt(o.switchboardPrice), opt(o.switchboardTwap), opt(o.scope)], KLEND_IX_DISC.refreshReserve, "refreshReserve");
 }
 

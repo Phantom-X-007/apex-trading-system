@@ -349,7 +349,8 @@ function ensure(path, params) {                           // ask the PC again wh
   const k = keyOf(path, params), d = DATA[k];
   if (INFLIGHT[k] || document.hidden) return;
   if (d && d.errAt && Date.now() - d.errAt < errCooldown(path, d)) return;
-  if (!d || d.cached || !d.at || Date.now() - d.at > (MAX_AGE[path] || 20000)) load(path, params);
+  const maxAge = typeof window !== "undefined" && path === window.ApexLiquidation?.path ? 4500 : MAX_AGE[path] || 20000;
+  if (!d || d.cached || !d.at || Date.now() - d.at > maxAge) load(path, params);
 }
 const D = (path, params) => { const d = DATA[keyOf(path, params)]; return d ? d.body : undefined; };
 const M = (path, params) => DATA[keyOf(path, params)] || {};
@@ -807,13 +808,13 @@ const SECTIONS = [
   { id: "markets", label: "Markets", title: "Markets", q: "What is moving", group: "EXECUTION", tabs: [["moving", "What is moving"], ["arb", "Venue arbitrage"], ["memes", "Memes"], ["options", "Options"], ["outcomes", "Outcome markets"]] },
   { id: "strategies", label: "Strategies", title: "Strategies", q: "What earns", group: "ALPHA & RISK", tabs: [["stacks", "Alpha engines"], ["predictions", "Live signals"], ["arsenal", "Full library"], ["pipeline", "Pipeline"], ["studio", "Simulation studio"], ["runners", "Runners"], ["forward", "Forward tests"],
     ["papers", "Paper scoring"], ["statarb", "Stat arb"], ["fund", "Fund and crypto book"], ["research", "Research and registry"], ["copy", "Copy trading"]] },
-  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits and stops"], ["warroom", "War room"], ["desks", "Liquidation and rate desks"]] },
+  { id: "risk", label: "Risk", title: "Risk", q: "What can hurt us", group: "ALPHA & RISK", tabs: [["limits", "Limits and stops"], ["liquidation", "Liquidation engine"], ["warroom", "War room"], ["desks", "Liquidation and rate desks"]] },
   { id: "treasury", label: "Capital", title: "Capital & Venues", q: "Where capital runs", group: "PLATFORM", tabs: [["golive", "Go live"], ["venues", "Venues and custody"], ["licensing", "Investor room"], ["balances", "Balances"], ["portfolio", "Portfolio"], ["desk", "Intafaced desk"]] },
   { id: "system", label: "System", title: "System", q: "Is everything running", group: "PLATFORM", tabs: [["status", "Status"], ["jobs", "Jobs"], ["phones", "Phones and alerts"], ["logs", "Logs"], ["control", "Control log"], ["docs", "Docs"], ["guide", "Guide"]] },
   { id: "admin", label: "Admin", title: "Super-Admin Console", q: "Licensees and governance", group: "INTERNAL OPS", ownerOnly: true, tabs: [["control", "Control plane"], ["tenants", "Licensees"], ["telemetry", "User tracking"], ["audit", "Audit chain"]] },
 ];
 // The classic page lists no Phones page for a view-only link (it carries the links and the alert topic): neither does this one.
-const OWNER_TABS = { home: ["launch"], system: ["phones"] };
+const OWNER_TABS = { home: ["launch"], risk: ["liquidation"], system: ["phones"] };
 // Declutter the primary bar: secondary, sandbox, and legacy tabs stay 1 click away in the quiet "More" menu and Ctrl+K.
 const SECONDARY_TABS = {
   home: ["overview", "cockpit", "accounts"],
@@ -1805,7 +1806,7 @@ PAGES.home = {
     if (R && R.tab === "cockpit") return pageExplainerHtml("home") + cockpitHtml();
     if (R && R.tab === "accounts") return pageExplainerHtml("home") + accountsHtml();
     if (R && R.tab === "neural") {
-      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.9.0</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
+      return pageExplainerHtml("neural") + (homeUpgradeDeckHtml({ isNeuralRoute: true }) || `<section class="card full" data-v21-13-home-command="1"><h2>APEX Neural Command · v26.10.2</h2><div class="small muted">Loading institutional intelligence workbench…</div></section>`) + wave51ReadinessHtml();
     }
     const A = acc();
     let acctSnap;
@@ -2233,11 +2234,13 @@ function ideaRunsHtml() {
 
 // ---------------------------------------------------------------- Risk: what can hurt us
 PAGES.risk = {
-  needs: (rt) => [["/api/desk"], ["/api/overview"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"], ["/api/kill_status"]]
+  needs: (rt) => rt?.tab === "liquidation" ? (!VIEWER && window.ApexLiquidation ? [[window.ApexLiquidation.path]] : []) :
+    [["/api/desk"], ["/api/overview"], ["/api/runners"], ["/api/mainnet"], ["/api/apex2"], ["/api/kill_status"]]
     .concat(UI.money === "testnet" ? [["/api/liquidity"]] : [])
     .concat(rt && rt.tab === "warroom" ? [["/api/war-room"], ["/api/ddq"]] : [])
     .concat(rt && rt.tab === "desks" ? deskFeedNeeds() : []),
   render(rt) {
+    if (rt?.tab === "liquidation") return !VIEWER && window.ApexLiquidation ? window.ApexLiquidation.shell() : "";
     const exp = pageExplainerHtml("risk");
     if (rt && rt.tab === "warroom") return exp + warRoomHtml();
     if (rt && rt.tab === "desks") return exp + desksHtml();
@@ -6156,7 +6159,7 @@ function cmdItems() {
   out.push({ mnemonic: "SOLMEV", label: "Solana Speed-Stack & LaserStream Relay (latency, RSS guard, replay and Drift invariants)", hint: "SOLMEV · SOLANA", go: "#/risk/limits", focusSel: '[data-solana-speed-stack="1"]' });
   out.push({ mnemonic: "LASERSTREAM", label: "LaserStream Relay Latency p50/p99, Quote Cache & 30-Min Benchmark Gate", hint: "LASERSTREAM · RELAY", go: "#/risk/limits", focusSel: '[data-sol-kpis="1"]' });
   out.push({ mnemonic: "RUSTPATH", label: "Rust Hot-Path Engines (Meme Shield, Jito EV, HL ALO, Solana AMM)", hint: "RUSTPATH · ENGINES", go: "#/risk/limits", focusSel: '[data-sol-engines="1"]' });
-  // Wave 27–61 v26.9.0 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
+  // Wave 27–61 v26.10.2 Liquid-Glass Atelier, Wave 60 Live Stack Status, Stage 1 Live MEV Fleet, Paper + Live Mainnet Only, 7 Live Rails, Data Lake, 86/86 Forward Books, F01–F08 Frontiers, R1–R3 Rate Map, 11/11 Fleet, Turn-On Ladder & Profit Waterfall
   out.push({ mnemonic: "LIQDESKS", label: "Liquidation & Rate Desks (O4 Manipulation Radar, O2 Liq Map, O1 Shadow Log, O3 Oracle Lag, R1 Rate Map, R2 Paper Book)", hint: "LIQDESKS · RISK", go: "#/risk/desks", focusSel: '[data-desk-feeds="1"]' });
   out.push({ mnemonic: "LIVESTACK", label: "Wave 60 Live Stack Status (MT5 Bridge, Stage 5–7 Executors, Reconciler, WSS, Carry Runner, Relay Fanout, Rust Kernels)", hint: "LIVESTACK · GO LIVE", go: "#/treasury/golive", focusSel: '[data-live-stack="1"]' });
   out.push({ mnemonic: "STAGE1", label: "Stage 1 Zero-Collateral MEV & Liquidation Live Fleet Command (14 Sleeves · 3 Contracts)", hint: "STAGE1 · MEV FLEET", go: "#/risk/warroom", focusSel: '[data-war-room="stage1-live-fleet"]' });
@@ -6577,18 +6580,19 @@ function render() {
   const s = SECTIONS.find((x) => x.id === R.sec);
   const edPage = { intafaced: ["MM Command", "Quote, skew and hedge our own book · 3-plane isolated", "Intafaced MM desk"], licensed: ["Licensed Terminal", "Markets, execution algos and costs · IP firewall", "Licensed terminal"] }[R.sec];
   const licensed = UI.edition === "terminal";
+  const liquidation = R.sec === "risk" && R.tab === "liquidation";
   // Wave 55: the header title names the page the capsule marks (Go-Live has its own capsule entry inside Capital).
-  $("#page-title").textContent = R.sec === "coin" ? R.coin : edPage ? edPage[0] : R.sec === "treasury" && R.tab === "golive" ? "Go-Live" : s.title;
+  $("#page-title").textContent = liquidation ? "Liquidation engine" : R.sec === "coin" ? R.coin : edPage ? edPage[0] : R.sec === "treasury" && R.tab === "golive" ? "Go-Live" : s.title;
   $("#page-sub").textContent = R.sec === "coin" ? `${moneyWord()} · every venue` : edPage ? `${edPage[1]} · ${EDITION_LABEL[UI.edition]}`
-    : licensed ? `${s.q}? · ${EDITION_LABEL.terminal} · public market data` : `${s.q}? · ${moneyWord()}${UI.money === "paper" && paperSel() ? " · " + paperSel() : ""}`;
-  document.title = `${R.sec === "coin" ? R.coin : edPage ? edPage[2] : s.label} · APEX`;
+    : liquidation ? "Shadow screening and simulations" : licensed ? `${s.q}? · ${EDITION_LABEL.terminal} · public market data` : `${s.q}? · ${moneyWord()}${UI.money === "paper" && paperSel() ? " · " + paperSel() : ""}`;
+  document.title = `${liquidation ? "Liquidation engine" : R.sec === "coin" ? R.coin : edPage ? edPage[2] : s.label} · APEX`;
   // With the Command HUD mounted, the health line keeps quiet: the HUD carries the alert counts; a code-update banner still shows here.
   const hl = $("#health-line");
   if (drawHud()) { const nb = codeChangedBanner(); hl.innerHTML = nb; if (hl.classList && typeof hl.classList.toggle === "function") hl.classList.toggle("fos-quiet", !nb); }
   else hl.innerHTML = healthLine();
   let html;
   try { html = P.render(R); } catch (e) { html = `<div class="card"><div class="err">This page could not be drawn: ${esc(e.message)}</div></div>`; console.error(e); }
-  html = atelierStageHtml(R) + html;                       // Wave 55: the page's editorial stage (empty in the licensed edition)
+  if (!liquidation) html = atelierStageHtml(R) + html;      // The liquidation tab has its own hero.
   // Compared with the last page drawn, not with view.innerHTML: live.js moves numbers in place, so the DOM differs from it between draws
   // and comparing with the DOM would redraw the whole page on every refresh (2026-11-20).
   // Another page or money is always redrawn, even to the same HTML: Live's Performance and Closed tabs draw the same "not connected" note
@@ -6614,6 +6618,19 @@ function render() {
   mountCharts();
   refreshTermWatchlist();
   mountWowWidgets(R);
+  const livePanel = liquidation ? $("#liq-live", view) : null;
+  if (livePanel) {
+    const entry = DATA[window.ApexLiquidation.path];
+    const previous = livePanel.querySelector(".liq-feed");
+    const offset = previous?.scrollTop || 0;
+    const html = window.ApexLiquidation.renderFeed(entry?.body, Boolean(entry?.err));
+    if (livePanel.liquidationHtml !== html) {
+      livePanel.innerHTML = html;
+      livePanel.liquidationHtml = html;
+      const feed = livePanel.querySelector(".liq-feed");
+      if (feed && offset) feed.scrollTop = offset;
+    }
+  }
   if (typeof window !== "undefined" && window.ApexAtelier && typeof window.ApexAtelier.wire === "function") window.ApexAtelier.wire(view);
   if (UI.pendingFocusSel) {
     const sel = UI.pendingFocusSel;
@@ -7170,6 +7187,12 @@ document.addEventListener("apex:stream", (ev) => {
 setInterval(() => { $$("time[data-at]").forEach((t) => { t.textContent = agoText(+t.dataset.at); }); }, 5000);
 setInterval(() => { const T = fosTriage(), slot = $("#fos-hud-slot"); if (T && slot && !document.hidden && typeof slot.querySelector === "function") T.updateHudClock(slot); }, 1000);
 setInterval(() => { if (!document.hidden) scheduleRender(); }, 20000);
+setInterval(() => {
+  const current = route();
+  if (!document.hidden && !VIEWER && !wireIsTerminal() && current.sec === "risk" && current.tab === "liquidation" && window.ApexLiquidation) {
+    ensure(window.ApexLiquidation.path);
+  }
+}, 5000);
 setInterval(() => { const R = route(); if (!document.hidden && R.sec === "system" && R.tab === "logs" && UI.logFollow && UI.logName && !VIEWER && !busy()) load("/api/log", logQ()); }, 5000);   // follow, as the classic Logs
 checkBuild();
 setInterval(() => { if (!document.hidden) checkBuild(); }, 30000);

@@ -14,7 +14,7 @@
    Never kept (2026-11-18 review, hardened 2026-11-22 M-02): /reports/ pages, tokenized (?t=) navigations, and authenticated HTML carrying
    <meta name="apex-token"> are never stored in Cache Storage (offline: the "can't reach the PC" page). A 401 or 403 from the PC (a link
    that was revoked) deletes any kept entry ignoring query parameters so no ?t= variant survives. */
-const SHELL = "apex-shell-v26-9";
+const SHELL = "apex-shell-v26-10-2";
 const PAGE_WAIT_MS = 6000;               // a PC that has not answered by then is treated as unreachable for this open
 const PAGE_WAIT_UPDATED_MS = 30000;      // ... unless the app was just updated: then the PC's page is worth the wait
 const UPDATE_WINDOW_MS = 10 * 60 * 1000;
@@ -29,6 +29,7 @@ const V2_PRECACHE = [
   "/v2/admin_console.js", "/v2/alert_triage.js", "/v2/arsenal_viz.js", "/v2/atelier_gallery.js", "/v2/atelier_os.css",
   "/v2/chart.js", "/v2/cockpit_viz.js", "/v2/depth.js", "/v2/desk_feeds_viz.js", "/v2/edition_studio.js", "/v2/frontier_os.css", "/v2/frontier_viz.js",
   "/v2/intel_workbench.js", "/v2/live.css", "/v2/live.js", "/v2/predictions_viz.js", "/v2/pro_widgets.js", "/v2/sim_studio.js",
+  "/v2/liquidation.css", "/v2/liquidation.js",
   "/v2/terminal.css", "/v2/ticker_tape.js", "/v2/venue_hub.js", "/v2/war_room_viz.js", "/v2/wow_skin.css",
   "/static/art/hero-home-horizon.png", "/static/art/hero-strategies-constellation.png", "/static/art/hero-trading-execution.png",
   "/static/art/hero-risk-aegis.png", "/static/art/hero-capital-vault.png", "/static/art/hero-golive-launch.png",
@@ -182,7 +183,7 @@ self.addEventListener("fetch", (e) => {
   if ((url.pathname.startsWith("/static/") || url.pathname.startsWith("/v2/")) && STATIC_ASSET_RX.test(url.pathname)) {
     const termReq = isTerminalRequest(req);
     if (termReq && INTERNAL_ART_RX.test(url.pathname)) return;     // Wave 57: TERMINAL never reads or caches internal PRIME/MM artworks
-    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|atelier_gallery|atelier_os|venue_hub|predictions_viz|frontier_viz|intel_workbench|alert_triage|edition_studio|frontier_os|desk_feeds_viz)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
+    const code = (/^\/static\/app\.(js|css)$/.test(url.pathname) || /^\/v2\/(app|live|chart|depth|terminal|wow_skin|ticker_tape|pro_widgets|cockpit_viz|sim_studio|war_room_viz|admin_console|arsenal_viz|atelier_gallery|atelier_os|venue_hub|predictions_viz|frontier_viz|intel_workbench|alert_triage|edition_studio|frontier_os|liquidation|desk_feeds_viz)\.(js|css)$/.test(url.pathname)) && !url.searchParams.has("v");
     const allowList = termReq ? V2_TERMINAL_PRECACHE : V2_PRECACHE;
     e.respondWith((async () => {
       const cache = await caches.open(SHELL);
