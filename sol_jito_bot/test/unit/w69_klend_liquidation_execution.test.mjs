@@ -27,7 +27,9 @@ const SIM_FLASH = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_
 const LUT = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/kamino_main_market_lut.v1.json"), "utf8"));
 const SIM_V0 = JSON.parse(fs.readFileSync(path.join(HERE, "../fixtures/klend_liquidation_mainnet_sim_full_v0.v1.json"), "utf8"));
 // v0 compile golden of the fixture plan (Kamino table + one fake Jupiter route table); any change to composition or compilation moves it.
-const GOLDEN_V0 = { bytes: 989, sha256: "24273f2c87e385090a88ccd2f846559154088679c3ca941b0ff5747d559eaa2c", static: 16, lookups: [[7, 6], [1, 1]] };
+// #844 round 3 (klend U68F60 sizing) moved only amounts: flash borrow / repay +1 (ceil of klend's max), min_received 980,132 -> 980,171
+// and the swap legs that follow it; every account and length is unchanged (was 24273f2c...).
+const GOLDEN_V0 = { bytes: 989, sha256: "004e55044570c8ab55eb94d75479b725757d753079b1048cfd72e4b8fb967caa", static: 16, lookups: [[7, 6], [1, 1]] };
 const lutReader = async (keys) => ({ accounts: keys.map((k) => (k === LUT.address ? { owner: LUT.owner, data: Buffer.from(LUT.data, "base64") } : null)) });
 const MARKET = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
