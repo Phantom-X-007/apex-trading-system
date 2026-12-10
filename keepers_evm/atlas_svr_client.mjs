@@ -8,6 +8,25 @@
 // UserOperationPartialRaw (github.com/FastLane-Labs/atlas-sdk-go @ 25e48369, types/user_operation.go) and a live read-only
 // capture of 2026-12-09 (keepers_evm/test/fixtures/atlas_svr_capture_2026-12-09.jsonl). Live frames carry `hints`
 // {aggregator, medianPrice, rawReport, forwardData} plus a zero `from`, and every Atlas chain (BNB, Monad, ...) on one stream.
+//
+// TRUST BOUNDARY (R7). Untrusted: the remote WebSocket peer (every frame, every field, any order, replays), environment /
+// config values, and the file system (state dir, JSONL, status file). Each is validated and refused with a named code or a
+// named startup error. Trusted but fallible: the locally injected adapters (now, monotonicNow, headBlock, onAuction,
+// onRefusal, fetchImpl, json(), the WebSocket constructor) are in-process code we supply. Their ordinary failures (throw,
+// reject now or later, never settle, a bad value) can neither corrupt output nor hide a stall. Objects crafted to defeat
+// promise handling itself (a then() that re-enters its callbacks, a native promise whose species lookup throws, a rejection
+// the adapter creates and drops) are out of scope EXCEPT as contained by three structural rules:
+//   B. Fail toward stall: every bad monotonic reading (throw, NaN, non-number, async, backwards) counts as one full
+//      `checkIntervalMs` of elapsed time, never zero; CLOCK_FAULT_AFTER consecutive bad readings force a reconnect (counted
+//      CLOCK_FAULT); and every checkStale() call counts as at least one check interval of silence, so no sequence of clock
+//      readings can delay stall detection beyond staleAfterMs + one check interval (checked every checkIntervalMs).
+//   C. Process containment: every value handed to any settle callback, on any invocation, gets a rejection handler; and the
+//      standalone shadow process (runStandaloneShadow, the file run as main, never on import) counts any unhandled rejection
+//      or uncaught exception in its status file, logs one bounded line and keeps running (it holds no funds, sends nothing).
+//   D. One row per auction identity: an auction_id is bound on first acceptance to (chain, user-operation hash, every parsed
+//      field) and never forgotten within the process. A replay is DUPLICATE_AUCTION (identical) or AUCTION_REPLAY_CHANGED
+//      (anything differs: deadline, hash, chain, ...), never written; a chain at `seenCap` identities refuses new auctions
+//      DEDUP_FULL (counted, fail closed) instead of evicting, because an evicted random id could not be told from a new one.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -35,10 +54,14 @@ export const REFUSAL = Object.freeze(Object.fromEntries([
   "FRAME_TOO_LARGE", "MALFORMED_JSON", "MALFORMED_ENVELOPE", "UNKNOWN_METHOD", "UNKNOWN_RESPONSE", "UNKNOWN_TYPE", "RPC_ERROR",
   "NOT_SUBSCRIBED", "SUBSCRIPTION_MISMATCH", "UNKNOWN_FIELD", "MISSING_FIELD", "BAD_FIELD", "BAD_AUCTION_ID", "CHAIN_NOT_PINNED",
   "ATLAS_MISMATCH", "CONTROL_MISMATCH", "DAPP_MISMATCH", "HINTS_MISSING", "BAD_HINT", "STALE_DEADLINE", "STALE_SOCKET",
-  "STREAM_STALE", "DUPLICATE_AUCTION", "BELOW_DEDUP_FLOOR", "NOT_CHECKSUMMED",
+  "STREAM_STALE", "DUPLICATE_AUCTION", "NOT_CHECKSUMMED",
   // R5 input sweep: bad head telemetry / clock readings, a failed or uncorrelated result query, a caught internal error.
   "BAD_HEAD", "BAD_CLOCK", "QUERY_FAILED", "RESULT_MISMATCH", "INTERNAL_ERROR",
+  // R7: repeated bad monotonic readings (rule B); a replayed auction id whose content changed, a chain at its dedup cap (rule D).
+  "CLOCK_FAULT", "AUCTION_REPLAY_CHANGED", "DEDUP_FULL",
 ].map((k) => [k, k])));
+/** Rule B: this many consecutive bad monotonic readings force a reconnect (CLOCK_FAULT). */
+export const CLOCK_FAULT_AFTER = 3;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const QTY_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/; // JSON-RPC quantity (geth hexutil.Big): no leading zeros, <= 256 bits
@@ -69,17 +92,21 @@ const noop = () => {};
  *    `constructor` / species lookup throws cannot be given a handler by any JS code.)
  *  - A foreign thenable's `then` getter is read once; a throw from it or from `then` is onErr. Its RETURN value is settled
  *    the same way (a rejection there is onErr), and a fulfilled value that is itself a thenable is settled recursively, up
- *    to MAX_THEN_DEPTH (deeper is onErr). onOk never receives a thenable. */
+ *    to MAX_THEN_DEPTH (deeper is onErr). onOk never receives a thenable.
+ *  - R7 rule C: EVERY value handed to the foreign `then`'s callbacks, on EVERY invocation (a hostile then() may call them
+ *    again later, e.g. resolve(12n) then resolve(Promise.reject(..)): Codex R6 P2), gets a rejection handler if it is a
+ *    native promise (contain(); O(1), never calls foreign code). Only the first invocation is acted on. */
+const contain = (x) => { try { NATIVE_THEN.call(x, noop, noop); } catch { /* not a native promise: it cannot reject unhandled */ } };
 function settle(v, onOk, onErr, depth = 0) {
   if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
   try { NATIVE_THEN.call(v, onOk, onErr); return true; } catch { /* not a native promise */ }
   let then;
-  try { then = v.then; } catch (e) { onErr(e); return true; }
+  try { then = v.then; } catch (e) { contain(e); onErr(e); return true; }
   if (typeof then !== "function") return false;
   if (depth >= MAX_THEN_DEPTH) { onErr(new RangeError("thenable chain too deep")); return true; }
   let done = false;
-  const ok = (x) => { if (done) return; done = true; if (!settle(x, onOk, onErr, depth + 1)) onOk(x); };
-  const err = (e) => { if (done) return; done = true; onErr(e); };
+  const ok = (x) => { if (done) { contain(x); return; } done = true; if (!settle(x, onOk, onErr, depth + 1)) onOk(x); };
+  const err = (e) => { contain(e); if (done) return; done = true; onErr(e); };
   try {
     const r = then.call(v, ok, err);
     if (r !== v) settle(r, noop, err, depth + 1);
@@ -92,6 +119,7 @@ const adopt = (v) => new Promise((resolve, reject) => {
   const box = (value) => resolve({ __proto__: null, value });
   try { if (!settle(v, box, reject)) box(v); } catch (e) { reject(e); }
 });
+const jsonl = (o) => `${JSON.stringify(o, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}\n`;
 const optsOf = (o) => (o === null || o === undefined ? {} : isObj(o) ? o : null);
 
 /** A head reading -> {ok, head: bigint | null} or BAD_HEAD. null / undefined: no head known. Otherwise a non-negative safe
@@ -292,9 +320,9 @@ function readClock(fn) {
 const defaultMonotonicNow = () => performance.now();
 
 const CLIENT_OPTS = Object.freeze(["url", "WebSocketImpl", "onAuction", "onRefusal", "headBlock", "now", "monotonicNow", "reconnectDelayMs", "maxReconnectDelayMs",
-  "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs"]);
+  "staleAfterMs", "maxFrameBytes", "seenCap", "latencyCap", "closeGraceMs", "checkIntervalMs"]);
 const CLIENT_INT_MAX = Object.freeze({ reconnectDelayMs: MAX_TIMER_MS, maxReconnectDelayMs: MAX_TIMER_MS, closeGraceMs: MAX_TIMER_MS,
-  staleAfterMs: Number.MAX_SAFE_INTEGER, maxFrameBytes: 16 * 1024 * 1024, seenCap: 1_000_000, latencyCap: 1_000_000 });
+  staleAfterMs: Number.MAX_SAFE_INTEGER, maxFrameBytes: 16 * 1024 * 1024, seenCap: 1_000_000, latencyCap: 1_000_000, checkIntervalMs: MAX_TIMER_MS });
 
 function checkOptions(options, allowed, where) {
   if (options === undefined) return {};
@@ -307,13 +335,13 @@ function checkOptions(options, allowed, where) {
  * naming it (refuse to start), never a socket storm, a hot timer or a crash at the first frame. */
 function clientConfig(options, where = "createAtlasSvrClient") {
   const { url = ATLAS_SVR_WS_URL, WebSocketImpl = globalThis.WebSocket, onAuction = () => {}, onRefusal = () => {}, headBlock = null, now = Date.now,
-    monotonicNow = defaultMonotonicNow, reconnectDelayMs = 1_000, maxReconnectDelayMs = 30_000, staleAfterMs = 120_000, maxFrameBytes = 262_144, seenCap = 4_096, latencyCap = 2_048,
-    closeGraceMs = 5_000 } = checkOptions(options, CLIENT_OPTS, where);
+    monotonicNow = defaultMonotonicNow, reconnectDelayMs = 1_000, maxReconnectDelayMs = 30_000, staleAfterMs = 120_000, maxFrameBytes = 262_144, seenCap = 65_536, latencyCap = 2_048,
+    closeGraceMs = 5_000, checkIntervalMs = 5_000 } = checkOptions(options, CLIENT_OPTS, where);
   if (typeof url !== "string" || !/^wss?:\/\/\S+$/i.test(url)) throw new TypeError(`${where}: url must be a ws:// or wss:// URL`);
   if (typeof WebSocketImpl !== "function") throw new TypeError("WebSocketImpl required");
   for (const [k, f] of Object.entries({ onAuction, onRefusal, now, monotonicNow })) if (typeof f !== "function") throw new TypeError(`${where}: ${k} must be a function`);
   if (typeof headBlock !== "function" && !toHead(headBlock).ok) throw new RangeError(`${where}: headBlock must be null, an integer in [0, 2^64) or a function`);
-  const ints = { reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap, closeGraceMs };
+  const ints = { reconnectDelayMs, maxReconnectDelayMs, staleAfterMs, maxFrameBytes, seenCap, latencyCap, closeGraceMs, checkIntervalMs };
   for (const [k, v] of Object.entries(ints)) {
     if (!Number.isSafeInteger(v) || v < 1 || v > CLIENT_INT_MAX[k]) throw new RangeError(`${k} must be a positive integer <= ${CLIENT_INT_MAX[k]}`);
   }
@@ -339,33 +367,43 @@ function clientConfig(options, where = "createAtlasSvrClient") {
  * subscription (CHAIN_NOT_PINNED is returned only after validateAuctionResult, the same validator a pinned auction passes:
  * every field, the SVR hints, a valid head reading and the deadline; only the pin comparisons differ. The shared stream is
  * mostly other chains). Every other refused frame (garbage, oversize, unknown, RPC error, wrong subscription, bad field,
- * address mismatch, BAD_HEAD, BAD_CLOCK, repeated ack, duplicate or below-floor replay) leaves the stall timer and all other
- * state untouched.
+ * address mismatch, BAD_HEAD, BAD_CLOCK, repeated ack, duplicate or changed replay) leaves the stall timer and all other
+ * state untouched. (A new, valid pinned auction refused only because its chain is at the dedup cap, DEDUP_FULL, is live:
+ * the subscription demonstrably delivers.)
  *
  * External inputs never end the process (R5 sweep): every socket event handler and timer callback is guarded; callbacks
  * (onAuction, onRefusal) that throw or return a rejecting promise are counted in `callbackErrors`; a head provider or clock
  * that throws or returns a non-integer / non-finite / async value is a named refusal (BAD_HEAD, BAD_CLOCK); every value an
  * adapter returns goes through settle() (R6: including what a thenable's own `then` returns, and rejections that arrive
- * later or after close()); stall detection uses monotonic elapsed time (R6: a clock rollback cannot delay it); a socket whose
- * constructor, handler setup or subscribe send throws counts in `errors` and is retired (backoff reconnect). Anything else
- * caught by a guard counts `internalErrors` (expected 0).
+ * later or after close()); stall detection fails toward stall (rule B, see Time below); a socket whose constructor, handler
+ * setup or subscribe send throws counts in `errors` and is retired (backoff reconnect). Anything else caught by a guard
+ * counts `internalErrors` (expected 0).
  *
- * Dedup (at most once per auction_id per client, across reconnects, bounded memory): ids are kept per pinned chain up to
- * `seenCap` each; beyond that the LOWEST deadline is evicted and becomes that chain's floor. An auction at or below its
- * chain's floor can no longer be proven unseen, so it is refused BELOW_DEDUP_FLOOR (a live auction's deadline is near
- * head, far above the floor of the seenCap-th older deadline). */
+ * Dedup (rule D: at most one accepted auction per auction_id per client, across reconnects, for ANY order or replay of
+ * frames): the first acceptance binds the id to a digest of the whole parsed auction (chain, user-operation hash, deadline,
+ * every field). A later frame with that id is DUPLICATE_AUCTION if identical and AUCTION_REPLAY_CHANGED otherwise; neither
+ * reaches onAuction. Ids are never evicted (memory is bounded by `seenCap` ids per pinned chain, ~250 bytes each, so
+ * <= ~16 MB per chain at the default 65,536): a chain at its cap refuses every further new auction DEDUP_FULL (counted,
+ * `dedupFull` in stats) until the process restarts. R2-R6
+ * evicted the lowest deadline and refused replays at or below it; a replay of an evicted id with a RAISED deadline was
+ * then indistinguishable from a new auction (Codex R6 P2), so eviction itself is gone. */
 export function createAtlasSvrClient(options) {
   const { url, WebSocketImpl, onAuction, onRefusal, headBlock, now, monotonicNow, t0, m0, reconnectDelayMs, maxReconnectDelayMs, staleAfterMs,
-    maxFrameBytes, seenCap, latencyCap, closeGraceMs } = clientConfig(options);
+    maxFrameBytes, seenCap, latencyCap, closeGraceMs, checkIntervalMs } = clientConfig(options);
   let ws = null; let subscriptionId = null; let closed = false; let retries = 0; let timer = null;
   let lastFrameMs = null; let stale = false;
-  // Time (R6). Elapsed time for the stall timer comes ONLY from monotonicNow (default performance.now), accumulated from
-  // non-negative steps: `elapsed` never decreases, a backward step adds 0 and re-baselines (BAD_CLOCK), an unreadable reading
-  // adds nothing (BAD_CLOCK) and the next good one adds the whole gap. The wall clock `now` only stamps frames (recvMs, report
-  // lag); a backward wall step is BAD_CLOCK and changes no timer. So a wall rollback cannot delay stall detection at all, and
-  // a rollback of an injected monotonicNow delays it by at most the gap between two of its readings (one check interval).
-  let monoLast = m0; let elapsed = 0; let aliveAt = 0; let wallLast = t0; // aliveAt: `elapsed` at the last live-subscription frame
-  const seen = new Map(); const seenPerChain = new Map(); const dedupFloor = new Map(); const parseUs = []; const lagMs = [];
+  // Time (R6, R7 rule B: fail toward stall). Elapsed time for the stall timer comes ONLY from monotonicNow (default
+  // performance.now) and never decreases. A good reading adds its forward step. A BAD reading (unreadable: throw, NaN,
+  // non-number, async; or backwards) is BAD_CLOCK and adds one full checkIntervalMs, never zero: a backward reading
+  // re-baselines there; an unreadable one leaves the baseline, and the next good reading's step is reduced by what the bad
+  // readings already added (`monoOwed`), so a transient fault on a good clock is not double counted (a fault followed by a
+  // backward step forfeits that credit: fail toward stall). CLOCK_FAULT_AFTER consecutive bad readings: CLOCK_FAULT and the
+  // socket is retired (reconnect). Independently, every checkStale() counts as at least one check interval of silence
+  // (`checksSinceAlive`), so even a valid-looking frozen or crawling clock cannot delay detection past staleAfterMs + one
+  // check interval when checkStale runs every checkIntervalMs (the shadow status timer). The wall clock `now` only stamps
+  // frames (recvMs, report lag); a backward wall step is BAD_CLOCK and changes no timer.
+  let monoLast = m0; let monoOwed = 0; let clockBad = 0; let elapsed = 0; let aliveAt = 0; let checksSinceAlive = 0; let wallLast = t0;
+  const seen = new Map(); const seenPerChain = new Map(); const parseUs = []; const lagMs = [];
   const st = { frames: 0, auctions: 0, duplicates: 0, connects: 0, closes: 0, errors: 0, hardClosed: 0, unreleased: 0, internalErrors: 0,
     callbackErrors: { onAuction: 0, onRefusal: 0 }, refusals: {} };
   const conns = new WeakMap(); // socket -> {transport, closeSeen, grace}
@@ -381,14 +419,24 @@ export function createAtlasSvrClient(options) {
     wallLast = w;
     return w;
   }
-  /** Monotonic elapsed ms since the client started, or null (BAD_CLOCK) if monotonicNow() is unreadable. Never decreases. */
+  /** Monotonic elapsed ms since the client started (never decreases), or null if monotonicNow() is unreadable. A bad
+   * reading is BAD_CLOCK and adds one checkIntervalMs (rule B); CLOCK_FAULT_AFTER in a row retire the socket. */
   function elapsedNow(where) {
     const m = readClock(monotonicNow);
-    if (m === null) { countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: monotonicNow() unreadable`)); return null; }
-    if (m < monoLast) countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: monotonic clock stepped back ${monoLast - m} ms (counted as 0 elapsed)`));
-    else elapsed += m - monoLast;
-    monoLast = m;
-    return elapsed;
+    if (m !== null && m >= monoLast) {
+      const step = m - monoLast; const credit = Math.min(step, monoOwed);
+      elapsed += step - credit; monoOwed = 0; monoLast = m; clockBad = 0;
+      return elapsed;
+    }
+    elapsed += checkIntervalMs; // fail toward stall: a bad reading is a full check interval, never zero
+    if (m === null) { monoOwed += checkIntervalMs; countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: monotonicNow() unreadable (counted as ${checkIntervalMs} ms)`)); }
+    else { monoOwed = 0; countRefusal(refuse(REFUSAL.BAD_CLOCK, `${where}: monotonic clock stepped back ${monoLast - m} ms (counted as ${checkIntervalMs} ms)`)); monoLast = m; }
+    if (++clockBad >= CLOCK_FAULT_AFTER) {
+      clockBad = 0;
+      countRefusal(refuse(REFUSAL.CLOCK_FAULT, `${where}: ${CLOCK_FAULT_AFTER} consecutive bad monotonic readings`));
+      retire(ws); // a no-op between sockets; otherwise an immediate reconnect with a fresh window
+    }
+    return m === null ? null : elapsed;
   }
   /** A user callback: a throw, or a returned promise / thenable that rejects (now or later, through `then`'s own return
    * value too), is counted once, never propagated or left unhandled. */
@@ -397,7 +445,7 @@ export function createAtlasSvrClient(options) {
     const fail = () => { if (!counted) { counted = true; st.callbackErrors[name]++; } };
     try { settle(fn(arg), noop, fail); } catch { fail(); }
   }
-  const markAlive = (e) => { aliveAt = e; stale = false; };
+  const markAlive = (e) => { aliveAt = e; checksSinceAlive = 0; stale = false; };
   const countRefusal = (r) => { st.refusals[r.code] = (st.refusals[r.code] ?? 0) + 1; callUser("onRefusal", onRefusal, r); };
   const ring = (arr, v, cap) => { arr.push(v); if (arr.length > cap) arr.shift(); };
   function schedule() {
@@ -431,8 +479,8 @@ export function createAtlasSvrClient(options) {
   function connect() {
     if (closed || ws !== null) return;
     subscriptionId = null; stale = false;
-    const e = elapsedNow("connect"); // a fresh stall window per connection (an unreadable clock keeps the old one)
-    if (e !== null) aliveAt = e;
+    elapsedNow("connect"); // a fresh stall window per connection (a bad reading has already added its check interval)
+    aliveAt = elapsed; checksSinceAlive = 0;
     let sock;
     const c = { transport: null, closeSeen: false, grace: null, subscribeSent: false };
     try {
@@ -456,15 +504,8 @@ export function createAtlasSvrClient(options) {
       sock.onmessage = guard((ev) => handleFrame(sock, ev));
     } catch { st.errors++; retire(sock); }
   }
-  function remember(a) {
-    seen.set(a.auctionId, { chainId: a.chainId, deadline: a.deadline });
-    const n = (seenPerChain.get(a.chainId) ?? 0) + 1;
-    if (n <= seenCap) { seenPerChain.set(a.chainId, n); return; }
-    let lowId = null; let low = null;
-    for (const [id, e] of seen) if (e.chainId === a.chainId && (low === null || e.deadline < low)) { lowId = id; low = e.deadline; }
-    seen.delete(lowId); seenPerChain.set(a.chainId, n - 1);
-    if (!dedupFloor.has(a.chainId) || low > dedupFloor.get(a.chainId)) dedupFloor.set(a.chainId, low);
-  }
+  /** Rule D: an auction_id -> "<chainId>:<digest of the whole parsed auction>", never evicted. */
+  const identityOf = (a) => `${a.chainId}:${crypto.createHash("sha256").update(jsonl(a)).digest("hex").slice(0, 32)}`;
   function handleFrame(sock, ev) {
     if (closed) return;
     if (sock !== ws) { countRefusal(refuse(REFUSAL.STALE_SOCKET)); return; }
@@ -482,28 +523,33 @@ export function createAtlasSvrClient(options) {
     if (closed || sock !== ws) return; // the head provider closed the client or replaced the socket mid-frame
     if (!r.ok) { if (r.code === REFUSAL.CHAIN_NOT_PINNED) markAlive(recvElapsed); countRefusal(r); return; }
     if (r.kind === "subscribed") { if (subscriptionId === null) { subscriptionId = r.subscriptionId; retries = 0; markAlive(recvElapsed); } return; }
-    if (seen.has(r.auctionId)) { st.duplicates++; countRefusal(refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId)); return; }
-    const floor = dedupFloor.get(r.chainId);
-    if (floor !== undefined && r.deadline <= floor) {
-      st.duplicates++; countRefusal(refuse(REFUSAL.BELOW_DEDUP_FLOOR, `${r.auctionId} deadline ${r.deadline} <= ${floor}`)); return;
+    const id = identityOf(r);
+    if (seen.has(r.auctionId)) {
+      if (seen.get(r.auctionId) === id) { st.duplicates++; countRefusal(refuse(REFUSAL.DUPLICATE_AUCTION, r.auctionId)); return; }
+      countRefusal(refuse(REFUSAL.AUCTION_REPLAY_CHANGED, `${r.auctionId} chain ${r.chainId} deadline ${r.deadline}`)); return;
     }
-    remember(r);
+    const n = seenPerChain.get(r.chainId) ?? 0;
+    if (n >= seenCap) { markAlive(recvElapsed); countRefusal(refuse(REFUSAL.DEDUP_FULL, `chain ${r.chainId} at ${seenCap} ids`)); return; }
+    seen.set(r.auctionId, id); seenPerChain.set(r.chainId, n + 1);
     markAlive(recvElapsed);
     st.auctions++;
     if (r.reportTimestamp !== null) ring(lagMs, recvMs - r.reportTimestamp * 1_000, latencyCap);
     callUser("onAuction", onAuction, Object.freeze({ ...r, recvMs }));
   }
   /** No live-subscription frame for staleAfterMs (silence, garbage or no ack): STREAM_STALE once per stall, and the socket
-   * is retired and replaced at once (not on its close event). Each new connection gets a fresh window. Elapsed time is
-   * monotonic (see Time above): a bad or rolled-back wall clock is BAD_CLOCK but cannot mask or delay a stall; an unreadable
-   * monotonicNow() is BAD_CLOCK and changes nothing (the next good reading adds the whole gap). */
+   * is retired and replaced at once (not on its close event). Each new connection gets a fresh window. Silence is the larger
+   * of monotonic elapsed time and checks x checkIntervalMs (see Time above, rule B): a bad or rolled-back wall clock is
+   * BAD_CLOCK but cannot mask or delay a stall, and a bad monotonic reading counts as a full check interval. Call it every
+   * checkIntervalMs (the shadow does, from its status timer); calling it more often makes detection earlier, never later. */
   const checkStale = guard(() => {
     if (closed) return OK;
     const before = st.refusals[REFUSAL.BAD_CLOCK] ?? 0;
     wallNow("checkStale"); // only to report a bad / stepped-back wall clock; it feeds no timer
-    const e = elapsedNow("checkStale");
-    if (e !== null && e - aliveAt > staleAfterMs) {
-      if (!stale) { stale = true; countRefusal(refuse(REFUSAL.STREAM_STALE, `${e - aliveAt} ms`)); retire(ws); }
+    elapsedNow("checkStale"); // a bad reading has already added its check interval (and may have retired the socket)
+    checksSinceAlive++; // rule B backstop: each check is at least one check interval of silence, whatever the clock says
+    const silentMs = Math.max(elapsed - aliveAt, checksSinceAlive * checkIntervalMs);
+    if (silentMs > staleAfterMs) {
+      if (!stale) { stale = true; countRefusal(refuse(REFUSAL.STREAM_STALE, `${silentMs} ms`)); retire(ws); }
       return refuse(REFUSAL.STREAM_STALE);
     }
     return (st.refusals[REFUSAL.BAD_CLOCK] ?? 0) > before ? refuse(REFUSAL.BAD_CLOCK) : OK;
@@ -513,14 +559,15 @@ export function createAtlasSvrClient(options) {
     checkStale,
     close: guard(() => { closed = true; if (timer) clearTimeout(timer); timer = null; retire(ws, { reconnect: false }); }),
     stats: () => ({ ...st, callbackErrors: { ...st.callbackErrors }, refusals: { ...st.refusals }, subscribed: subscriptionId !== null, stale, lastFrameMs,
-      elapsedMs: elapsed, sinceAliveMs: elapsed - aliveAt, seen: seen.size, retiring: retiring.size, dedupFloor: Object.fromEntries([...dedupFloor].map(([c, d]) => [c, d.toString()])),
+      elapsedMs: elapsed, sinceAliveMs: elapsed - aliveAt, seen: seen.size, retiring: retiring.size,
+      dedupFull: [...seenPerChain].filter(([, n]) => n >= seenCap).map(([c]) => c), checksSinceAlive, clockBad,
       parseUsP50: pct(parseUs, 50), parseUsP99: pct(parseUs, 99), reportLagMsP50: pct(lagMs, 50), reportLagMsP99: pct(lagMs, 99) }),
   });
 }
 
 const DEFAULT_STATE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "state", "paper", "keepers_evm");
-const jsonl = (o) => `${JSON.stringify(o, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}\n`;
-const SHADOW_OPTS = Object.freeze(["env", "stateDir", "maxJsonlBytes", "statusEveryMs", ...CLIENT_OPTS.filter((k) => k !== "onAuction" && k !== "onRefusal")]);
+// checkIntervalMs is the status timer (statusEveryMs): the shadow's checkStale cadence IS its check interval (rule B).
+const SHADOW_OPTS = Object.freeze(["env", "stateDir", "maxJsonlBytes", "statusEveryMs", ...CLIENT_OPTS.filter((k) => !["onAuction", "onRefusal", "checkIntervalMs"].includes(k))]);
 const SHADOW_INT_MAX = Object.freeze({ maxJsonlBytes: 2 ** 30, statusEveryMs: MAX_TIMER_MS });
 
 /** KEEPER_ATLAS_SHADOW=1: subscribe and log (bounded JSONL with one rotation + atomic status file). "0" or unset: inactive.
@@ -540,7 +587,7 @@ export function startAtlasShadow(options) {
   for (const [k, v] of [["stateDir", stateDir], ["KEEPER_STATE_DIR", env.KEEPER_STATE_DIR]]) {
     if (v !== null && v !== undefined && typeof v !== "string") throw new TypeError(`${k} must be a path string`);
   }
-  clientConfig(clientOpts, "startAtlasShadow"); // every client option checked before the first file or socket
+  clientConfig({ ...clientOpts, checkIntervalMs: statusEveryMs }, "startAtlasShadow"); // every client option checked before the first file or socket
   const dir = path.resolve(stateDir || env.KEEPER_STATE_DIR || DEFAULT_STATE_DIR);
   const logPath = path.join(dir, "atlas_svr_shadow.jsonl");
   const statusPath = path.join(dir, "atlas_svr_shadow_status.json");
@@ -568,29 +615,77 @@ export function startAtlasShadow(options) {
       fs.appendFileSync(logPath, line);
     } catch (e) { droppedRecords++; ioFail(e); }
   };
-  const client = createAtlasSvrClient({ ...clientOpts, onAuction: (a) => append({ ev: "auction", ...a }),
+  const processFaults = { unhandledRejection: 0, uncaughtException: 0 }; // counted only by runStandaloneShadow (rule C)
+  const client = createAtlasSvrClient({ ...clientOpts, checkIntervalMs: statusEveryMs, onAuction: (a) => append({ ev: "auction", ...a }),
     onRefusal: (r) => { if (r.code !== REFUSAL.CHAIN_NOT_PINNED) append({ ev: "refusal", t: Date.now(), code: r.code, detail: r.detail }); } });
   const writeStatus = () => {
     try { client.checkStale(); } catch { /* guarded inside the client */ }
-    try { writeAtomic({ mode: "SHADOW_READ_ONLY", bidCapable: false, updatedMs: Date.now(), writeErrors, droppedRecords, lastWriteError, ...client.stats() }); } catch (e) { ioFail(e); }
+    try { writeAtomic({ mode: "SHADOW_READ_ONLY", bidCapable: false, updatedMs: Date.now(), writeErrors, droppedRecords, lastWriteError, processFaults: { ...processFaults }, ...client.stats() }); } catch (e) { ioFail(e); }
   };
   const iv = setInterval(writeStatus, statusEveryMs);
   iv.unref?.();
   let stopped = false;
   return Object.freeze({ active: true, logPath, statusPath, stats: client.stats,
+    /** Rule C: the standalone process reports a contained process-level fault; it lands in the next status write. */
+    noteProcessFault(kind) { if (Object.hasOwn(processFaults, kind)) processFaults[kind]++; },
     close() { if (stopped) return; stopped = true; clearInterval(iv); client.close(); writeStatus(); } });
 }
 
+const PROCESS_FAULT_LOG_LINES = 20; // at most this many stderr lines per process; the status file keeps counting
+
+/** Rule C, process main ONLY (the `node atlas_svr_client.mjs` entry below; importing this module installs nothing, so library
+ * consumers keep their own process policy). Starts the shadow (a bad config throws: the caller exits 2) and, when active,
+ * installs process-level 'unhandledRejection' and 'uncaughtException' handlers that count the event in the status file
+ * (`processFaults`), log one bounded line (at most PROCESS_FAULT_LOG_LINES in all) and keep the read-only logger running:
+ * it holds no funds and can send nothing but SUBSCRIBE_FRAME, so staying up is the safe behaviour. Under
+ * --unhandled-rejections=strict a rejection arrives first as an uncaughtException with origin 'unhandledRejection' and is
+ * then re-emitted as 'unhandledRejection'; it is counted once. Returns {shadow, stop}; stop() removes every handler. */
+export function runStandaloneShadow(options) {
+  const shadow = startAtlasShadow(options);
+  if (!shadow.active) return { shadow, stop: () => {} };
+  let lines = 0; let strictEcho = null; let hasEcho = false;
+  const report = (kind, e) => {
+    try {
+      shadow.noteProcessFault(kind);
+      if (lines < PROCESS_FAULT_LOG_LINES) {
+        lines++;
+        let msg = "";
+        try { msg = e instanceof Error ? e.message : ""; } catch { msg = "<unreadable>"; }
+        console.error(`atlas svr shadow: contained ${kind} (${errName(e)}): ${safeDetail(msg)}`);
+      }
+    } catch { /* never throw from a process handler */ }
+  };
+  const onRejection = (reason) => {
+    if (hasEcho && reason === strictEcho) { hasEcho = false; strictEcho = null; return; } // already counted (strict mode)
+    report("unhandledRejection", reason);
+  };
+  const onException = (err, origin) => {
+    if (origin === "unhandledRejection") { hasEcho = true; strictEcho = err; report("unhandledRejection", err); return; }
+    report("uncaughtException", err);
+  };
+  process.on("unhandledRejection", onRejection);
+  process.on("uncaughtException", onException);
+  const keep = setInterval(() => {}, 60_000);
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return; stopped = true;
+    clearInterval(keep);
+    for (const sig of ["SIGINT", "SIGTERM"]) process.off(sig, onSignal);
+    shadow.close();
+    process.off("unhandledRejection", onRejection);
+    process.off("uncaughtException", onException);
+  };
+  function onSignal() { stop(); process.exit(0); }
+  for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, onSignal);
+  return { shadow, stop };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  let s = null;
-  try { s = startAtlasShadow(); } catch (e) {
+  let run = null;
+  try { run = runStandaloneShadow(); } catch (e) {
     console.error(`atlas svr shadow: refusing to start: ${safeDetail(e instanceof Error ? e.message : e)}`);
     process.exit(2);
   }
-  if (!s.active) console.log("KEEPER_ATLAS_SHADOW is not 1: nothing to do (shadow ships off).");
-  else {
-    console.log(`atlas svr shadow: logging to ${s.logPath}`);
-    const keep = setInterval(() => {}, 60_000);
-    for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { clearInterval(keep); s.close(); process.exit(0); });
-  }
+  if (!run.shadow.active) console.log("KEEPER_ATLAS_SHADOW is not 1: nothing to do (shadow ships off).");
+  else console.log(`atlas svr shadow: logging to ${run.shadow.logPath}`);
 }

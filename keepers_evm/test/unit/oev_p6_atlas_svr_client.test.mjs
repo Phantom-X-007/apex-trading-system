@@ -239,17 +239,22 @@ test("stall => STREAM_STALE refusal, socket dropped and replaced; silence alone,
   c.close();
 });
 
-test("bounded: dedup set evicts the lowest-deadline auction id beyond its per-chain cap", () => {
+test("bounded (R7 rule D): a chain at seenCap refuses new auction ids DEDUP_FULL and never evicts one", () => {
   FakeWs.all = [];
-  const got = [];
-  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, onAuction: (a) => got.push(a.auctionId), seenCap: 2 });
+  const got = []; const refused = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code), seenCap: 2 });
   const s = FakeWs.all[0];
   s.open(); s.msg(ACK.raw);
   const ids = ["a", "b", "c"].map((x) => `${x.repeat(8)}-0000-4000-8000-000000000000`);
   for (const id of ids) s.msg(edit(BASE[0], (r) => { r.auction_id = id; }));
+  assert.deepEqual(got, ids.slice(0, 2));
+  assert.equal(refused.at(-1), REFUSAL.DEDUP_FULL);
   assert.equal(c.stats().seen, 2);
-  s.msg(edit(BASE[0], (r) => { r.auction_id = ids[2]; }));
-  assert.equal(got.length, 3);
+  assert.deepEqual(c.stats().dedupFull, [8453]);
+  s.msg(edit(BASE[0], (r) => { r.auction_id = ids[0]; }));
+  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION, "the first id is still remembered: nothing was evicted");
+  s.msg(edit(ARB[0], (r) => { r.auction_id = ids[2]; }));
+  assert.equal(got.at(-1), ids[2], "the cap is per chain");
   c.close();
 });
 
@@ -395,51 +400,54 @@ test("R2 stale socket: a stall that outlives one reconnect is detected again (no
   c.close();
 });
 
-test("R2 duplicate row: an auction id evicted from the dedup set and replayed after reconnect is never emitted twice", async () => {
+test("R7 rule D (Codex R6 P2 #3): at seenCap 2, three Base ids then a reconnect replay with a raised deadline write no second row", async () => {
   FakeWs.all = [];
   const got = []; const refused = [];
   const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, seenCap: 2, reconnectDelayMs: 1, maxReconnectDelayMs: 2,
     onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
   const s1 = FakeWs.all[0];
   s1.open(); s1.msg(ACK.raw);
-  for (let i = 1; i <= 4; i++) s1.msg(auctionFrame(uuid(i), SUB, BigInt(i))); // later ids carry later deadlines
-  assert.equal(c.stats().seen, 2, "memory stays bounded");
+  for (let i = 1; i <= 3; i++) s1.msg(auctionFrame(uuid(i), SUB, BigInt(i)));
+  assert.deepEqual(got, [1, 2].map(uuid));
+  assert.equal(refused.at(-1), REFUSAL.DEDUP_FULL, "the third id is refused, never written, and evicts nothing");
   s1.serverClose();
   await tick(15);
   const s2 = FakeWs.all.at(-1);
   s2.open(); s2.msg(ack(SUB2));
-  for (let i = 1; i <= 4; i++) s2.msg(auctionFrame(uuid(i), SUB2, BigInt(i))); // the server replays its open auctions
-  assert.deepEqual(got, [1, 2, 3, 4].map(uuid), "each auction id once per process");
-  assert.equal(refused.filter((x) => x === REFUSAL.DUPLICATE_AUCTION || x === REFUSAL.BELOW_DEDUP_FLOOR).length, 4);
-  s2.msg(auctionFrame(uuid(9), SUB2, 9n));
-  assert.equal(got.at(-1), uuid(9), "a genuinely new auction above the floor still flows");
+  s2.msg(auctionFrame(uuid(1), SUB2, 1n)); // the exact replay
+  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION);
+  s2.msg(auctionFrame(uuid(1), SUB2, 4n)); // Codex: only the deadline changed (+3 blocks)
+  assert.equal(refused.at(-1), REFUSAL.AUCTION_REPLAY_CHANGED);
+  s2.msg(edit(BASE[0], (r, u, m) => { r.auction_id = uuid(2); m.params.subscription = SUB2; u.userOpHash = `0x${"ee".repeat(32)}`; }));
+  assert.equal(refused.at(-1), REFUSAL.AUCTION_REPLAY_CHANGED, "a changed user-operation hash under a known id");
+  assert.deepEqual(got, [1, 2].map(uuid), "each auction id once per process");
+  assert.equal(c.stats().refusals.AUCTION_REPLAY_CHANGED, 2);
+  assert.equal(c.stats().duplicates, 1, "only the identical replay counts as a duplicate");
   c.close();
 });
 
-test("R2 duplicate row: eviction is by deadline per chain, so a busy chain never pushes the other chain's ids out", () => {
+test("R7 rule D: per-chain caps are independent, and a changed replay on the quiet chain is still refused", () => {
   FakeWs.all = [];
-  const got = [];
-  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, seenCap: 2, onAuction: (a) => got.push(a.auctionId) });
+  const got = []; const refused = [];
+  const c = createAtlasSvrClient({ WebSocketImpl: FakeWs, seenCap: 2, onAuction: (a) => got.push(a.auctionId), onRefusal: (r) => refused.push(r.code) });
   const s = FakeWs.all[0];
   s.open(); s.msg(ACK.raw);
   const arbId = uuid(100);
   s.msg(edit(ARB[0], (r) => { r.auction_id = arbId; }));
   for (let i = 1; i <= 5; i++) s.msg(auctionFrame(uuid(i), SUB, BigInt(i)));
+  assert.equal(c.stats().refusals.DEDUP_FULL, 3, "Base is full after two ids");
   s.msg(edit(ARB[0], (r) => { r.auction_id = arbId; }));
-  assert.equal(got.filter((x) => x === arbId).length, 1);
-  // Out-of-order arrival: the lowest deadline is evicted, not the oldest insertion.
-  s.msg(auctionFrame(uuid(50), SUB, 50n)); s.msg(auctionFrame(uuid(40), SUB, 40n));
-  s.msg(auctionFrame(uuid(45), SUB, 45n)); // evicts deadline+40 (lowest), keeps +45 and +50
-  s.msg(auctionFrame(uuid(50), SUB, 50n));
-  s.msg(auctionFrame(uuid(40), SUB, 40n));
-  assert.equal(got.filter((x) => x === uuid(50)).length, 1);
-  assert.equal(got.filter((x) => x === uuid(40)).length, 1);
+  assert.equal(refused.at(-1), REFUSAL.DUPLICATE_AUCTION);
+  s.msg(edit(ARB[0], (r, u) => { r.auction_id = arbId; u.deadline = `0x${(BigInt(u.deadline) + 1_000n).toString(16)}`; }));
+  assert.equal(refused.at(-1), REFUSAL.AUCTION_REPLAY_CHANGED);
+  s.msg(edit(ARB[0], (r) => { r.auction_id = uuid(101); }));
+  assert.deepEqual(got, [arbId, uuid(1), uuid(2), uuid(101)], "Arbitrum keeps flowing while Base is full");
   c.close();
 });
 
-test("R2 duplicate row: the shadow JSONL holds each auction id once across reconnects", async () => {
+test("R7 rule D: the shadow JSONL holds each auction id once across reconnects, identical and changed replays", async () => {
   FakeWs.all = [];
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-shadow-r2-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-shadow-r7-"));
   const s = startAtlasShadow({ env: { KEEPER_ATLAS_SHADOW: "1" }, stateDir: dir, WebSocketImpl: FakeWs, statusEveryMs: 60_000,
     seenCap: 2, reconnectDelayMs: 1, maxReconnectDelayMs: 2 });
   const w1 = FakeWs.all[0];
@@ -449,10 +457,15 @@ test("R2 duplicate row: the shadow JSONL holds each auction id once across recon
   await tick(15);
   const w2 = FakeWs.all.at(-1);
   w2.open(); w2.msg(ack(SUB2));
-  for (let i = 1; i <= 3; i++) w2.msg(auctionFrame(uuid(i), SUB2, BigInt(i)));
+  for (let i = 1; i <= 3; i++) { w2.msg(auctionFrame(uuid(i), SUB2, BigInt(i))); w2.msg(auctionFrame(uuid(i), SUB2, BigInt(i + 7))); }
   s.close();
-  const rows = fs.readFileSync(s.logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.ev === "auction");
-  assert.deepEqual(rows.map((r) => r.auctionId), [1, 2, 3].map(uuid));
+  const lines = fs.readFileSync(s.logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.filter((l) => l.ev === "auction").map((r) => r.auctionId), [1, 2].map(uuid));
+  const codes = lines.filter((l) => l.ev === "refusal").map((l) => l.code);
+  assert.equal(codes.filter((x) => x === REFUSAL.AUCTION_REPLAY_CHANGED).length, 2);
+  assert.equal(codes.filter((x) => x === REFUSAL.DEDUP_FULL).length, 3);
+  const status = JSON.parse(fs.readFileSync(s.statusPath, "utf8"));
+  assert.deepEqual(status.dedupFull, [8453]);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
