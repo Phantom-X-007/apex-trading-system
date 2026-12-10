@@ -263,9 +263,20 @@ no solver-operation builder and no submit call (a test scans the source for them
   and replaced at once, without waiting for a close event a half-open peer may never send), dedup by `auction_id`
   that survives reconnects (at most once per client, one per shadow process; `seenCap` ids per chain, the lowest deadline evicted and kept as
   a per-chain floor, so a replay at or below it is refused `BELOW_DEDUP_FLOOR`), frames, opens and closes from a
-  retired socket or an old subscription id never deliver or reconnect. Non-positive / non-finite timing and cap options
-  (including `maxJsonlBytes`, `statusEveryMs`) throw `RangeError` before any socket opens.
+  retired socket or an old subscription id never deliver or reconnect.
+- **Input contract (round 5 sweep, `oev_p6_atlas_svr_input_sweep.test.mjs`):** invalid static config refuses to start
+  with a named `TypeError` / `RangeError` / `Error` before any file or socket: unknown option keys, a non-`ws(s)://` url,
+  non-function callbacks, a `now()` that does not return finite ms, a static `headBlock` outside `[0, 2^64)`, timing and
+  cap options that are not positive safe integers or exceed their bound (every timer delay <= 2^31-1 ms), a flag other
+  than `0` / `1` (empty included), and a state dir or status file that cannot be written. At run time nothing an
+  external input does can end the process: a bad head reading (non-integer, non-finite, negative, async, throwing) is
+  `BAD_HEAD` and a bad clock reading is `BAD_CLOCK` (the frame proves nothing for liveness); throwing or rejecting
+  `onAuction` / `onRefusal` count in `callbackErrors`; socket constructor / setup / subscribe failures count in `errors`
+  and reconnect; JSONL / status write failures count in `writeErrors` (+ `lastWriteError`) and a row that would push
+  the active JSONL over `maxJsonlBytes` is dropped (`droppedRecords`). A child-process test runs all rows under
+  `--unhandled-rejections=strict`. `node keepers_evm/atlas_svr_client.mjs` exits 2 on a bad config.
 - **Result query:** `queryAtlasResult` (read-only POST to the FastLane query API) for P7+ reconciliation; P6 never calls it.
+  It always resolves: a failing / hanging fetch is `QUERY_FAILED`, a reply for another auction or solver `RESULT_MISMATCH`.
 
 ## OEV P7 — Atlas SolverOperation builder and signer (Lane B, disarmed)
 

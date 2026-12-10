@@ -284,8 +284,11 @@ test("structural: the module cannot sign or bid", async () => {
     "eth_send" + "RawTransaction", "eth_send" + "Bundle", "mev_send" + "Bundle", "evm_live_" + "signer", "keeper_" + "runner", "PRIVATE_" + "KEY",
     "secp" + "256k1", "auction_" + "solution"];
   for (const f of forbidden) assert.ok(!src.includes(f), `module must not contain ${f}`);
-  const sends = [...src.matchAll(/\.send\(([^)]*)\)/g)].map((m) => m[1]);
+  // Whitespace-tolerant (Codex R1 #3: `. send (x)` slipped past the old scan) and no computed `["send"]` access.
+  const sends = [...src.matchAll(/\.\s*send\s*\(([^)]*)\)/g)].map((m) => m[1].trim());
   assert.deepEqual(sends, ["SUBSCRIBE_FRAME"], "the socket only ever receives the subscribe constant");
+  assert.ok(!/\[\s*["'`]send["'`]\s*\]/.test(src), "no computed send access");
+  assert.ok(!/send\s*\.\s*(call|apply|bind)/.test(src) && !/Reflect\s*\.\s*apply\s*\(\s*\w+\.send/.test(src), "no indirect send");
   const imports = [...src.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]).sort();
   assert.deepEqual(imports, ["node:crypto", "node:fs", "node:path", "node:url"]);
   const mod = await import("../../atlas_svr_client.mjs");
@@ -307,8 +310,11 @@ test("result query (read-only): request shape, EIP-55 shape gate, response parsi
   assert.equal(parseResultResponse({ ...docsResp, result: { ...docsResp.result, result: "solver operation not found" } }).included, false);
   assert.equal(parseResultResponse({ jsonrpc: "2.0", id: 1, error: { code: -1, message: "x" } }).code, REFUSAL.RPC_ERROR);
   assert.equal(parseResultResponse({ jsonrpc: "2.0", id: 1, result: {} }).code, REFUSAL.MISSING_FIELD);
+  // R5: the helper only reports a result for the auction and solver it asked about (Codex R1 #5: docsResp is unrelated).
   const calls = [];
-  const fetchImpl = async (url, init) => { calls.push([url, init]); return { json: async () => docsResp }; };
+  const matched = { jsonrpc: "2.0", id: ok.auctionId, result: { auctionId: ok.auctionId, solverOperationFrom: ok.solverOperationFrom, result: "included" } };
+  assert.equal((await queryAtlasResult(ok, { fetchImpl: async () => ({ json: async () => docsResp }) })).code, REFUSAL.RESULT_MISMATCH);
+  const fetchImpl = async (url, init) => { calls.push([url, init]); return { json: async () => matched }; };
   assert.equal((await queryAtlasResult(ok, { fetchImpl })).included, true);
   assert.equal(calls[0][0], ATLAS_RESULT_QUERY_URL);
   assert.equal(calls[0][1].method, "POST");
