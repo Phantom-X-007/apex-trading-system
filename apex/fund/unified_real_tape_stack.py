@@ -1044,49 +1044,6 @@ def _coin_trailing_vol(close_hist: Sequence[Optional[float]], t: int, window: in
     return max(0.012, min(0.25, sd))
 
 
-def _select_causal_liquid_universe(
-    panel: RealMarketPanel,
-    t: int,
-    max_coins: int,
-    min_daily_qvol_usd: float,
-    min_history_bars: int,
-    hl_only: bool,
-) -> Tuple[List[str], Dict[str, int]]:
-    """Strictly causal Top-N liquid universe at close of day ``t`` (zero lookahead)."""
-    scored: List[Tuple[float, str]] = []
-    for coin in panel.coins:
-        if hl_only and panel.hl_listed_coins and coin not in panel.hl_listed_coins:
-            continue
-        c_seq = panel.close[coin]
-        ct = _safe_float(c_seq[t])
-        if ct is None or ct <= 0.0:
-            continue
-        # Require >= min_history_bars valid prior closes strictly <= t
-        hist_start = max(0, t - min_history_bars)
-        valid_hist = 0
-        for idx in range(hist_start, t + 1):
-            v = _safe_float(c_seq[idx])
-            if v is not None and v > 0.0:
-                valid_hist += 1
-        if valid_hist < min(min_history_bars, t + 1) or t + 1 < min_history_bars:
-            continue
-        q_seq = panel.qvol[coin]
-        q_vals: List[float] = []
-        for idx in range(max(0, t - 29), t + 1):
-            qv = _safe_float(q_seq[idx])
-            if qv is not None and qv > 0.0:
-                q_vals.append(qv)
-        if len(q_vals) < 10:
-            continue
-        med_q = _median(q_vals)
-        if med_q >= min_daily_qvol_usd:
-            scored.append((med_q, coin))
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    selected = [c for _, c in scored[:max_coins]]
-    ranks = {c: idx + 1 for idx, c in enumerate(selected)}
-    return selected, ranks
-
-
 def _slippage_and_fee_bp_for_rank(rank: int, spec: Mapping[str, Any], cost_mult: float) -> float:
     """Explicit no-mid-fill one-way crossing cost (fee + half-spread + tier slippage)."""
     fee_bp = float(spec["base_fee_bp"])
