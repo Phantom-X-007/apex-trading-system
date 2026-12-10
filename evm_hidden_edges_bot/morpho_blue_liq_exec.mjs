@@ -34,13 +34,20 @@
  *                 of the hash, or a failed confirmPin (the provider no longer holds the pin's hash, or states another
  *                 header for it): that provider's reply for another block is NO answer, never a vote.
  *             Fewer than 2 distinct providers answering: SIM_QUORUM_UNMET / GAS_ESTIMATE_UNAVAILABLE.
- *   SIM       every answer's raw bytes (the revert data, or the success return data) are identical across providers
- *             (case-insensitive hex), else SIM_PROVIDER_DISAGREEMENT; only then is the agreed answer decoded.
- *   GAS       every answering provider's estimate lies within GAS_ESTIMATE_AGREE_BPS (2 %) of the lowest one
- *             (max x 10^4 <= min x (10^4 + 200)), else GAS_ESTIMATE_MISMATCH; the plan uses the MAX. (Clients estimate
- *             by binary search with their own tolerance, geth's is 1.5 %, so two honest clients may differ slightly at
- *             the same state; a larger gap means different state or a bad provider.) Each estimate must be in
- *             (0, MAX_GAS_ESTIMATE] so the headroomed limit stays within the sizer's 30M gas bound.
+ *   ALL       (r3, Codex REQUEST_CHANGES at 9130782d; the repo's quorum rule, PR #828 / openScanQuorum.callMany) EVERY
+ *             confirmed answer must agree; never a majority, never a dropped outlier. Only a provider with NO confirmed
+ *             answer (a transport error, a refusal of the hash, a failed confirmPin) is left out. A confirmed reply that
+ *             is malformed, out of range or a revert of eth_estimateGas is an answer, and it refuses the plan.
+ *             The quote step (q.callMany) already holds every answering provider to identical rows.
+ *   SIM       every confirmed answer's raw bytes (the revert data, or the success return data) are identical across
+ *             providers (case-insensitive hex), and none is malformed, else SIM_PROVIDER_DISAGREEMENT; only then is
+ *             the agreed answer decoded.
+ *   GAS       every confirmed estimate is a gas quantity (a revert / malformed reply: GAS_ESTIMATE_MISMATCH) within
+ *             GAS_ESTIMATE_AGREE_BPS (2 %) of the lowest one (max x 10^4 <= min x (10^4 + 200)), else
+ *             GAS_ESTIMATE_MISMATCH; the plan uses the MAX. (Clients estimate by binary search with their own tolerance,
+ *             geth's is 1.5 %, so two honest clients may differ slightly at the same state; a larger gap means different
+ *             state or a bad provider.) All must be in (0, MAX_GAS_ESTIMATE], else GAS_ESTIMATE_OUT_OF_RANGE, so the
+ *             headroomed limit stays within the sizer's 30M gas bound.
  *   BASE FEE  the pinned header's own (q.head.baseFeePerGas), which every pinned batch's BASEFEE view attested; never
  *             eth_gasPrice or another block's.
  *   ROUNDING  exact BigInt (planEconomics): every cost rounded UP (gas units = ceil(estimate x 1.2), gas cost = units
@@ -112,25 +119,38 @@ const HEX_BYTES = /^0x(?:[0-9a-f]{2})*$/i;
 /** The plan's calldata as keeper_status.json may hold it: a hash and a size, never the bytes (STATUS rule). */
 export const calldataDigest = (data) => ({ calldataKeccak: keccak256(Buffer.from(String(data).slice(2), "hex")), calldataBytes: (String(data).length - 2) / 2 });
 
-/** One simulation answer: { kind: SUCCESS | REVERT, data: raw bytes, lower case } ; null = no answer. */
+/** An error that is the node's answer ("this call reverts"), not a failure to answer: its raw revert bytes, else null. */
+const revertAnswerOf = (e) => {
+  const data = revertDataOf(e);
+  if (data) return data.toLowerCase();
+  return /revert/i.test(String(e?.message ?? "")) ? "0x" : null;
+};
+/**
+ * One simulation answer: { kind: SUCCESS | REVERT | MALFORMED, data: raw bytes, lower case }; null = no answer (a
+ * transport error or a refusal of the hash). A reply that is not hex data is an answer (MALFORMED), never dropped.
+ */
 async function simulateOn(p, tx, tag) {
+  let out;
   try {
-    const out = await p.call("eth_call", [tx, tag]);
-    return typeof out === "string" && HEX_BYTES.test(out) ? { kind: "SUCCESS", data: out.toLowerCase() } : null;
+    out = await p.call("eth_call", [tx, tag]);
   } catch (e) {
-    const data = revertDataOf(e);
-    if (data) return { kind: "REVERT", data: data.toLowerCase() };
-    return /revert/i.test(String(e?.message ?? "")) ? { kind: "REVERT", data: "0x" } : null;
+    const data = revertAnswerOf(e);
+    return data === null ? null : { kind: "REVERT", data };
   }
+  return typeof out === "string" && HEX_BYTES.test(out) ? { kind: "SUCCESS", data: out.toLowerCase() } : { kind: "MALFORMED", data: "" };
 }
+/**
+ * One gas answer: { kind: GAS, gas } for any hex quantity (in range or not: the GAS rule judges it), { kind: REVERT }
+ * or { kind: MALFORMED }; null = no answer. (r3: an out-of-range or malformed reply is an answer, never dropped.)
+ */
 async function estimateOn(p, tx, tag) {
+  let raw;
   try {
-    const raw = await p.call("eth_estimateGas", [tx, tag]);
-    const g = typeof raw === "string" && /^0x[0-9a-f]{1,16}$/i.test(raw) ? BigInt(raw) : null;
-    return g !== null && g > 0n && g <= MAX_GAS_ESTIMATE ? g : null;
-  } catch {
-    return null;
+    raw = await p.call("eth_estimateGas", [tx, tag]);
+  } catch (e) {
+    return revertAnswerOf(e) === null ? null : { kind: "REVERT" };
   }
+  return typeof raw === "string" && /^0x[0-9a-f]+$/i.test(raw) ? { kind: "GAS", gas: BigInt(raw) } : { kind: "MALFORMED" };
 }
 /**
  * PIN rule: one provider's raw reads at the pin's hash, counted only if q.confirmPin(p) resolves after they landed
@@ -152,19 +172,23 @@ export async function simulateOnQuorum(q, { executor, operator, binding }) {
   const answers = got.map((g) => g.sim).filter((s) => s !== null);
   if (answers.length < 2) throw refuse("SIM_QUORUM_UNMET", `${answers.length} provider(s) answered the simulation at the pin's hash, 2 required`);
   const key = (a) => `${a.kind}:${a.data}`;
-  if (answers.some((a) => key(a) !== key(answers[0]))) {
-    const named = [...new Set(answers.map((a) => (a.kind === "SUCCESS" ? "SUCCESS" : decodeV3Revert(a.data)?.name ?? a.data.slice(0, 10))))];
-    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${answers.length} providers returned different simulation bytes (${named.join(" / ").slice(0, 80)})`);
+  if (answers.some((a) => key(a) !== key(answers[0]) || a.kind === "MALFORMED")) {
+    const named = [...new Set(answers.map((a) => (a.kind === "REVERT" ? decodeV3Revert(a.data)?.name ?? a.data.slice(0, 10) : a.kind)))];
+    throw refuse("SIM_PROVIDER_DISAGREEMENT", `${answers.length} providers returned different or malformed simulation bytes (${named.join(" / ").slice(0, 80)})`);
   }
   const a = answers[0];
   if (a.kind === "SUCCESS") throw refuse("SIM_UNEXPECTED_SUCCESS", "the minProfit = MAX probe did not revert");
   const d = a.data === "0x" ? null : decodeV3Revert(a.data);
   if (!(d?.name === "InsufficientProfit" && d.args[1] === MAXU)) throw refuse("SIM_REVERTED", d?.name ?? (a.data === "0x" ? "NO_DATA" : a.data.slice(0, 10)));
-  const est = got.map((g) => g.gas).filter((g) => g !== null);
-  if (est.length < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${est.length} provider(s) estimated gas at the pin's hash, 2 required`);
+  const ests = got.map((g) => g.gas).filter((g) => g !== null);
+  if (ests.length < 2) throw refuse("GAS_ESTIMATE_UNAVAILABLE", `${ests.length} provider(s) estimated gas at the pin's hash, 2 required`);
+  const odd = ests.filter((g) => g.kind !== "GAS");
+  if (odd.length) throw refuse("GAS_ESTIMATE_MISMATCH", `${odd.length} of ${ests.length} confirmed eth_estimateGas answers are not a gas quantity (${[...new Set(odd.map((g) => g.kind))].join(" / ")})`);
+  const est = ests.map((g) => g.gas);
   const lo = est.reduce((x, y) => (y < x ? y : x));
   const hi = est.reduce((x, y) => (y > x ? y : x));
   if (hi * BPS > lo * (BPS + GAS_ESTIMATE_AGREE_BPS)) throw refuse("GAS_ESTIMATE_MISMATCH", `providers estimated ${lo} .. ${hi} gas at the pin's hash (more than ${GAS_ESTIMATE_AGREE_BPS} bp apart)`);
+  if (lo === 0n || hi > MAX_GAS_ESTIMATE) throw refuse("GAS_ESTIMATE_OUT_OF_RANGE", `providers estimated ${lo} .. ${hi} gas, outside (0, ${MAX_GAS_ESTIMATE}]`);
   return { actual: d.args[0], gasEstimate: hi, gasEstimates: est.length };
 }
 
