@@ -847,7 +847,8 @@ export function validateQuorumAccountReplies(replies, { minContextSlot = null, h
     else if (!id) discarded.push({ i, code: "PROVIDER_UNIDENTIFIED", slot, detail: `reply #${i} names no provider` });
     else if (floor !== null && slot < floor) discarded.push({ i, code: "STALE_SLOT", slot, detail: `slot ${slot} is below the head bound ${floor}` });
     else if (min !== null && slot < min) discarded.push({ i, code: "REPLY_BELOW_MIN_SLOT", slot, detail: `slot ${slot} is below the requested minContextSlot ${min}` });
-    else used.push({ i, id, ...r });
+    // #850 round 4: the record is built from computed values only (a caller's extra `id` / `i` / `slot` never overrides them)
+    else used.push({ i, id, slot, accounts: r.accounts });
   }
   const no = (code, detail, retrySlot = null) => ({ ok: false, code, detail, retrySlot, discarded });
   const hi = used.reduce((m, v) => (m === null || v.slot > m ? v.slot : m), null);

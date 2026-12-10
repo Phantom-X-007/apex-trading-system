@@ -504,7 +504,8 @@ test("P2: the lookup-table decoder serves a shared table that lists the dSOL min
   net.setAccount(SHARED_TABLE, { lamports: 5_000_000n, owner: ADDRESS_LOOKUP_TABLE_PROGRAM_ID, data: lookupTableData([...SHARED_ENTRIES]) });
   net.setAccount(pubkeyFor("drift-alt"), { lamports: 5_000_000n, owner: ADDRESS_LOOKUP_TABLE_PROGRAM_ID, data: lookupTableData([JITOSOL_MINT, DRIFT_PROGRAM_ID]) });
   const rpc = B.createLiveSolanaRpcClient({ rpcUrls: [FAKE_RPC_URL, FAKE_FALLBACK_RPC_URL], fetchImpl: net.fetch });
-  assert.deepEqual(await X.fetchLookupTables(rpc, [SHARED_TABLE]), [{ key: SHARED_TABLE, addresses: [...SHARED_ENTRIES] }]);
+  // #850 round 4: the read also carries its context slot and the (here: no) entries still warming up at that slot
+  assert.deepEqual((await X.fetchLookupTables(rpc, [SHARED_TABLE])).map(({ key, addresses, warmingUp }) => ({ key, addresses, warmingUp })), [{ key: SHARED_TABLE, addresses: [...SHARED_ENTRIES], warmingUp: [] }]);
   await assert.rejects(X.fetchLookupTables(rpc, [pubkeyFor("drift-alt")]), (err) => err.code === "BLOCKED_PROTOCOL_DRIFT");
 });
 

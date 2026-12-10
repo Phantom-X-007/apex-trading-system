@@ -39,7 +39,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { createBlockhashLeaderCache } from "./blockhash_leader_cache.mjs";
-import { decodeAddressLookupTableAccount } from "./alt_shredstream_adapter.mjs";
+import { altTableAddressesAtSlot, decodeAddressLookupTableAccount } from "./alt_shredstream_adapter.mjs";
 import { checkJupiterV6SwapInstruction } from "./quote_parity_and_canary.mjs";
 import {
   DEFAULT_MAX_SLOT_LAG,
@@ -410,17 +410,26 @@ export async function fetchLookupTables(rpc, keys, { strictDsol = false, quorum 
     if (!isValidPubkey(k)) throw new LiveExecutionRefusal("ALT_KEY_INVALID");
   }
   let values;
+  let slot;
   if (quorum) {
     const providers = klendQuorumProvidersOf(rpc, "lookup table read");
     try {
-      values = (await readQuorumAccountsAtOneSlot(providers, unique, { headFloor: quorum.headFloor ?? null, minSlot: quorum.minSlot ?? null, label: "lookup table read" })).accounts;
+      ({ accounts: values, slot } = await readQuorumAccountsAtOneSlot(providers, unique, { headFloor: quorum.headFloor ?? null, minSlot: quorum.minSlot ?? null, label: "lookup table read" }));
     } catch (err) {
       throw new LiveExecutionRefusal(err?.code ?? "ALT_FETCH_FAILED", errText(err, 120));
     }
   } else {
-    values = (await rpc.getMultipleAccounts(unique, { encoding: "base64", commitment: "confirmed" }))?.value;
+    const res = await rpc.getMultipleAccounts(unique, { encoding: "base64", commitment: "confirmed" });
+    values = res?.value;
+    slot = res?.context?.slot;
   }
   if (!Array.isArray(values) || values.length !== unique.length) throw new LiveExecutionRefusal("ALT_FETCH_MALFORMED");
+  // #850 round 4: the slot the tables were read at is carried through decoding; without one no entry can be judged.
+  try {
+    slot = big(slot, "lookup table read slot", { min: 1n });
+  } catch {
+    throw new LiveExecutionRefusal("ALT_FETCH_SLOT_MISSING", "the lookup-table read carries no context slot");
+  }
   return unique.map((key, i) => {
     const acct = values[i];
     if (!acct) throw new LiveExecutionRefusal("ALT_MISSING", key.slice(0, 8));
@@ -431,7 +440,11 @@ export async function fetchLookupTables(rpc, keys, { strictDsol = false, quorum 
     if (decoded.addresses.some((a) => (strictDsol ? isDriftOrDsol(a) : isBlockedUnreferencedTableEntry(a)))) {
       throw new LiveExecutionRefusal("BLOCKED_PROTOCOL_DRIFT", `Drift / dSOL address in ALT ${key.slice(0, 8)}`);
     }
-    return { key, addresses: decoded.addresses };
+    // Only the entries active at the read slot are exposed (`altTableAddressesAtSlot`, a prefix of the table); the rest are
+    // reported as `warmingUp` so a builder can tell a message that needs them (retry on a later slot) from one that does not.
+    const at = altTableAddressesAtSlot(decoded, slot);
+    if (!at.usable && at.reason !== "ALT_EXTENDED_AFTER_SLOT") throw new LiveExecutionRefusal(at.reason, key.slice(0, 8));
+    return { key, addresses: at.addresses, slot, warmingUp: decoded.addresses.slice(at.addresses.length) };
   });
 }
 
@@ -494,12 +507,62 @@ export function composeKlendLiquidationInstructions({ payer, computeUnitLimit, c
 }
 
 /**
+ * #850 round 4: a compiled v0 message expanded the way the runtime loads it: every lookup index resolved through ONLY the
+ * entries `addressLookupTables` exposes (the usable prefix at the read slot) and each instruction rewritten as program id,
+ * ordered `pubkey:signer writable` (the message-level privileges the runtime grants) and data. An index the table does not
+ * expose refuses `KLEND_ALT_INDEX_UNAVAILABLE`. Pure.
+ */
+export function expandV0MessageInstructions(msg, addressLookupTables = []) {
+  const byKey = new Map(addressLookupTables.map((t) => [t.key, t.addresses]));
+  const load = (lookup, indexes, out) => {
+    const addrs = byKey.get(lookup.accountKey);
+    for (const i of indexes) {
+      if (!addrs || !Number.isInteger(i) || i < 0 || i >= addrs.length) {
+        throw new LiveExecutionRefusal("KLEND_ALT_INDEX_UNAVAILABLE", `table ${String(lookup.accountKey).slice(0, 8)} index ${i} is not usable at the read slot`);
+      }
+      out.push(addrs[i]);
+    }
+  };
+  const writable = [];
+  const readonly = [];
+  for (const l of msg.addressTableLookups) load(l, l.writableIndexes, writable);
+  for (const l of msg.addressTableLookups) load(l, l.readonlyIndexes, readonly);
+  const nStatic = msg.staticAccountKeys.length;
+  const { numRequiredSignatures: nSig, numReadonlySignedAccounts: roSig, numReadonlyUnsignedAccounts: roUnsigned } = msg.header;
+  const keys = [...msg.staticAccountKeys, ...writable, ...readonly];
+  const isWritable = (j) => (j < nSig ? j < nSig - roSig : j < nStatic ? j < nStatic - roUnsigned : j < nStatic + writable.length);
+  return msg.compiledInstructions.map((ix) => ({
+    programId: keys[ix.programIdIndex],
+    accounts: ix.accountKeyIndexes.map((j) => `${keys[j]}:${j < nSig ? 1 : 0}${isWritable(j) ? 1 : 0}`),
+    data: Buffer.from(ix.data).toString("hex"),
+  }));
+}
+
+/**
  * W69: compiles the v0 message with the resolved lookup tables and returns its signed wire size; refuses
  * `KLEND_LIQ_TX_TOO_LARGE` (with the byte count) above Solana's 1,232-byte packet limit, before anything is signed.
+ * #850 round 4: compiled ONLY from the entries usable at the tables' read slot (`fetchLookupTables`); when an entry still
+ * warming up at that slot would change the message, `KLEND_ALT_WARMING_UP` (retry on a later slot). The message expanded
+ * through those usable entries must equal the all-static (legacy) message: same programs, ordered accounts, signer /
+ * writable privileges and data (`KLEND_V0_NOT_EQUIVALENT` otherwise).
  */
 export function assertKlendLiquidationTxFits({ payer, instructions, addressLookupTables, maxTxBytes = SOLANA_MAX_TX_BYTES }) {
-  const msg = compileV0Message({ payer, instructions, recentBlockhash: WSOL_MINT, addressLookupTables });
-  const bytes = 1 + SIGNATURE_BYTES * msg.header.numRequiredSignatures + serializeV0Message(msg).length;
+  const usable = addressLookupTables.map((t) => ({ key: t.key, addresses: [...t.addresses] }));
+  const msg = compileV0Message({ payer, instructions, recentBlockhash: WSOL_MINT, addressLookupTables: usable });
+  const wire = serializeV0Message(msg);
+  const warming = addressLookupTables.filter((t) => Array.isArray(t.warmingUp) && t.warmingUp.length > 0);
+  if (warming.length) {
+    const whole = addressLookupTables.map((t) => ({ key: t.key, addresses: [...t.addresses, ...(Array.isArray(t.warmingUp) ? t.warmingUp : [])] }));
+    if (!serializeV0Message(compileV0Message({ payer, instructions, recentBlockhash: WSOL_MINT, addressLookupTables: whole })).equals(wire)) {
+      const at = warming.map((t) => `${t.key.slice(0, 8)} (${t.warmingUp.length} entr${t.warmingUp.length === 1 ? "y" : "ies"})`).join(", ");
+      throw new LiveExecutionRefusal("KLEND_ALT_WARMING_UP", `lookup entries not yet active at slot ${warming[0].slot ?? "?"}: ${at}; retry on a later slot`);
+    }
+  }
+  const legacy = compileV0Message({ payer, instructions, recentBlockhash: WSOL_MINT });
+  if (JSON.stringify(expandV0MessageInstructions(msg, usable)) !== JSON.stringify(expandV0MessageInstructions(legacy))) {
+    throw new LiveExecutionRefusal("KLEND_V0_NOT_EQUIVALENT", "the v0 message does not expand to the legacy account list");
+  }
+  const bytes = 1 + SIGNATURE_BYTES * msg.header.numRequiredSignatures + wire.length;
   if (bytes > maxTxBytes) throw new LiveExecutionRefusal("KLEND_LIQ_TX_TOO_LARGE", `${bytes} bytes (> ${maxTxBytes}, ${bytes - maxTxBytes} over) with ${addressLookupTables.length} lookup table(s)`);
   return { bytes, staticAccountKeys: msg.staticAccountKeys.length, loadedAccountKeys: msg.resolvedAccountKeys.length - msg.staticAccountKeys.length };
 }
@@ -2846,13 +2909,15 @@ export function resolveSolExecution(candidate, { rpc, jupiter = null, klendWsol 
         // compiled v0 transaction must fit 1,232 bytes (KLEND_LIQ_TX_TOO_LARGE otherwise).
         // #845 round 3: the tables are judged by the plan's reply validator: one slot, >= the plan read, >= head - maxSlotLag.
         const addressLookupTables = await fetchLookupTables(rpc, [KAMINO_MAIN_MARKET_LOOKUP_TABLE, ...swap.addressLookupTableAddresses], { quorum: { headFloor, minSlot: st.slot } });
+        // #850 round 4: the transaction is compiled and signed from the entries usable at the tables' read slot only.
         const size = assertKlendLiquidationTxFits({ payer, instructions, addressLookupTables });
         return {
           instructions,
-          addressLookupTables,
+          addressLookupTables: addressLookupTables.map((t) => ({ key: t.key, addresses: [...t.addresses], slot: t.slot })),
           expectedTip: { account: tipAccount, lamports: tipLamports },
           labels: ["klend", candidate.swapVenue].filter(Boolean),
-          minContextSlot: st.slot,
+          // #850 round 4: never simulated below the slot the lookup entries were judged usable at.
+          minContextSlot: addressLookupTables.reduce((m, t) => (typeof t.slot === "bigint" && t.slot > m ? t.slot : m), st.slot),
           liquidation: { txBytes: size.bytes, obligationSlot: st.obligationSlot, reserveSlot: st.slot, liquidityAmount: borrowLamports, minReceivedLiquidityAmount: minReceived, quotedOutLamports: quote.outAmount, requiredOutLamports: required },
         };
       },

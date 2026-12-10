@@ -907,3 +907,198 @@ test("#850 R3: no reader can be injected into the build path; with the arming fl
   // the runtime's own client cannot be widened after the fact: its provider list is frozen and read from the brand
   assert.throws(() => rt.rpc.providers.push({ provider: "evil.com", call: async () => null }), TypeError);
 });
+
+// ------------------------------------------------------------------------------------------ #850 round 4 (Codex at fdc8103e)
+
+const U64_MAX = (1n << 64n) - 1n;
+/** ALT bytes from the real Kamino header with an explicit `lastExtendedSlot` / `startIndex` / deactivation slot. */
+function altAt({ addresses = null, lastExtendedSlot = null, startIndex = null, deactivate = null } = {}) {
+  const b = altBytes({ addresses, deactivate });
+  if (lastExtendedSlot !== null) b.writeBigUInt64LE(lastExtendedSlot, 12);
+  if (startIndex !== null) b.writeUInt8(startIndex, 20);
+  return { owner: LUT.owner, data: b };
+}
+/**
+ * Independent reference (Agave `AddressLookupTable::get_active_addresses_len` at `current_slot`): an active or still
+ * deactivating table (deactivation slot == current, or within the 512 recent slot hashes) resolves `len` entries once
+ * `current_slot > last_extended_slot`, else only `last_extended_slot_start_index`; a deactivated table resolves none (null).
+ */
+function agaveActiveLen(bytes, slot) {
+  const deact = bytes.readBigUInt64LE(4);
+  const last = bytes.readBigUInt64LE(12);
+  const start = bytes.readUInt8(20);
+  const len = (bytes.length - 56) / 32;
+  const active = deact === U64_MAX || deact === slot || (deact < slot && slot - deact <= 512n);
+  if (!active) return null;
+  return Math.min(slot > last ? len : start, len);
+}
+const rawEntry = (bytes, i) => base58Encode(bytes.subarray(56 + 32 * i, 88 + 32 * i));
+/**
+ * Decodes the wire message the builder's tables compile to and expands it through the REFERENCE rule at `slot`; returns each
+ * instruction as program, ordered `pubkey:signer writable` (message-level privileges) and data. Throws on any index the
+ * reference does not resolve at `slot`.
+ */
+function referenceExpand(wire, tableBytes, slot) {
+  const d = S.decodeV0Message(wire);
+  const at = (l, i) => {
+    const bytes = tableBytes.get(l.accountKey);
+    const n = bytes ? agaveActiveLen(bytes, slot) : null;
+    if (n === null || i >= n) throw new Error(`index ${i} of ${l.accountKey.slice(0, 8)} does not resolve at slot ${slot} (active ${n})`);
+    return rawEntry(bytes, i);
+  };
+  const w = d.addressTableLookups.flatMap((l) => l.writableIndexes.map((i) => at(l, i)));
+  const r = d.addressTableLookups.flatMap((l) => l.readonlyIndexes.map((i) => at(l, i)));
+  const keys = [...d.staticAccountKeys, ...w, ...r];
+  const nS = d.staticAccountKeys.length;
+  const { numRequiredSignatures: sig, numReadonlySignedAccounts: roS, numReadonlyUnsignedAccounts: roU } = d.header;
+  const writable = (j) => (j < sig ? j < sig - roS : j < nS ? j < nS - roU : j < nS + w.length);
+  return d.compiledInstructions.map((c) => ({ program: keys[c.programIdIndex], accounts: c.accountKeyIndexes.map((j) => `${keys[j]}:${j < sig ? 1 : 0}${writable(j) ? 1 : 0}`), data: Buffer.from(c.data).toString("hex") }));
+}
+/** The legacy plan as the runtime sees it: every instruction's accounts with the union of their metas (payer: signer + writable). */
+function legacyExpand(ixs) {
+  const priv = new Map([[PAYER, { s: true, w: true }]]);
+  for (const ix of ixs) for (const k of ix.keys) {
+    const p = priv.get(k.pubkey) ?? { s: false, w: false };
+    priv.set(k.pubkey, { s: p.s || k.isSigner, w: p.w || k.isWritable });
+  }
+  return ixs.map((ix) => ({ program: ix.programId, accounts: ix.keys.map((k) => `${k.pubkey}:${priv.get(k.pubkey).s ? 1 : 0}${priv.get(k.pubkey).w ? 1 : 0}`), data: Buffer.from(ix.data).toString("hex") }));
+}
+/** Two distinct providers answering every read at `slot` (plan bytes at that slot) with `tables`. */
+const rpcAtSlot = (slot, tables) => liveRpc(
+  chainProvider("https://rpc.alpha-provider.com/", { accounts: planAccounts({ at: slot }), tables, slot, index: 0 }),
+  chainProvider("https://rpc.beta-provider.net/", { accounts: planAccounts({ at: slot }), tables, slot, index: 1 }));
+const buildAt = (slot, tables, alts) => build(resolve({ alts, rpc: rpcAtSlot(slot, tables) }));
+const JUP_ROUTE = [pubkeyFor("w69-pool"), pubkeyFor("w69-jup-event-authority")];
+
+test("#850 R4 (Codex fixture): a Jupiter table extended IN the agreed slot (start index 0) refuses KLEND_ALT_WARMING_UP; the next slot builds (fails on fdc8103e)", async () => {
+  const tables = new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kaminoAlt()], [JUP_ALT, altAt({ addresses: JUP_ROUTE, lastExtendedSlot: SLOT, startIndex: 0 })]]);
+  // the reference resolves none of the Jupiter entries at SLOT and both one slot later
+  assert.equal(agaveActiveLen(tables.get(JUP_ALT).data, SLOT), 0);
+  assert.equal(agaveActiveLen(tables.get(JUP_ALT).data, SLOT + 1n), 2);
+  await assert.rejects(buildAt(SLOT, tables, [JUP_ALT]), (e) => e.code === "KLEND_ALT_WARMING_UP" && /retry on a later slot/.test(e.message));
+  // the executor's table read carries the agreed slot and exposes only the active prefix
+  const read = await X.fetchLookupTables(rpcAtSlot(SLOT, tables), [X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, JUP_ALT], { quorum: {} });
+  assert.deepEqual(read.map((t) => [t.key, t.slot, t.addresses.length, t.warmingUp.length]), [[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, SLOT, 254, 0], [JUP_ALT, SLOT, 0, 2]]);
+  // the same table bytes agreed one slot later: every entry is active, the build is the round-3 golden and resolves at that slot
+  const built = await buildAt(SLOT + 1n, tables, [JUP_ALT]);
+  assert.ok(built.minContextSlot >= SLOT + 1n, "never simulated below the slot the entries were judged at");
+  const wire = S.serializeV0Message(S.compileV0Message({ payer: PAYER, instructions: built.instructions, recentBlockhash: "11111111111111111111111111111111", addressLookupTables: built.addressLookupTables }));
+  assert.equal(built.liquidation.txBytes, wire.length + 65);
+  const bytes = new Map([...tables].map(([k, v]) => [k, v.data]));
+  assert.deepEqual(referenceExpand(wire, bytes, SLOT + 1n), legacyExpand(built.instructions));
+  assert.throws(() => referenceExpand(wire, bytes, SLOT), /does not resolve at slot/, "the same message would NOT resolve at the extension slot");
+  // a partially warmed table: the entries the message needs are below the start index -> builds at the extension slot itself
+  const partial = new Map([...tables, [JUP_ALT, altAt({ addresses: [...JUP_ROUTE, pubkeyFor("w69-late-entry")], lastExtendedSlot: SLOT, startIndex: 2 })]]);
+  const early = await buildAt(SLOT, partial, [JUP_ALT]);
+  assert.deepEqual(early.addressLookupTables.find((t) => t.key === JUP_ALT).addresses, JUP_ROUTE, "only the active prefix is handed to the signer");
+  // and a Kamino table whose newest entries are still warming refuses while the message needs them
+  const kWarm = new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, altAt({ lastExtendedSlot: SLOT, startIndex: 0 })], [JUP_ALT, jupAlt]]);
+  await assert.rejects(buildAt(SLOT, kWarm, [JUP_ALT]), (e) => e.code === "KLEND_ALT_WARMING_UP");
+  // a table claiming an extension after the read slot serves nothing at that slot
+  const ahead = new Map([...tables, [JUP_ALT, altAt({ addresses: JUP_ROUTE, lastExtendedSlot: SLOT + 5n, startIndex: 0 })]]);
+  await assert.rejects(buildAt(SLOT, ahead, [JUP_ALT]), (e) => e.code === "KLEND_ALT_WARMING_UP");
+});
+
+test("#850 R4: ONE slot rule — altTableAddressesAtSlot (the executor's and toAltTables') serves a prefix the reference resolves (property, 4000 cases)", async () => {
+  const { altTableAddressesAtSlot, createAltLookupResolver, decodeAddressLookupTableAccount } = await import("../../alt_shredstream_adapter.mjs");
+  assert.equal(typeof altTableAddressesAtSlot, "function");
+  // the cached resolver's zero-RTT read applies the same rule: extension slot -> the start-index prefix, the next slot -> all
+  const warm = altAt({ addresses: JUP_ROUTE, lastExtendedSlot: SLOT, startIndex: 1 });
+  const resolver = createAltLookupResolver({ rpc: { getMultipleAccounts: async () => ({ context: { slot: Number(SLOT) }, value: [{ owner: LUT.owner, data: [warm.data.toString("base64"), "base64"] }] }) }, env: { SOL_JITO_LIVE_ARMED: "0" } });
+  await resolver.resolve([JUP_ALT], { headSlot: SLOT });
+  assert.deepEqual(resolver.toAltTables([JUP_ALT], { headSlot: SLOT, targetSlot: SLOT })[JUP_ALT], JUP_ROUTE.slice(0, 1));
+  assert.deepEqual(resolver.toAltTables([JUP_ALT], { headSlot: SLOT + 1n, targetSlot: SLOT + 1n })[JUP_ALT], JUP_ROUTE);
+  const rnd = prng(0x850_0004);
+  const pool = Array.from({ length: 40 }, (_, i) => pubkeyFor(`w69-r4-pool-${i}`));
+  for (let n = 0; n < 4000; n++) {
+    const len = rnd(41);
+    const addresses = Array.from({ length: len }, () => pool[rnd(pool.length)]);
+    const slot = SLOT + BigInt(rnd(4000)) - 2000n;
+    const last = slot + BigInt(rnd(7)) - 4n;
+    const start = rnd(len + 3);
+    const deactivate = rnd(5) === 0 ? slot - BigInt(rnd(1200)) + 4n : null;
+    const t = altAt({ addresses, lastExtendedSlot: last, startIndex: start, deactivate });
+    const at = altTableAddressesAtSlot(decodeAddressLookupTableAccount(t.data, { owner: t.owner }), slot);
+    const ref = agaveActiveLen(t.data, slot);
+    assert.deepEqual(at.addresses, addresses.slice(0, at.addresses.length), "always a prefix: index into the prefix == index into the table");
+    assert.equal(at.warmingUp, len - at.addresses.length);
+    if (at.usable) {
+      assert.ok(deactivate === null && last <= slot, `case ${n}`);
+      assert.ok(ref !== null && at.addresses.length <= ref, `case ${n}: served ${at.addresses.length} > reference ${ref}`);
+    } else {
+      assert.equal(at.addresses.length, 0);
+      assert.equal(at.reason, deactivate !== null ? "ALT_DEACTIVATED" : "ALT_EXTENDED_AFTER_SLOT", `case ${n}`);
+    }
+    // never more conservative than needed on a settled, active table
+    if (deactivate === null && last < slot) assert.equal(at.addresses.length, len);
+  }
+});
+
+test("#850 R4 property: random tables x random agreed slots -> every emitted index resolves under the reference at that slot and expands to the legacy accounts and privileges (fails on fdc8103e)", async () => {
+  const rnd = prng(0x850_4444);
+  const ixs = (await build(resolve())).instructions;
+  const needed = [...new Set(ixs.flatMap((ix) => ix.keys.map((k) => k.pubkey)))];
+  const filler = Array.from({ length: 24 }, (_, i) => pubkeyFor(`w69-r4-filler-${i}`));
+  const tallies = { built: 0, warming: 0, tooLarge: 0, deactivated: 0 };
+  for (let n = 0; n < 120; n++) {
+    const slot = SLOT + BigInt(rnd(2)); // the fixture's oracle is fresh one slot past the capture, not two
+    const near = () => slot + BigInt(rnd(5)) - 3n; // slot - 3 .. slot + 1
+    const kamino = rnd(10) === 0
+      ? altAt({ addresses: [MARKET], lastExtendedSlot: slot - 10n }) // a published table lacking the reserves: over the limit
+      : rnd(3) === 0
+      ? altAt({ lastExtendedSlot: near(), startIndex: rnd(255), deactivate: rnd(10) === 0 ? slot - BigInt(rnd(600)) : null })
+      : kaminoAlt();
+    const tables = new Map([[X.KAMINO_MAIN_MARKET_LOOKUP_TABLE, kamino]]);
+    const alts = [];
+    for (let j = 0; j < rnd(3); j++) {
+      const key = pubkeyFor(`w69-r4-jup-${n}-${j}`);
+      const len = rnd(14);
+      const addresses = Array.from({ length: len }, () => (rnd(3) === 0 ? filler[rnd(filler.length)] : rnd(2) ? JUP_ROUTE[rnd(2)] : needed[rnd(needed.length)]));
+      tables.set(key, altAt({ addresses, lastExtendedSlot: near(), startIndex: rnd(len + 2), deactivate: rnd(12) === 0 ? slot - BigInt(rnd(600)) : null }));
+      alts.push(key);
+    }
+    const bytes = new Map([...tables].map(([k, v]) => [k, v.data]));
+    let built;
+    try {
+      built = await buildAt(slot, tables, alts);
+    } catch (e) {
+      assert.ok(["KLEND_ALT_WARMING_UP", "KLEND_LIQ_TX_TOO_LARGE", "ALT_DEACTIVATED"].includes(e.code), `case ${n}: ${e.code} ${e.message}`);
+      if (e.code === "ALT_DEACTIVATED") {
+        assert.ok([...bytes.values()].some((b) => b.readBigUInt64LE(4) !== U64_MAX), `case ${n}`);
+        tallies.deactivated++;
+      } else if (e.code === "KLEND_ALT_WARMING_UP") {
+        assert.ok([...bytes.values()].some((b) => b.readBigUInt64LE(12) >= slot), `case ${n}: warming refusal with every table settled`);
+        tallies.warming++;
+      } else tallies.tooLarge++;
+      continue;
+    }
+    tallies.built++;
+    const wire = S.serializeV0Message(S.compileV0Message({ payer: PAYER, instructions: built.instructions, recentBlockhash: "11111111111111111111111111111111", addressLookupTables: built.addressLookupTables }));
+    assert.ok(wire.length + 65 <= S.SOLANA_MAX_TX_BYTES, `case ${n}`);
+    assert.equal(built.liquidation.txBytes, wire.length + 65, `case ${n}`);
+    // every lookup index resolves under the reference at the agreed slot, and the expansion IS the legacy plan
+    assert.deepEqual(referenceExpand(wire, bytes, slot), legacyExpand(built.instructions), `case ${n}`);
+    // the message never changes between this slot and any later one: the entries it uses are settled for good
+    assert.deepEqual(referenceExpand(wire, bytes, slot + 600n), legacyExpand(built.instructions), `case ${n}`);
+  }
+  assert.ok(tallies.built >= 20 && tallies.warming >= 10 && tallies.tooLarge >= 1 && tallies.deactivated >= 1, JSON.stringify(tallies));
+});
+
+test("#850 R4: the non-quorum table read carries its context slot too (missing -> ALT_FETCH_SLOT_MISSING)", async () => {
+  const at = (slot, table) => ({ getMultipleAccounts: async () => ({ ...(slot === null ? {} : { context: { slot } }), value: [{ owner: LUT.owner, data: [table.data.toString("base64"), "base64"] }] }) });
+  const t = altAt({ addresses: JUP_ROUTE, lastExtendedSlot: SLOT, startIndex: 1 });
+  await assert.rejects(X.fetchLookupTables(at(null, t), [JUP_ALT]), (e) => e.code === "ALT_FETCH_SLOT_MISSING");
+  assert.deepEqual((await X.fetchLookupTables(at(Number(SLOT), t), [JUP_ALT]))[0].addresses, JUP_ROUTE.slice(0, 1));
+  assert.deepEqual((await X.fetchLookupTables(at(Number(SLOT) + 1, t), [JUP_ALT]))[0].addresses, JUP_ROUTE);
+});
+
+test("#850 R4 (Codex finding 2): a reply's extra id / i / slot never overrides the computed provider identity (fails on fdc8103e)", () => {
+  const acct = { owner: "o", data: Buffer.from([1]) };
+  const at = (provider, extra = {}) => ({ provider, slot: SLOT, accounts: [acct], ...extra });
+  const v = (replies) => Q.validateQuorumAccountReplies(replies);
+  assert.equal(v([at("alpha.com"), at("ALPHA.COM", { id: "beta.net" })]).code, "RPC_QUORUM_UNMET");
+  assert.equal(v([at("alpha.com", { id: "x.org" }), at("ALPHA.COM", { id: "beta.net", i: 7 })]).code, "RPC_QUORUM_UNMET");
+  assert.equal(K.validateKlendAccountReplies([at("alpha.com"), at(" Alpha.Com ", { id: "beta.net" })]).code, "RPC_QUORUM_UNMET");
+  const ok = v([at("alpha.com", { id: "evil.io", i: 9 }), at("beta.net")]);
+  assert.deepEqual([ok.ok, ok.providers, ok.used], [true, ["alpha.com", "beta.net"], [0, 1]]);
+});
