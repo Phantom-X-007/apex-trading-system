@@ -753,29 +753,40 @@ export {
  * one in flight per morphoState: one caller-owned state and index file) and never awaits it or a timeout for it, so a
  * stalled read delays neither live.execute nor the next cycle (main's scheduler awaits runCycle). The status document
  * carries, without waiting: this cycle's own result if it has already settled (the scan runs in parallel with the other
- * scanners and live.execute); else a result that settled after its cycle's document was written and was never reported
- * (late: true, scanCycle = the cycle that started it); else PENDING (this cycle's scan is running) or BUSY (an earlier
- * cycle's scan is still in flight: no second scan starts; overdue once it has run BLUE_LIQ_SCAN_OVERDUE_MS). Only a
- * one-shot run (--once, no next cycle to delay) waits for its own scan, bounded by BLUE_LIQ_SCAN_TIMEOUT_MS (TIMEOUT).
+ * scanners and live.execute); else PENDING (this cycle's scan is running) or BUSY (an earlier cycle's scan is still in
+ * flight: no second scan starts; overdue once it has run BLUE_LIQ_SCAN_OVERDUE_MS). Only a one-shot run (--once, no next
+ * cycle to delay) waits for its own scan, bounded by BLUE_LIQ_SCAN_TIMEOUT_MS (TIMEOUT).
+ * r4: every finished scan (success or failure) is reported exactly once, in completion order. A result that settled after
+ * its cycle's document was written waits in a FIFO (at most BLUE_LIQ_UNREPORTED_MAX per state) until the next document
+ * drains it: the newest drained result is the primary entry (late: true, scanCycle, unless it is this cycle's own), the
+ * older ones go in earlierResults (each late: true, scanCycle). A newer result never replaces an unreported older one;
+ * past the cap the oldest are dropped and counted in droppedUnreported (reported once), never silently.
  */
 export const BLUE_LIQ_SCAN_TIMEOUT_MS = 30_000;
 export const BLUE_LIQ_SCAN_OVERDUE_MS = 30_000;
+export const BLUE_LIQ_UNREPORTED_MAX = 8;
 const blueLiqSlots = new WeakMap();
 const blueLiqStub = (status, error, detail = {}) => ({ scanner: "morpho_blue_liq", status, error, evaluated: 0, candidates: [], summary: detail });
 export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = Date.now(), overdueMs = BLUE_LIQ_SCAN_OVERDUE_MS } = {}) {
   const key = holder && typeof holder === "object" ? holder : {};
   let slot = blueLiqSlots.get(key);
-  if (!slot) blueLiqSlots.set(key, (slot = { inflight: null, unreported: null, last: null }));
+  if (!slot) blueLiqSlots.set(key, (slot = { inflight: null, unreported: [], dropped: 0, last: null }));
   const lastCompleted = () => (slot.last ? { scanCycle: slot.last.cycle, status: slot.last.result.status, error: slot.last.result.error ?? null, candidates: slot.last.result.candidates?.length ?? 0 } : null);
-  // a settled result no cycle has reported yet goes out once, marked late; reporting a newer one supersedes it
-  const takeUnreported = () => {
-    const u = slot.unreported;
-    slot.unreported = null;
-    return u ? { ...u.result, late: true, scanCycle: u.cycle } : null;
+  // Drains every settled, unreported result (completion order) into one report: the newest is the primary entry (this
+  // run's own result unmarked, any other late), the rest earlierResults; `fallback` (a stub) when nothing settled.
+  const report = (own, fallback) => {
+    const items = slot.unreported.splice(0);
+    const dropped = slot.dropped;
+    slot.dropped = 0;
+    const view = (u) => (u.run === own ? u.run.result : { ...u.run.result, late: true, scanCycle: u.run.cycle });
+    for (const u of items) u.run.reported = true;
+    const primary = items.length ? view(items[items.length - 1]) : fallback();
+    const earlier = items.slice(0, -1).map(view);
+    return { ...primary, ...(earlier.length ? { earlierResults: earlier } : {}), ...(dropped ? { droppedUnreported: dropped } : {}) };
   };
   if (slot.inflight) {
     const ageMs = Math.max(0, nowMs - slot.inflight.startedMs);
-    const busy = () => takeUnreported() ?? blueLiqStub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT", { startedCycle: slot.inflight?.cycle ?? null, ageMs, overdue: ageMs >= overdueMs, lastCompleted: lastCompleted() });
+    const busy = () => report(null, () => blueLiqStub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT", { startedCycle: slot.inflight?.cycle ?? null, ageMs, overdue: ageMs >= overdueMs, lastCompleted: lastCompleted() }));
     return { started: false, snapshot: busy, wait: async () => busy() };
   }
   const run = { cycle, startedMs: nowMs, settled: false, result: null, reported: false };
@@ -784,16 +795,20 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
     Object.assign(run, { settled: true, result });
     slot.last = { cycle, result };
     if (slot.inflight === run) slot.inflight = null;
-    if (!run.reported) slot.unreported = { cycle, result };
+    slot.unreported.push({ run });
+    while (slot.unreported.length > BLUE_LIQ_UNREPORTED_MAX) {
+      slot.unreported.shift();
+      slot.dropped += 1;
+    }
     return result;
   });
-  const snapshot = () => {
-    if (run.settled) {
-      run.reported = true;
-      slot.unreported = null; // this run is the newest: an older unreported result is superseded
-      return run.result;
-    }
-    return takeUnreported() ?? blueLiqStub("PENDING", "SCAN_IN_FLIGHT", { startedCycle: cycle, lastCompleted: lastCompleted() });
+  // one report per cycle: a repeated snapshot of the same run returns the same report and drains nothing new
+  let reported = null;
+  const snapshot = (fallback = () => blueLiqStub("PENDING", "SCAN_IN_FLIGHT", { startedCycle: cycle, lastCompleted: lastCompleted() })) => {
+    if (reported) return reported;
+    const r = report(run, fallback);
+    if (run.reported) reported = r;
+    return r;
   };
   const wait = async (timeoutMs) => {
     let timer = null;
@@ -802,7 +817,7 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
       timer.unref?.();
     });
     await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-    return run.settled ? snapshot() : blueLiqStub("TIMEOUT", "SCAN_TIMEOUT", { detail: `no result within ${timeoutMs} ms; still running`, startedCycle: cycle });
+    return snapshot(() => blueLiqStub("TIMEOUT", "SCAN_TIMEOUT", { detail: `no result within ${timeoutMs} ms; still running`, startedCycle: cycle }));
   };
   return { started: true, snapshot, wait, promise };
 }
@@ -963,7 +978,9 @@ export async function runCycle(ctx) {
   if (blueLiq) {
     // candidates = liquidatable now; unliquidatable = unhealthy but dead (oracle reverts, bad debt, dust below gas), never planned
     scanners[blueLiq.scanner] = { status: blueLiq.status, error: blueLiq.error, evaluated: blueLiq.evaluated, plans: 0, candidates: blueLiq.candidates, unliquidatable: blueLiq.unliquidatable ?? [], summary: blueLiq.summary,
-      ...(blueLiq.late ? { late: true, scanCycle: blueLiq.scanCycle } : {}) };
+      ...(blueLiq.late ? { late: true, scanCycle: blueLiq.scanCycle } : {}),
+      ...(blueLiq.earlierResults ? { earlierResults: blueLiq.earlierResults.map((r) => ({ late: true, scanCycle: r.scanCycle, status: r.status, error: r.error ?? null, evaluated: r.evaluated, candidates: r.candidates, unliquidatable: r.unliquidatable ?? [], summary: r.summary })) } : {}),
+      ...(blueLiq.droppedUnreported ? { droppedUnreported: blueLiq.droppedUnreported } : {}) };
   }
   const scanChainIds = { firepit: cfg.firepit?.chainId, morpho: cfg.morpho?.chainId, euler: cfg.euler?.chainId };
   const nextgenRevmMultiBuilder = hiddenEdgesRevmGateTelemetry({
