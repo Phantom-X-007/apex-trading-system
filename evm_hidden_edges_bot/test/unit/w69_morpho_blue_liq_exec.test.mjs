@@ -42,7 +42,7 @@ function node({ quote = (t, a, f) => (f === 500n ? QUOTE(t, a) : null), sim = (c
       if (method === "eth_estimateGas") return toQuantity(gas);
       if (method !== "eth_call" || String(params[0].to).toLowerCase() !== EXEC) return undefined;
       n.simCalls++;
-      if (simDown) throw Object.assign(new Error("connect ECONNREFUSED"), { transport: true });
+      if (simDown) throw Object.assign(new Error("connect ECONNREFUSED"), { transport: true, network: true }); // r4: a network failure (classifyProviderOutcome allow-list)
       const r = sim(String(params[0].data).toLowerCase().includes(COLA.slice(2)) ? COLA : COLB);
       throw new RpcAnswerError("execution reverted", 3, typeof r === "bigint" ? encodeV3Error("InsufficientProfit(uint256,uint256)", [r, MAXU]) : encodeV3Error(`${r}(address)`, [A(0x77)]));
     },

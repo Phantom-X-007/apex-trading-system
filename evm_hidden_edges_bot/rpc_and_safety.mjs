@@ -915,6 +915,75 @@ export function isProviderAnswerError(error) {
   return /rate.?limit|too many requests|limit exceeded|timeout|timed out|header not found|busy|overloaded|unavailable|internal error|upstream|capacity|try again|temporar/i.test(String(error.message ?? ""));
 }
 
+/**
+ * #842 r4 (Codex REQUEST_CHANGES at 60e898a5): THE classification of one provider's outcome for a read whose reply is
+ * a VOTE (the Morpho Blue liquidation plan's simulation, gas estimate and quote batch). Rounds 2-3 assumed "an error is
+ * no answer unless a recogniser lists it as an answer"; an unlisted execution error (code 3 "execution failed", -32000
+ * "gas required exceeds allowance") was dropped and the other providers outvoted it. The default is now inverted:
+ *   outcome = { ok: true, result } | { ok: false, error }, optionally { pinConfirmed: false } (q.confirmPin failed after
+ *   the reply landed).
+ *   NO_ANSWER is a CLOSED allow-list (reason):
+ *     PIN_UNCONFIRMED  pinConfirmed === false;
+ *     RATE_LIMITED     HTTP 429 past the client's backoff budget (code RPC_RATE_LIMITED, a transport error);
+ *     HTTP_<status>    an HTTP status whose reply had no JSON-RPC error body (makeRpc's RpcTransportError, no rpcError);
+ *     NETWORK          a network failure / non-JSON body (RpcTransportError with network: true, no rpcError);
+ *     TIMEOUT          a fetch abort / timeout (error name TimeoutError or AbortError);
+ *     ALL_ENDPOINTS    makeFailoverRpc's RPC_ALL_ENDPOINTS_FAILED, only when it carries `causes` and EVERY cause is
+ *                      itself a NO_ANSWER (one cause with a JSON-RPC body makes the whole outcome that answer);
+ *     PIN_REFUSED      the provider refusing the pinned block hash: a JSON-RPC error whose message the scan quorum's
+ *                      own recogniser matches (NOT_CANONICAL_RE: "header not found", "unknown block", "block not
+ *                      found", "not currently canonical", "missing trie node"), and that carries NO data at any of the
+ *                      revert-data positions, code !== 3 and no "revert" wording (a contract's revert reason can never
+ *                      spell its way out of a vote).
+ *   EVERYTHING ELSE is an ANSWER: any result of any shape ({ kind: ANSWER, value }), and any error of any code / message
+ *   / data, a bare Error, a SafetyError, a malformed envelope ({ kind: ANSWER, error: { code, message, data } }). An
+ *   error-as-answer never agrees with a result-as-answer. Pure: no I/O, never throws.
+ */
+export function classifyProviderOutcome(outcome) {
+  if (outcome?.pinConfirmed === false) return { kind: "NO_ANSWER", reason: "PIN_UNCONFIRMED" };
+  if (outcome?.ok === true) return { kind: "ANSWER", value: outcome.result };
+  const error = outcome?.error;
+  const reason = noAnswerReason(error, 0);
+  return reason ? { kind: "NO_ANSWER", reason } : { kind: "ANSWER", error: answerErrorOf(error) };
+}
+const TRANSPORT_NAMES = new Set(["TimeoutError", "AbortError"]);
+function noAnswerReason(e, depth) {
+  if (!e || typeof e !== "object") return null;
+  // (a DOMException carries a legacy numeric code: TimeoutError 23, AbortError 20)
+  const dom = typeof DOMException === "function" && e instanceof DOMException;
+  if (TRANSPORT_NAMES.has(e.name) && (dom || e.code === undefined) && e.rpcError == null && e.data == null) return "TIMEOUT";
+  if (e.code === "RPC_ALL_ENDPOINTS_FAILED") {
+    const causes = Array.isArray(e.causes) ? e.causes : [];
+    return depth === 0 && causes.length && causes.every((c) => noAnswerReason(c, depth + 1) !== null) ? "ALL_ENDPOINTS" : null;
+  }
+  if (e.transport === true && e.rpcError == null) {
+    if (e.code === "RPC_RATE_LIMITED") return "RATE_LIMITED";
+    if (Number.isInteger(e.httpStatus)) return `HTTP_${e.httpStatus}`;
+    if (e.network === true && e.code === undefined) return "NETWORK";
+    return null; // malformed envelope / id mismatch / missing result: a reply, so an answer
+  }
+  return isPinHashRefusal(e) ? "PIN_REFUSED" : null;
+}
+function isPinHashRefusal(e) {
+  // the JSON-RPC error: a transport error's JSON body (an HTTP 4xx, rpcError), else the error itself (numeric code)
+  const body = e.transport === true && e.rpcError && typeof e.rpcError === "object";
+  const rpc = body ? e.rpcError : typeof e.code === "number" ? e : null;
+  if (!rpc || typeof rpc.code !== "number") return false;
+  for (const x of body ? [rpc, e] : [rpc]) {
+    for (const d of [x.data, x.data?.data, x.data?.originalError?.data, x.error?.data]) if (d !== undefined && d !== null) return false;
+    if (x.code === 3 || /revert/i.test(String(x.message ?? ""))) return false;
+  }
+  return NOT_CANONICAL_RE.test(String(rpc.message ?? ""));
+}
+/** The recorded form of an error-as-answer: its JSON-RPC code (or our error code), message (bounded) and data (whole). */
+function answerErrorOf(e) {
+  if (!e || typeof e !== "object") return { code: null, message: String(e).slice(0, 120), data: null };
+  const src = e.code === "RPC_ALL_ENDPOINTS_FAILED" ? (e.causes ?? []).find((c) => noAnswerReason(c, 1) === null) ?? e : e;
+  const rpc = src.transport === true && src.rpcError && typeof src.rpcError === "object" ? src.rpcError : src;
+  const data = [rpc.data, rpc.data?.data, rpc.data?.originalError?.data, rpc.error?.data].find((d) => typeof d === "string") ?? null;
+  return { code: rpc.code ?? null, message: String(rpc.message ?? "").slice(0, 120), data }; // (data whole: the simulation compares it byte for byte)
+}
+
 // W68 round 6: where each state read takes its block parameter (eth_getLogs takes a filter and is never "pinned")
 const BLOCK_PARAM_INDEX = Object.freeze({
   eth_call: 1, eth_estimateGas: 1, eth_getBalance: 1, eth_getCode: 1, eth_getTransactionCount: 1, eth_getStorageAt: 2, eth_getBlockByNumber: 0,
@@ -977,6 +1046,7 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
     assertReadOnlyMethod(method);
     if (st.pos !== 0 && now() - st.at >= primaryRetryMs && !banned[idxs[0]]) st.pos = 0;
     let lastErr;
+    const causes = []; // #842 r4: every endpoint failure, so a caller can tell an all-transport failure from an answer
     const pinned = isPinnedRead(method, params);
     let providerAnswer = null; // a pinned read's first provider error in an HTTP 200 (rethrown as is if no endpoint answers)
     let rateLimited = 0; // endpoints that gave RPC_RATE_LIMITED (429 past the backoff budget)
@@ -1015,10 +1085,12 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
           failures[i]++;
           providerAnswer ??= e;
           lastErr = e;
+          causes.push(e);
           continue;
         }
         if (e instanceof SafetyError && e.code === "RPC_WRONG_CHAIN") {
           lastErr = e;
+          causes.push(e);
           continue;
         }
         // round 2: an endpoint that refuses even the minimum eth_getLogs page (LOG_RANGE_REFUSED) cannot serve this
@@ -1026,12 +1098,13 @@ export function makeFailoverRpc(urls, { expectChainId, onSwitch = () => {}, now 
         if (!(e && e.transport) && !(e instanceof SafetyError && (e.code === "RPC_MALFORMED" || e.code === "LOG_RANGE_REFUSED"))) throw e;
         failures[i]++;
         lastErr = e;
+        causes.push(e);
         if (e.code === "RPC_RATE_LIMITED") rateLimited++;
       }
     }
     // every endpoint failed: when one answered a pinned read with a provider error, the first such answer is thrown as is
     if (providerAnswer) throw providerAnswer;
-    const all = new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${idxs.length} endpoint(s) failed: ${errText(lastErr, 140)}`);
+    const all = Object.assign(new SafetyError("RPC_ALL_ENDPOINTS_FAILED", `${idxs.length} endpoint(s) failed: ${errText(lastErr, 140)}`), { causes });
     // (every endpoint asked was rate limited past its backoff: named, so a quorum reports it as no answer)
     throw rateLimited > 0 && rateLimited === idxs.filter((i) => !banned[i]).length ? Object.assign(all, { rateLimited: true }) : all;
   }
@@ -1083,10 +1156,19 @@ const QUORUM_REFUSALS = new Set(["RPC_MALFORMED", "RPC_WRONG_CHAIN", "SCAN_BLOCK
  * Settled per-provider answers -> the answers. Throws a contradiction (QUORUM_REFUSALS, first in provider order), or,
  * when fewer than 2 providers answered, the first named reason (STALE_HEAD, ...) or SCAN_QUORUM_UNMET. A provider
  * that did not answer (down, lagging) is never counted as agreeing.
+ * #842 r4: with `answerRefusal` (a code), a rejection that classifyProviderOutcome calls an ANSWER (a JSON-RPC error of
+ * any code, a malformed reply) refuses the read under that code too: only a NO_ANSWER rejection is left out.
  */
-function quorumAnswers(settled, what) {
+function quorumAnswers(settled, what, answerRefusal = null) {
   const hard = settled.find((r) => r.status === "rejected" && QUORUM_REFUSALS.has(r.reason?.code));
   if (hard) throw hard.reason;
+  if (answerRefusal !== null) {
+    for (const r of settled) {
+      if (r.status !== "rejected") continue;
+      const c = classifyProviderOutcome({ ok: false, error: r.reason });
+      if (c.kind === "ANSWER") throw new SafetyError(answerRefusal, `${what}: a provider answered with an error (code ${String(c.error.code).slice(0, 24)} ${c.error.message.slice(0, 60)}), which never agrees with a result`);
+    }
+  }
   const ok = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
   if (ok.length >= 2) return ok;
   const why = settled.find((r) => r.status === "rejected" && r.reason instanceof SafetyError)?.reason ?? settled.find((r) => r.status === "rejected")?.reason;
@@ -1190,9 +1272,11 @@ export async function openScanQuorum(rpc, { chainId, nowMs, maxHeadLagS, withGas
     });
     return parts.flat();
   };
-  const callMany = async (items, { mismatchCode = "SCAN_STATE_MISMATCH" } = {}) => {
+  // #842 r4 strictAnswers: every rejected batch goes through classifyProviderOutcome; an ANSWER (any JSON-RPC error, a
+  // malformed reply) refuses the read as mismatchCode, so only a transport / pin-hash no-answer is left out
+  const callMany = async (items, { mismatchCode = "SCAN_STATE_MISMATCH", strictAnswers = false } = {}) => {
     if (!items.length) return [];
-    const answers = quorumAnswers(await Promise.allSettled(heads.map(({ p }) => batchOn(p, items))), "pinned scan read");
+    const answers = quorumAnswers(await Promise.allSettled(heads.map(({ p }) => batchOn(p, items))), "pinned scan read", strictAnswers ? mismatchCode : null);
     const [first, ...rest] = answers;
     for (const other of rest) {
       const i = first.findIndex((r, k) => r.ok !== other[k].ok || r.returnData !== other[k].returnData);
