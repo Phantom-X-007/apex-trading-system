@@ -254,6 +254,37 @@ Ethereum (1), Base (8453) and Arbitrum (42161) (addresses, creation blocks and h
   reconciling re-read started after it clears it. Ordinary index runs start only once the pin's ancestry holds the anchor.
 - **Memory (r2):** every RPC reply is stream-read under a 2 MiB cap (`AAVE_V3_MAX_RPC_RESPONSE_BYTES`); a larger reply
   is `RPC_RESPONSE_TOO_LARGE`, and a Borrow-log range is halved down to the 500-block floor (`RANGE_LIMIT_AT_FLOOR`).
+- **Free providers (W69 hardening):** the shared client (`evm_hidden_edges_bot/rpc_and_safety.mjs` `makeRpc`) handles
+  free endpoints as follows:
+  - It pages `eth_getLogs` under each provider's own maximum range. The defaults come from measurement
+    (`LOG_RANGE_DEFAULTS`): Tenderly Base 1,000 blocks, drpc 100, blastapi 10, publicnode Ethereum 3,000, flashbots
+    2,000.
+  - A `#maxLogRange=N` URL fragment (N >= 10) overrides the default for that URL and is never sent. An endpoint that
+    answers with a range limit halves its own page.
+  - Pages are fetched one after another and joined. The quorum still compares the whole range, so a provider that
+    omits a page's logs is a disagreement.
+  - Bounds: at most 128 pages per range, and all pages together within the 2 MiB reply cap. Beyond either bound the
+    indexer halves the range.
+  - It reads the JSON-RPC body of 4xx replies. drpc's HTTP 400 range message counts as a range limit. publicnode's
+    HTTP 403 "Archive requests require a personal token" is `ARCHIVE_UNAVAILABLE`: no answer for that range.
+  - HTTP 429 on pinned reads gets exponential backoff with jitter, never sooner than `Retry-After`, up to 3 retries.
+    After that the provider gives no answer this round (`RPC_RATE_LIMITED`), never a disagreement. Each provider has
+    its own deadline per read (20 s pinned, 10 s scan head), covering all its URLs, chain-id checks, retries and pages:
+    no request starts after it, and an independent provider always gets its own full budget.
+  - Health rounds keep at most 3 pinned batches in flight per provider (`SCAN_QUORUM_CONCURRENCY`).
+
+  Recommended free pairs, measured 2026-12-09, with no keys in URLs:
+
+  | Chain | Use | Leave out |
+  |---|---|---|
+  | Arbitrum | `https://arb1.arbitrum.io/rpc` + `https://arbitrum.gateway.tenderly.co` | publicnode (HTTP 403 on every `eth_getLogs`) |
+  | Base | `https://base-rpc.publicnode.com` + `https://base.gateway.tenderly.co` | drpc (100-block cap) |
+  | Ethereum | `https://rpc.mevblocker.io` + `https://mainnet.gateway.tenderly.co` | |
+
+  Use exactly two providers per chain. A third provider that cannot serve logs can take one of the two log slots
+  whenever its head is high. On Base, publicnode's free archive reaches only about 30 days back, so set
+  `KEEPER_AAVE_V3_START_BLOCK_8453` within that window. A backfill from the deployment block needs a paid archive
+  provider.
 - **Output:** `aaveV3Discovery` in `keeper_status.json` (per chain: block, block hash, scanned, unreadable,
   candidates, index status, timing). It is a disarmed target list: nothing is sized, planned or signed from it.
   Next PRs: reserve / price reads into `sizeEvmFlashloanLiquidation` input, then an Aave liquidation livePlan.
