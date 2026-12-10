@@ -109,6 +109,24 @@ describe("#846 r2 finding 1: only a report the pinned DualAggregator would ACCEP
     const N = BigInt(`0xfffffffffffffffffffffffffffffffe${"baaedce6af48a03bbfd25e8cd0364141"}`); // the secp256k1 group order
     for (const [v, r, s] of [[26, 1n, 1n], [29, 1n, 1n], [27, 0n, 1n], [27, 1n, 0n], [27, N, 1n], [27, 1n, N]]) assert.equal(ecrecoverAddress(5n, v, r, s), null);
     assert.equal(ecrecoverAddress(5n, 27, 5n, 7n), null, "r = 5 is not the x of a secp256k1 point");
+    // round 3 (Codex partial re-check at 6404ab10): the helper is total and coerces nothing. With a signature that recovers
+    // at v = 27, every v that is not exactly 27 / 28 (number or bigint) is null: never a throw, never the control address.
+    // any (r, s) with r the x of a curve point recovers to SOME address: r = the generator's x, s = 1
+    const rr = BigInt(`0x79be667ef9dcbbac55a06295ce870b07${"029bfcdb2dce28d959f2815b16f81798"}`);
+    const ss = 1n;
+    const signed = BigInt(`0x${crypto.createHash("sha256").update("oev-p2-r3-v").digest("hex")}`);
+    const control = [27, 28].map((v) => ecrecoverAddress(signed, v, rr, ss));
+    assert.ok(control.every((a) => /^0x[0-9a-f]{40}$/.test(a)) && control[0] !== control[1], "the control inputs recover (a different address per parity)");
+    assert.deepEqual([27n, 28n].map((v) => ecrecoverAddress(signed, v, rr, ss)), control, "a bigint 27 / 28 is the same v");
+    const hostile = [NaN, 27.5, 28.0000001, undefined, null, "27", "28", [27], [28], { valueOf: () => 27 }, { toString: () => "28" }, true, 0, 1, 0n, 1n, 29n, -27, Infinity, Symbol.iterator, () => 27];
+    for (const v of hostile) {
+      let out;
+      assert.doesNotThrow(() => { out = ecrecoverAddress(signed, v, rr, ss); }, `v = ${String(typeof v === "symbol" ? "symbol" : typeof v === "object" ? JSON.stringify(v) : v)}`);
+      assert.equal(out, null, `v = ${typeof v}: null, not a coerced recovery`);
+    }
+    for (const bad of [["5", rr, ss], [signed, "1", ss], [signed, rr, 7], [null, rr, ss], [signed, undefined, ss], [signed, rr, [ss]]]) {
+      assert.equal(ecrecoverAddress(bad[0], 27, bad[1], bad[2]), null, "non-bigint digest / r / s: null");
+    }
   });
 
   it("Codex fixture A: epoch-and-round 4659 at a pinned 4660 (a newer observation timestamp) -> REPORT_STALE, not OK; 4660 itself too", async () => {

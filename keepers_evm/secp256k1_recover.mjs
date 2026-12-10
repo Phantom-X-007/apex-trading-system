@@ -56,11 +56,16 @@ function mul2(a, A, b, B) {
 }
 const word = (v) => v.toString(16).padStart(64, "0");
 
-/** digest, r, s: bigint (digest any 256-bit value); v: 27 or 28 (number or bigint). Pure, never throws on numbers. */
+/**
+ * digest, r, s: bigint (digest any 256-bit value); v: exactly 27 or 28, as a number or a bigint. Pure and total: any other
+ * type or value of any argument is null, never a throw and never a conversion (a string "27", [27], 27.5, NaN, an object
+ * with valueOf: all null).
+ */
 export function ecrecoverAddress(digest, v, r, s) {
   if (typeof digest !== "bigint" || typeof r !== "bigint" || typeof s !== "bigint" || digest < 0n || digest >> 256n) return null;
-  const parity = BigInt(v) - 27n;
-  if ((parity !== 0n && parity !== 1n) || r < 1n || r >= N || s < 1n || s >= N) return null;
+  if (v !== 27 && v !== 28 && v !== 27n && v !== 28n) return null; // strict equality: nothing is coerced
+  const parity = v === 28 || v === 28n ? 1n : 0n;
+  if (r < 1n || r >= N || s < 1n || s >= N) return null;
   const y2 = mod(r * r * r + 7n, P);
   let y = pow(y2, (P + 1n) / 4n, P);
   if ((y * y) % P !== y2) return null; // r is not the x of a curve point
