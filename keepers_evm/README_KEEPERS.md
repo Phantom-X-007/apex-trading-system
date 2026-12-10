@@ -491,10 +491,16 @@ nothing calls it yet (submission is P9).
 - **SolverAuth (merged ApexOevSolver, #843 round 2):** `data = abi.encode(execData, minNetProfit, maxBid, validUntil, sig)`,
   `sig` an EIP-712 `SolverAuth(executionEnvironment, bidToken, maxBid, execData, minNetProfit, validUntil)` under
   `("ApexOevSolver", "1", chainId, solver)`. The builder signs `maxBid` = the bid (`BID_OVER_MAX` above the caller's cap) and
-  `validUntil` = now + 30 s, fresh per build, never beyond now + 120 s (`AUTH_EXPIRED` / `AUTH_TTL_TOO_LONG`, re-checked
-  at signing). Building leaves the auth signature empty; signing fills it, then signs the final Atlas op.
+  `validUntil` = now + 30 s, fresh per build, never beyond now + 120 s (`AUTH_EXPIRED` / `AUTH_TTL_TOO_LONG`; both bounds
+  re-checked against the signing clock). The issuer records a value only when it is inside the bound, so a refused burst
+  cannot push its own window out. Building leaves the auth signature empty; signing fills it, then signs the final Atlas op.
 - **Signing:** `KEEPER_ATLAS_SIGN_ARMED=1` and `KEEPER_LIVE_ARMED=1` (both ship 0), with the dedicated
   `KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE`, which signs both the SolverAuth and the op; the funds, reputation and shared keys
-  are refused. `buildAtlasResultQuery` is the P6 result query with a real EIP-55 check.
+  are refused. `signSolverOperation` signs only with the opaque handle `loadAtlasSolverSigner` returns
+  (`ATLAS_SIGNER_UNVERIFIED` otherwise, `ATLAS_KEY_REUSED` when the signer is a configured sibling key) and re-proves key
+  separation against its own env. It re-validates every rule on the bytes it signs (pins, gas, value, selector, bid token,
+  auth `maxBid` == bid, the caller's `maxBid` cap — required — and, when passed, a lower on-chain gas limit, `headBlock` and
+  the P6 auction), so a hand-made `built` with consistent digests cannot widen a bound. `buildAtlasResultQuery` is the P6
+  result query with a real EIP-55 check.
 - **Golden tests:** the op #843's Base fork test signs and real Atlas executes (digest == `getSolverPayload`), and ops from
   #838's captured auctions (ethers 6 and live `getSolverPayload`).

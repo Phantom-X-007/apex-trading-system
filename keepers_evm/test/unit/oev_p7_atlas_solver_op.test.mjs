@@ -4,7 +4,7 @@
 // executes on the fork (digest == the real AtlasVerification.getSolverPayload, usedAuth set) and ops built from #838's
 // captured auctions (cross-checked with ethers 6 and live read-only getSolverPayload). Keys are throwaway: keccak256 of a
 // public test string. Run: node --test keepers_evm/test/unit/oev_p7_atlas_solver_op.test.mjs
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -38,10 +38,29 @@ const EE = F.auth.executionEnvironment;
 const PLAN = Object.freeze({ executorCalldata: F.plan.execData, minNetProfit: BigInt(F.plan.minNetProfit), gas: 1_500_000n });
 const BID = Object.freeze({ bidToken: ZERO, bidAmount: 10n ** 15n });
 const NOW = BigInt(G.capture838.nowSec);
-const TEST_SIGNER = createSigner(keyOf(G.capture838.signerKeySeed));
+// Signing takes only a handle from the dedicated-key loader, so the throwaway test keys live in 0600 files of a temp dir
+const KEY_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-p7-keys-"));
+after(() => fs.rmSync(KEY_DIR, { recursive: true, force: true }));
+const putKey = (dir, name, seed) => { const f = path.join(dir, name); fs.writeFileSync(f, `${keyOf(seed)}\n`, { mode: 0o600 }); return f; };
+/** { env, signer } for the dedicated Atlas key `seed`, loaded through loadAtlasSolverSigner. */
+const loadAtlas = (seed, extraEnv = {}) => {
+  const env = { ...ARMED, KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: putKey(KEY_DIR, `${keccak256Hex(utf8Bytes(seed)).slice(2, 14)}.key`, seed), ...extraEnv };
+  const r = loadAtlasSolverSigner(env);
+  assert.equal(r.ok, true, r.code);
+  return { env, signer: r.signer };
+};
+const TEST = loadAtlas(G.capture838.signerKeySeed);
+const TEST_SIGNER = TEST.signer;                      // a loader handle: { address } only
 const base = (over = {}) => buildSolverOperation({ auction: auctionAt(1), plan: PLAN, bid: BID, from: TEST_SIGNER.address, solver: F843.solver,
   executionEnvironment: EE, maxBid: BID.bidAmount, nowSec: NOW, validUntilIssuer: createValidUntilIssuer(), ...over });
-const sign = (b, over = {}) => signSolverOperation(b, { signer: TEST_SIGNER, chainId: 8453, nowSec: NOW, env: ARMED, ...over });
+const sign = (b, over = {}) => signSolverOperation(b, { signer: TEST_SIGNER, chainId: 8453, nowSec: NOW, env: TEST.env, maxBid: b?.op?.bidAmount, ...over });
+/** A `built` re-made with consistent data and digests from the exported hash functions: what a caller could hand the signer. */
+const forge = (b, opOver = {}, authOver = {}) => {
+  const auth = { ...b.auth, ...authOver };
+  const op = { ...b.op, data: encodeSolverOpData(auth), ...opOver };
+  return { ...b, auth, op, authDigest: solverAuthDigest(auth, { chainId: b.chainId, solver: op.solver }), digest: solverOpDigest(op, { chainId: b.chainId }).digest };
+};
+const rsOf = (sigHex) => ({ r: BigInt(`0x${sigHex.slice(2, 66)}`), s: BigInt(`0x${sigHex.slice(66, 130)}`), yParity: hexToBytes(sigHex)[64] - 27 });
 /** Flip the case of the first letter in an EIP-55 address: same bytes, wrong checksum. */
 const badChecksum = (a) => { const i = [...a].findIndex((c, k) => k > 1 && /[a-fA-F]/.test(c)); return a.slice(0, i) + (a[i] === a[i].toUpperCase() ? a[i].toLowerCase() : a[i].toUpperCase()) + a.slice(i + 1); };
 
@@ -74,15 +93,19 @@ test("golden #843 (Base fork, executed by real Atlas): SolverAuth digest + signa
   assert.equal(solverOpDigest(op, { chainId: 8453 }).digest, F.digest, "== AtlasVerification.getSolverPayload on the fork");
   // the builder + signer reproduce the same bytes from an auction carrying the recorded user op's fields
   const auction = { ...auctionAt(1), userOpHash: op.userOpHash, maxFeePerGas: op.maxFeePerGas, deadline: op.deadline };
-  const forkSigner = createSigner(keyOf(F.signerKeySeed));
-  assert.equal(forkSigner.address, op.from);
-  const now = auth.validUntil - 600n;                // the fork test signs validUntil = latest block time + 600
+  const fork = loadAtlas(F.signerKeySeed);
+  assert.equal(fork.signer.address, op.from);
+  // The fork test's golden validUntil is (fork block time + 600); our bound is now < validUntil <= now + 120, so both the
+  // build and the signing clock sit 60 s before it. The signed bytes do not depend on the clock: same golden bytes.
+  const now = auth.validUntil - 60n;
   const b = buildSolverOperation({ auction, plan: PLAN, bid: { bidToken: ZERO, bidAmount: op.bidAmount }, from: op.from, solver: op.solver,
-    executionEnvironment: EE, maxBid: op.bidAmount, nowSec: auth.validUntil - 60n, validUntilIssuer: fixed(auth.validUntil) });
+    executionEnvironment: EE, maxBid: op.bidAmount, nowSec: now, validUntilIssuer: fixed(auth.validUntil) });
   assert.equal(b.ok, true, b.code);
   assert.deepEqual([b.authSigned, b.authDigest, b.op.data], [false, F.authDigest, encodeSolverOpData(auth)], "built unsigned: empty auth signature");
   assert.notEqual(b.digest, F.digest, "the unsigned op is not the one that gets signed");
-  const s = signSolverOperation(b, { signer: forkSigner, chainId: 8453, nowSec: now, env: ARMED });
+  const signAt = (nowSec) => signSolverOperation(b, { signer: fork.signer, chainId: 8453, nowSec, maxBid: op.bidAmount, env: fork.env, auction });
+  assert.equal(signAt(auth.validUntil - 600n).code, R.AUTH_TTL_TOO_LONG, "the fork harness's own clock is outside the 120 s bound");
+  const s = signAt(now);
   assert.equal(s.ok, true, s.code);
   assert.equal(s.authSignature, F.authSignature, "same RFC 6979 auth signature ethers produced in the fork test");
   assert.equal(s.authDigest, F.authDigest);
@@ -107,10 +130,9 @@ test("golden #838 capture: Base and Arbitrum ops match ethers / live getSolverPa
     const { data, ...rest } = s.op;
     assert.deepEqual(big(v.op), big(rest));
     for (const [digest, sigHex] of [[s.digest, s.op.signature], [s.authDigest, s.authSignature]]) {
-      const sig = hexToBytes(sigHex);
-      const rs = { r: BigInt(`0x${sigHex.slice(2, 66)}`), s: BigInt(`0x${sigHex.slice(66, 130)}`), yParity: sig[64] - 27 };
+      const rs = rsOf(sigHex);
       assert.equal(recoverAddress(hexToBytes(digest), rs), TEST_SIGNER.address);
-      assert.ok(rs.s <= 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0n && [27, 28].includes(sig[64]), "low-s, v 27/28");
+      assert.ok(rs.s <= 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0n && [27, 28].includes(hexToBytes(sigHex)[64]), "low-s, v 27/28");
     }
   }
 });
@@ -149,6 +171,8 @@ test("key separation: the Atlas solver key is never the funds key, the reputatio
   assert.equal(ok.ok, true, ok.code);
   assert.equal(ok.signer.address, createSigner(keyOf("p7-atlas")).address);
   assert.doesNotMatch(JSON.stringify(ok), /[0-9a-f]{64}/i, "no key material in the result");
+  assert.deepEqual(Object.keys(ok.signer), ["address"], "an opaque handle: no signDigest to borrow or swap");
+  assert.ok(Object.isFrozen(ok.signer));
   const reused = (e) => loadAtlasSolverSigner({ ...env, ...e });
   assert.equal(reused({ KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: funds }).code, R.ATLAS_KEY_REUSED, "same path as the funds key");
   assert.equal(reused({ KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: fundsCopy }).code, R.ATLAS_KEY_REUSED, "funds key in another file");
@@ -167,14 +191,65 @@ test("key separation: the Atlas solver key is never the funds key, the reputatio
   const b = base({ from: ok.signer.address });
   const funded = createSigner(keyOf("p7-funds"));
   const spy = { address: ok.signer.address, signDigest() { throw new Error("must not sign"); } };
-  assert.equal(sign(b, { signer: funded }).code, R.FROM_NOT_SIGNER);
-  assert.equal(sign(b, { signer: { ...spy, address: funded.address } }).code, R.FROM_NOT_SIGNER);
-  const s = sign(b, { signer: ok.signer });
-  assert.equal(s.ok, true);
+  assert.equal(sign(b, { signer: funded, env }).code, R.ATLAS_KEY_REUSED, "the configured funds key");
+  assert.equal(sign(b, { signer: createSigner(keyOf("p7-other")), env }).code, R.ATLAS_SIGNER_UNVERIFIED);
+  assert.equal(sign(b, { signer: spy, env }).code, R.ATLAS_SIGNER_UNVERIFIED, "the right address is not enough");
+  assert.equal(sign(b, { signer: TEST_SIGNER, env: TEST.env }).code, R.FROM_NOT_SIGNER, "a verified handle for another key");
+  const s = sign(b, { signer: ok.signer, env });
+  assert.equal(s.ok, true, s.code);
   for (const [digest, sigHex] of [[s.digest, s.op.signature], [s.authDigest, s.authSignature]]) {
-    const rs = { r: BigInt(`0x${sigHex.slice(2, 66)}`), s: BigInt(`0x${sigHex.slice(66, 130)}`), yParity: hexToBytes(sigHex)[64] - 27 };
-    assert.equal(recoverAddress(hexToBytes(digest), rs), ok.signer.address, "the SAME dedicated key signs the auth and the op");
+    assert.equal(recoverAddress(hexToBytes(digest), rsOf(sigHex)), ok.signer.address, "the SAME dedicated key signs the auth and the op");
   }
+});
+
+test("round 2 #2 (Codex): signing takes only a loader handle; a funds / reputation key signer never signs, even with no Atlas key", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-p7-sep-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const funds = putKey(dir, "funds.key", "p7r2-funds");
+  const rep = putKey(dir, "rep.key", "p7r2-reputation");
+  const spyOf = (seed) => { const real = createSigner(keyOf(seed)); return { address: real.address, signDigest() { throw new Error("must not sign"); } }; };
+  // Codex's reproduction: the dedicated Atlas key file is unset; op.from is the sibling key's address
+  for (const [label, env, seed] of [
+    ["funds key file", { ...ARMED, KEEPER_PRIVATE_KEY_FILE: funds }, "p7r2-funds"],
+    ["reputation key file", { ...ARMED, KEEPER_RELAY_AUTH_KEY_FILE: rep }, "p7r2-reputation"],
+    ["inline funds key", { ...ARMED, KEEPER_PRIVATE_KEY: keyOf("p7r2-funds") }, "p7r2-funds"],
+    ["shared operator key", { ...ARMED, APEX_EVM_OPERATOR_PRIVATE_KEY_FILE: funds }, "p7r2-funds"],
+    ["shared reputation key", { ...ARMED, APEX_EVM_RELAY_AUTH_KEY_FILE: rep }, "p7r2-reputation"],
+  ]) {
+    const real = createSigner(keyOf(seed));
+    const b = base({ from: real.address });
+    assert.equal(b.ok, true, b.code);
+    for (const signer of [real, spyOf(seed)]) {
+      const r = sign(b, { signer, env });
+      assert.deepEqual([r.ok, r.code, r.op, r.authSignature], [false, R.ATLAS_KEY_REUSED, undefined, undefined], label);
+    }
+  }
+  // not a sibling key, but not from the loader either: unverified, never signs
+  const stranger = createSigner(keyOf("p7r2-stranger"));
+  const sb = base({ from: stranger.address });
+  assert.equal(sign(sb, { signer: stranger, env: ARMED }).code, R.ATLAS_SIGNER_UNVERIFIED);
+  assert.equal(sign(sb, { signer: { address: stranger.address }, env: ARMED }).code, R.ATLAS_SIGNER_UNVERIFIED);
+  for (const junk of [undefined, null, 5, "0xabc", {}, Object.freeze({ address: TEST_SIGNER.address })]) {
+    assert.equal(sign(base(), { signer: junk }).code, R.ATLAS_SIGNER_UNVERIFIED, "a copied handle is not the handle");
+  }
+  // a real handle: separation is re-proven against the signing env, not just at load
+  const atlas = loadAtlas("p7r2-atlas");
+  const ab = base({ from: atlas.signer.address });
+  assert.equal(sign(ab, { signer: atlas.signer, env: atlas.env }).ok, true);
+  const atlasCopy = putKey(dir, "atlas-copy.key", "p7r2-atlas");
+  assert.equal(sign(ab, { signer: atlas.signer, env: { ...atlas.env, KEEPER_PRIVATE_KEY_FILE: atlasCopy } }).code, R.ATLAS_KEY_REUSED,
+    "funds key configured after load == the Atlas key");
+  assert.equal(sign(ab, { signer: atlas.signer, env: { ...atlas.env, KEEPER_RELAY_AUTH_KEY: keyOf("p7r2-atlas") } }).code, R.ATLAS_KEY_REUSED);
+  assert.equal(sign(ab, { signer: atlas.signer, env: { ...atlas.env, KEEPER_PRIVATE_KEY_FILE: atlas.env.KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE } }).code,
+    R.ATLAS_KEY_REUSED, "same path");
+  assert.equal(sign(ab, { signer: atlas.signer, env: { ...atlas.env, KEEPER_PRIVATE_KEY_FILE: path.join(dir, "missing.key") } }).code,
+    R.KEY_SEPARATION_UNPROVEN);
+  assert.equal(sign(ab, { signer: atlas.signer, env: { ...atlas.env, KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: "" } }).code, R.NO_ATLAS_KEY);
+  assert.equal(sign(ab, { signer: atlas.signer, env: { ...atlas.env, KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: atlasCopy } }).code,
+    R.ATLAS_SIGNER_UNVERIFIED, "key file changed since load");
+  const forbidden = loadAtlasSolverSigner(atlas.env, { forbiddenAddresses: [] });
+  assert.equal(forbidden.ok, true);
+  assert.notEqual(forbidden.signer, atlas.signer, "each load mints its own handle");
 });
 
 test("SolverAuth: bid within the caller's max, short bounded validUntil, fresh per build, expiry refused at signing", () => {
@@ -217,6 +292,92 @@ test("SolverAuth: bid within the caller's max, short bounded validUntil, fresh p
   assert.equal(base({ executionEnvironment: undefined }).code, R.BAD_FIELD);
   const other = base({ executionEnvironment: "0x2222222222222222222222222222222222222222", validUntilIssuer: fixed(b.auth.validUntil) });
   assert.notEqual(other.authDigest, b.authDigest, "another execution environment: another auth digest");
+});
+
+test("round 2 #1 (Codex): signing refuses a SolverAuth more than 120 s ahead of the SIGNING clock, before either signature", () => {
+  const b = base();                                   // default TTL: validUntil = NOW + 30
+  assert.equal(b.ok, true, b.code);
+  const v = b.auth.validUntil;
+  for (const nowSec of [v - AUTH_TTL_MAX_SEC - 1n, v - 600n, 0n]) {
+    const r = sign(b, { nowSec });
+    assert.deepEqual([r.ok, r.code, r.op, r.authSignature], [false, R.AUTH_TTL_TOO_LONG, undefined, undefined], String(nowSec));
+  }
+  assert.equal(sign(b, { nowSec: v - AUTH_TTL_MAX_SEC }).ok, true, "exactly now + 120 s");
+  assert.equal(sign(b, { nowSec: v - 1n }).ok, true);
+  assert.equal(sign(b, { nowSec: v }).code, R.AUTH_EXPIRED);
+  // a built object re-made with a far validUntil and consistent digests is refused too
+  const far = forge(b, {}, { validUntil: NOW + 10n ** 6n });
+  assert.equal(sign(far).code, R.AUTH_TTL_TOO_LONG);
+  assert.equal(sign(far, { nowSec: NOW + 10n ** 6n - 1n }).ok, true, "the same op inside the window signs");
+});
+
+test("round 2 #3 (Codex): a refused build does not advance the validUntil issuer", () => {
+  const issuer = createValidUntilIssuer();
+  const vals = [];
+  for (let i = 0; i < 91; i++) { const r = base({ validUntilIssuer: issuer }); assert.equal(r.ok, true, r.code); vals.push(r.auth.validUntil); }
+  assert.deepEqual([vals[0], vals[90]], [NOW + 30n, NOW + AUTH_TTL_MAX_SEC], "91 distinct values in one second");
+  for (let i = 0; i < 5; i++) assert.equal(base({ validUntilIssuer: issuer }).code, R.AUTH_TTL_TOO_LONG, "the burst is refused ...");
+  const next = base({ validUntilIssuer: issuer, nowSec: NOW + 1n });
+  assert.equal(next.ok, true, `... but the refusals did not push the window: ${next.code}`);
+  assert.equal(next.auth.validUntil, NOW + 1n + AUTH_TTL_MAX_SEC);
+  // a build refused before the issuer (domain, bad clock) never consumes a value either
+  const fresh = createValidUntilIssuer();
+  assert.equal(base({ validUntilIssuer: fresh, domain: { ...atlasDomain(8453), version: "1.6.3" } }).code, R.DOMAIN_MISMATCH);
+  assert.equal(base({ validUntilIssuer: fresh, authTtlSec: AUTH_TTL_MAX_SEC + 1n }).code, R.AUTH_TTL_TOO_LONG);
+  assert.equal(base({ validUntilIssuer: fresh }).auth.validUntil, NOW + 30n);
+  // the issuer itself: out-of-bound values are returned (the builder refuses them) but never recorded
+  const raw = createValidUntilIssuer();
+  assert.equal(raw(NOW, AUTH_TTL_MAX_SEC + 5n), NOW + AUTH_TTL_MAX_SEC + 5n);
+  assert.equal(raw(NOW, 30n), NOW + 30n);
+  assert.equal(createValidUntilIssuer({ maxTtlSec: 10n })(NOW, 30n), NOW + 30n);
+});
+
+test("round 2 sweep: signing re-validates every bound it signs (a consistent forged build is refused by name)", () => {
+  const b = base();
+  const a = auctionAt(1);
+  const arb = atlasDomain(42161);
+  const arbPin = { atlas: "0xc05ddbe9745ce9db45c32f5e4c1da7a3c4fda220", control: "0xe15bba987c002ecc3586e81244517877d294d291" };
+  const usdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const cases = [
+    [{ gas: 6_000_001n }, {}, R.GAS_OVER_SOLVER_LIMIT],
+    [{ gas: 0n }, {}, R.GAS_OVER_SOLVER_LIMIT],
+    [{ value: 1n }, {}, R.VALUE_NOT_ZERO],
+    [{ to: arbPin.atlas }, {}, R.ATLAS_MISMATCH],
+    [{ to: arb.verifyingContract }, {}, R.ATLAS_MISMATCH],
+    [{ control: arbPin.control }, {}, R.CONTROL_MISMATCH],
+    [{ bidAmount: 10n ** 20n }, { maxBid: 10n ** 20n }, R.BID_OVER_MAX],          // the caller's cap (BID.bidAmount) binds
+    [{}, { maxBid: b.auth.maxBid * 2n }, R.BID_OVER_MAX],                         // auth wider than the bid
+    [{ bidAmount: 0n }, { maxBid: 0n }, R.BAD_BID],
+    [{}, { bidToken: usdc }, R.BID_TOKEN_MISMATCH],
+    [{}, { execData: `0xdeadbeef${b.auth.execData.slice(10)}` }, R.PLAN_SELECTOR_NOT_ALLOWED],
+    [{}, { minNetProfit: 0n }, R.BAD_MIN_NET],
+    [{ solver: badChecksum(b.op.solver) }, {}, R.BAD_CHECKSUM],
+    [{ from: badChecksum(b.op.from) }, {}, R.BAD_CHECKSUM],
+    [{}, { executionEnvironment: badChecksum(EE) }, R.BAD_CHECKSUM],
+    [{ solver: a.atlas }, {}, R.BAD_SOLVER],
+    [{}, { executionEnvironment: b.op.from }, R.BAD_FIELD],
+    [{}, { executionEnvironment: b.op.solver }, R.BAD_FIELD],
+    [{ userOpHash: "0x1234" }, {}, R.BAD_FIELD],
+    [{ deadline: 0n }, {}, R.BAD_FIELD],
+  ];
+  for (const [opOver, authOver, code] of cases) {
+    const r = sign(forge(b, opOver, authOver), { maxBid: BID.bidAmount });
+    assert.deepEqual([r.ok, r.code, r.op], [false, code, undefined], JSON.stringify({ opOver, authOver }, (_, v) => (typeof v === "bigint" ? `${v}` : v)));
+  }
+  assert.equal(sign(forge(b, {}, {})).ok, true, "the forge helper itself is faithful");
+  // bid cap: required at signing, BigInt only
+  for (const maxBid of [undefined, null, Number(BID.bidAmount), BID.bidAmount - 1n]) assert.equal(sign(b, { maxBid }).code, R.BID_OVER_MAX, String(maxBid));
+  // outside inputs, re-checked when the caller passes them
+  assert.equal(sign(b, { solverGasLimit: b.op.gas - 1n }).code, R.GAS_OVER_SOLVER_LIMIT, "a lower on-chain solver gas limit");
+  assert.equal(sign(b, { solverGasLimit: b.op.gas }).ok, true);
+  assert.equal(sign(b, { headBlock: b.op.deadline }).code, R.STALE_DEADLINE);
+  assert.equal(sign(b, { headBlock: b.op.deadline - 1n }).ok, true);
+  assert.equal(sign(b, { auction: a }).ok, true);
+  assert.equal(sign(b, { auction: { ...a, maxFeePerGas: a.maxFeePerGas + 1n } }).code, R.MAX_FEE_MISMATCH);
+  assert.equal(sign(b, { auction: { ...a, deadline: b.op.deadline - 1n } }).code, R.DEADLINE_AFTER_AUCTION);
+  assert.equal(sign(b, { auction: { ...a, userOpHash: `0x${"11".repeat(32)}` } }).code, R.BAD_AUCTION);
+  assert.equal(sign(b, { auction: { ...a, chainId: 42161 } }).code, R.BAD_AUCTION);
+  assert.equal(sign(b, { auction: { ...a, ok: false } }).code, R.BAD_AUCTION);
 });
 
 test("EIP-55: mixed-case addresses must carry a valid checksum (builder and result query); one-case is accepted", async () => {
@@ -290,18 +451,17 @@ test("chain and domain mismatches refuse; a tampered op or SolverAuth never sign
   assert.equal(base({ auction: { ...a, atlas: "0xc05ddbe9745ce9db45c32f5e4c1da7a3c4fda220" } }).code, R.ATLAS_MISMATCH);
   assert.equal(base({ auction: { ...a, control: "0xe15bba987c002ecc3586e81244517877d294d291" } }).code, R.CONTROL_MISMATCH, "Arbitrum control on a Base auction");
   assert.equal(base({ auction: { ...a, ok: false } }).code, R.BAD_AUCTION);
-  const tamper = (over) => sign({ ...b, ...over }).code;
-  assert.equal(tamper({ op: { ...b.op, bidAmount: b.op.bidAmount + 1n } }), R.DIGEST_MISMATCH);
+  const tamper = (over) => sign({ ...b, ...over }, { maxBid: b.op.bidAmount * 2n }).code;
+  assert.equal(tamper({ op: { ...b.op, bidAmount: b.op.bidAmount + 1n } }), R.BID_OVER_MAX, "bid != the auth's maxBid");
   assert.equal(tamper({ op: { ...b.op, data: `${b.op.data}00` } }), R.DIGEST_MISMATCH);
+  assert.equal(tamper({ op: { ...b.op, deadline: b.op.deadline - 1n } }), R.DIGEST_MISMATCH, "digest no longer matches the op");
   for (const k of ["executionEnvironment", "maxBid", "execData", "minNetProfit", "validUntil"]) {
     const v = b.auth[k];
     const changed = typeof v === "bigint" ? v + 1n : k === "execData" ? `${v}00` : "0x2222222222222222222222222222222222222222";
-    assert.equal(tamper({ auth: { ...b.auth, [k]: changed } }), R.DIGEST_MISMATCH, k);
+    assert.equal(tamper({ auth: { ...b.auth, [k]: changed } }), k === "maxBid" ? R.BID_OVER_MAX : R.DIGEST_MISMATCH, k);
   }
-  // auth and digest re-made consistently but the signed op no longer matches the auth (bid above its maxBid / other token)
-  const lowMax = { ...b.auth, maxBid: b.op.bidAmount - 1n };
-  assert.equal(tamper({ auth: lowMax, authDigest: solverAuthDigest(lowMax, { chainId: 8453, solver: b.op.solver }),
-    op: { ...b.op, data: encodeSolverOpData(lowMax) }, digest: solverOpDigest({ ...b.op, data: encodeSolverOpData(lowMax) }, { chainId: 8453 }).digest }), R.DIGEST_MISMATCH);
+  // auth and digests re-made consistently but the auth's maxBid is below the op's bid
+  assert.equal(sign(forge(b, {}, { maxBid: b.op.bidAmount - 1n })).code, R.BID_OVER_MAX);
   assert.equal(tamper({ authSigned: true }), R.BAD_AUCTION, "an already signed build");
   assert.equal(tamper({ auth: undefined }), R.BAD_AUCTION);
   assert.ok(Object.isFrozen(b) && Object.isFrozen(b.op) && Object.isFrozen(b.auth));

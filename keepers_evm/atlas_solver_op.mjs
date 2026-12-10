@@ -20,8 +20,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   SHARED_OPERATOR_KEY_VARS, SHARED_RELAY_AUTH_KEY_VARS, bigintToBytes, bytesToHex, concatBytes, describeKeySource, functionSelector,
-  hexToBytes, isValidAddress, keccak256, keccak256Hex, keySourceCandidates, loadSignerFromSource, relayAuthKeyCandidates, signatureToHex,
-  toChecksumAddress, utf8Bytes,
+  hexToBytes, isValidAddress, keccak256, keccak256Hex, keySourceCandidates, loadSignerFromSource, recoverAddress, relayAuthKeyCandidates,
+  signatureToHex, toChecksumAddress, utf8Bytes,
 } from "./evm_live_signer.mjs";
 import { ATLAS_PINS, buildResultQuery } from "./atlas_svr_client.mjs";
 
@@ -59,7 +59,7 @@ export const SOLVER_OP_REFUSAL = Object.freeze(Object.fromEntries([
   "BAD_BID", "BID_TOKEN_MISMATCH", "BAD_SOLVER", "GAS_OVER_SOLVER_LIMIT", "MAX_FEE_MISMATCH", "DEADLINE_AFTER_AUCTION",
   "STALE_DEADLINE", "VALUE_NOT_ZERO", "DOMAIN_MISMATCH", "CHAIN_MISMATCH", "DIGEST_MISMATCH", "BAD_FLAG", "NOT_ARMED",
   "NO_ATLAS_KEY", "ATLAS_KEY_REFUSED", "ATLAS_KEY_REUSED", "KEY_SEPARATION_UNPROVEN", "FROM_NOT_SIGNER", "BAD_CHECKSUM", "BID_OVER_MAX",
-  "AUTH_EXPIRED", "AUTH_TTL_TOO_LONG",
+  "AUTH_EXPIRED", "AUTH_TTL_TOO_LONG", "ATLAS_SIGNER_UNVERIFIED",
 ].map((k) => [k, k])));
 const R = SOLVER_OP_REFUSAL;
 const refuse = (code, detail = "") => Object.freeze({ ok: false, code, detail: String(detail).slice(0, 160) });
@@ -124,10 +124,16 @@ export function solverAuthDigest(auth, { chainId, solver }) {
 /**
  * A fresh validUntil per build: now + ttl, but always above every value this issuer handed out before, so an identical plan
  * re-authorised in the same second gets a new SolverAuth digest (the contract executes each digest at most once).
+ * The issuer advances only when the value it returns is inside (now, now + maxTtlSec]: a value the builder will refuse
+ * (AUTH_TTL_TOO_LONG / AUTH_EXPIRED) is not recorded, so a refused burst cannot push its own cooldown further out.
  */
-export function createValidUntilIssuer() {
+export function createValidUntilIssuer({ maxTtlSec = AUTH_TTL_MAX_SEC } = {}) {
   let last = 0n;
-  return (nowSec, ttlSec) => { const v = nowSec + ttlSec > last ? nowSec + ttlSec : last + 1n; last = v; return v; };
+  return (nowSec, ttlSec) => {
+    const v = nowSec + ttlSec > last ? nowSec + ttlSec : last + 1n;
+    if (v > nowSec && v <= nowSec + maxTtlSec) last = v;
+    return v;
+  };
 }
 const DEFAULT_ISSUER = createValidUntilIssuer();
 
@@ -143,6 +149,46 @@ export function solverOpDigest(op, { chainId, domain = null } = {}) {
   const d = pinnedDomainCheck(domain, chainId);
   if (d.ok === false) return d;
   return Object.freeze({ ok: true, domain: d, digest: typedDigest(d, solverOpStructHash(op)) });
+}
+
+/**
+ * Every rule on the bytes that get signed that holds without outside inputs (pins and constants only). The builder runs it on
+ * what it built; signSolverOperation runs it on what it is handed, because a `built` object is plain data any caller can
+ * assemble with consistent digests from the exported hash functions. null when clean, else the refusal.
+ */
+function signedFieldsRefusal(op, auth, pin) {
+  if (!op || typeof op !== "object" || !auth || typeof auth !== "object") return refuse(R.BAD_AUCTION, "op / auth");
+  for (const [k, v] of [["from", op.from], ["to", op.to], ["solver", op.solver], ["control", op.control], ["bidToken", op.bidToken],
+    ["executionEnvironment", auth.executionEnvironment], ["auth.bidToken", auth.bidToken]]) {
+    const bad = addrRefusal(k, v);
+    if (bad) return bad;
+  }
+  if (op.to.toLowerCase() !== pin.atlas) return refuse(R.ATLAS_MISMATCH, op.to);
+  if (op.control.toLowerCase() !== pin.dAppControl) return refuse(R.CONTROL_MISMATCH, op.control);
+  const from = op.from.toLowerCase();
+  const solver = op.solver.toLowerCase();
+  if (from === ZERO) return refuse(R.BAD_FIELD, "from");
+  if ([ZERO, pin.atlas, pin.atlasVerification].includes(solver)) return refuse(R.BAD_SOLVER, op.solver);
+  if ([ZERO, pin.atlas, pin.atlasVerification, solver, from].includes(auth.executionEnvironment.toLowerCase())) {
+    return refuse(R.BAD_FIELD, "executionEnvironment");
+  }
+  if (op.value !== 0n) return refuse(R.VALUE_NOT_ZERO, op.value);
+  if (!isU256(op.gas) || op.gas === 0n || op.gas > pin.solverGasLimit) return refuse(R.GAS_OVER_SOLVER_LIMIT, `${op.gas} > ${pin.solverGasLimit}`);
+  if (!isU256(op.maxFeePerGas)) return refuse(R.BAD_FIELD, "maxFeePerGas");
+  if (!isU256(op.deadline) || op.deadline === 0n) return refuse(R.BAD_FIELD, "deadline");
+  if (typeof op.userOpHash !== "string" || !B32_RE.test(op.userOpHash)) return refuse(R.BAD_FIELD, "userOpHash");
+  const ex = auth.execData;
+  if (typeof ex !== "string" || !BYTES_RE.test(ex) || ex.length < 10 || !V3_PLAN_SELECTORS.includes(ex.slice(0, 10).toLowerCase())) {
+    return refuse(R.PLAN_SELECTOR_NOT_ALLOWED, typeof ex === "string" ? ex.slice(0, 10) : typeof ex);
+  }
+  if (!isU256(auth.minNetProfit) || auth.minNetProfit === 0n) return refuse(R.BAD_MIN_NET);
+  if (!isU256(op.bidAmount) || op.bidAmount === 0n) return refuse(R.BAD_BID);
+  if (auth.bidToken.toLowerCase() !== op.bidToken.toLowerCase()) return refuse(R.BID_TOKEN_MISMATCH, `${op.bidToken} != auth ${auth.bidToken}`);
+  // least privilege: the auth signs exactly the bid, never a wider cap the contract would also accept
+  if (!isU256(auth.maxBid) || auth.maxBid !== op.bidAmount) return refuse(R.BID_OVER_MAX, `auth maxBid ${auth.maxBid} != bid ${op.bidAmount}`);
+  if (!isU256(auth.validUntil)) return refuse(R.AUTH_EXPIRED, "validUntil");
+  if (typeof op.data !== "string" || op.data !== encodeSolverOpData(auth)) return refuse(R.DIGEST_MISMATCH, "data != encode(auth)");
+  return null;
 }
 
 /**
@@ -196,6 +242,8 @@ export function buildSolverOperation({ auction, plan, bid, from, solver, executi
   const dl = deadline ?? auction.deadline;
   if (!isU256(dl) || dl > auction.deadline) return refuse(R.DEADLINE_AFTER_AUCTION, `${dl} > ${auction.deadline}`);
   if (headBlock !== null && dl <= BigInt(headBlock)) return refuse(R.STALE_DEADLINE, `${dl} <= head ${headBlock}`);
+  const dom = pinnedDomainCheck(domain, pin.chainId);    // before the issuer: a refused build never consumes a validUntil
+  if (dom.ok === false) return dom;
   if (!isU256(nowSec)) return refuse(R.BAD_FIELD, "nowSec");
   if (!isU256(authTtlSec) || authTtlSec === 0n || authTtlSec > AUTH_TTL_MAX_SEC) return refuse(R.AUTH_TTL_TOO_LONG, authTtlSec);
   const validUntil = validUntilIssuer(nowSec, authTtlSec);
@@ -206,6 +254,8 @@ export function buildSolverOperation({ auction, plan, bid, from, solver, executi
   const op = Object.freeze({ from: toChecksumAddress(from), to: toChecksumAddress(pin.atlas), value: 0n, gas: plan.gas, maxFeePerGas: fee,
     deadline: dl, solver: toChecksumAddress(solver), control: toChecksumAddress(pin.dAppControl), userOpHash: auction.userOpHash.toLowerCase(),
     bidToken: auth.bidToken, bidAmount: bid.bidAmount, data: encodeSolverOpData(auth) });
+  const bad = signedFieldsRefusal(op, auth, pin);
+  if (bad) return bad;
   const h = solverOpDigest(op, { chainId: pin.chainId, domain });
   if (!h.ok) return h;
   return Object.freeze({ ok: true, chainId: pin.chainId, auctionId: auction.auctionId ?? null, op, domain: h.domain, digest: h.digest, auth,
@@ -229,63 +279,137 @@ export function atlasSigningGate(env = process.env) {
   return Object.freeze({ ok: true });
 }
 
+// Signers the dedicated-key loader produced and verified: handle -> { inner, address, file, io, forbidden }. Module-private, so
+// no caller can mint or forge an entry; the handle the loader returns exposes only `address` (no signDigest to borrow or swap).
+const ATLAS_SIGNERS = new WeakMap();
+const SIBLING_KEY_VARS = Object.freeze([...keySourceCandidates("KEEPER"), ...relayAuthKeyCandidates("KEEPER"), ...SHARED_OPERATOR_KEY_VARS,
+  ...SHARED_RELAY_AUTH_KEY_VARS]);
+
+/**
+ * Key separation for one Atlas signer address against every configured sibling key (funds, Flashbots reputation, shared operator
+ * and shared reputation, file or inline): same path or hard link to `file` (when known), or the same address, is ATLAS_KEY_REUSED;
+ * a sibling that is configured but cannot be read to prove the difference is KEY_SEPARATION_UNPROVEN. Also refuses an address in
+ * `forbidden`. null when separated.
+ */
+function separationRefusal(env, { address, file = null, io = {}, forbidden = [] }) {
+  const fsImpl = io.fsImpl ?? fs;
+  const fileId = (f) => { try { const s = fsImpl.statSync(f); return `${s.dev}:${s.ino}`; } catch { return null; } };
+  const mine = file === null ? null : fileId(file);
+  const me = address.toLowerCase();
+  for (const name of SIBLING_KEY_VARS) {
+    const src = describeKeySource(env, [name]);
+    if (!src) continue;
+    if (src.kind === "file" && file !== null) {
+      const other = String(env[name]).trim();
+      if (path.resolve(other) === path.resolve(file) || (mine !== null && fileId(other) === mine)) return refuse(R.ATLAS_KEY_REUSED, name);
+    }
+    let addr;
+    try { addr = loadSignerFromSource(env, src, io).address; } catch { return refuse(R.KEY_SEPARATION_UNPROVEN, name); }
+    if (addr.toLowerCase() === me) return refuse(R.ATLAS_KEY_REUSED, name);
+  }
+  if (forbidden.some((a) => String(a).toLowerCase() === me)) return refuse(R.ATLAS_KEY_REUSED, "forbiddenAddresses");
+  return null;
+}
+
 /**
  * Load the dedicated Atlas solver key: KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE only (no inline form), read through the signer's
  * readPrivateKeyFile rules. Refused when it is the funds key, the Flashbots reputation key or a shared key (same path, hard
  * link or same address), when any of those is configured but cannot be read to prove the difference, or when its address is
  * in forbiddenAddresses (e.g. the solver contract's owner / treasury). Gated: nothing is read unless both flags are 1.
+ * Returns { ok, signer } where `signer` is an opaque frozen handle ({ address } only); signSolverOperation signs only with a
+ * handle from here and repeats the separation checks against its own env at signing time.
  */
 export function loadAtlasSolverSigner(env = process.env, { fsImpl = fs, platform, uid, forbiddenAddresses = [] } = {}) {
   const gate = atlasSigningGate(env);
   if (!gate.ok) return gate;
   const file = String(env[ENV_SOLVER_KEY_FILE] ?? "").trim();
   if (file === "") return refuse(R.NO_ATLAS_KEY, ENV_SOLVER_KEY_FILE);
-  const io = { fsImpl, ...(platform ? { platform } : {}), ...(uid !== undefined ? { uid } : {}) };
-  let signer;
-  try { signer = loadSignerFromSource(env, { name: ENV_SOLVER_KEY_FILE, kind: "file" }, io); } catch (e) { return refuse(R.ATLAS_KEY_REFUSED, e?.code); }
-  const fileId = (f) => { try { const s = fsImpl.statSync(f); return `${s.dev}:${s.ino}`; } catch { return null; } };
-  const mine = fileId(file);
-  const others = [...keySourceCandidates("KEEPER"), ...relayAuthKeyCandidates("KEEPER"), ...SHARED_OPERATOR_KEY_VARS, ...SHARED_RELAY_AUTH_KEY_VARS];
-  for (const name of others) {
-    const src = describeKeySource(env, [name]);
-    if (!src) continue;
-    if (src.kind === "file") {
-      const other = String(env[name]).trim();
-      if (path.resolve(other) === path.resolve(file) || (mine !== null && fileId(other) === mine)) return refuse(R.ATLAS_KEY_REUSED, name);
-    }
-    let addr;
-    try { addr = loadSignerFromSource(env, src, io).address; } catch { return refuse(R.KEY_SEPARATION_UNPROVEN, name); }
-    if (addr.toLowerCase() === signer.address.toLowerCase()) return refuse(R.ATLAS_KEY_REUSED, name);
-  }
-  if (forbiddenAddresses.some((a) => String(a).toLowerCase() === signer.address.toLowerCase())) return refuse(R.ATLAS_KEY_REUSED, "forbiddenAddresses");
-  return Object.freeze({ ok: true, signer });
+  const io = Object.freeze({ fsImpl, ...(platform ? { platform } : {}), ...(uid !== undefined ? { uid } : {}) });
+  let inner;
+  try { inner = loadSignerFromSource(env, { name: ENV_SOLVER_KEY_FILE, kind: "file" }, io); } catch (e) { return refuse(R.ATLAS_KEY_REFUSED, e?.code); }
+  const forbidden = Object.freeze([...forbiddenAddresses].map((a) => String(a)));
+  const sep = separationRefusal(env, { address: inner.address, file, io, forbidden });
+  if (sep) return sep;
+  const handle = Object.freeze({ address: inner.address });
+  ATLAS_SIGNERS.set(handle, Object.freeze({ inner, address: inner.address, file: path.resolve(file), io, forbidden }));
+  return Object.freeze({ ok: true, signer: handle });
 }
+
+/** null when `signer` is a loader handle whose key is still separated under `env` and equals op.from, else the refusal. */
+function signerRefusal(signer, env, from) {
+  const rec = signer !== null && typeof signer === "object" ? ATLAS_SIGNERS.get(signer) : undefined;
+  if (rec === undefined) {
+    // not from the loader: never signs; name the reuse when it is a configured sibling key's address
+    let address = null;
+    try { address = typeof signer?.address === "string" && ADDR_RE.test(signer.address) ? signer.address : null; } catch { address = null; }
+    const sep = address === null ? null : separationRefusal(env, { address });
+    return sep ?? refuse(R.ATLAS_SIGNER_UNVERIFIED, "signer not produced by loadAtlasSolverSigner");
+  }
+  const file = String(env?.[ENV_SOLVER_KEY_FILE] ?? "").trim();
+  if (file === "") return refuse(R.NO_ATLAS_KEY, ENV_SOLVER_KEY_FILE);
+  if (path.resolve(file) !== rec.file) return refuse(R.ATLAS_SIGNER_UNVERIFIED, `${ENV_SOLVER_KEY_FILE} changed since the key was loaded`);
+  const sep = separationRefusal(env, rec);
+  if (sep) return sep;
+  return rec.address.toLowerCase() === String(from).toLowerCase() ? null : refuse(R.FROM_NOT_SIGNER);
+}
+
+const recovers = (digest, sigHex, want) => {
+  const sig = hexToBytes(sigHex);
+  try {
+    return recoverAddress(hexToBytes(digest), { r: BigInt(`0x${sigHex.slice(2, 66)}`), s: BigInt(`0x${sigHex.slice(66, 130)}`), yParity: sig[64] - 27 })
+      .toLowerCase() === want.toLowerCase();
+  } catch { return false; }
+};
 
 /**
  * Sign a built SolverOperation with the dedicated Atlas key: first the SolverAuth (ApexOevSolver domain), whose signature goes
  * into solverOp.data, then the Atlas op over that final data (65-byte r || s || v, v = 27 + yParity, low-s; the signer
- * self-verifies). Re-checks both flags, refuses a SolverAuth already expired at `nowSec`, re-derives the auth digest, the
- * unsigned data and the Atlas digest from the fields under the pinned domains of `chainId`, and requires op.from == signer.
+ * self-verifies and both signatures are recovered to op.from). Before either signature it re-validates everything it signs:
+ *   - both flags; chainId and the pinned domains; now < validUntil <= now + 120 s against the SIGNING clock
+ *   - every pin/constant rule on op + auth (to, control, value 0, gas <= pin, selector, minNet > 0, bid > 0, auth maxBid == bid,
+ *     bid token, addresses incl. EIP-55, solver / executionEnvironment distinct), data == encode(auth), both digests re-derived
+ *   - the caller's bid cap `maxBid` (required); when given, a lower on-chain `solverGasLimit`, `headBlock` (deadline > head) and
+ *     the P6 `auction` (userOpHash, maxFeePerGas, deadline <= the auction's)
+ *   - first of all, the signer: only a loadAtlasSolverSigner handle (ATLAS_SIGNER_UNVERIFIED otherwise; ATLAS_KEY_REUSED when its address is
+ *     a configured sibling key), its key file unchanged in `env`, separation re-proven against `env`, and op.from == its address.
  */
-export function signSolverOperation(built, { signer, chainId, nowSec, env = process.env, domain = null } = {}) {
+export function signSolverOperation(built, { signer, chainId, nowSec, maxBid, env = process.env, domain = null, solverGasLimit = null,
+  headBlock = null, auction = null } = {}) {
   const gate = atlasSigningGate(env);
   if (!gate.ok) return gate;
   if (!built || built.ok !== true || !built.op || !built.auth || built.authSigned !== false) return refuse(R.BAD_AUCTION, "not a built SolverOperation");
-  if (Number(chainId) !== built.chainId) return refuse(R.CHAIN_MISMATCH, `${chainId} != ${built.chainId}`);
-  if (!isU256(nowSec)) return refuse(R.BAD_FIELD, "nowSec");
   const { auth, op } = built;
+  const who = signerRefusal(signer, env, op.from);      // identity first: a signer that is not the dedicated key signs nothing
+  if (who) return who;
+  if (Number(chainId) !== built.chainId) return refuse(R.CHAIN_MISMATCH, `${chainId} != ${built.chainId}`);
+  const pin = ATLAS_PINS[String(built.chainId)];
+  if (!pin) return refuse(R.CHAIN_NOT_PINNED, built.chainId);
+  if (!isU256(nowSec)) return refuse(R.BAD_FIELD, "nowSec");
   if (!isU256(auth.validUntil) || auth.validUntil <= nowSec) return refuse(R.AUTH_EXPIRED, `${auth.validUntil} <= now ${nowSec}`);
+  if (auth.validUntil > nowSec + AUTH_TTL_MAX_SEC) return refuse(R.AUTH_TTL_TOO_LONG, `${auth.validUntil} > now ${nowSec} + ${AUTH_TTL_MAX_SEC}`);
+  const bad = signedFieldsRefusal(op, auth, pin);
+  if (bad) return bad;
+  if (!isU256(maxBid) || op.bidAmount > maxBid) return refuse(R.BID_OVER_MAX, `${op.bidAmount} > ${maxBid}`);
+  if (solverGasLimit !== null && (!isU256(solverGasLimit) || op.gas > solverGasLimit)) return refuse(R.GAS_OVER_SOLVER_LIMIT, `${op.gas} > ${solverGasLimit}`);
+  if (headBlock !== null && op.deadline <= BigInt(headBlock)) return refuse(R.STALE_DEADLINE, `${op.deadline} <= head ${headBlock}`);
+  if (auction !== null) {
+    if (auction?.ok !== true || Number(auction.chainId) !== built.chainId || String(auction.userOpHash).toLowerCase() !== op.userOpHash.toLowerCase()) {
+      return refuse(R.BAD_AUCTION, "auction != op");
+    }
+    if (auction.maxFeePerGas !== op.maxFeePerGas) return refuse(R.MAX_FEE_MISMATCH, `${op.maxFeePerGas} != user ${auction.maxFeePerGas}`);
+    if (!isU256(auction.deadline) || op.deadline > auction.deadline) return refuse(R.DEADLINE_AFTER_AUCTION, `${op.deadline} > ${auction.deadline}`);
+  }
   const h = solverOpDigest(op, { chainId: built.chainId, domain });
   if (!h.ok) return h;
   const authDigest = solverAuthDigest(auth, { chainId: built.chainId, solver: op.solver });
-  if (h.digest !== built.digest || authDigest !== built.authDigest || op.data !== encodeSolverOpData(auth)
-    || auth.bidToken.toLowerCase() !== op.bidToken.toLowerCase() || op.bidAmount > auth.maxBid) return refuse(R.DIGEST_MISMATCH);
-  if (!signer || typeof signer.signDigest !== "function" || signer.address.toLowerCase() !== op.from.toLowerCase()) return refuse(R.FROM_NOT_SIGNER);
-  const authSignature = signatureToHex(signer.signDigest(hexToBytes(authDigest)));
+  if (h.digest !== built.digest || authDigest !== built.authDigest) return refuse(R.DIGEST_MISMATCH);
+  const key = ATLAS_SIGNERS.get(signer).inner;
+  const authSignature = signatureToHex(key.signDigest(hexToBytes(authDigest)));
   const final = { ...op, data: encodeSolverOpData(auth, authSignature) };
   const f = solverOpDigest(final, { chainId: built.chainId, domain });
   if (!f.ok) return f;
-  const signature = signatureToHex(signer.signDigest(hexToBytes(f.digest)));
+  const signature = signatureToHex(key.signDigest(hexToBytes(f.digest)));
+  if (!recovers(authDigest, authSignature, op.from) || !recovers(f.digest, signature, op.from)) return refuse(R.FROM_NOT_SIGNER, "recovery");
   return Object.freeze({ ok: true, chainId: built.chainId, authDigest, authSignature, digest: f.digest, op: Object.freeze({ ...final, signature }) });
 }
 
