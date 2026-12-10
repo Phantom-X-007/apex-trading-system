@@ -169,6 +169,9 @@ export function oevNode(st, over = {}, { delayMs = null } = {}) {
         n.sims++;
         // without the oracle update the borrower is healthy: liquidationCall reverts inside step 0
         if (!ov) throw new RpcAnswerError("execution reverted", 3, E.encodeV3Error("StepFailed(uint256)", [0n]));
+        // #833 R5: the Pool pulls the flash amount of a single liquidation; a step 0 approval below it (the pull probe) fails
+        const [, , , flashAmount, steps] = E.abiDecode(FLASH_STEPS_ARGS, `0x${params[0].data.slice(10)}`);
+        if (liqs.length === 1 && steps[0][4] < flashAmount + (s.pullDelta ?? 0n)) throw new RpcAnswerError("execution reverted", 3, E.encodeV3Error("StepFailed(uint256)", [0n]));
         const gross = liqs.reduce((a, b) => a + (s.profit[b] ?? 0n), 0n);
         const actual = liqs.length > 1 ? (gross * (10_000n - s.batchHaircutBps)) / 10_000n : gross;
         const minProfit = E.abiDecode(FLASH_STEPS_ARGS, `0x${params[0].data.slice(10)}`)[6];

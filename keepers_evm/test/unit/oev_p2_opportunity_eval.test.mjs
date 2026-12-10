@@ -141,7 +141,7 @@ describe("OEV P2 evaluator: new-answer HF, sizing, simulation and batching", () 
     assert.deepEqual(steps.map((s) => s[2]), [WETH, USDC, WETH, USDC, WSTETH, USDC]);
     assert.deepEqual(liquidatedBorrowers(binding.data), [B1, B2, B3]);
     assert.equal(new Set(out.options.map((o) => o.calldataHash)).size, 4);
-    assert.equal(nodes[0].sims, 4, "3 singles + 1 batch, each on both providers");
+    assert.equal(nodes[0].sims, 7, "3 singles (probe + #833 R5 pull probe each) + 1 batch, each on both providers");
   });
   it("a batch that does not beat its best single is recorded NOT_BETTER_THAN_SINGLE and not offered", async () => {
     const st = threeBorrowers({ batchHaircutBps: 7_000n });
