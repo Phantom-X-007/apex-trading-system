@@ -1,0 +1,117 @@
+{
+ "schema": "apex.sol_jito.klend_liquidation_mainnet_sim.v1",
+ "capturedAt": "2026-12-09T04:15:44.449Z",
+ "pass": true,
+ "encoder": {
+  "klendCommit": "c3258aaab68c1820fb0e34cab33d0d5e09ebf118",
+  "idlSha256": "8227dbd383940cb42f93cee9623f2127192b988f75aa5cb8dbc477b938930c62"
+ },
+ "providers": [
+  "api.mainnet-beta.solana.com",
+  "solana-rpc.publicnode.com"
+ ],
+ "program": {
+  "programId": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
+  "executable": true,
+  "programDataAddress": "9uSbGW1y9H5Av6H5TKxQ1wnFApSq2t3oEpfF2YfjDQGA",
+  "programDataLastDeploySlot": "478596751"
+ },
+ "read": {
+  "slots": [
+   479257927,
+   479257929
+  ],
+  "clockUnixTs": "1796789743",
+  "obligationAddressSha256": "8eda172ac4ca34061a91254cde735dd8b9e88d10bf227d19f539fa4ed7beac46",
+  "repayReserve": "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q",
+  "withdrawReserve": "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59",
+  "collateralFarm": true,
+  "debtFarm": false,
+  "oracles": {
+   "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59": [
+    "scope"
+   ],
+   "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q": [
+    "scope"
+   ]
+  },
+  "liquidatable": false,
+  "reason": "OBLIGATION_HEALTHY",
+  "bfDebtToUnhealthyBp": "2127"
+ },
+ "tx": {
+  "withFlash": true,
+  "fullV0": true,
+  "v0": {
+   "route": [
+    "Raydium CLMM"
+   ],
+   "withoutTablesBytes": 1687,
+   "bytes": 1104,
+   "staticAccountKeys": 19,
+   "loadedAccountKeys": 21,
+   "maxTxBytes": 1232
+  },
+  "lookupTables": [
+   {
+    "key": "FGMSBiyVE8TvZcdQnZETAAKw28tkQJ2ccZy6pyp95URb",
+    "writable": 9,
+    "readonly": 5
+   },
+   {
+    "key": "G1G6kpz1ZtX3QX23nSQ8hKEvhxbGzFh9izeiJZBVJRgj",
+    "writable": 5,
+    "readonly": 2
+   }
+  ],
+  "instructions": 13,
+  "liquidateIndex": 9,
+  "bytes": 1104,
+  "messageSha256": "49e7eb0910f57b0e7eea49ba6f940f853b20ec63e10234babd5b6f542a1a8114",
+  "liquidator": "obligation owner (sigVerify false, address not recorded)"
+ },
+ "results": [
+  {
+   "provider": "api.mainnet-beta.solana.com",
+   "contextSlot": 479257931,
+   "err": {
+    "InstructionError": [
+     9,
+     {
+      "Custom": 6016
+     }
+    ]
+   },
+   "unitsConsumed": 179202,
+   "verdict": {
+    "ok": false,
+    "index": 9,
+    "atLiquidate": true,
+    "code": 6016,
+    "name": "ObligationHealthy"
+   },
+   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.191453266577042821"
+  },
+  {
+   "provider": "solana-rpc.publicnode.com",
+   "contextSlot": 479257932,
+   "err": {
+    "InstructionError": [
+     9,
+     {
+      "Custom": 6016
+     }
+    ]
+   },
+   "unitsConsumed": 179187,
+   "verdict": {
+    "ok": false,
+    "index": 9,
+    "atLiquidate": true,
+    "code": 6016,
+    "name": "ObligationHealthy"
+   },
+   "healthLog": "Program log: Obligation is healthy and cannot be liquidated, LTV: 0.191453266666283882"
+  }
+ ]
+}
