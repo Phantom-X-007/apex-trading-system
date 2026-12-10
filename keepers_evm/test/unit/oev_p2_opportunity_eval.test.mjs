@@ -50,13 +50,15 @@ describe("OEV P2 pure core: trigger, DualAggregator override, exact v3.8 HF", ()
   });
   it("dualAggregatorOverride writes round L+1 as _report would: hot vars (both round ids, isLatestSecondary) and the transmission slot", () => {
     const hot = hotWord({ agg: 41n, sec: 39n, latestSecondary: false });
-    const { round, stateOverride } = O.dualAggregatorOverride({ aggregator: ETH_AGG, hotVars: hot, answer: -5n, observationsTimestamp: 77n, recordedTimestamp: NOW_S });
+    const accepted = { accepted: true, epochAndRound: 0x1234n, round: 42n, answer: -5n, observationsTimestamp: 77n };
+    const { round, stateOverride } = O.dualAggregatorOverride({ aggregator: ETH_AGG, hotVars: hot, accepted, recordedTimestamp: NOW_S });
     assert.equal(round, 42n);
     const diff = stateOverride[ETH_AGG].stateDiff;
     assert.deepEqual(Object.keys(diff).map(BigInt), [13n, transSlot(42n)], "slot 13 and keccak256(uint32 round . 17)");
     assert.equal(BigInt(diff[`0x${(13n).toString(16).padStart(64, "0")}`]), hotWord({ agg: 42n, sec: 42n, latestSecondary: true }), "f, epochAndRound and gas fields kept");
     assert.equal(BigInt(Object.values(diff)[1]), transWord({ answer: -5n, obs: 77n, rec: NOW_S }), "int192 two's complement, then the two uint32 timestamps");
-    assert.throws(() => O.dualAggregatorOverride({ aggregator: ETH_AGG, hotVars: hotWord({ agg: (1n << 32n) - 1n, sec: 0n }), answer: 1n, observationsTimestamp: 1n, recordedTimestamp: 1n }), { code: "AGGREGATOR_STATE_INVALID" });
+    assert.throws(() => O.dualAggregatorOverride({ aggregator: ETH_AGG, hotVars: hotWord({ agg: (1n << 32n) - 1n, sec: 0n }), accepted: { ...accepted, round: 1n << 32n }, recordedTimestamp: 1n }), { code: "AGGREGATOR_STATE_INVALID" });
+    assert.throws(() => O.dualAggregatorOverride({ aggregator: ETH_AGG, hotVars: hot, accepted: { ...accepted, accepted: false }, recordedTimestamp: 1n }), { code: "AGGREGATOR_STATE_INVALID" }, "only an accepted report");
   });
   it("accountDataV38 equals the fixture's own GenericLogic formula; the prefilter keeps every borrower the move can flip", () => {
     const st = threeBorrowers();
