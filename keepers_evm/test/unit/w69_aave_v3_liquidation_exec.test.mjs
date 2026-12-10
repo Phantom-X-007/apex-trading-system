@@ -45,7 +45,7 @@ const SETTINGS = keeperCascadeSettings({});
 const FLASH_STEPS_ARGS = ["uint8", "address", "address", "uint256", `${E.STEP_TUPLE}[]`, "address", "uint256"];
 
 // ---- chain truth: one liquidatable account (USDC debt, WETH collateral), as in the sizing tests ----------------------
-const cfgWord = ({ bonus, decimals }) => 8_000n | (8_250n << 16n) | (bonus << 32n) | (decimals << 48n) | (1n << 56n) | (1_000n << 152n);
+const cfgWord = ({ bonus, decimals }) => 8_000n | (8_250n << 16n) | (bonus << 32n) | (decimals << 48n) | (1n << 56n) | (1n << 63n) | (1_000n << 152n); // active, flash-loan enabled
 function chain() {
   return {
     reserves: [
@@ -80,6 +80,7 @@ function answer(st, target, name, args) {
     case "grace": return [0n];
     case "virtualBalance": return [res(args[0]).virtual];
     case "decimals": return [res(target).cfg.decimals];
+    case "totalSupply": return [10n ** 30n];
     case "eModeConfig": return [0n, 0n, 0n];
     case "eModeBitmap": return [0n];
     case "userConfig": return [u?.config ?? 0n];
