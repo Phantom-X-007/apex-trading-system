@@ -761,6 +761,9 @@ export {
  * drains it: the newest drained result is the primary entry (late: true, scanCycle, unless it is this cycle's own), the
  * older ones go in earlierResults (each late: true, scanCycle). A newer result never replaces an unreported older one;
  * past the cap the oldest are dropped and counted in droppedUnreported (reported once), never silently.
+ * r5: "reported" means on disk. snapshot()/wait() only read the FIFO; runCycle calls ack(report) after the atomic
+ * status write succeeds, and only then are those results (and the drop count) taken out. A failed write leaves them
+ * queued (still capped, overflow still counted) for the next document that does reach disk.
  */
 export const BLUE_LIQ_SCAN_TIMEOUT_MS = 30_000;
 export const BLUE_LIQ_SCAN_OVERDUE_MS = 30_000;
@@ -771,23 +774,48 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
   const key = holder && typeof holder === "object" ? holder : {};
   let slot = blueLiqSlots.get(key);
   if (!slot) blueLiqSlots.set(key, (slot = { inflight: null, unreported: [], dropped: 0, last: null }));
+  const pending = new WeakMap(); // report -> { items, dropped } it carries, consumed by ack() once on disk
   const lastCompleted = () => (slot.last ? { scanCycle: slot.last.cycle, status: slot.last.result.status, error: slot.last.result.error ?? null, candidates: slot.last.result.candidates?.length ?? 0 } : null);
-  // Drains every settled, unreported result (completion order) into one report: the newest is the primary entry (this
-  // run's own result unmarked, any other late), the rest earlierResults; `fallback` (a stub) when nothing settled.
+  // Reads (never drains) every settled, unreported result (completion order) into one report: the newest is the primary
+  // entry (this run's own result unmarked, any other late), the rest earlierResults; `fallback` (a stub) when nothing
+  // settled. The queue changes only in ack(), after the report is durably on disk.
   const report = (own, fallback) => {
-    const items = slot.unreported.splice(0);
+    const items = slot.unreported.slice();
     const dropped = slot.dropped;
-    slot.dropped = 0;
     const view = (u) => (u.run === own ? u.run.result : { ...u.run.result, late: true, scanCycle: u.run.cycle });
-    for (const u of items) u.run.reported = true;
     const primary = items.length ? view(items[items.length - 1]) : fallback();
     const earlier = items.slice(0, -1).map(view);
-    return { ...primary, ...(earlier.length ? { earlierResults: earlier } : {}), ...(dropped ? { droppedUnreported: dropped } : {}) };
+    const r = { ...primary, ...(earlier.length ? { earlierResults: earlier } : {}), ...(dropped ? { droppedUnreported: dropped } : {}) };
+    pending.set(r, { items, dropped });
+    return r;
+  };
+  // Called once the document carrying `r` is on disk: removes exactly what it reported. An entry the cap evicted after
+  // the read was counted in `dropped` though it did reach disk, so it is uncounted again here. Idempotent.
+  const ack = (r) => {
+    const p = r && typeof r === "object" ? pending.get(r) : undefined;
+    if (!p) return false;
+    pending.delete(r);
+    slot.dropped = Math.max(0, slot.dropped - p.dropped);
+    for (const u of p.items) {
+      const i = slot.unreported.indexOf(u);
+      if (i >= 0) slot.unreported.splice(i, 1);
+      else if (u.evicted) slot.dropped = Math.max(0, slot.dropped - 1);
+      u.run.reported = true;
+    }
+    return true;
+  };
+  // #842 r5: reporting (on disk) and execution are separate. A result re-reported after a failed status write must never
+  // reach the signer twice: the primary result's run is claimed for execution once, whether or not its document landed.
+  const claimExecution = (r) => {
+    const run = (r && typeof r === "object" ? pending.get(r) : undefined)?.items.at(-1)?.run;
+    if (!run || run.executionClaimed) return false;
+    run.executionClaimed = true;
+    return true;
   };
   if (slot.inflight) {
     const ageMs = Math.max(0, nowMs - slot.inflight.startedMs);
     const busy = () => report(null, () => blueLiqStub("BUSY", "PREVIOUS_SCAN_IN_FLIGHT", { startedCycle: slot.inflight?.cycle ?? null, ageMs, overdue: ageMs >= overdueMs, lastCompleted: lastCompleted() }));
-    return { started: false, snapshot: busy, wait: async () => busy() };
+    return { started: false, snapshot: busy, wait: async () => busy(), ack, claimExecution };
   }
   const run = { cycle, startedMs: nowMs, settled: false, result: null, reported: false };
   slot.inflight = run;
@@ -797,18 +825,22 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
     if (slot.inflight === run) slot.inflight = null;
     slot.unreported.push({ run });
     while (slot.unreported.length > BLUE_LIQ_UNREPORTED_MAX) {
-      slot.unreported.shift();
+      slot.unreported.shift().evicted = true;
       slot.dropped += 1;
     }
     return result;
   });
-  // one report per cycle: a repeated snapshot of the same run returns the same report and drains nothing new
+  // one report per cycle: once this run's own result is on disk (acked), a repeated snapshot returns that same report
   let reported = null;
   const snapshot = (fallback = () => blueLiqStub("PENDING", "SCAN_IN_FLIGHT", { startedCycle: cycle, lastCompleted: lastCompleted() })) => {
     if (reported) return reported;
-    const r = report(run, fallback);
-    if (run.reported) reported = r;
-    return r;
+    return report(run, fallback);
+  };
+  const ackRun = (r) => {
+    const items = pending.get(r)?.items ?? [];
+    const ok = ack(r);
+    if (ok && items.some((u) => u.run === run)) reported = r;
+    return ok;
   };
   const wait = async (timeoutMs) => {
     let timer = null;
@@ -819,7 +851,7 @@ export function startBlueLiqScan(start, { holder = null, cycle = null, nowMs = D
     await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
     return snapshot(() => blueLiqStub("TIMEOUT", "SCAN_TIMEOUT", { detail: `no result within ${timeoutMs} ms; still running`, startedCycle: cycle }));
   };
-  return { started: true, snapshot, wait, promise };
+  return { started: true, snapshot, wait, promise, ack: ackRun, claimExecution };
 }
 
 /** r2: one cycle's live outcome from the main call and the Blue-liq-only call (null when either is absent). */
@@ -946,7 +978,7 @@ export async function runCycle(ctx) {
   }
   // the continuous loop never waits here (blueLiqWaitMs 0); only --once waits, bounded (TIMEOUT: no plan)
   const blueLiq = !blueLiqRun ? null : blueLiqWaitMs > 0 ? await blueLiqRun.wait(blueLiqWaitMs) : blueLiqRun.snapshot();
-  if (live && (blueLiq?.candidates ?? []).some((c) => c?.execution?.livePlan)) {
+  if (live && (blueLiq?.candidates ?? []).some((c) => c?.execution?.livePlan) && blueLiqRun.claimExecution(blueLiq)) {
     let blueExec;
     try {
       blueExec = await live.execute({ morpho: null, euler: null, blueLiq, nowMs, blueLiqOnly: true });
@@ -1048,6 +1080,7 @@ export async function runCycle(ctx) {
     soakMetrics: soakMetrics.snapshot(),
   };
   atomicWriteFileSync(statusFile, safeJson(doc));
+  if (blueLiq) blueLiqRun.ack(blueLiq); // r5: only now (on disk) do the reported Blue results leave the FIFO
   say(`cycle ${cycle} ${Object.entries(scanners).map(([k, v]) => `${k}=${v.status}`).join(" ")} alerts=${alerts}${live ? ` live_broadcast=${liveExecution?.broadcast ?? 0}` : ""}`);
   return doc;
 }

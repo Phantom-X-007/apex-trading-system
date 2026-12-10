@@ -748,6 +748,7 @@ describe("W69 Morpho Blue r4: a late failure is never erased by a faster success
     const last = R.startBlueLiqScan(async () => ({ scanner: "morpho_blue_liq", status: "OK", error: null, evaluated: 0, candidates: [], summary: {} }), { holder, cycle: 99 });
     await last.promise;
     const s = last.snapshot();
+    assert.ok(last.ack(s), "r5: the caller acks once the document is on disk");
     assert.equal(s.status, "OK");
     assert.equal(s.earlierResults.length, R.BLUE_LIQ_UNREPORTED_MAX - 1);
     assert.equal(s.droppedUnreported, 6);
@@ -757,5 +758,145 @@ describe("W69 Morpho Blue r4: a late failure is never erased by a faster success
     const s2 = again.snapshot();
     assert.equal(s2.earlierResults, undefined, "drained once");
     assert.equal(s2.droppedUnreported, undefined, "the drop count is reported once");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 5 (Codex REQUEST_CHANGES at b5ead379): a transient keeper_status.json write/rename failure drained the queued
+// Blue results before the write, so they never reached disk. "Reported" now means on disk: the FIFO is acked only after
+// the atomic write succeeds. Both runner tests below fail on b5ead379 and pass after the fix.
+// ---------------------------------------------------------------------------------------------------------------
+/** Wraps fs.renameSync: `shouldFail(tmp)` decides (once) to throw EBUSY for a keeper_status.json rename; every document
+ *  that does reach the destination is captured, in order. restore() puts the original back. */
+function statusRenameFault(shouldFail) {
+  const real = fs.renameSync;
+  const onDisk = [];
+  const rejected = [];
+  fs.renameSync = function renameSync(from, to) {
+    if (String(to).endsWith("keeper_status.json")) {
+      const doc = JSON.parse(fs.readFileSync(from, "utf8"));
+      if (!rejected.length && shouldFail(doc)) {
+        rejected.push(doc);
+        throw Object.assign(new Error("EBUSY: resource busy or locked, rename (injected)"), { code: "EBUSY" });
+      }
+      const r = real.call(fs, from, to);
+      onDisk.push(doc);
+      return r;
+    }
+    return real.call(fs, from, to);
+  };
+  return { onDisk, rejected, restore: () => { fs.renameSync = real; } };
+}
+
+describe("W69 Morpho Blue r5: a failed status write keeps the queued Blue results for the next document", () => {
+  it("direct runCycle: cycle 4's rename fails (EBUSY); scans 3 and 4 reach disk in cycle 5, then 6: [3, 4, 5, 6], each once", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r5-direct-"));
+    tmpDirs.push(stateDir);
+    const cfg = runnerCfg(stateDir);
+    const breaker = createCircuitBreaker({ stateDir, ...cfg.breaker, now: () => NOW_MS });
+    const healthy = rpcOver([node(), node()]);
+    const failing = heldFailingBlueRpc();
+    let blue = healthy;
+    const calls = { n: 0 };
+    const ctx = { cfg, now: () => NOW_MS, sample: false, breaker, lastAlerts: new Map(), say: () => {}, morphoState: {}, live: stubLive(calls),
+      rpcFor: (name) => (name === "morpho_blue_liq" ? blue : healthy) };
+    for (const c of [1, 2]) await R.runCycle({ ...ctx, cycle: c, blueLiqWaitMs: 5000 }); // warm the index
+    blue = failing.blue;
+    const third = await R.runCycle({ ...ctx, cycle: 3, blueLiqWaitMs: 0 });
+    assert.equal(third.scanners.morpho_blue_liq.status, "PENDING");
+    failing.release();
+    await new Promise((r) => setTimeout(r, 100)); // scan 3 fails after its document was written
+    blue = healthy;
+    const fault = statusRenameFault((doc) => doc.cycle === 4);
+    try {
+      await assert.rejects(R.runCycle({ ...ctx, cycle: 4, blueLiqWaitMs: 5000 }), /EBUSY/);
+      assert.equal(fault.rejected.length, 1);
+      assert.deepEqual(blueReports(fault.rejected[0]).map((r) => r.scanCycle ?? 4), [3, 4], "the rejected document carried scans 3 and 4");
+      assert.equal(fault.onDisk.length, 0);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "keeper_status.json"), "utf8")).cycle, 3, "the status file stayed on cycle 3");
+      for (const c of [5, 6]) await R.runCycle({ ...ctx, cycle: c, blueLiqWaitMs: 5000 });
+    } finally {
+      fault.restore();
+    }
+    assert.deepEqual(fault.onDisk.map((d) => d.cycle), [5, 6]);
+    const scanned = fault.onDisk.flatMap((d) => blueReports(d).map((r) => r.scanCycle ?? d.cycle));
+    assert.deepEqual(scanned, [3, 4, 5, 6], "every finished scan reaches disk once, in completion order");
+    const three = blueReports(fault.onDisk[0])[0];
+    assert.equal(three.late, true);
+    assert.equal(three.scanCycle, 3);
+    assert.equal(three.error, "SCAN_QUORUM_UNMET");
+    const four = blueReports(fault.onDisk[0])[1];
+    assert.equal(four.late, true, "scan 4 is late once its own document failed");
+    assert.equal(four.scanCycle, 4);
+    assert.equal(four.status, "OK");
+    assert.equal(blueReports(fault.onDisk[0])[2].late, undefined, "scan 5 is cycle 5's own");
+  });
+
+  it("continuous main(): cycle 2's rename (carrying scan 1's late SCAN_QUORUM_UNMET) fails; a later on-disk document still reports it, once", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "w69-r5-loop-"));
+    tmpDirs.push(stateDir);
+    const env = {
+      HIDDEN_EDGES_STATE_DIR: stateDir, HIDDEN_EDGES_LIVE_ARMED: "0", FIREPIT_ENABLED: "0", EULER_ENABLED: "0", MORPHO_CHAIN_ID: "8453", MORPHO_BLOCK_TIME_MS: "2000",
+      MORPHO_RPC_URLS: HOSTS.join(","), HIDDEN_EDGES_MORPHO_INDEX_PATH: path.join(stateDir, "morpho_index.json"),
+    };
+    const failing = heldFailingBlueRpc();
+    const healthy = rpcOver([node(), node()]);
+    const statusFile = path.join(stateDir, "keeper_status.json");
+    let blueN = 0;
+    let poll = null;
+    const lateErr = (d) => blueReports(d).filter((r) => r.scanCycle === 1 && r.late === true && r.error === "SCAN_QUORUM_UNMET");
+    const fault = statusRenameFault((doc) => lateErr(doc).length > 0);
+    const logs = [];
+    let code;
+    try {
+      code = await R.main(["--poll-ms", "500", "--state-dir", stateDir], {
+        env, loadDotenv: false, now: () => NOW_MS, maxCycles: 4, stdout: { write: (s) => { logs.push(String(s)); } },
+        rpcFactory: (name) => {
+          if (name !== "morpho_blue_liq") return healthy;
+          if (++blueN === 1) {
+            // release scan 1 only once cycle 1's document (PENDING) is on disk, so it fails late
+            poll = setInterval(() => { if (fs.existsSync(statusFile)) { clearInterval(poll); failing.release(); } }, 5);
+            return failing.blue;
+          }
+          return healthy;
+        },
+      });
+    } finally {
+      clearInterval(poll);
+      fault.restore();
+      failing.release();
+    }
+    assert.equal(fault.rejected.length, 1, "one status rename was rejected, and it carried scan 1's late error");
+    assert.ok(logs.join("").includes("EBUSY"), "the runner logged the failed cycle");
+    assert.equal(fault.onDisk[0].scanners.morpho_blue_liq.status, "PENDING", "cycle 1 published PENDING");
+    const reached = fault.onDisk.flatMap(lateErr);
+    assert.equal(reached.length, 1, "scan 1's late SCAN_QUORUM_UNMET reached disk exactly once after the failed write");
+    assert.deepEqual(reached[0].candidates, []);
+    assert.ok(fault.onDisk.length >= 3, `documents on disk: ${fault.onDisk.map((d) => d.cycle)}`);
+    void code;
+  });
+});
+
+describe("W69 Morpho Blue r5: ack semantics of the unreported FIFO", () => {
+  const res = (c) => async () => ({ scanner: "morpho_blue_liq", status: "ERROR", error: `E${c}`, evaluated: 0, candidates: [], summary: {} });
+  it("an un-acked report leaves everything queued; an entry the cap evicts after the read but before the ack is not counted as dropped", async () => {
+    const holder = {};
+    const first = R.startBlueLiqScan(res(1), { holder, cycle: 1 });
+    await first.promise;
+    const unacked = first.snapshot(); // the write of this report "failed": never acked
+    assert.equal(unacked.error, "E1");
+    const second = R.startBlueLiqScan(res(2), { holder, cycle: 2 });
+    await second.promise;
+    const read = second.snapshot();
+    assert.deepEqual([...(read.earlierResults ?? []), read].map((r) => r.error), ["E1", "E2"], "scan 1 is still queued, now late");
+    assert.equal(read.earlierResults[0].late, true);
+    for (let c = 3; c <= R.BLUE_LIQ_UNREPORTED_MAX + 1; c++) await R.startBlueLiqScan(res(c), { holder, cycle: c }).promise; // evicts E1 (E2 stays queued)
+    assert.ok(second.ack(read), "the document carrying E1 and E2 reached disk after all");
+    assert.equal(second.ack(read), false, "ack is idempotent");
+    const next = R.startBlueLiqScan(res(99), { holder, cycle: 99 });
+    await next.promise;
+    const s = next.snapshot();
+    assert.equal(s.droppedUnreported, undefined, "E1 (evicted after the read) and E2 were on disk: neither counted as dropped");
+    assert.deepEqual([...(s.earlierResults ?? []), s].map((r) => r.error), [...Array.from({ length: R.BLUE_LIQ_UNREPORTED_MAX - 1 }, (_, i) => `E${i + 3}`), "E99"]);
   });
 });
