@@ -256,7 +256,7 @@ export function buildSolverOperation({ auction, plan, bid, from, solver, executi
   };
   // Every rule that does not depend on the issued value runs on a probe first (same fields, a placeholder validUntil), so the
   // issuer is only consumed by a build that passes them: no refused build (zero deadline, bad field) can use up a validUntil.
-  const probe = make(nowSec + 1n);
+  const probe = make(nowSec);                          // any in-range placeholder: these rules only need validUntil to be a uint256
   const probeBad = signedFieldsRefusal(probe.op, probe.auth, pin);
   if (probeBad) return probeBad;
   const validUntil = validUntilIssuer(nowSec, authTtlSec);
@@ -291,13 +291,30 @@ export function atlasSigningGate(env = process.env) {
 // Signers the dedicated-key loader produced and verified: handle -> { inner, address, file, io, forbidden }. Module-private, so
 // no caller can mint or forge an entry; the handle the loader returns exposes only `address` (no signDigest to borrow or swap).
 const ATLAS_SIGNERS = new WeakMap();
-/** "dev:ino" of a key file, or null when it cannot be stat'ed (missing, unreadable, or a filesystem that reports no identity). */
-const keyFileId = (fsImpl, f) => {
-  try {
-    const s = fsImpl.statSync(f);
-    return s && s.dev !== undefined && s.ino !== undefined ? `${s.dev}:${s.ino}` : null;
-  } catch { return null; }
-};
+/**
+ * Read the dedicated Atlas key through the signer's key-file rules and return it WITH the identity of the very descriptor the
+ * key bytes came from: "dev:ino" of the fstat that readPrivateKeyFile takes on the open descriptor it then reads. One read,
+ * one identity: there is no separate stat that could look at another file than the one that yielded the key, so a file swapped
+ * in at any moment is either the file whose identity is reported or is not read at all. `id` is null when the read did not come
+ * from exactly one fstat'ed descriptor or the filesystem reports no identity. Throws what loadSignerFromSource throws.
+ */
+function loadAtlasKey(env, io) {
+  const base = io.fsImpl ?? fs;
+  const open = new Map();                              // fd -> the fstat taken on it
+  const ids = [];                                      // identity of each descriptor a key read came from
+  const tracked = Object.create(base, {
+    fstatSync: { value: (fd, ...a) => { const s = base.fstatSync(fd, ...a); open.set(fd, s); return s; } },
+    readFileSync: { value: (src, ...a) => {
+      const s = open.get(src);
+      const out = base.readFileSync(src, ...a);
+      ids.push(s && s.dev !== undefined && s.ino !== undefined ? `${s.dev}:${s.ino}` : null);
+      return out;
+    } },
+    closeSync: { value: (fd, ...a) => { open.delete(fd); return base.closeSync(fd, ...a); } },
+  });
+  const inner = loadSignerFromSource(env, { name: ENV_SOLVER_KEY_FILE, kind: "file" }, { ...io, fsImpl: tracked });
+  return { inner, id: ids.length === 1 ? ids[0] : null };
+}
 const SIBLING_KEY_VARS = Object.freeze([...keySourceCandidates("KEEPER"), ...relayAuthKeyCandidates("KEEPER"), ...SHARED_OPERATOR_KEY_VARS,
   ...SHARED_RELAY_AUTH_KEY_VARS]);
 
@@ -341,13 +358,14 @@ export function loadAtlasSolverSigner(env = process.env, { fsImpl = fs, platform
   const file = String(env[ENV_SOLVER_KEY_FILE] ?? "").trim();
   if (file === "") return refuse(R.NO_ATLAS_KEY, ENV_SOLVER_KEY_FILE);
   const io = Object.freeze({ fsImpl, ...(platform ? { platform } : {}), ...(uid !== undefined ? { uid } : {}) });
-  let inner;
-  try { inner = loadSignerFromSource(env, { name: ENV_SOLVER_KEY_FILE, kind: "file" }, io); } catch (e) { return refuse(R.ATLAS_KEY_REFUSED, e?.code); }
+  let key;
+  try { key = loadAtlasKey(env, io); } catch (e) { return refuse(R.ATLAS_KEY_REFUSED, e?.code); }
+  const { inner } = key;
   const forbidden = Object.freeze([...forbiddenAddresses].map((a) => String(a)));
   const sep = separationRefusal(env, { address: inner.address, file, io, forbidden });
   if (sep) return sep;
   const handle = Object.freeze({ address: inner.address });
-  ATLAS_SIGNERS.set(handle, Object.freeze({ inner, address: inner.address, file: path.resolve(file), fileId: keyFileId(fsImpl, file), io, forbidden }));
+  ATLAS_SIGNERS.set(handle, Object.freeze({ inner, address: inner.address, file: path.resolve(file), fileId: key.id, io, forbidden }));
   return Object.freeze({ ok: true, signer: handle });
 }
 
@@ -365,14 +383,13 @@ function signerRefusal(signer, env, from) {
   if (file === "") return refuse(R.NO_ATLAS_KEY, ENV_SOLVER_KEY_FILE);
   if (path.resolve(file) !== rec.file) return refuse(R.ATLAS_SIGNER_UNVERIFIED, `${ENV_SOLVER_KEY_FILE} changed since the key was loaded`);
   // The file at that path must still be the file that was loaded and still hold the loaded key: a key file that was removed,
-  // replaced (another file at the same path) or rewritten (same file, another key) stops this handle from signing. The key in
-  // memory is only used while the file proves it; when that cannot be established, nothing is signed (reload to sign again).
-  if (keyFileId(rec.io.fsImpl ?? fs, rec.file) !== rec.fileId || rec.fileId === null) {
-    return refuse(R.ATLAS_SIGNER_UNVERIFIED, "key file removed or replaced since the key was loaded");
-  }
+  // replaced (another file at the same path, even one with the same key) or rewritten (same file, another key) stops this
+  // handle from signing. One fresh read gives both facts from the same open descriptor (loadAtlasKey), compared with the
+  // descriptor the key was loaded from. The key in memory is only used while the file proves it (reload to sign again).
   let current;
-  try { current = loadSignerFromSource(env, { name: ENV_SOLVER_KEY_FILE, kind: "file" }, rec.io).address; } catch (e) { return refuse(R.ATLAS_KEY_REFUSED, e?.code); }
-  if (current.toLowerCase() !== rec.address.toLowerCase()) return refuse(R.ATLAS_SIGNER_UNVERIFIED, "key file holds another key than the one loaded");
+  try { current = loadAtlasKey(env, rec.io); } catch (e) { return refuse(R.ATLAS_KEY_REFUSED, e?.code); }
+  if (rec.fileId === null || current.id !== rec.fileId) return refuse(R.ATLAS_SIGNER_UNVERIFIED, "key file is not the file the key was loaded from");
+  if (current.inner.address.toLowerCase() !== rec.address.toLowerCase()) return refuse(R.ATLAS_SIGNER_UNVERIFIED, "key file holds another key than the one loaded");
   const sep = separationRefusal(env, rec);
   if (sep) return sep;
   return rec.address.toLowerCase() === String(from).toLowerCase() ? null : refuse(R.FROM_NOT_SIGNER);

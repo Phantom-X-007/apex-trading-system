@@ -278,13 +278,67 @@ test("round 3 (Codex): a loaded handle stops signing once its key file is rewrit
   const bc = base({ from: c.address });
   assert.equal(sign(bc, { signer: c, env }).ok, true);
   fs.rmSync(keyFile);
-  unsigned(sign(bc, { signer: c, env }), R.ATLAS_SIGNER_UNVERIFIED, "removed");
-  // 4. a filesystem that cannot identify the file at signing time: unproven, nothing signs
+  unsigned(sign(bc, { signer: c, env }), R.ATLAS_KEY_REFUSED, "removed");
+  // 4. a filesystem that reports no identity for the descriptor the key is read from: unproven, nothing signs
   fs.writeFileSync(keyFile, `${keyOf("p7r3-b")}\n`, { mode: 0o600 });
-  const noId = { ...fs, statSync: (...args) => { const s = fs.statSync(...args); return new Proxy(s, { get: (o, k) => (k === "ino" ? undefined : Reflect.get(o, k)) }); } };
+  const hideIno = (s) => new Proxy(s, { get: (o, k) => (k === "ino" ? undefined : Reflect.get(o, k)) });
+  const noId = { ...fs, lstatSync: (...args) => hideIno(fs.lstatSync(...args)), fstatSync: (...args) => hideIno(fs.fstatSync(...args)) };
   const blind = loadAtlasSolverSigner(env, { fsImpl: noId });
   assert.equal(blind.ok, true, blind.code);
   unsigned(sign(base({ from: blind.signer.address }), { signer: blind.signer, env }), R.ATLAS_SIGNER_UNVERIFIED, "no file identity: no signature");
+});
+
+test("round 4 (Codex): the key and its file identity come from one descriptor, so a same-key file swapped in mid-check never signs", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-p7-swap-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const keyFile = putKey(dir, "atlas.key", "p7r4");
+  const env = { ...ARMED, KEEPER_ATLAS_SOLVER_PRIVATE_KEY_FILE: keyFile };
+  let twins = 0;
+  /** Move another file holding the SAME key onto the key path: same bytes, another inode. */
+  const swapTwin = () => { twins += 1; fs.renameSync(putKey(dir, `twin-${twins}.key`, "p7r4"), keyFile); };
+  /** A real fs that runs `hook(method, "before" | "after")` around the calls the key-file read makes. */
+  const hooked = (hook) => Object.create(fs, Object.fromEntries(["lstatSync", "openSync", "fstatSync", "readFileSync", "closeSync"].map((m) => [m, {
+    value: (...args) => { hook(m, "before"); const out = fs[m](...args); hook(m, "after"); return out; },
+  }])));
+  const unsigned = (r, code, label) => assert.deepEqual([r.ok, r.code, r.op, r.authSignature], [false, code, undefined, undefined], label);
+  const inoOf = () => fs.statSync(keyFile).ino;
+
+  // Codex case 1: during LOAD the twin becomes current right after the key was read (before anything else can look at the path).
+  // The handle is bound to the descriptor that yielded the key, not to whatever sits at the path afterwards: it must not sign.
+  let armed = true;
+  const before1 = inoOf();
+  const l1 = loadAtlasSolverSigner(env, { fsImpl: hooked((m, when) => { if (armed && m === "closeSync" && when === "after") { armed = false; swapTwin(); } }) });
+  assert.equal(l1.ok, true, l1.code);
+  assert.notEqual(inoOf(), before1, "the fixture really put another file at the path");
+  const b1 = base({ from: l1.signer.address });
+  unsigned(sign(b1, { signer: l1.signer, env }), R.ATLAS_SIGNER_UNVERIFIED, "swapped during load, after the read");
+
+  // Codex case 2: during SIGNING the twin becomes current at the start of the fresh read. There is no separate identity check
+  // for it to slip behind: the one descriptor that is read is the twin, and its identity is not the loaded one.
+  let fire = null;
+  const fsImpl2 = hooked((m, when) => { if (fire !== null && m === fire[0] && when === fire[1]) { fire = null; swapTwin(); } });
+  const reload = () => { const r = loadAtlasSolverSigner(env, { fsImpl: fsImpl2 }); assert.equal(r.ok, true, r.code); return r.signer; };
+  let h = reload();
+  let b = base({ from: h.address });
+  assert.equal(sign(b, { signer: h, env }).ok, true, "untouched file: the same handle signs");
+  fire = ["lstatSync", "before"];
+  unsigned(sign(b, { signer: h, env }), R.ATLAS_SIGNER_UNVERIFIED, "swapped before the fresh read");
+  unsigned(sign(b, { signer: h, env }), R.ATLAS_SIGNER_UNVERIFIED, "and it stays refused");
+  // swapped between the path check and the open: the signer's own key-file rule refuses the read (KEY_FILE_CHANGED)
+  h = reload();
+  b = base({ from: h.address });
+  fire = ["lstatSync", "after"];
+  unsigned(sign(b, { signer: h, env }), R.ATLAS_KEY_REFUSED, "swapped between lstat and open");
+  unsigned(sign(b, { signer: h, env }), R.ATLAS_SIGNER_UNVERIFIED, "the next signature sees another file");
+  // a fresh load of the file that is there now signs again
+  h = reload();
+  assert.equal(sign(base({ from: h.address }), { signer: h, env }).ok, true);
+});
+
+test("round 4 (Codex, follow-up): the probe never throws on an out-of-range clock", () => {
+  const max = 2n ** 256n - 1n;
+  assert.equal(base({ nowSec: max }).code, R.AUTH_EXPIRED, "the issued validUntil is not a uint256: refused, not thrown");
+  assert.equal(base({ nowSec: max, validUntilIssuer: fixed(max) }).code, R.AUTH_EXPIRED);
 });
 
 test("round 3 (Codex, follow-up): a build refused for a zero deadline never consumes a validUntil", () => {
