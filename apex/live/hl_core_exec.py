@@ -893,15 +893,14 @@ def _append_journal(path: Path, rec: dict) -> None:
     consistent EOLs while a torn trailing line from a mid-write crash never joins with the next record)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    from . import inflight
     eol = os.linesep.encode("ascii")
     with open(path, "ab") as f:
-        if f.tell() > 0:
-            with open(path, "rb") as r:
-                r.seek(-1, os.SEEK_END)
-                if r.read(1) != b"\n":
-                    f.write(eol)
-        f.write(json.dumps(dict(rec), default=str).encode("utf-8") + eol)
+        pre = inflight.look(os.fstat(f.fileno()))
+        data = (eol if pre[2] > 0 and inflight.torn_tail(path, pre) else b"") + json.dumps(dict(rec), default=str).encode("utf-8") + eol
+        f.write(data)
         f.flush()
+    inflight.whole_tail(path, pre, data)                    # the next line's torn-tail check then reads nothing back
 
 
 def _reduces(target: float, current: float) -> bool:
