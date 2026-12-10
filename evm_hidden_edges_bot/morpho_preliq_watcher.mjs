@@ -1451,6 +1451,8 @@ export async function collectMorpho({ cfg, rpc, nowMs, targets: inputTargets, st
   if (lag > BigInt(cfg.maxHeadLagS)) throw new SafetyError("STALE_HEAD", `head is ${lag}s behind the PC clock`);
   if (lag < -30n) throw new SafetyError("FUTURE_HEAD", "head timestamp is ahead of the PC clock by more than 30s");
   const blockTag = toQuantity(head.number);
+  // (#847 r3: q.callMany is strict for every caller: one confirmed provider's JSON-RPC error answer refuses the read,
+  // SCAN_STATE_MISMATCH; a no-answer provider is absent)
   const readMany = (items) => (q ? q.callMany(items) : callMany(rpc, items, { blockTag }));
   const gasCostUsdMicro = (cfg.gasUnits * gasPriceWei * cfg.nativePriceUsdWad) / (WAD * 10n ** 12n);
 

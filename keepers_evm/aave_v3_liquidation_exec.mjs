@@ -55,7 +55,7 @@
  *               is MALFORMED = an ANSWER (fail closed: it refuses), a non-JSON / empty 2xx body is NO_ANSWER (NETWORK),
  *               and the closed-list provider refusals on a non-2xx status (rate limit -32005 / -32011 / 429 wording,
  *               archive, log range) are NO_ANSWER. The quote and wiring batches use the shared quorum's
- *               callMany({ strictAnswers: true }): ONE provider's JSON-RPC error answer on either batch refuses
+ *               callMany (strict: its only mode since #847 r3): ONE provider's JSON-RPC error answer on either batch refuses
  *               (QUOTE_STATE_MISMATCH / WIRING_STATE_MISMATCH), never outvoted by two agreeing rows. Every confirmed
  *               answer must agree: never a majority, never a dropped outlier:
  *                 - SIM: byte-identical (revert data, or the success return, case-insensitive; an error without data
@@ -439,9 +439,9 @@ export function createAaveV3ExecPlanner({ executors = new Map(), settings, clock
       const perCand = (c) => (c.sizing.collateralAsset === c.sizing.debtAsset ? [] : UNIV3_FEE_TIERS.map((f) => ({
         target: venue.quoter, fn: FN.quote, args: [c.sizing.collateralAsset, c.sizing.debtAsset, c.sizing.plan.collateralSeized, f, 0n],
       })));
-      // R2 (round 2, Codex F2): strictAnswers — one provider's JSON-RPC error answer on either batch refuses it
-      const quoteOpts = { mismatchCode: "QUOTE_STATE_MISMATCH", strictAnswers: true };
-      const wiringOpts = { mismatchCode: "WIRING_STATE_MISMATCH", strictAnswers: true };
+      // R2 (round 2, Codex F2): one provider's JSON-RPC error answer on either batch refuses it (the shared reader's only mode, #847 r3)
+      const quoteOpts = { mismatchCode: "QUOTE_STATE_MISMATCH" };
+      const wiringOpts = { mismatchCode: "WIRING_STATE_MISMATCH" };
       const [s, ...qs] = await Promise.allSettled([quorum.callMany(shared, wiringOpts), ...todo.map((c) => (c ? quorum.callMany(perCand(c), quoteOpts) : Promise.resolve([])))]);
       timing.quoteMs = clock() - t0;
       timing.execRounds = 1;

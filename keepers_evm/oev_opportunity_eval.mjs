@@ -29,7 +29,7 @@
  *               of the shared classifyProviderOutcome, #842). A well-formed JSON-RPC error at any HTTP status is an
  *               answer; all answers must agree (an error answer never agrees with a result); >= 2 DISTINCT providers
  *               (providerIdentity = the repo's rpcProviderKey). EVERY callMany this module issues, and every one the
- *               #832 / #833 readers issue on its behalf (a strict quorum view), runs with strictAnswers: true, so one
+ *               #832 / #833 readers issue on its behalf, is strict (the shared reader's only mode since #847 r3), so one
  *               provider's error answer on a batch refuses it. A provider's chunked batch is judged from ALL its chunk
  *               outcomes (classifyChunkedBatch, rpc_and_safety.mjs): one error answer on any chunk refuses; results
  *               mixed with no-answers leave that provider out of the whole batch (never partially used).
@@ -446,8 +446,6 @@ async function measureBatchPulls(qx, { executor, operator, build, items }) {
 }
 
 const withOverride = (p, ov) => ({ provider: p.provider, call: (m, params = []) => p.call(m, m === "eth_call" || m === "eth_estimateGas" ? [...params, ov] : params) });
-/** R2: the quorum as the #832 / #833 readers see it here — every callMany strict (one provider's error answer refuses). */
-const strictQuorum = (q) => ({ ...q, callMany: (items, o = {}) => q.callMany(items, { ...o, strictAnswers: true }), callManyAttested: (items, o = {}) => q.callManyAttested(items, { ...o, strictAnswers: true }) });
 
 // ---- R4: THE status builder -------------------------------------------------------------------------------------------
 const pick = (src, keys, ok) => Object.fromEntries(keys.filter((k) => src && Object.hasOwn(src, k) && ok(src[k])).map((k) => [k, src[k]]));
@@ -540,7 +538,7 @@ async function evaluateInto(out, { trigger, forwardData, quorum, deployment, bor
   if (head.number < t.stateBlock) throw refuse("PIN_STALE", `pin ${head.number} is before the hint's state block ${t.stateBlock}`);
   if (head.number >= t.maxBlock) throw refuse("TRIGGER_EXPIRED", `pin ${head.number} is at or past the bundle window's last block ${t.maxBlock}`);
   const [chainId, per, executor] = [t.chainId, AAVE_V3_PERIPHERY[t.chainId], executors.get(t.chainId) ?? null];
-  const sq = strictQuorum(quorum); // R2
+  const sq = quorum; // R2: every callMany is strict (the shared reader has no lenient mode since #847 r3)
   const signers = recoverReportSigners(rep); // (pure: which s_signers entries to read)
   // READ: one parallel round (callMany + the aggregator words; the catalog's 2 rounds only when none is cached)
   const shared = [[t.aggregator, FN.roundData], [t.feed.secondaryProxy, FN.roundData], [t.feed.secondaryProxy, FN.aggregator], [t.aggregator, FN.minAnswer], [t.aggregator, FN.maxAnswer],

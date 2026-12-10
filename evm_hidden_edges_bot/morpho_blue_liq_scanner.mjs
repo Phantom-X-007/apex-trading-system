@@ -24,7 +24,7 @@
  *   3. index  runBorrowerIndexer (durable 2-provider Borrow-log index, one file per chain) over the selected markets:
  *             those whose previous pinned read showed totalBorrowAssets > 0, ranked by USD borrow (pinned oracle
  *             usdPx, see USD_STABLES), at most maxMarkets. Each market's startBlock is its CreateMarket block.
- *   4. health ONE pinned q.callMany in STRICT mode (strictAnswers, #842 r4: a JSON-RPC error from any provider on the
+ *   4. health ONE pinned q.callMany (strict: the shared reader's only mode since #847 r3; #842 r4: a JSON-RPC error from any provider on the
  *             batch is an answer and never agrees with a result: SCAN_STATE_MISMATCH, chain ERROR, no candidates):
  *             market() of every known market, idToMarketParams + oracle price() of selected markets, decimals() of
  *             uncached loan tokens, the chain's pinned Chainlink feeds (USD_FEEDS), totalSupply() of the selected loan
@@ -641,7 +641,7 @@ export async function scanMorphoBlueLiq({ cfg, rpc = null, nowMs, cycle = 1, mor
     const indexStatusOf = (id) => (idx?.error ? "ERROR" : idx?.markets?.[id]?.status ?? "MISSING");
 
     // the health round: one pinned quorum batch, STRICT (round 2: any provider's JSON-RPC error on it refuses the read)
-    const strict = { strictAnswers: true };
+    const strict = {}; // (#847 r3: the shared reader has no lenient mode; every pinned read is strict)
     const items = [];
     const at = (it) => items.push(it) - 1;
     const known = [...st.markets.keys()].sort();

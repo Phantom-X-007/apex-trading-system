@@ -1,7 +1,7 @@
 // #846 r2 (Codex REQUEST_CHANGES at 7433df49, finding 2), shared layer: a provider's pinned Multicall3 read issued as
 // several chunks is classified from EVERY chunk outcome it produced (classifyChunkedBatch over mapSettledLimit), never
 // from the first rejection to arrive. Model test: random per-chunk outcomes for 2-3 stub providers, random arrival
-// order, strict and lenient reads, one or all chunks in flight, against an independent reference of the rule.
+// order, strict reads (#847 r3: the only mode), one or all chunks in flight, against an independent reference of the rule.
 // callManyAttested: each chunk carries its own header rows (finding 3). Offline stubs only; nothing is signed or sent.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -65,18 +65,18 @@ function rng(seed) {
 /**
  * Independent reference of the rule (written from the PR text, not the code): per provider, the chunks it was asked
  * (all of them with chunks in flight together; with one in flight, those up to and including its first failure); any
- * H asked -> RPC_WRONG_CHAIN; under strictAnswers any E asked -> the mismatch code; the providers whose EVERY chunk was
+ * H asked -> RPC_WRONG_CHAIN; any E asked -> the mismatch code (#847 r3: always, the reader has no lenient mode); the providers whose EVERY chunk was
  * answered with rows are present (a mix of rows and no-answers is absent for the whole read); < 2 present ->
  * SCAN_QUORUM_UNMET; present providers differing on any chunk -> the mismatch code; else the agreed rows.
  */
-function reference(table, { strict, oneInFlight, n }) {
+function reference(table, { oneInFlight, n }) {
   const asked = table.map((row) => {
     if (!oneInFlight) return row;
     const k = row.findIndex((o) => o !== "R" && o !== "D");
     return k < 0 ? row : row.slice(0, k + 1);
   });
   if (asked.some((row) => row.includes("H"))) return { code: "RPC_WRONG_CHAIN" };
-  if (strict && asked.some((row) => row.includes("E"))) return { code: "MODEL_MISMATCH" };
+  if (asked.some((row) => row.includes("E"))) return { code: "MODEL_MISMATCH" };
   const present = table.filter((row) => row.every((o) => o === "R" || o === "D"));
   if (present.length < 2) return { code: "SCAN_QUORUM_UNMET" };
   if (table[0].some((_, c) => present.some((row) => row[c] !== present[0][c]))) return { code: "MODEL_MISMATCH" };
@@ -121,10 +121,11 @@ describe("#846 r2 finding 2: strict multicall outcomes over every chunk (model t
       return call(m, params);
     };
     const q = await quorumOver([stub(), stub(), third]);
-    await assert.rejects(q.callMany(itemsOf(4), { strictAnswers: true, mismatchCode: "MODEL_MISMATCH" }), { code: "MODEL_MISMATCH" });
-    assert.deepEqual((await q.callMany(itemsOf(4))).map((r) => r.value[0]), [0n, 1n, 2n, 3n], "lenient: the third provider is left out, as before");
+    await assert.rejects(q.callMany(itemsOf(4), { mismatchCode: "MODEL_MISMATCH" }), { code: "MODEL_MISMATCH" });
+    // #847 r3 (intent changed on purpose): there is no lenient mode any more; a caller that names no code gets the default
+    await assert.rejects(q.callMany(itemsOf(4)), { code: "SCAN_STATE_MISMATCH" }, "no caller can let two batches outvote an error answer");
   });
-  it("model: 600 random per-chunk outcome tables (2-3 providers, 1-4 chunks), random arrival order, strict / lenient, 1 / all in flight", async () => {
+  it("model: 600 random per-chunk outcome tables (2-3 providers, 1-4 chunks), random arrival order, 1 / all in flight (#847 r3: strict only)", async () => {
     const r = rng(0x846c);
     const tally = new Map();
     const W = [["R", 0.55], ["D", 0.07], ["E", 0.15], ["T", 0.18], ["H", 0.05]];
@@ -138,7 +139,7 @@ describe("#846 r2 finding 2: strict multicall outcomes over every chunk (model t
       const nChunks = r.int(1, 4);
       const nItems = r.int((nChunks - 1) * STEP + 1, nChunks * STEP);
       const table = Array.from({ length: nProv }, () => Array.from({ length: nChunks }, draw));
-      const strict = r.next() < 0.5;
+      r.next(); // (#847 r3: the former strict / lenient draw, kept so the seeded tables stay the same)
       const oneInFlight = r.next() < 0.3;
       const delays = table.map((row) => row.map(() => (r.next() < 0.4 ? r.int(1, 3) : 0)));
       const providers = table.map((row, p) => {
@@ -155,11 +156,11 @@ describe("#846 r2 finding 2: strict multicall outcomes over every chunk (model t
         return s;
       });
       const q = await quorumOver(providers, oneInFlight ? 1 : 64);
-      const want = reference(table, { strict, oneInFlight, n: nItems });
-      const ctx = JSON.stringify({ n, table, strict, oneInFlight, nItems, want: want.code ?? "ROWS" });
+      const want = reference(table, { oneInFlight, n: nItems });
+      const ctx = JSON.stringify({ n, table, oneInFlight, nItems, want: want.code ?? "ROWS" });
       let got;
       try {
-        got = { rows: (await q.callMany(itemsOf(nItems), { strictAnswers: strict, mismatchCode: "MODEL_MISMATCH" })).map((x) => x.value[0]) };
+        got = { rows: (await q.callMany(itemsOf(nItems), { mismatchCode: "MODEL_MISMATCH" })).map((x) => x.value[0]) };
       } catch (e) {
         got = { code: e.code };
       }
@@ -176,7 +177,7 @@ describe("#846 r2 finding 3: callManyAttested — every chunk carries its own at
     const q = await quorumOver([stub({ headerOf: (c) => 700n + BigInt(c) }), stub({ headerOf: (c) => 700n + BigInt(c) })]);
     // with one header call per chunk, CHUNK 6 leaves 1 item per chunk
     const hdrItems = (n) => Array.from({ length: n }, (_, i) => ({ target: ITEM_TARGET, fn: ITEM, args: [BigInt(i * STEP)] })); // (the stub's chunk id = arg / STEP)
-    const got = await q.callManyAttested(hdrItems(3), { chunkHeader: [{ target: HDR_TARGET, fn: HDR }], strictAnswers: true });
+    const got = await q.callManyAttested(hdrItems(3), { chunkHeader: [{ target: HDR_TARGET, fn: HDR }] });
     assert.deepEqual(got.chunkHeaders.map((h) => h[0].value[0]), [700n, 701n, 702n]);
     assert.deepEqual(got.chunkOf, [0, 1, 2]);
     assert.deepEqual(got.rows.map((x) => x.value[0]), [0n, 2n, 4n]);
@@ -185,6 +186,6 @@ describe("#846 r2 finding 3: callManyAttested — every chunk carries its own at
   it("a provider whose attestation differs on one chunk -> the mismatch code (never inferred from another chunk)", async () => {
     const q = await quorumOver([stub(), stub({ headerOf: (c) => (c === 1 ? 778n : 777n) })]);
     const items = Array.from({ length: 3 }, (_, i) => ({ target: ITEM_TARGET, fn: ITEM, args: [BigInt(i * STEP)] }));
-    await assert.rejects(q.callManyAttested(items, { chunkHeader: [{ target: HDR_TARGET, fn: HDR }], strictAnswers: true, mismatchCode: "SIM_PROVIDER_DISAGREEMENT" }), { code: "SIM_PROVIDER_DISAGREEMENT" });
+    await assert.rejects(q.callManyAttested(items, { chunkHeader: [{ target: HDR_TARGET, fn: HDR }], mismatchCode: "SIM_PROVIDER_DISAGREEMENT" }), { code: "SIM_PROVIDER_DISAGREEMENT" });
   });
 });
