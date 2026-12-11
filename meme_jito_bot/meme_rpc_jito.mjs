@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BlockedProtocolError, isBlockedProtocol } from '../sol_jito_bot/sol_rpc_safety.mjs';
+import { LOOPBACK_PROVIDER_IDENTITY, canonicalIpIdentity } from '../keepers_evm/evm_rpc.mjs';
 
 export const LAMPORTS_PER_SOL = 1_000_000_000n;
 export const BPS = 10_000n;
@@ -122,7 +123,9 @@ function httpsEndpoint(endpoint) {
  * a shared host platform is not an independent witness). Any other TLD keys at TLD + 1 label. That is never finer than the
  * true registrable domain, so a missing rule can only merge two providers (startup refuses EVIDENCE_NEEDS_TWO_RPC_HOSTS,
  * fixed by vendoring that TLD's rules), never split one provider into two witnesses. Two domains of one provider still
- * count as two. An IP literal or reserved name (.invalid / .test / .example / localhost) keeps its full host; null: unparseable.
+ * count as two. An IP literal is one identity per host (keepers_evm `canonicalIpIdentity`: an IPv6 form embedding an IPv4
+ * address is that address; every loopback address and `localhost` are one identity); two public IPs of one provider still
+ * count as two. A reserved name (.invalid / .test / .example / *.localhost) keeps its full host; null: unparseable.
  */
 export const PSL_ICANN_SUBSET = Object.freeze(new Set(Object.entries({
   au: 'asn com edu gov id net org conf oz act nsw nt qld sa tas vic wa act.edu catholic.edu nsw.edu nt.edu qld.edu sa.edu tas.edu vic.edu wa.edu qld.gov sa.gov tas.gov vic.gov wa.gov',
@@ -142,6 +145,9 @@ export function rpcProviderKey(url) {
     return null;
   }
   if (!host) return null;
+  // keepers_evm's one IP-literal rule: one machine under two IP spellings (or loopback / localhost) is one provider
+  const ip = host === 'localhost' ? LOOPBACK_PROVIDER_IDENTITY : canonicalIpIdentity(host);
+  if (ip !== null) return ip;
   if (host.startsWith('[') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || RESERVED_HOSTS.test(host)) return host;
   const labels = host.split('.');
   let suffix = 1; // the PSL default rule "*": the TLD alone
