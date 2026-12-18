@@ -990,8 +990,11 @@ class Executioner:
                 if venue_skipped and hasattr(self.gate, "venue_skipped"):
                     self.gate.venue_skipped = dict(venue_skipped)  # ticketed as SKIP lines, never counted as sent
                 allowed, blocked, gate = self.gate.check(list(original), d, equity, pos, **options)
-                # Select from the immutable original plan: no duplicates, injected orders or reordering.
-                allowed = [o for o in original if o in allowed]
+                # Select from the immutable original plan: no duplicates, injected orders or reordering. Each order the gate passed
+                # lets ONE planned order through: matched by equality alone, two equal planned orders both went when the gate had
+                # passed one and blocked the other as a repeated client id (2026-12-09, docs/OMS_STATE_MACHINE.md CX-1).
+                left = list(allowed)
+                allowed = [o for o in original if o in left and not left.remove(o)]
             except Exception as e:                                          # any fault in the gate: reductions only
                 allowed = [o for o in original if o.reduce_only]
                 blocked = {o.coin: f"order gate failed ({type(e).__name__}: {str(e)[:120]}), so reductions only" for o in original if not o.reduce_only}
