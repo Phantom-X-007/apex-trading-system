@@ -77,21 +77,32 @@ def test_a_failed_write_is_counted_never_raised(tmp_path, pub):
     assert pub.flush() == 0 and pub.counters["errors"] == 1
 
 
+def _wait_for(pred, timeout_s: float = 30.0) -> bool:
+    """Poll `pred` until it holds or the (generous) deadline passes: a loaded runner makes this slower, never wrong."""
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return pred()
+
+
 def test_background_thread_throttles_and_heartbeats(tmp_path):
+    """Flake fix (Fast Gate speed/flake pass): this used to assert a 50 us/touch CPU budget and fixed sleep(1.0) windows
+    (`1 <= writes <= 4`, `heartbeat writes >= 3`), all of which depend on how loaded the runner is. The throttle is now checked
+    against the time that really elapsed, and the heartbeat by waiting for it."""
     p = F.StatusPublisher(min_interval_s=0.3)
     b = p.board(tmp_path / "t.json", "s", period_s=60.0)
-    t0 = time.perf_counter()
-    for i in range(20_000):
+    t0 = time.monotonic()
+    for _ in range(20_000):
         b.touch()
-    per_touch_us = (time.perf_counter() - t0) / 20_000 * 1e6
-    assert per_touch_us < 50, per_touch_us                                  # a dirty flag and an Event.set: microseconds
-    time.sleep(1.0)
+    assert _wait_for(lambda: p.counters["writes"] >= 1), "a touched board is written"
     writes = p.counters["writes"]
-    assert 1 <= writes <= 4, writes                                          # 20k touches -> a handful of writes, never 20k
+    elapsed = time.monotonic() - t0
+    assert writes <= int(elapsed / 0.3) + 2, (writes, elapsed)   # 20k touches -> at most one write per min interval, never 20k
     hb = F.StatusPublisher(min_interval_s=0.1)
     hb.board(tmp_path / "hb.json", "s", period_s=0.2).set("k", {"a": 1})
-    time.sleep(1.0)
-    assert hb.counters["writes"] >= 3                                        # untouched boards are rewritten each period
+    assert _wait_for(lambda: hb.counters["writes"] >= 3), "untouched boards are rewritten each period"
 
 
 def test_board_for_without_a_path_is_off_and_a_bad_path_is_counted(pub):

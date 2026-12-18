@@ -8,6 +8,8 @@ research/ passed; older rules put the full key in the snippet; the no-git walk r
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import re
 import secrets
@@ -28,6 +30,12 @@ _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWYZabcdefghijkmnopqrstuvwyz"
 
 def _rand(alphabet: str, n: int) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
+@functools.lru_cache(maxsize=1)
+def _real_tree_report() -> dict:
+    """One real-tree audit shared by the tests below (each full run walks every git file; the tree does not change mid-run)."""
+    return sa.run_audit(REPO_ROOT)
 
 
 def _ids(report: dict) -> list:
@@ -165,7 +173,7 @@ def test_every_reviewed_hex_pin_matches_the_real_tree() -> None:
 
 
 # --------------------------------------------------------------------------- #662 review P1: a file that names a key
-_K = secrets.token_hex(32)           # random synthetic 64-hex, regenerated every run
+_K = hashlib.sha256(b"apex-w66-synthetic-key-fixture").hexdigest()   # synthetic 64-hex, STABLE across processes (pytest-xdist workers must collect identical test ids; a per-process random key broke -n >1)
 
 
 def _stable_ids(cases: list[tuple]) -> list[str]:
@@ -215,7 +223,7 @@ def test_hashes_and_key_references_without_a_value_pass(tmp_path: Path, rel: str
 
 def test_key_name_terms_add_no_finding_on_the_real_tree() -> None:
     """Pins the measurement behind KEY_NAME_RE / KEY_FILE_NAME_RE: they gate only the shape rules, which add 0 findings here."""
-    assert sa.run_audit(REPO_ROOT)["checks"]["hardcoded_secrets"]["violations"] == 0
+    assert _real_tree_report()["checks"]["hardcoded_secrets"]["violations"] == 0
     assert sa.KEY_NAME_RE.search("privateKey") and sa.KEY_NAME_RE.search("SECRET-KEY") and sa.KEY_NAME_RE.search("pk = 1")
     assert not sa.KEY_NAME_RE.search("pkg keystone secrets_dir")
 
@@ -364,7 +372,7 @@ def test_comment_blocks_and_escaped_one_liners_pass(tmp_path: Path, src: str) ->
 
 # --------------------------------------------------------------------------- real tree
 def test_real_tree_passes_7_of_7_from_git_and_is_deterministic() -> None:
-    a, b = sa.run_audit(REPO_ROOT), sa.run_audit(REPO_ROOT)
+    a, b = _real_tree_report(), sa.run_audit(REPO_ROOT)   # b is always a fresh run: the comparison is the determinism check
     assert a == b
     assert a["ok"] is True and len(a["checks"]) == 7, a["critical_violations"]
     if shutil.which("git") is not None and (REPO_ROOT / ".git").exists():
