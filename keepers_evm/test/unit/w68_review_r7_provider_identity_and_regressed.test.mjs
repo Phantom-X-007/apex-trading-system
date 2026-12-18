@@ -131,14 +131,14 @@ test("r7 P1-1 rpcProviderKey: subdomains of one provider share a key; multi-labe
   assert.equal(rpcProviderKey("https://mainnet.infura.io/v3/K"), "infura.io");
   assert.equal(rpcProviderKey("http://127.0.0.1:8545"), "127.0.0.1");
   assert.notEqual(rpcProviderKey("https://10.0.0.1/"), rpcProviderKey("https://10.0.0.2/"), "IP literals stay as is");
-  assert.equal(rpcProviderKey("https://[::1]:8545/"), "[::1]");
+  assert.equal(rpcProviderKey("https://[::1]:8545/"), "127.0.0.1", "every loopback form is one identity (w69 IP-literal rule)");
   // offline fixtures: reserved names keep the full hostname (existing two-host fixtures stay two witnesses)
   assert.notEqual(rpcProviderKey("https://a.example.invalid/K"), rpcProviderKey("https://b.example.invalid/K"));
   assert.notEqual(rpcProviderKey("https://rpc.live.invalid/K"), rpcProviderKey("https://rpc2.live.invalid/K"));
   assert.notEqual(rpcProviderKey("https://rpc.test"), rpcProviderKey("https://rpcb.test"));
   assert.notEqual(rpcProviderKey("https://a.example.com/"), rpcProviderKey("https://b.example.com/"));
   assert.equal(rpcProviderKey("https://ONE.example.invalid/K2"), rpcProviderKey("https://one.example.invalid/K1"));
-  assert.equal(rpcProviderKey("http://localhost:8545"), "localhost");
+  assert.equal(rpcProviderKey("http://localhost:8545"), "127.0.0.1", "localhost is loopback (w69 IP-literal rule)");
   assert.equal(rpcProviderKey("not a url"), null);
 });
 

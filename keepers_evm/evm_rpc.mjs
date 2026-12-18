@@ -1334,14 +1334,101 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
 const RESERVED_TLDS = new Set(["invalid", "test", "example", "localhost", "local"]);
 const RESERVED_SECOND_LEVEL = new Set(["example.com", "example.net", "example.org"]);
 
+/** The ONE provider identity of every loopback address (127.0.0.0/8, ::1, their embedded IPv6 forms, `localhost`). */
+export const LOOPBACK_PROVIDER_IDENTITY = "127.0.0.1";
+
+/** "a.b.c.d" (canonical decimal octets, no leading zeros) -> [a, b, c, d]; null otherwise. */
+function parseDottedIpv4(s) {
+  const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(s);
+  if (!m) return null;
+  const o = m.slice(1).map(Number);
+  return o.every((x) => x <= 255) ? o : null;
+}
+
+/** The text of an IPv6 address (no brackets, lower-case) -> its 8 16-bit groups; null if it is not one. */
+function parseIpv6Groups(s) {
+  if (!/^[0-9a-f:.]+$/.test(s)) return null;
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const side = (part, isLast) => {
+    if (part === "") return [];
+    const items = part.split(":");
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (isLast && i === items.length - 1 && it.includes(".")) { // a trailing dotted quad is two groups
+        const q = parseDottedIpv4(it);
+        if (!q) return null;
+        out.push((q[0] << 8) | q[1], (q[2] << 8) | q[3]);
+      } else if (/^[0-9a-f]{1,4}$/.test(it)) out.push(parseInt(it, 16));
+      else return null;
+    }
+    return out;
+  };
+  const head = side(halves[0], halves.length === 1);
+  const tail = halves.length === 2 ? side(halves[1], true) : [];
+  if (!head || !tail) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const fill = 8 - head.length - tail.length;
+  return fill >= 1 ? [...head, ...new Array(fill).fill(0), ...tail] : null;
+}
+
+/** 8 groups -> the canonical (RFC 5952 / WHATWG URL) text: lower-case hex, the first longest run of >= 2 zeros as "::". */
+function formatIpv6(g) {
+  let best = -1, bestLen = 1;
+  for (let i = 0; i < 8; i++) {
+    let j = i;
+    while (j < 8 && g[j] === 0) j++;
+    if (j - i > bestLen) [best, bestLen] = [i, j - i];
+    if (j > i) i = j - 1;
+  }
+  const hex = (a) => a.map((x) => x.toString(16)).join(":");
+  return best < 0 ? hex(g) : `${hex(g.slice(0, best))}::${hex(g.slice(best + bestLen))}`;
+}
+
+const ipv4Identity = (o) => (o[0] === 127 ? LOOPBACK_PROVIDER_IDENTITY : o.join("."));
+
+/**
+ * Provider identity of an IP-literal hostname (pure, total, never throws): `hostname` as `URL.hostname` gives it (IPv6
+ * bracketed; an unbracketed IPv6 text is read too). An IPv6 address embedding an IPv4 one (IPv4-mapped ::ffff:0:0/96,
+ * IPv4-compatible ::/96 except :: and ::1, NAT64 64:ff9b::/96) is that IPv4 address; every loopback address (127.0.0.0/8,
+ * ::1, embedded forms of 127/8) is LOOPBACK_PROVIDER_IDENTITY; any other IPv4 is its dotted form, any other IPv6 its
+ * canonical bracketed form. null for anything that is not an IP literal (a domain name, `localhost`, junk).
+ */
+export function canonicalIpIdentity(hostname) {
+  try {
+    if (typeof hostname !== "string") return null;
+    const h = hostname.trim().toLowerCase();
+    const v4 = parseDottedIpv4(h);
+    if (v4) return ipv4Identity(v4);
+    const inner = h.startsWith("[") && h.endsWith("]") ? h.slice(1, -1) : h;
+    if (!inner.includes(":")) return null;
+    const g = parseIpv6Groups(inner);
+    if (!g) return null;
+    const embedded = (x, y) => ipv4Identity([x >> 8, x & 255, y >> 8, y & 255]);
+    const zero5 = g.slice(0, 5).every((x) => x === 0);
+    if (zero5 && g[5] === 0xffff) return embedded(g[6], g[7]); // IPv4-mapped
+    if (zero5 && g[5] === 0) {
+      if (g[6] === 0 && g[7] === 1) return LOOPBACK_PROVIDER_IDENTITY; // ::1
+      if (!(g[6] === 0 && g[7] === 0)) return embedded(g[6], g[7]); // IPv4-compatible (deprecated); :: stays its own
+    }
+    if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return embedded(g[6], g[7]); // NAT64 WKP
+    return `[${formatIpv6(g)}]`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Provider identity of an RPC URL (PR #731 review r7 P1-1): the registrable domain (eTLD+1, with the small built-in
  * multi-label suffix list above), lower-cased, so two subdomains of ONE provider (a.base.quiknode.pro and
  * b.base.quiknode.pro; eth-mainnet.g.alchemy.com and eth-us-east.g.alchemy.com; rpc.ankr.com and premium.ankr.com) are
- * one witness. An IP literal is its own identity; an RFC 2606 / 6761 reserved name (`.invalid`, `.test`, `.example`,
- * `localhost`, example.com/net/org) keeps its full hostname. null for an unparseable URL.
- * Offline residual: two registrable domains served by ONE provider (a cross-domain CNAME, a shared load balancer, a
- * white-label reseller) still count as two witnesses; nothing offline can see that.
+ * one witness. An IP literal is one identity per host (`canonicalIpIdentity`: an IPv6 form embedding an IPv4 address is
+ * that address, and every loopback address and `localhost` are ONE identity, so one machine is never two witnesses); an
+ * RFC 2606 / 6761 reserved name (`.invalid`, `.test`, `.example`, `*.localhost`, example.com/net/org) keeps its full
+ * hostname. null for an unparseable URL.
+ * Offline residual: two registrable domains or two public IPs served by ONE provider (a cross-domain CNAME, a shared
+ * load balancer, a white-label reseller) still count as two witnesses; nothing offline can see that.
  */
 export function rpcProviderKey(url) {
   let host;
@@ -1352,6 +1439,8 @@ export function rpcProviderKey(url) {
   }
   host = host.replace(/\.+$/, "");
   if (!host) return null;
+  const ip = host === "localhost" ? LOOPBACK_PROVIDER_IDENTITY : canonicalIpIdentity(host);
+  if (ip !== null) return ip;
   if (host.startsWith("[") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return host; // IPv6 / IPv4 literal
   const labels = host.split(".");
   if (labels.length <= 2) return host;
