@@ -477,16 +477,6 @@ def _parse_utc_iso_dt(ts: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def _epoch_ms_to_utc_dt(ts_ms: Any) -> Optional[datetime]:
-    """Convert a strict positive UTC epoch millisecond int to aware UTC datetime, or None."""
-    if not _is_strict_int(ts_ms) or int(ts_ms) <= 0:
-        return None
-    try:
-        return datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
 def _utc_dt_to_epoch_ms(dt: datetime) -> int:
     """Convert an aware or naive UTC datetime to exact integer UTC epoch milliseconds."""
     utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)

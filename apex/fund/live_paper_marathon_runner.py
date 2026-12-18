@@ -3305,18 +3305,6 @@ class LivePaperMarathonRunner:
         ).encode("utf-8")
         fsutil.write_durable(self.summary_path, summary_bytes, backup=True)
 
-    def _persist_checkpoint_journal_summary(self, journal_record: Mapping[str, Any]) -> None:
-        """Persist journal FIRST (authoritative commit), checkpoint SECOND, summary LAST."""
-        state_bytes = json.dumps(
-            self._serialize_state_dict(),
-            sort_keys=True,
-            indent=2,
-            allow_nan=False,
-        ).encode("utf-8")
-        self._append_journal_atomic(journal_record)
-        self._write_checkpoint_durable(pre_serialized_state_bytes=state_bytes)
-        self._write_summary_projection()
-
     def _step_single_tier(
         self,
         book: _TierBookState,
