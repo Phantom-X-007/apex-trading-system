@@ -29,7 +29,6 @@ from ..fsutil import BAK, CorruptFile, read_json_safe, replace_retry
 from .risk import RiskDecision
 
 HL_TESTNET_API = "https://api.hyperliquid-testnet.xyz"
-TESTNET_MARK = "hyperliquid-testnet"
 
 
 def is_testnet_url(url) -> bool:
