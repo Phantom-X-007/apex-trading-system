@@ -64,6 +64,7 @@ LANE_B_EXACT: frozenset[str] = frozenset({
     "scripts/fund_tick.py",
     "scripts/keepalive.ps1",
     "scripts/install_all_tasks.ps1",
+    "scripts/verify.ps1",              # local Fast Gate launcher; scanned by Rule 6 in tests/test_live_reachability.py
     "apex/research_jobs.py",
     # Production/mainnet deployment artifacts & desktop launcher
     "deploy/mainnet_start.py",
