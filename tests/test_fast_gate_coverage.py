@@ -128,8 +128,11 @@ WAVE_12_16_TESTS = [
 # doctor, Lane B transports, relays, carry runner, fleet reconciler, status feeds) ran only in the weekly full suite until W62/W65.
 # The Fast Gate step no longer lists them by hand: tests/fast_gate_suites.py discovers every tests/test_waveNN_*.py and
 # tests/test_wNN_*.py (NN >= 58) at run time, minus a reasoned EXEMPT dict, so a Lane A PR that adds one never edits .github/.
-WAVE58_STEP = "Wave 58+ live money-path suite (signers, kill switch, doctor, transports, relays, carry, fleet, status feeds)"
-DISCOVERY_CALL = "listing=$(.venv/bin/python -B tests/fast_gate_suites.py)"
+# Fast Gate is a fan-out of component jobs joined by the `fast-gate` job (the check name the ruleset requires). The pytest job
+# runs explicit suite lists (core-N shards) and discovered Wave 58+ shards (wave58-N, `fast_gate_suites.py --shard I/N`).
+COMPONENT_JOBS = ("static", "node", "pytest")
+WAVE58_STEP = "pytest shard (xdist, one process per vCPU)"
+DISCOVERY_CALL = 'listing=$(.venv/bin/python -B tests/fast_gate_suites.py --shard "$DISCOVER_SHARD")'
 AUDIT_SUITES = FGS.MUST_RUN
 
 # W65 (audit R-006): every live-signing bot folder whose node unit suite must run in Fast Gate (mev_bot runs via `npm test`).
@@ -155,18 +158,33 @@ SETUP_GUARD = "!cancelled() && steps.venv.outcome == 'success'"
 
 def _fast_gate_text() -> str:
     text = WORKFLOW.read_text(encoding="utf-8")
-    start = text.index("  fast-gate:")
+    start = text.index("\n  static:")
     end = text.index("  full-suite:")
     return text[start:end]
 
 
-def _fast_gate_steps() -> list[dict]:
+def _workflow() -> dict:
     import yaml
 
-    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    job = workflow["jobs"]["fast-gate"]
-    assert job["name"] == "Fast Gate (Security, JS, Live & UI)", "the ruleset requires this exact check name"
-    return job["steps"]
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _job_steps(job: str) -> list[dict]:
+    return _workflow()["jobs"][job]["steps"]
+
+
+def _fast_gate_steps() -> list[dict]:
+    """Every step of every Fast Gate component job, in job order (static, node, pytest)."""
+    workflow = _workflow()
+    gate = workflow["jobs"]["fast-gate"]
+    assert gate["name"] == "Fast Gate (Security, JS, Live & UI)", "the ruleset requires this exact check name"
+    assert tuple(workflow["jobs"][j]["name"] != gate["name"] for j in COMPONENT_JOBS) == (True,) * len(COMPONENT_JOBS), \
+        "only the join job may carry the required check name"
+    return [step for job in COMPONENT_JOBS for step in workflow["jobs"][job]["steps"]]
+
+
+def _matrix(job: str) -> list[dict]:
+    return _workflow()["jobs"][job]["strategy"]["matrix"]["include"]
 
 
 def _step(name: str) -> dict:
@@ -198,7 +216,7 @@ def test_every_pinned_module_and_test_file_exists():
 
 
 def test_the_wave_58_plus_step_runs_the_discovered_list_and_fails_closed():
-    """The step runs exactly `python tests/fast_gate_suites.py`'s output, under pipefail, and stops on an empty list."""
+    """The step runs a shard of `python tests/fast_gate_suites.py`'s output, under pipefail, and stops on an empty list."""
     run = _step_run(WAVE58_STEP)
     assert "set -euo pipefail" in run
     assert DISCOVERY_CALL in run, "the Wave 58+ step must run the list discovered by tests/fast_gate_suites.py"
@@ -206,7 +224,8 @@ def test_the_wave_58_plus_step_runs_the_discovered_list_and_fails_closed():
     assert '[ -z "$listing" ]' in run and "exit 1" in run, "an empty discovered list must fail the step"
     assert re.search(r'-m pytest .*"\$\{SUITES\[@\]\}"\s*$', run.strip(), re.S), "pytest must run the discovered suites"
     assert not re.search(r"tests/test_w(ave)?\d+_", run), "Wave 58+ suites are discovered, not listed by hand"
-    assert FGS.main() == 0
+    assert "-n logical" in run, "`-n auto` counts physical cores under psutil (half the vCPUs); the gate uses every vCPU"
+    assert FGS.main([]) == 0
 
 
 def test_discovery_gates_every_wave_58_plus_suite_not_exempted():
@@ -271,13 +290,16 @@ def test_lane_b_classifier_reads_what_a_suite_tests(tmp_path):
 
 
 def test_every_live_signing_bot_node_suite_runs_in_fast_gate():
-    """Audit R-006: each bot folder's test/unit suite, tests/node and deploy/test run on every PR, all of them even if one fails."""
+    """Audit R-006: each bot folder's test/unit suite, tests/node and deploy/test run on every PR, all of them even if one fails,
+    each in exactly one node matrix entry."""
     run = _step_run(NODE_STEP)
-    missing = [b for b in NODE_BOT_SUITES if not re.search(rf"(^|\s){re.escape(b)}(\s|\\|;|$)", run, re.M)]
-    assert not missing, f"node step does not run: {', '.join(missing)}"
-    assert '"$bot"/test/unit/*.test.mjs' in run and "node --test" in run
-    missing_globs = [g for g in NODE_GLOBS if g not in run]
-    assert not missing_globs, f"node step does not run: {', '.join(missing_globs)}"
+    entries = _matrix("node")
+    listed = [b for e in entries for b in e["bots"].split()]
+    assert sorted(listed) == sorted(NODE_BOT_SUITES), f"node matrix bots differ from the pinned list: {sorted(listed)}"
+    globs = sorted(g for e in entries for g in e["globs"].split())
+    assert globs == sorted(g.rsplit("/*", 1)[0] for g in NODE_GLOBS), f"node matrix globs differ: {globs}"
+    assert '"$bot"/test/unit/*.test.mjs' in run and '"$dir"/*.test.mjs' in run and "node --test" in run
+    assert "$NODE_BOTS" in run and "$NODE_GLOBS" in run
     # Collect-then-fail: a red bot must not stop the later bots, tests/node or deploy/test from running.
     assert 'failed+=("$label")' in run and '"${#failed[@]}" -gt 0' in run
     assert run.rstrip().endswith("fi") and run.count("exit 1") == 1, "the only exit is the final collected-failure check"
@@ -287,9 +309,15 @@ def test_every_live_signing_bot_node_suite_runs_in_fast_gate():
     assert not unlisted, f"bot folders with node unit suites not in Fast Gate: {', '.join(unlisted)}"
     step = _step(NODE_STEP)
     assert step.get("env", {}).get("APEX_ETHERS_MODULE", "").endswith("mev_bot/node_modules/ethers/lib.esm/index.js")
-    names = [s.get("name", "") for s in _fast_gate_steps()]
-    assert names.index(NODE_STEP) > next(i for i, n in enumerate(names) if n.startswith("MEV kit")), \
+    names = [s.get("name", "") for s in _job_steps("node")]
+    assert names.index(NODE_STEP) > names.index("mev_bot dependencies (npm ci, no install scripts)"), \
         "the node step needs mev_bot's npm ci (ethers) to have run first"
+    mev = [e for e in entries if e["mev_kit"] == "true"]
+    assert len(mev) == 1, "the sealed MEV kit (compile, bytecode seal, npm test) must run in exactly one node entry"
+    mev_step = _step("MEV kit - pinned compile, bytecode seal, unit + adversarial tests")
+    assert "matrix.mev_kit == 'true'" in mev_step["if"]
+    for needle in ("npm run compile", "verify_launch_lock.mjs --require-artifact", "npm test"):
+        assert needle in mev_step["run"], needle
 
 
 def _doctor_allowlist(run: str) -> set[str]:
@@ -314,17 +342,77 @@ def test_the_readiness_doctor_runs_and_fails_closed_on_any_unlisted_verdict():
 
 
 def test_check_steps_run_after_an_earlier_failure_but_not_after_broken_setup():
-    """One red step must not hide the others: every check step after setup runs unless the run was cancelled or the venv
-    failed to build; the job itself still fails when any step failed."""
-    steps = _fast_gate_steps()
-    venv = [i for i, s in enumerate(steps) if s.get("id") == "venv"]
-    assert len(venv) == 1 and steps[venv[0]]["name"] == "Packages from requirements.lock"
-    checks = [s for s in steps[venv[0] + 1:] if not s.get("name", "").startswith("Install pytest-xdist")]
-    assert len(checks) >= 10
-    unguarded = [s["name"] for s in checks if SETUP_GUARD not in str(s.get("if", ""))]
-    assert not unguarded, f"check steps without `if: ${{{{ {SETUP_GUARD} }}}}`: {', '.join(unguarded)}"
-    assert not [s["name"] for s in steps if "continue-on-error" in s], "continue-on-error would hide a red step"
+    """One red step must not hide the others: every check step after a job's setup runs unless the run was cancelled or the
+    setup failed; the job itself still fails when any step failed."""
+    total = 0
+    for job, setup_id in (("static", "venv"), ("node", "deps"), ("pytest", "venv")):
+        steps = _job_steps(job)
+        idx = [i for i, st in enumerate(steps) if st.get("id") == setup_id]
+        assert len(idx) == 1, f"{job}: exactly one setup step with id {setup_id}"
+        guard = f"!cancelled() && steps.{setup_id}.outcome == 'success'"
+        checks = [st for st in steps[idx[0] + 1:] if not st.get("name", "").startswith("Install pytest-xdist")
+                  and not str(st.get("uses", "")).startswith("astral-sh/")]
+        unguarded = [st["name"] for st in checks if guard not in str(st.get("if", ""))]
+        assert not unguarded, f"{job}: check steps without `if: ${{{{ {guard} }}}}`: {', '.join(unguarded)}"
+        total += len(checks)
+    assert total >= 7
+    assert not [st["name"] for st in _fast_gate_steps() if "continue-on-error" in st], "continue-on-error would hide a red step"
     assert "github.event_name == 'pull_request'" in _step("Two-Lane PR path guard (Lane A vs Lane B separation)")["if"]
+
+
+def test_the_join_job_is_the_required_check_and_fails_unless_every_component_job_succeeded():
+    """The ruleset requires the check named `Fast Gate (Security, JS, Live & UI)`. That job joins every component job, always runs
+    (so a failed or cancelled component turns it red rather than leaving it unreported) and fails on anything but success."""
+    workflow = _workflow()
+    gate = workflow["jobs"]["fast-gate"]
+    assert gate["name"] == "Fast Gate (Security, JS, Live & UI)"
+    others = {j for j in workflow["jobs"] if j not in {"fast-gate", "full-suite"}}
+    assert others == set(COMPONENT_JOBS), f"a Fast Gate component job is not pinned here: {sorted(others)}"
+    assert set(gate["needs"]) == set(COMPONENT_JOBS), "the join job must wait for every component job"
+    assert "always()" in str(gate["if"])
+    assert "continue-on-error" not in gate and not any("continue-on-error" in st for st in gate["steps"])
+    run = "\n".join(st.get("run", "") for st in gate["steps"])
+    env = {k: v for st in gate["steps"] for k, v in st.get("env", {}).items()}
+    for job in COMPONENT_JOBS:
+        assert f"needs.{job}.result" in " ".join(env.values()), f"the join job does not read needs.{job}.result"
+        assert f"{job}=$" in run.replace("${", "$"), f"{job} is not in the verdict loop"
+    assert '!= "success"' in run and "exit" in run, "anything but success (skipped, cancelled, failure) must fail the join"
+    for job in COMPONENT_JOBS:
+        assert workflow["jobs"][job]["name"] != gate["name"]
+
+
+def test_pytest_shards_partition_the_explicit_suites_and_the_discovered_wave_58_list():
+    """Sharding must never lose or duplicate a suite: explicit core-N lists have no repeats and every file exists; the
+    wave58-I/N entries are exactly 1..N of one N and their union is the discovered list."""
+    entries = _matrix("pytest")
+    explicit = [t for e in entries if "files" in e for t in e["files"].split()]
+    assert explicit and len(explicit) == len(set(explicit)), "a suite is listed in two shards (or none are listed)"
+    assert not [t for t in explicit if not (ROOT / t).is_file()], "an explicit shard lists a suite that does not exist"
+    names = [e["name"] for e in entries]
+    assert len(names) == len(set(names)), "shard names must be unique"
+    discover = [e["shard"] for e in entries if "shard" in e]
+    counts = {int(d.split("/")[1]) for d in discover}
+    assert len(counts) == 1, "every discovered shard must use the same shard count"
+    n = counts.pop()
+    assert sorted(int(d.split("/")[0]) for d in discover) == list(range(1, n + 1)), "each discovered shard index must appear once"
+    full = FGS.suites()
+    parts = [FGS.shard(full, i, n) for i in range(1, n + 1)]
+    assert sorted(t for p in parts for t in p) == sorted(full), "the shards are not a partition of the discovered suites"
+    assert all(parts), "an empty discovered shard"
+
+
+def test_shards_stay_a_partition_whatever_the_weights_say():
+    suites = [f"tests/test_w99_{i}.py" for i in range(37)]
+    for weights in ({}, {s: 1.0 for s in suites}, {suites[0]: 1e9}, {s: float(i % 5) for i, s in enumerate(suites)}):
+        for n in (1, 2, 3, 5, 8):
+            parts = [FGS.shard(suites, i, n, weights) for i in range(1, n + 1)]
+            assert sorted(t for p in parts for t in p) == sorted(suites)
+            assert all(len(set(p)) == len(p) for p in parts)
+    import pytest
+
+    for bad in ((0, 3), (4, 3), (1, 0)):
+        with pytest.raises(ValueError):
+            FGS.shard(suites, *bad)
 
 
 def test_the_coverage_rule_catches_a_new_wave_6x_suite_automatically(tmp_path):
@@ -360,7 +448,7 @@ def test_dropping_the_discovery_from_the_workflow_is_caught(monkeypatch):
 def test_dropping_a_bot_from_the_node_step_is_caught(monkeypatch):
     import pytest
 
-    _with_workflow(monkeypatch, " pga_gas_optimizer;", " ;")
+    _with_workflow(monkeypatch, ' pga_gas_optimizer"', '"')
     with pytest.raises(AssertionError):
         test_every_live_signing_bot_node_suite_runs_in_fast_gate()
 
@@ -381,6 +469,22 @@ def test_letting_a_blocked_doctor_pass_is_caught(monkeypatch):
         test_the_readiness_doctor_runs_and_fails_closed_on_any_unlisted_verdict()
 
 
+def test_dropping_a_component_job_from_the_join_is_caught(monkeypatch):
+    import pytest
+
+    _with_workflow(monkeypatch, "needs: [static, node, pytest]", "needs: [static, node]")
+    with pytest.raises(AssertionError):
+        test_the_join_job_is_the_required_check_and_fails_unless_every_component_job_succeeded()
+
+
+def test_letting_a_skipped_component_job_pass_the_join_is_caught(monkeypatch):
+    import pytest
+
+    _with_workflow(monkeypatch, 'if [ "${pair#*=}" != "success" ]; then', 'if [ "${pair#*=}" = "failure" ]; then')
+    with pytest.raises(AssertionError):
+        test_the_join_job_is_the_required_check_and_fails_unless_every_component_job_succeeded()
+
+
 def test_exempting_an_audit_suite_is_caught(monkeypatch):
     import pytest
 
@@ -395,3 +499,78 @@ def test_exempting_a_lane_b_suite_as_slow_is_caught(monkeypatch):
     monkeypatch.setitem(FGS.EXEMPT, "tests/test_wave61_a4_latency_bench.py", "slow: imports apex.live.live_signers")
     with pytest.raises(AssertionError):
         test_wave_58_plus_exemptions_are_reasoned_and_lane_b_only_for_browsers()
+
+
+# --- the explicit pytest deselect list --------------------------------------------------------------------------------------------
+# Each deselected test is ONLY a pytest wrapper that re-runs (same env, same files, `node --test`, exit 0 and `# fail 0`) a node
+# suite one of the node jobs already runs. nodeid -> the node files it wraps (repo-relative). Anything else in PYTEST_DESELECT, or a
+# wrapped file no node job runs, fails here. Wrappers that ALSO pin TAP titles (the Solana ones) are deliberately NOT deselected.
+DESELECT_WRAPS = {
+    "tests/test_wave58_evm_live_signers.py::test_bot_node_suites_pass_including_live_signer_suites": [
+        f"{b}/test/unit" for b in ("keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "stablecoin_depeg_bot")],
+    "tests/test_wave58_sui_live_signer.py::test_node_unit_suite_wave58_sui_live_signer_passes": ["sui_mev_bot/test/unit"],
+    "tests/test_w62_evm_child_key_env.py::test_node_evm_child_key_env_suite": ["tests/node/w62_evm_child_key_env.test.mjs"],
+    "tests/test_w62_meme_child_key_env.py::test_node_meme_child_key_env_suite": ["tests/node/w62_meme_child_key_env.test.mjs"],
+    "tests/test_w62_supervisor_state_root.py::test_node_state_root_suite": ["tests/node/w62_supervisor_state_root.test.mjs"],
+    "tests/test_wave61_b10_supervisor_soak_counters.py::test_node_counter_suite": ["tests/node/wave61_b10_fleet_supervisor_counters.test.mjs"],
+    "tests/test_wave61_b10_soak_status_counters.py::test_node_suites_for_helper_and_meme_heartbeat": [
+        "keepers_evm/test/unit/soak_metrics.test.mjs", "meme_jito_bot/test/unit/soak_heartbeat.test.mjs"],
+}
+PYTEST_STEP_NAME = "pytest shard (xdist, one process per vCPU)"
+
+
+def _deselected() -> list[str]:
+    env = _step(PYTEST_STEP_NAME)["env"]["PYTEST_DESELECT"]
+    return [line.strip() for line in env.splitlines() if line.strip()]
+
+
+def _node_runs() -> tuple[set[str], set[str]]:
+    """(bot folders, extra node dirs) the node matrix runs."""
+    entries = _matrix("node")
+    return {b for e in entries for b in e["bots"].split()}, {g for e in entries for g in e["globs"].split()}
+
+
+def test_the_pytest_deselect_list_is_exactly_the_reviewed_node_wrapper_duplicates():
+    import ast
+
+    assert sorted(_deselected()) == sorted(DESELECT_WRAPS), "PYTEST_DESELECT differs from the reviewed duplicate-wrapper list"
+    bots, dirs = _node_runs()
+    for nodeid, wrapped in DESELECT_WRAPS.items():
+        path, _, func = nodeid.partition("::")
+        tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+        assert any(isinstance(n, ast.FunctionDef) and n.name == func for n in ast.walk(tree)), f"{nodeid}: no such test"
+        for w in wrapped:
+            assert (ROOT / w).exists(), f"{nodeid}: wrapped node path {w} does not exist"
+            top = w.split("/")[0]
+            run_by_bot = top in bots and "/test/unit" in w
+            run_by_dir = any(w == d or w.startswith(d + "/") for d in dirs)
+            assert run_by_bot or run_by_dir, f"{nodeid}: {w} is run by no node job, so deselecting the wrapper would lose it"
+        src = (ROOT / path).read_text(encoding="utf-8")
+        assert "--test" in src, f"{nodeid}: the file no longer shells out to `node --test`"
+
+
+def test_each_evm_bot_still_has_its_wave58_live_signer_node_suite():
+    """The deselected EVM wrapper also asserted each bot ships a wave58 live-signer suite; that stays a static check here."""
+    for bot in ("keepers_evm", "evm_hidden_edges_bot", "univ4_fluid_bot", "oracle_rebase_bot", "stablecoin_depeg_bot"):
+        files = [p.name for p in (ROOT / bot / "test" / "unit").glob("*.test.mjs")]
+        assert any("wave58" in n and "live" in n for n in files), f"{bot} lacks its wave58 live-signer suite"
+
+
+def test_the_pytest_job_installs_mev_bot_deps_so_ethers_gated_suites_do_not_silently_skip():
+    names = [s.get("name", "") for s in _job_steps("pytest")]
+    assert "mev_bot dependencies (npm ci, no install scripts)" in names
+    assert names.index("mev_bot dependencies (npm ci, no install scripts)") < names.index(PYTEST_STEP_NAME)
+    env = _step(PYTEST_STEP_NAME)["env"]
+    assert env["APEX_ETHERS_MODULE"].endswith("mev_bot/node_modules/ethers/lib.esm/index.js")
+    for gated in ("tests/test_wave60_b2_multibuilder_and_v3_deploy.py", "tests/test_wave60_b6_rust_stage1_7_kernels.py"):
+        assert "node_modules" in (ROOT / gated).read_text(encoding="utf-8") and gated in FGS.suites()
+
+
+def test_deselecting_a_money_path_suite_from_the_gate_is_caught(monkeypatch):
+    import pytest
+
+    _with_workflow(monkeypatch, "            tests/test_w62_supervisor_state_root.py::test_node_state_root_suite\n",
+                   "            tests/test_w62_supervisor_state_root.py::test_node_state_root_suite\n"
+                   "            tests/test_order_gate.py\n")
+    with pytest.raises(AssertionError):
+        test_the_pytest_deselect_list_is_exactly_the_reviewed_node_wrapper_duplicates()
