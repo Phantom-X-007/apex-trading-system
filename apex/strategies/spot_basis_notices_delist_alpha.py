@@ -389,11 +389,6 @@ def _date_str_to_open_ts_ms(date_str: str) -> int:
     raise ValueError(f"Invalid UTC date string: {date_str!r}")
 
 
-def _ts_ms_to_date_str(ts_ms: int) -> str:
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
-    return dt.strftime("%Y-%m-%d")
-
-
 # ---------------------------------------------------------------------------
 # 2. Data Contracts: Causal Notices, Market Panel & Engine Configuration
 # ---------------------------------------------------------------------------

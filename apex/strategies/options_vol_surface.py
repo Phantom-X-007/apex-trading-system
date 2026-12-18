@@ -1860,7 +1860,6 @@ _OVS_I128_MAX: int = (1 << 127) - 1
 _OVS_MAX_SIG_FIGS: int = 36
 _OVS_MAX_PRICE_DECIMALS: int = 8
 _OVS_I64_DIGITS: int = 19
-_OVS_MICRO_BP_SCALE: int = 1_000_000
 
 _OVS_BOUND_RUST_BRIDGE: list[Any] = [None]
 _OVS_RUST_PARITY_CACHE: dict[int, tuple[Any, bool, str]] = {}

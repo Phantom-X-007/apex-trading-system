@@ -348,13 +348,6 @@ def _try_decimal(val: Any) -> Tuple[Optional[Decimal], Optional[str]]:
     return d, None
 
 
-def _to_strict_int(val: Any, name: str = "timestamp") -> int:
-    """Validate an integer timestamp/counter, rejecting bool, float, None, or NaN."""
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{name} must be an integer, got {val!r}")
-    return val
-
-
 def _try_strict_int(val: Any) -> Tuple[Optional[int], Optional[str]]:
     if isinstance(val, bool):
         return None, "BOOL_AS_NUMBER"

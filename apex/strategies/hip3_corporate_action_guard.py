@@ -1070,18 +1070,6 @@ def _filter_and_dedupe_visible_events(
     )
 
 
-def _sort_and_dedupe_events(
-    events: Sequence[CorporateActionEvent],
-    canon_ticker: str,
-    decision_ts_ms: Optional[int] = None,
-) -> Tuple[List[CorporateActionEvent], List[CorporateActionEvent], bool]:
-    """Filter (point-in-time when ``decision_ts_ms`` is given), deduplicate, and audit conflicts."""
-    primary, incoming, has_conflict, _aliases, _conflicting_ids = _filter_and_dedupe_visible_events(
-        events, canon_ticker, decision_ts_ms
-    )
-    return primary, incoming, has_conflict
-
-
 def _in_blackout_window(
     event: CorporateActionEvent,
     bar_close_ts_ms: int,
