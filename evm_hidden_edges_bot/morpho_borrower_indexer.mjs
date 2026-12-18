@@ -55,6 +55,9 @@
  *   (`positionFn`, `positionArgs(marketId, borrower)`, `debtOf(row)` -> BigInt, 0n = no debt). The borrower is always
  *   topic2 (Morpho `onBehalf`, Aave v3 `onBehalfOf`), and `morpho` is the emitting contract (an Aave v3 Pool for
  *   keepers_evm/aave_v3_borrower_scan.mjs, whose stored "borrowShares" is the last pinned totalDebtBase).
+ *   Several events (`shapes`, byMarket false only; keepers_evm/compound_v3_borrower_scan.mjs): one eth_getLogs with a
+ *   topic0 OR-list, each log parsed by the shape its topic0 names ({ topic0, topicCount 2..4, borrowerTopic }), e.g. a
+ *   Comet Withdraw (3 topics, borrower = topic1 `src`); a topic0 outside the list or a wrong topic count is malformed.
  *
  * Invariants: only READ_ONLY_METHODS reach the RPC (assertReadOnlyMethod runs before every call, whatever client is
  * passed in); every log is checked (emitting contract, Borrow topic, market topic, clean onBehalf word, block inside the
@@ -72,7 +75,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
-  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, defineFn, errText, eventTopic, isLogRangeLimitError,
+  BROADCAST_CAPABLE, SafetyError, assertReadOnlyMethod, callMany, classifyLogReadOutcome, defineFn, errText, eventTopic, isLogRangeLimitError, providerText,
   quantityToBig, reqAddress, reqBytes32, reqInt, toQuantity,
 } from "./rpc_and_safety.mjs";
 
@@ -89,8 +92,28 @@ function normalizeEvent(e) {
   const ok = e && typeof e === "object" && typeof e.byMarket === "boolean" && typeof e.positionFn?.data === "function"
     && typeof e.positionFn?.decode === "function" && typeof e.positionArgs === "function" && typeof e.debtOf === "function";
   if (!ok) throw new SafetyError("INVALID_INPUT", "event needs { topic0, byMarket, positionFn, positionArgs, debtOf }");
-  return { ...e, topic0: reqBytes32("event.topic0", e.topic0) };
+  if (e.shapes === undefined) return { ...e, topic0: reqBytes32("event.topic0", e.topic0) };
+  if (e.byMarket || !Array.isArray(e.shapes) || e.shapes.length < 1 || e.shapes.length > 8) {
+    throw new SafetyError("INVALID_INPUT", "event.shapes needs byMarket false and 1..8 { topic0, topicCount, borrowerTopic }");
+  }
+  const shapes = new Map();
+  e.shapes.forEach((s, i) => {
+    const t0 = reqBytes32(`event.shapes[${i}].topic0`, s?.topic0);
+    const topicCount = reqInt(`event.shapes[${i}].topicCount`, s?.topicCount, { min: 2, max: 4 });
+    const borrowerTopic = reqInt(`event.shapes[${i}].borrowerTopic`, s?.borrowerTopic, { min: 1, max: topicCount - 1 });
+    if (shapes.has(t0)) throw new SafetyError("INVALID_INPUT", "event.shapes lists a topic0 twice");
+    shapes.set(t0, Object.freeze({ topicCount, borrowerTopic }));
+  });
+  return { ...e, topic0: null, shapes };
 }
+const ONE_SHAPE = Object.freeze({ topicCount: 4, borrowerTopic: 2 }); // Morpho Borrow onBehalf, Aave v3 Borrow onBehalfOf
+/** The shape a log with this topic0 is read with, or null when the profile does not list it. */
+function shapeOf(event, topic0) {
+  if (event.shapes instanceof Map) return event.shapes.get(topic0) ?? null;
+  if (Array.isArray(event.shapes)) return normalizeEvent(event).shapes.get(topic0) ?? null;
+  return topic0 === event.topic0 ? ONE_SHAPE : null;
+}
+const logTopics = (event, marketId) => (event.byMarket ? [event.topic0, marketId] : event.shapes ? [[...event.shapes.keys()]] : [event.topic0]);
 
 export const MAX_CHUNK_BLOCKS = 10_000n;
 export const MIN_CHUNK_BLOCKS = 500n;
@@ -162,27 +185,71 @@ export function sightingsKey(m) {
  * parallel round as its logs): one that cannot confirm the pin's hash is no answer, never a disagreement.
  * r3: with `reconfirm`, that provider's answer counts only once reconfirm() resolves, asked after its own logs landed,
  * so a confirmation brackets every read it vouches for (a branch switch after an earlier confirmation is no answer).
+ * #847 r2 (the ONE answer rule, as the pinned reads and the head read): each provider's eth_getLogs outcome is classified
+ * by the shared classifyProviderOutcome with its pin confirmation (both witnesses): a NO_ANSWER (transport failure,
+ * timeout, rate limit, archive / range shapes, a refused or unconfirmed pin) is absent; a confirmed provider's
+ * well-formed JSON-RPC error at any HTTP status is an ANSWER that never agrees with a log list, so the window is
+ * DISCOVERY_BEHIND (cursor held), never outvoted by two agreeing providers. A range-limit reply still halves the span.
+ * #847 r3 (Codex REQUEST_CHANGES at e4c747b5, finding 3): ONE function, rpc_and_safety classifyLogReadOutcome, decides
+ * each provider's outcome from its endpoints' outcomes and its pin confirmation, the pin FIRST (a provider that failed
+ * its confirmation is absent whatever it returned, a range limit included) and every endpoint behind the failover
+ * wrapper classified on its own (a provider whose every endpoint gave a closed-list no-answer, e.g. LOG_RANGE_REFUSED at
+ * the minimum page, is absent). A range limit never vetoes two confirmed, agreeing log lists: the range is thrown back
+ * to the caller to halve only when the providers left cannot form the quorum.
+ * #847 r3 pre-review (Claude, same vendor): BOTH witnesses are required, for every caller. Until now a provider without
+ * `pinned` / `reconfirm` counted as confirmed, and the Morpho pre-liquidation watcher's armed discovery passed the RPC's
+ * raw providers (every configured one, a provider below the pin included) with neither: a provider that does not have
+ * the pinned block (one block behind, or on another branch) vetoed the window with its error answer or its own logs.
+ * A provider that cannot confirm the pin is absent; pinWitnessedLogReaders builds the readers for every caller.
  */
 export async function quorumBorrowLogs(providers, filter, parse, { isRangeLimit = isRangeLimitError, what = "Borrow logs" } = {}) {
   const keys = new Set();
   const distinct = (Array.isArray(providers) ? providers : []).filter((p, i) => !keys.has(p?.provider ?? i) && keys.add(p?.provider ?? i));
-  const witness = (fn, when) => fn?.().catch((e) => {
-    throw new SafetyError("SCAN_PIN_UNCONFIRMED", `${when}, a scan provider does not confirm the pin (${e?.code ?? errText(e, 60)})`);
-  });
-  const got = await Promise.allSettled(distinct.map(async (p) => {
-    const sightings = parse((await Promise.all([p.call("eth_getLogs", [filter]), witness(p.pinned, "before its logs")]))[0]);
-    await witness(p.reconfirm, "after its logs");
-    return sightings;
+  const witness = (fn) => (typeof fn === "function" ? Promise.resolve().then(fn).then(() => true, () => false) : Promise.resolve(false));
+  const got = await Promise.all(distinct.map(async (p) => {
+    const [outcome, before] = await Promise.all([
+      Promise.resolve().then(() => p.call("eth_getLogs", [filter])).then((result) => ({ ok: true, result }), (error) => ({ ok: false, error })),
+      witness(p.pinned),
+    ]);
+    const after = before && (await witness(p.reconfirm)); // asked after its logs landed
+    return { outcome, pinConfirmed: before && after, unconfirmed: !before ? "before its logs" : !after ? "after its logs" : null };
   }));
-  const capped = got.find((r) => r.status === "rejected" && isRangeLimit(r.reason));
-  if (capped) throw capped.reason;
-  const bad = got.find((r) => r.status === "rejected" && r.reason?.code === "RPC_MALFORMED");
-  if (bad) throw bad.reason;
-  const ok = got.filter((r) => r.status === "fulfilled").map((r) => r.value);
-  const why = got.find((r) => r.status === "rejected")?.reason;
-  if (ok.length < 2) throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required${why ? ` (${errText(why, 90)})` : ""}`);
-  if (ok.some((m) => sightingsKey(m) !== sightingsKey(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the ${what}`);
-  return ok[0];
+  const verdicts = got.map((g) => ({ g, v: classifyLogReadOutcome({ ...g.outcome, pinConfirmed: g.pinConfirmed }, { isRangeLimit }) }));
+  // a malformed reply (or a JSON-RPC error the transport marked malformed) refuses as before, whoever else answered
+  const ok = verdicts.filter((x) => x.v.kind === "LOGS").map((x) => parse(x.v.value));
+  const bad = verdicts.find((x) => x.v.kind === "ERROR_ANSWER" && x.g.outcome.error?.code === "RPC_MALFORMED");
+  if (bad) throw bad.g.outcome.error;
+  if (verdicts.some((x) => x.v.kind === "ERROR_ANSWER")) throw new SafetyError("DISCOVERY_BEHIND", `${what}: a pin-confirmed scan provider answered with an error, which never agrees with a log list`);
+  if (ok.length >= 2) {
+    if (ok.some((m) => sightingsKey(m) !== sightingsKey(ok[0]))) throw new SafetyError("DISCOVERY_BEHIND", `scan providers disagree on the ${what}`);
+    return ok[0]; // (a range-limited or absent third provider never vetoes two confirmed, agreeing lists)
+  }
+  // too few log lists: a confirmed provider's range limit asks the caller to halve the span (the floor still applies)
+  const capped = verdicts.find((x) => x.v.kind === "RANGE_LIMIT");
+  if (capped) throw capped.v.error;
+  const absent = verdicts.filter((x) => x.v.kind === "NO_ANSWER").length;
+  const unconfirmed = got.find((g) => g.unconfirmed !== null)?.unconfirmed;
+  const why = unconfirmed ? `; SCAN_PIN_UNCONFIRMED: ${unconfirmed}, a scan provider does not confirm the pin` : "";
+  throw new SafetyError("DISCOVERY_BEHIND", `${what}: ${ok.length} distinct scan provider(s) answered, 2 required (${absent} gave no answer${why})`);
+}
+
+/**
+ * #847 r3 pre-review: THE log readers of a pinned scan quorum, for every quorumBorrowLogs caller (this index, the Morpho
+ * Blue scanner's CreateMarket discovery, the Morpho pre-liquidation watcher's Borrow-log discovery). `providers`: the
+ * quorum's scanProviders (the providers at or past the pin, never one below it); `confirmPin`: the quorum's. Each reader
+ * is { provider, call: guard(p), pinned (one confirmation per reader set, asked with its first read), reconfirm (a
+ * fresh confirmation asked after each read landed) }. Build one set per run / cycle.
+ */
+export function pinWitnessedLogReaders(providers, confirmPin, guard = (p) => (method, params) => p.call(method, params)) {
+  if (!Array.isArray(providers) || typeof confirmPin !== "function") throw new SafetyError("INVALID_INPUT", "a log quorum needs the scan quorum's scanProviders and confirmPin");
+  return providers.map((p) => {
+    let w = null;
+    return {
+      provider: p.provider, call: guard(p),
+      pinned: () => (w ??= Promise.resolve().then(() => confirmPin(p))),
+      reconfirm: () => Promise.resolve().then(() => confirmPin(p)),
+    };
+  });
 }
 
 /**
@@ -210,7 +277,7 @@ export function parseIndexDoc(j, { chainId, morpho }) {
   const mo = reqAddress("morpho", morpho);
   if (!j || typeof j !== "object" || Array.isArray(j)) throw new SafetyError("INDEX_CORRUPT", "index is not an object");
   if (j.schema !== INDEX_SCHEMA) throw new SafetyError("INDEX_CORRUPT", "schema mismatch");
-  if (j.chainId !== cid) throw new SafetyError("INDEX_CHAIN_MISMATCH", `index is for chain ${String(j.chainId).slice(0, 12)}, config is ${cid}`);
+  if (j.chainId !== cid) throw new SafetyError("INDEX_CHAIN_MISMATCH", `index is for chain ${providerText(Number.isSafeInteger(j.chainId) ? j.chainId : typeof j.chainId).slice(0, 12)}, config is ${cid}`);
   if (typeof j.morpho !== "string" || j.morpho !== mo) throw new SafetyError("INDEX_MORPHO_MISMATCH", "index was built for another Morpho address");
   if (!j.markets || typeof j.markets !== "object" || Array.isArray(j.markets)) throw new SafetyError("INDEX_CORRUPT", "markets must be an object");
   const ids = Object.keys(j.markets);
@@ -388,6 +455,10 @@ let reorgEvidenceSeq = 0;
 const reorgEvidenceAt = new Map();
 const evidenceKey = (file, marketId) => `${path.resolve(file)}|${marketId}`;
 const evidenceAfter = (file, marketId, seq0) => (reorgEvidenceAt.get(evidenceKey(file, marketId)) ?? 0) > seq0;
+/** r4 (#847): the current evidence sequence. A caller whose one pass makes several runs (one per file, e.g. each Comet)
+ * takes it once when the pass starts and hands it to every run as `evidenceSeq`, so a run that starts later in that
+ * pass still counts evidence recorded after the pass's pin as newer (and cannot clear it). */
+export const reorgEvidenceSeqNow = () => reorgEvidenceSeq;
 
 /**
  * W69 r4 (#830): the caller saw reorg evidence for `marketId` (or unknown ancestry): record it and persist
@@ -424,13 +495,17 @@ export function parseBorrowLog(log, { morpho, marketId, fromBlock, toBlock, even
   if (log.removed === true) return null;
   if (typeof log.address !== "string" || log.address.toLowerCase() !== morpho) throw malformed("log was emitted by another contract");
   const t = log.topics;
-  if (!Array.isArray(t) || t.length !== 4) throw malformed("Borrow log needs 4 topics");
-  if (String(t[0]).toLowerCase() !== event.topic0) throw malformed("topic0 is not Borrow");
-  if (event.byMarket && String(t[1]).toLowerCase() !== marketId) throw malformed("log is for another market");
-  if (typeof t[2] !== "string" || !ONBEHALF_WORD_RE.test(t[2])) throw malformed("onBehalf topic is not a clean address word");
+  // R8 (#847 hardening): a provider value is type-checked before it is lower-cased or matched, never String()-ed
+  const shape = Array.isArray(t) && typeof t[0] === "string" ? shapeOf(event, t[0].toLowerCase()) : null;
+  if (!Array.isArray(t)) throw malformed("Borrow log has no topics");
+  if (!shape) throw malformed("topic0 is not Borrow");
+  if (t.length !== shape.topicCount) throw malformed(`Borrow log needs ${shape.topicCount} topics`);
+  if (event.byMarket && (typeof t[1] !== "string" || t[1].toLowerCase() !== marketId)) throw malformed("log is for another market");
+  const w = t[shape.borrowerTopic];
+  if (typeof w !== "string" || !ONBEHALF_WORD_RE.test(w)) throw malformed("onBehalf topic is not a clean address word");
   const blockNumber = quantityToBig(log.blockNumber, "log.blockNumber");
   if (blockNumber < fromBlock || blockNumber > toBlock) throw malformed("log block is outside the requested range");
-  return { borrower: `0x${t[2].slice(26)}`.toLowerCase(), blockNumber };
+  return { borrower: `0x${w.slice(26)}`.toLowerCase(), blockNumber };
 }
 
 /** Parsed Borrow logs -> canonical sightings (BigInt block -> Set(lower-case borrower)), the form quorumBorrowLogs compares. */
@@ -649,7 +724,7 @@ async function indexMarket(ro, index, cfg, m, head, q = null, seq0 = Infinity) {
 
   while (from <= head && res.chunks < cfg.maxChunksPerMarket) {
     const to = min(head, from + chunk - 1n);
-    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: cfg.event.byMarket ? [cfg.event.topic0, m.marketId] : [cfg.event.topic0] };
+    const filter = { address: cfg.morpho, fromBlock: toQuantity(from), toBlock: toQuantity(to), topics: logTopics(cfg.event, m.marketId) };
     const parseAll = (logs, skipForeign) => {
       if (!Array.isArray(logs)) throw malformed("eth_getLogs did not return an array");
       // (quorum, #823: a log another contract emitted names no Morpho borrower on any provider; it is not a sighting)
@@ -779,7 +854,11 @@ export function boundStoredMarkets(index, configuredIds, retainMarkets = []) {
  * unusable index file; per-market RPC trouble is reported in that market's status and never corrupts the file.
  */
 export async function runBorrowerIndexer(opts = {}) {
-  const seq0 = reorgEvidenceSeq; // r4: evidence recorded after this (synchronous) point is newer than this run's pin
+  // r4: evidence recorded after this (synchronous) point, or after the caller's pass started (`evidenceSeq`), is newer
+  // than this run's pin
+  const passSeq = opts.evidenceSeq;
+  if (passSeq !== undefined && !(Number.isSafeInteger(passSeq) && passSeq >= 0)) throw new SafetyError("INVALID_INPUT", "evidenceSeq must be reorgEvidenceSeqNow() of the pass");
+  const seq0 = passSeq === undefined ? reorgEvidenceSeq : Math.min(passSeq, reorgEvidenceSeq);
   const cfg = normalizeRunConfig(opts);
   const ro = readOnlyRpc(opts.rpc);
   if (cfg.verifyChainId) {
@@ -794,14 +873,7 @@ export async function runBorrowerIndexer(opts = {}) {
   // r3: and, for every range, only once a fresh confirmPin asked after its logs landed resolves (before that range's
   // cursor is saved): an earlier confirmation never vouches for a later read (a mid-run branch switch is no answer).
   const q = cfg.quorum && {
-    providers: cfg.quorum.providers.map((p) => {
-      let w = null;
-      return {
-        provider: p.provider, call: ro.guard(p),
-        pinned: () => (w ??= Promise.resolve().then(() => cfg.quorum.confirmPin(p))),
-        reconfirm: () => Promise.resolve().then(() => cfg.quorum.confirmPin(p)),
-      };
-    }),
+    providers: pinWitnessedLogReaders(cfg.quorum.providers, cfg.quorum.confirmPin, (p) => ro.guard(p)),
     callMany: cfg.quorum.callMany,
   };
   const markets = {};

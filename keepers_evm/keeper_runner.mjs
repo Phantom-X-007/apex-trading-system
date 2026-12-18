@@ -140,6 +140,7 @@ import { keeperLiveOverdriveSources } from "./multihop_live_source.mjs";
 import { AAVE_V3_SCAN_SCHEMA, aaveV3DiscoveryConfig, createAaveV3DiscoverySource } from "./aave_v3_borrower_scan.mjs";
 import { aaveV3ExecutorsFromEnv, aaveV3LivePlans, createAaveV3ExecPlanner } from "./aave_v3_liquidation_exec.mjs";
 import { aaveHandoffStatus, openAaveV3HandoffJournal } from "./aave_v3_handoff_journal.mjs";
+import { compoundV3DiscoveryConfig, compoundV3StatusDoc, createCompoundV3DiscoverySource } from "./compound_v3_borrower_scan.mjs";
 import { FLASH_KIND, bindV3Call, buildStepsFromTemplate, isWrappedNativeToken, ownDispatch } from "./executor_v3_encoder.mjs";
 import { createEvmPushSet, drainInFlight, evmHeadToGateHead, SHUTDOWN_DRAIN_TIMEOUT_EXIT_CODE, SHUTDOWN_DRAIN_TIMEOUT_MS, WS_CHAIN_ID_REQUEST, WS_CHAIN_ID_TIMEOUT_MS, parseExpectedChainId, wsChainIdVerdict } from "./push_trigger.mjs";
 
@@ -1034,6 +1035,7 @@ export async function runKeeperCycle({
   backrunMultihop = null,
   aaveV3Discovery = null, // W69: read-only Aave v3 borrower health feed (aave_v3_borrower_scan.mjs); status only
   aaveV3Journal = null, // W69 PR 3 r2: the Aave handoff journal (default: opened on config.stateDir when a plan is to be handed over)
+  compoundV3Discovery = null, // W69: read-only Compound v3 (Comet) borrower health feed (compound_v3_borrower_scan.mjs)
 } = {}) {
   const startedMs = now();
   const soakStartNs = process.hrtime.bigint();
@@ -1072,6 +1074,7 @@ export async function runKeeperCycle({
   let aaveV3P = null;
   let aaveLiveArgs = null; // the existing call's scan / price context, reused by the separate Aave call
   let aaveV3Handoff = null;
+  let compoundV3P = null;
 
   if (!breakerStatus.ok) {
     events.push({
@@ -1169,6 +1172,13 @@ export async function runKeeperCycle({
     // candidates are a disarmed target list recorded in the status file, never a signer plan
     aaveV3P = typeof aaveV3Discovery === "function" ? Promise.resolve().then(() => aaveV3Discovery({ nowMs: startedMs })) : null;
     aaveV3P?.catch(() => {});
+    // W69: Compound v3 discovery (its own 2-provider pin, health and verify rounds). #847 r2 (Codex blocker 4): with a
+    // live session it starts only once the existing live.execute call has STARTED (releaseCompound, below), so none of
+    // its work runs ahead of that call; without one, it starts now
+    let releaseCompound = () => {};
+    const compoundGate = live ? new Promise((r) => { releaseCompound = r; }) : Promise.resolve();
+    compoundV3P = typeof compoundV3Discovery === "function" ? compoundGate.then(() => compoundV3Discovery({ nowMs: startedMs })) : null;
+    compoundV3P?.catch(() => {});
     const settledScan = async (p) => {
       if (!p) return null;
       try {
@@ -1550,12 +1560,15 @@ export async function runKeeperCycle({
         // ETH/USD on 8453's signer URLs; the armed session picks the feed of a chain it probes (chain 1 first)
         const basePriceAt = staticPrice ? "STATIC" : baseOracle.ok ? { number: baseOracle.blockNumber, hash: baseOracle.blockHash } : null;
         aaveLiveArgs = { ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads };
-        liveExecution = await live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
+        const execP = live.execute({ keepers, ethPriceUsdWad: liveEthPriceUsdWad, ethPriceAt, basePriceUsdWad, basePriceAt, scanBlocks, scanBatches, scanHeads, ...(cascadePlans.length ? { cascadePlans } : {}) });
+        releaseCompound(); // (#847 r2: the existing call has started; the Compound scan may run while it is awaited)
+        liveExecution = await execP;
       } catch (err) {
         liveExecution = { error: errText(err, 200), planned: 0, broadcast: 0, results: [] };
         events.push({ ts: new Date(now()).toISOString(), level: "error", event: "live_execution_error", error: errText(err, 180) });
       }
     }
+    releaseCompound(); // (a cycle whose execution call was never made, or threw before starting)
 
     // W69 PR 3 round 2 (Codex F5 + F4): the Aave v3 scan is never on the existing execution / reconciliation path. The
     // call above happens exactly when it does without Aave (it never awaits the scan); Aave plans (simulated on >= 2
@@ -1607,6 +1620,8 @@ export async function runKeeperCycle({
   // heartbeatStaleMs the deadman stops and restarts the keeper; the anchor is process memory, so the restart clears
   // it. A short block (under heartbeatStaleMs) restarts nothing.
   const aaveV3Status = aaveV3P ? await aaveV3P.catch((e) => ({ schema: AAVE_V3_SCAN_SCHEMA, error: errText(e, 200), chains: [] })) : null;
+  // R7 / R8 (#847 hardening): a rejected Compound scan is a closed code in the status file (never its message), the cycle goes on
+  const compoundV3Status = compoundV3P ? await compoundV3P.catch(() => compoundV3StatusDoc({ status: "SCAN_ERROR" })) : null;
   const anchorBlockedChains = Object.keys(anchorBlocked);
   const anchorBlockedSinceMs = anchorBlockedChains.length ? Math.min(...anchorBlockedChains.map((c) => anchorBlocked[c].sinceMs)) : null;
   const statusDoc = jsonSafe({
@@ -1643,6 +1658,7 @@ export async function runKeeperCycle({
     ...(backrunOverdrive ? { backrunMultihop: summarizeBackrunMultihop(backrunOverdrive) } : {}),
     ...(aaveV3Status ? { aaveV3Discovery: aaveV3Status } : {}),
     ...(aaveV3Handoff ? { aaveV3Handoff } : {}),
+    ...(compoundV3Status ? { compoundV3Discovery: compoundV3Status } : {}),
     ...(overdriveRanking ? { overdriveRanking: { forwardedIds: overdriveRanking.ids, dropped: overdriveRanking.dropped, ...(overdriveRanking.unranked ? { unranked: overdriveRanking.unranked } : {}) } } : {}),
     ...(live ? { liveExecution, ...live.statusFields() } : {}),
     soakMetrics: soakMetrics.snapshot(),
@@ -4458,6 +4474,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     // AND KEEPER_CASCADE_LIVE_PLANS=1 (runKeeperCycle), else it is recorded in keeper_status.json only
     const exec = aaveCfg ? createAaveV3ExecPlanner({ executors: aaveV3ExecutorsFromEnv(env, aaveCfg.chains.map((c) => c.chainId)), settings: config.cascade }) : null;
     liveSources.aaveV3Discovery = aaveCfg ? createAaveV3DiscoverySource(aaveCfg, { exec }) : null;
+    // W69: null unless KEEPER_COMPOUND_V3_DISCOVERY=1 (a chain without >= 2 distinct providers is refused alone, r2)
+    const compCfg = compoundV3DiscoveryConfig(env, { stateDir: config.stateDir, ...(deps.compoundV3RpcFactory ? { rpcFactory: deps.compoundV3RpcFactory } : {}) });
+    liveSources.compoundV3Discovery = compCfg ? createCompoundV3DiscoverySource(compCfg) : null;
   } catch (err) {
     stderr.write(`${redactUrl(`[keeper_runner] refused: ${errText(err, 240)}`)}\n`);
     return 2;
@@ -4496,9 +4515,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         cascade: deps.cascade ?? liveSources.cascade,
         backrunMultihop: deps.backrunMultihop ?? liveSources.backrunMultihop,
         aaveV3Discovery: liveSources.aaveV3Discovery,
+        compoundV3Discovery: liveSources.compoundV3Discovery,
       });
       stdout.write(`${redactUrl(JSON.stringify(out))}\n`);
       await liveSources.aaveV3Discovery?.indexing(); // --once: the background log index run finishes before exit
+      await liveSources.compoundV3Discovery?.indexing();
       return out.breaker?.ok === false ? 3 : 0;
     } finally {
       live?.close();
@@ -4546,6 +4567,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
           cascade: deps.cascade ?? liveSources.cascade,
           backrunMultihop: deps.backrunMultihop ?? liveSources.backrunMultihop,
           aaveV3Discovery: liveSources.aaveV3Discovery,
+          compoundV3Discovery: liveSources.compoundV3Discovery,
         });
         stdout.write(
           `${redactUrl(JSON.stringify({ ts: out.updatedUtc, mode: out.mode, halted: out.breaker.halted, totalReady: out.totalReady, durationMs: out.durationMs }))}\n`,

@@ -22,6 +22,7 @@ import { eulerProfitTokenProblems, evcSubAccount, hiddenEdgesLiveSpec, quorumEth
 import { signerQuorumEnforced } from "./armed_morpho_fixture.mjs";
 import { buildConfig, openHiddenEdgesLive } from "../../hidden_edges_runner.mjs";
 import { ABI as MORPHO_ABI, BORROW_EVENT_SIG, discoverMarketBorrowersBounded } from "../../morpho_preliq_watcher.mjs";
+import { pinWitnessedLogReaders } from "../../morpho_borrower_indexer.mjs";
 import { FN_AGGREGATE3, MULTICALL3_ADDRESS, abiDecode, abiEncode, createCircuitBreaker, defineFn, eventTopic, makeFailoverRpc, openScanQuorum, toQuantity } from "../../rpc_and_safety.mjs";
 
 const NOW = 1_800_000_000_000;
@@ -39,7 +40,7 @@ const HOST_A = "https://rpc-a.provider-a.invalid/k";
 const HOST_B = "https://rpc-b.provider-b.invalid/k";
 const upper = (h) => `0x${String(h).slice(2).toUpperCase()}`;
 const reply = (id, payload) => ({ status: 200, ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
-const transportDown = () => Object.assign(new Error("connect ECONNREFUSED"), { transport: true });
+const transportDown = () => Object.assign(new Error("connect ECONNREFUSED"), { transport: true, network: true }); // (#847 r2: a typed network no-answer, as makeRpc throws)
 
 // =====================================================================================================================
 // Scan-plane nodes: one in-memory chain per provider (block n: hash headHashOf(n), 12 s apart, base fee 5 gwei)
@@ -281,7 +282,12 @@ describe("W69 scan plane: openScanQuorum and Borrow-log discovery read every pro
   describe("Borrow-log discovery: a window is read on every provider; a disagreement or a missing answer is DISCOVERY_BEHIND", () => {
     const TOPIC = eventTopic(BORROW_EVENT_SIG);
     const borrow = (who, blockNumber) => ({ address: MORPHO, blockNumber, topics: [TOPIC, MARKET, `0x${word(BigInt(who))}`, `0x${word(0x999n)}`] });
-    const discover = (a, b) => discoverMarketBorrowersBounded({ rpc: scanRpc(a, b), morpho: MORPHO, marketId: MARKET, headNumber: N, maxBlocks: 500, quorum: true });
+    // (#847 r3 pre-review: armed discovery reads through the pinned scan quorum's log readers, never the raw providers)
+    const discover = async (a, b) => {
+      const rpc = scanRpc(a, b);
+      const q = await quorum(rpc);
+      return discoverMarketBorrowersBounded({ rpc, morpho: MORPHO, marketId: MARKET, headNumber: N, maxBlocks: 500, quorum: pinWitnessedLogReaders(q.scanProviders, q.confirmPin) });
+    };
 
     it("agreeing providers (one upper-case, one with a removed log) find the borrower", async () => {
       const logs = [borrow(0x1001, N - 100n)];
